@@ -877,7 +877,7 @@ function handleSubmit() {
                 </p>
               </div>
 
-              <!-- 抽屉内嵌扫码获取凭据（支持 115 / 天翼 / 阿里云盘 / 夸克 TV / UC TV） -->
+              <!-- 抽屉内嵌扫码获取凭据（支持 115 / 天翼 / 阿里云盘 / 夸克网页 / UC 网页） -->
               <div
                 v-if="canInlineQrcode"
                 class="space-y-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-3"
@@ -887,7 +887,7 @@ function handleSubmit() {
                     <QrCode class="h-4 w-4 text-[hsl(var(--primary))]" />
                     <span>
                       {{
-                        state.drive_type === 'quark'
+                        state.drive_type === 'quark' || state.drive_type === 'uc'
                           ? '扫码登录（自动获取网页 Cookie，推荐）'
                           : isTvCredentialDrive
                             ? 'TV 扫码填入凭据'

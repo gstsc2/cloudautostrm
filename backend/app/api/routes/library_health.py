@@ -14,7 +14,7 @@ from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.errors import not_found
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.services import audit, library_health as health_service
+from app.services import audit, library_health as health_service, mediainfo_sync as mediainfo_sync_service
 
 router = APIRouter()
 
@@ -24,6 +24,16 @@ class LibraryHealthScanIn(BaseModel):
 
     root: str = Field(default="/媒体库", min_length=1, max_length=512)
     send_notify: bool = False
+
+
+class LibraryMediainfoSyncIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root: str = Field(default="/媒体库", min_length=1, max_length=512)
+    overwrite: bool = False
+    probe_missing: bool = False
+    max_probe: int = Field(default=15, ge=1, le=30)
+    rescan_health: bool = True
 
 
 @router.get("/latest", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -98,3 +108,36 @@ def export_library_health_report(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="library-health-{stamp}.csv"'},
     )
+
+
+@router.post("/sync-mediainfo", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_library_health_sync_mediainfo(
+    request: Request,
+    payload: LibraryMediainfoSyncIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。"""
+    body = payload or LibraryMediainfoSyncIn()
+    res = mediainfo_sync_service.sync_mediainfo_from_emby(
+        db,
+        root=body.root,
+        overwrite=bool(body.overwrite),
+        probe_missing=bool(body.probe_missing),
+        max_probe=int(body.max_probe),
+        rescan_health=bool(body.rescan_health),
+        trigger="manual",
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="library_health.sync_mediainfo",
+        target_type="library_health",
+        target_id=str(body.root),
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
+    )
+    db.commit()
+    return res

@@ -6,7 +6,7 @@
 
 **10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
 
-[![Version](https://img.shields.io/badge/Version-v2.37.12-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.37.13-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -23,7 +23,7 @@
 >
 > 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
 >
-> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.37.12`**）：
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.37.13`**）：
 > - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302 与 8 MiB 有界窗口流式反代引擎、纯 Python CAS 秒传与 115 原生上传、天翼流式分片直传全面替代；
 > - **云盘 / 本地监控整理 + 后处理链**：规则 / TMDB / AI 三阶识别、`dry_run` 预演强校验、洗版/冗余清理、`.strm → NFO → 刷库 → 通知` 四步闭环；
 > - **效率与运维闭环**：AI 智能体助手（`/agent`，24 工具 + 三档审批）、Telegram Bot & MTProto 监控（`/telegram`）、115 磁力订阅与广告过滤、工作流编排、库内重整（`/tools/library-repair`）、三方差集对账、全站 Fernet 加密与 11 项系统一键自检。
@@ -77,23 +77,23 @@
 | **夸克网盘 (`quark`)** | ✅ | **网页扫码自动得 Cookie** | ✅ **8 MiB 窗口流式反代** + 首尾内存快缓 | ✅* | ✅* |
 | **115 网盘 (`115`)** | ❌ | 8 端型扫码 / Cookie | ✅ **真 302 直链**（按播放器 UA 分桶） | ✅ | ✅ |
 | **阿里云盘 (`aliyun`)** | ❌ | App 扫码 | ✅ **真 302 直链** | ✅ | ✅ |
-| **123 云盘 (`123pan`)** | ❌ | 手机短信 / 账密 | ✅ **真 302 直链** | ✅ | ✅ |
+| **123 云盘 (`123pan`)** | ❌ | 账密 / Authorization | ✅ **真 302 直链** | ✅ | ✅ |
 | **中国移动 (`139`)** | ✅ | **网页短信自动换 Authorization** | ✅ **真 302 直链** | ✅ | ✅ |
-| **UC 网盘 (`uc`)** | ❌ | TV 扫码 / 网页 Cookie | ✅ **8 MiB 窗口流式反代** | ✅* | ✅* |
+| **UC 网盘 (`uc`)** | ❌ | **网页扫码自动得 Cookie** | ✅ **8 MiB 窗口流式反代** | ✅* | ✅* |
 | **光鸭云盘 (`guangya`)** | ❌ | 手机短信 / Token | ✅ **流式反代** + 首尾内存快缓 | ✅ | ✅ |
 | **百度网盘 (`baidu`)** | ✅ | Cookie | 转存 / 签到 | ❌ | ❌ |
 | **迅雷网盘 (`xunlei`)** | ❌ | Token / Cookie | 转存 | ❌ | ❌ |
 
-> \* 注：夸克与 UC 的云端目录整理与 `.strm` 生成依赖有效**网页 Cookie**（夸克支持一键网页扫码自动获取）；天翼除内置 **30 天 `/_回收/` 软删除隔离区**外，自 `v2.37.10`–`v2.37.12` 起与 115 均支持官方原生回收站面板查看、确认彻底清空及每日 `03:15` 定时清理。
+> \* 注：夸克与 UC 的云端目录整理与 `.strm` 生成依赖有效**网页 Cookie**（夸克与自 `v2.37.13` 起的 UC 均支持一键网页扫码自动获取）；天翼除内置 **30 天 `/_回收/` 软删除隔离区**外，自 `v2.37.10`–`v2.37.12` 起与 115 均支持官方原生回收站面板查看、确认彻底清空及每日 `03:15` 定时清理。
 
 ### 2. 核心业务与自动化矩阵
 
 - **🔄 智能追剧与多源发现**：内置 `CloudSaver`（25s 读超时与 60s 短熔断）/ `PanSou` / `聚影` / `RE0` 搜源、豆瓣/TMDB 多维榜单与追剧日历，支持空链接自动搜源回填、精准 `subscription_completed` 完结口径（不误停未转存任务）、换链质量校验回滚与「完结自删任务」开关。
 - **🗂️ 云盘 & 本地监控整理**：监控网盘暂存目录或宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别后分类重命名；硬校验先 `dry_run` 预演再 `apply` 执行，整理完联动 `strm → nfo → Emby/Plex/飞牛刷库 → 20+ 渠道通知`。
 - **⚡ 纯 Python `/dl2/` 播放 & 原生 CAS 秒传**：移除 Go 二进制，容器瘦身且不锁死内存；真 302 盘零流量走 NAS，夸克/UC 采用 8 MiB 窗口流式反代告别 CDN 限速卡顿；内置 `.cas` 跨盘多源故障转移与 115 / 天翼原生流式跨盘搬运。
-- **🧲 115 磁力/直链离线 + Telegram 抓链**：支持 Torznab（Prowlarr/Jackett）& 磁力 RSS 定时离线并自动过滤广告视频/推广文本（绝不误删字幕与 NFO），`v2.37.8`（D-39）同步放开 115 离线下载 `http`/`https`/`ed2k`/`ftp` 直链与按盘协议隔离校验；支持 Bot 与个人账号 MTProto（`/telegram`）实时捕获群组频道磁力与网盘链。
-- **🤖 内置 AI 智能体 `/agent` & 工作流引擎**：对接 OpenAI 兼容模型即可语音/文字调度全站 24 项业务工具（删除操作强制弹窗人工确认）；可视化画布串联 9 大动作节点自动化编排。
-- **🛡️ 安全、版本检查与自检运维**：全网盘凭据 Fernet 加密、RBAC 权限隔离、出站代理分作用域走直连/代理、顶栏 GitHub 直达与在线版本检查（`/api/health/version-check`）、11 项系统探针自检（`/api/health/probes`）与每日 `04:50` 自动快照备份。
+- **🧲 115 磁力/直链离线 + Telegram 抓链**：支持 Torznab（Prowlarr/Jackett）& 磁力 RSS 定时离线并自动过滤广告视频/推广文本（绝不误删字幕与 NFO），`v2.37.8`（D-39）同步放开 115 离线下载 `http`/`https`/`ed2k`/`ftp` 直链与按盘协议隔离校验；支持 Bot（10 键控制台、`/ai` 对话、诊断日志）与个人账号 MTProto（`/telegram`，Session 持久化保活）实时捕获群组频道磁力与网盘链。
+- **🤖 内置 AI 智能体 `/agent` & 企业微信/工作流**：对接 OpenAI 兼容模型即可通过 Web、Telegram Bot 或企业微信自建应用加密回调（`v2.37.13`）远程调度全站 24 项业务工具（删除操作强制确认审批）；可视化画布串联 9 大动作节点自动化编排。
+- **🛡️ 安全、版本检查与媒体库健康运维**：全网盘凭据 Fernet 加密、RBAC 权限隔离、出站代理分作用域走直连/代理、顶栏 GitHub 直达与零限额版本检查（`/api/health/version-check`）、媒体库健康巡检与 Emby 一键零流量补齐 MediaInfo（`v2.37.13`）、11 项系统探针自检（`/api/health/probes`）与每日 `04:50` 自动快照备份。
 
 ---
 
@@ -110,7 +110,7 @@ cd cloudautostrm
 # 1. 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
 docker build -t cloudautostrm:latest .
 # 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.37.12
+# sh deploy/build-image.sh --tag v2.37.13
 
 # 2. 创建持久化目录并启动（SQLite 默认轻量模式）
 cd deploy
@@ -168,7 +168,7 @@ npm run build   # 构建静态站点至 website/dist/
 ### 1. 初始化五步曲
 
 1. **创建管理员**：浏览器打开 `http://<你的IP>:5116`（CLI 版为 `:5115`），按向导注册首个管理员账号。系统自动在 `data/secrets.json` 生成加密主密钥，**升级迁移务必保留 `data/` 目录**。
-2. **添加网盘账号**：进入「网盘账号 → 添加」：夸克推荐「网页扫码登录」（直接拿 Cookie）、115 扫二维码、天翼/123/移动/光鸭支持页面内发短信直登；填写存储根目录（例如 `/媒体库`）并确保「缓存路径」与「STRM 扫描路径」一致。
+2. **添加网盘账号**：进入「网盘账号 → 添加」：夸克与 UC 均支持「网页扫码登录」自动拿到完整 Cookie、115 扫二维码、天翼/移动/光鸭支持页面内发短信直登、123 云盘支持账密或 Authorization 登录；填写存储根目录（例如 `/媒体库`）并确保「缓存路径」与「STRM 扫描路径」一致。
 3. **填好 TMDB 与媒体库**：
    - 在「设置 → TMDB 设置」填入 API Key（若网络受限，可在「出站代理」单独给 TMDB 勾上代理）；
    - 在「媒体库目标」添加你的 Emby / Plex / 飞牛地址与 API Token 并点测试通过。
@@ -194,7 +194,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、声明、功能首页图与使用入口
 ├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.37.12 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.37.13 全版本详细变更日志
 ├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
 ├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

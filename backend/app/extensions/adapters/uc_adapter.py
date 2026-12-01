@@ -4,6 +4,7 @@ UC网盘适配器
 基于夸克网盘适配器模板（同属阿里系，API结构类似）
 """
 import hashlib
+import os
 import re
 import time
 import random
@@ -41,11 +42,11 @@ class UCAdapter(BaseCloudDriveAdapter):
         {
             "key": "cookie",
             "label": "Cookie",
-            "description": "UC 网盘登录 Cookie 原文。",
+            "description": "UC 网盘登录 Cookie 原文；可直接使用上方「扫码登录」自动获取，或浏览器登录 drive.uc.cn 后复制粘贴。",
             "input_type": "textarea",
             "required": True,
             "secret": True,
-            "placeholder": "service_ticket=...; __uid=...",
+            "placeholder": "__puus=...; __pus=...; __uid=...",
         },
         {
             "key": "refresh_token",
@@ -106,6 +107,20 @@ class UCAdapter(BaseCloudDriveAdapter):
     # UC 网盘 API 域名
     BASE_URL = "https://pc-api.uc.cn"
     BASE_URL_DRIVE = "https://drive.uc.cn"
+    # UC 网页端扫码登录（官方 drive.uc.cn / api.open.uc.cn CAS 协议，扫码确认后自动换取网页 Cookie，支持环境变量覆盖）
+    WEB_QR_API_BASE = os.getenv("UC_WEB_QR_API_BASE", "https://api.open.uc.cn/cas/ajax").rstrip("/")
+    WEB_QR_URL_PREFIX = os.getenv(
+        "UC_WEB_QR_URL_PREFIX",
+        "https://su.uc.cn/1_n0ZCv?uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt",
+    ).strip()
+    WEB_QR_CLIENT_ID = os.getenv("UC_WEB_QR_CLIENT_ID", "381").strip()
+    WEB_QR_BIZ_STR = os.getenv("UC_WEB_QR_BIZ_STR", "S:custom|C:titlebar_fix").strip()
+    WEB_QR_API_VERSION = os.getenv("UC_WEB_QR_API_VERSION", "1.2").strip()
+    WEB_QR_UA = os.getenv(
+        "UC_WEB_QR_UA",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    ).strip()
+    WEB_QR_TTL = int(os.getenv("UC_WEB_QR_TTL", "300") or "300")
     TV_API_BASE_URL = "https://open-api-drive.uc.cn"
     TV_CODE_API_BASE_URL = "http://api.extscreen.com/ucdrive"
     TV_CLIENT_ID = "5acf882d27b74502b7040b0c65519aa7"
@@ -293,6 +308,253 @@ class UCAdapter(BaseCloudDriveAdapter):
         return data
 
     @classmethod
+    def _assemble_web_cookie_string(cls, cookie_jar: Any) -> str:
+        """从 requests CookieJar 组装去重后的 UC 网页 Cookie 字符串（优先保留核心认证字段）。"""
+        merged: dict[str, str] = {}
+        for item in cookie_jar:
+            name = str(getattr(item, "name", "") or "").strip()
+            value = str(getattr(item, "value", "") or "").strip()
+            if name and value:
+                merged[name] = value
+        priority_keys = ("__puus", "__pus", "service_ticket", "__uid", "b-user-id", "ctoken", "sn", "__kp", "__kps", "__ktd")
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for key in priority_keys:
+            if key in merged:
+                ordered.append(f"{key}={merged[key]}")
+                seen.add(key)
+        for key, value in merged.items():
+            if key not in seen:
+                ordered.append(f"{key}={value}")
+        return "; ".join(ordered)
+
+    @classmethod
+    def _exchange_web_service_ticket(cls, service_ticket: str, initial_cookies: dict[str, str] | None = None) -> str:
+        """用 UC 网页扫码确认后的 service_ticket 换取完整网页 Cookie（含 __pus / __puus）。"""
+        session = requests.Session()
+        if initial_cookies:
+            for k, v in initial_cookies.items():
+                if k and v:
+                    session.cookies.set(str(k), str(v))
+        headers = {
+            "User-Agent": cls.WEB_QR_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{cls.BASE_URL_DRIVE}/",
+            "Origin": cls.BASE_URL_DRIVE,
+        }
+        # 1) drive.uc.cn/account/info?st=<service_ticket> 核销 service_ticket，下发 __pus 等主站认证 Cookie
+        resp_info = session.get(
+            f"{cls.BASE_URL_DRIVE}/account/info",
+            params={"st": service_ticket},
+            headers=headers,
+            timeout=20,
+        )
+        resp_info.raise_for_status()
+        try:
+            info_payload = resp_info.json()
+        except ValueError:
+            info_payload = None
+        if isinstance(info_payload, dict) and info_payload.get("success") is False:
+            reason = cls._clean_message(info_payload, "service_ticket 核销失败")
+            raise RuntimeError(reason)
+
+        # 2) 访问 pc-api.uc.cn 接口触发下发 __puus（核心网盘 API 认证 Cookie）
+        for url, params in (
+            (f"{cls.BASE_URL}/1/clouddrive/config", {"pr": "UCBrowser", "fr": "pc", "uc_param_str": ""}),
+            (f"{cls.BASE_URL}/1/clouddrive/file/sort", {"pr": "UCBrowser", "fr": "pc", "pdir_fid": "0", "_page": "1", "_size": "1"}),
+            (f"{cls.BASE_URL}/1/clouddrive/member", {"pr": "UCBrowser", "fr": "pc", "fetch_subscribe": "true", "_ch": "home"}),
+        ):
+            try:
+                session.get(url, params=params, headers=headers, timeout=15)
+            except Exception as exc:
+                logger.warning("[uc-web-qr] 预热 pc-api Cookie 失败 %s: %s", url, exc)
+            if any(getattr(c, "name", "") == "__puus" for c in session.cookies):
+                break
+
+        return cls._assemble_web_cookie_string(session.cookies)
+
+    @classmethod
+    def start_qrcode_auth(
+        cls,
+        config: dict[str, Any] | None = None,
+        *,
+        client_type: str | None = None,
+    ) -> dict[str, Any]:
+        """发起 UC 网页端扫码登录（扫码确认后自动获取网页 Cookie，无需手动 F12）。"""
+        from urllib.parse import quote
+        from app.utils.qrcode_svg import render_qrcode_data_uri
+
+        _ = (config, client_type)
+        request_id = str(int(time.time() * 1000))
+        session = requests.Session()
+        try:
+            resp = session.get(
+                f"{cls.WEB_QR_API_BASE}/getTokenForQrcodeLogin",
+                params={
+                    "client_id": cls.WEB_QR_CLIENT_ID,
+                    "v": cls.WEB_QR_API_VERSION,
+                    "request_id": request_id,
+                },
+                headers={
+                    "User-Agent": cls.WEB_QR_UA,
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{cls.BASE_URL_DRIVE}/",
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            logger.warning("[uc-web-qr] 获取二维码 token 失败: %s", exc)
+            return {
+                "success": False,
+                "message": f"获取 UC 网页扫码二维码失败：{exc}（可重试或改用下方手动粘贴浏览器 Cookie）",
+            }
+
+        if not isinstance(payload, dict) or int(payload.get("status") or 0) != 2000000:
+            reason = cls._clean_message(payload if isinstance(payload, dict) else None, "UC 扫码接口返回异常")
+            return {
+                "success": False,
+                "message": f"获取 UC 网页扫码二维码失败：{reason}（可重试或改用下方手动粘贴浏览器 Cookie）",
+            }
+
+        members = ((payload.get("data") or {}).get("members") or {}) if isinstance(payload.get("data"), dict) else {}
+        token = str(members.get("token") or "").strip()
+        if not token:
+            return {
+                "success": False,
+                "message": "UC 扫码接口未返回 token，请重试或手动粘贴浏览器 Cookie",
+            }
+
+        sep = "&" if "?" in cls.WEB_QR_URL_PREFIX else "?"
+        qr_url = (
+            f"{cls.WEB_QR_URL_PREFIX}{sep}token={quote(token, safe='')}"
+            f"&client_id={quote(cls.WEB_QR_CLIENT_ID, safe='')}"
+            f"&uc_biz_str={quote(cls.WEB_QR_BIZ_STR, safe='')}"
+        )
+        qr_image = render_qrcode_data_uri(qr_url)
+        now_ts = time.time()
+        ttl = max(60, int(cls.WEB_QR_TTL or 300))
+        return {
+            "success": True,
+            "data": {
+                "status": "NEW",
+                "message": "请使用手机 UC 浏览器 / UC 网盘 App 扫描二维码（确认后自动获取网页 Cookie）",
+                "qrcode_url": qr_image,
+                "qrcode_image": qr_image,
+                "qrcode_text": qr_url,
+                "auth_mode": "web",
+                "expires_in": ttl,
+                "expires_at": int(now_ts + ttl),
+                "_session_meta": {
+                    "token": token,
+                    "request_id": request_id,
+                    "created_at": now_ts,
+                    "cookies": session.cookies.get_dict(),
+                },
+            },
+        }
+
+    @classmethod
+    def poll_qrcode_auth(cls, session_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        """轮询 UC 网页扫码状态，确认后换取 service_ticket 并自动组装网页 Cookie。"""
+        meta = dict(session_meta or {})
+        token = str(meta.get("token") or "").strip()
+        request_id = str(meta.get("request_id") or "").strip()
+        created_at = float(meta.get("created_at") or 0)
+        if not token or not request_id:
+            return {"success": False, "message": "UC 网页扫码会话参数缺失，请重新生成二维码"}
+        if created_at and (time.time() - created_at) > max(60, int(cls.WEB_QR_TTL or 300)):
+            return {
+                "success": True,
+                "data": {"status": "EXPIRED", "message": "二维码已过期，请点击刷新二维码重试"},
+            }
+
+        try:
+            resp = requests.get(
+                f"{cls.WEB_QR_API_BASE}/getServiceTicketByQrcodeToken",
+                params={
+                    "client_id": cls.WEB_QR_CLIENT_ID,
+                    "v": cls.WEB_QR_API_VERSION,
+                    "token": token,
+                    "request_id": str(int(time.time() * 1000)),
+                },
+                headers={
+                    "User-Agent": cls.WEB_QR_UA,
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{cls.BASE_URL_DRIVE}/",
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except requests.Timeout:
+            return {
+                "success": True,
+                "data": {"status": "WAITING", "message": "等待手机 UC 浏览器 / UC 网盘 App 扫码并确认"},
+            }
+        except Exception as exc:
+            logger.warning("[uc-web-qr] 轮询扫码状态失败: %s", exc)
+            return {
+                "success": False,
+                "message": f"查询 UC 扫码状态失败：{exc}（可重试或改用手动粘贴 Cookie）",
+            }
+
+        if not isinstance(payload, dict):
+            return {"success": False, "message": "UC 扫码状态响应格式异常，请重试"}
+
+        status_code = int(payload.get("status") or 0)
+        if status_code == 50004001:
+            return {
+                "success": True,
+                "data": {"status": "WAITING", "message": "等待手机 UC 浏览器 / UC 网盘 App 扫码并确认"},
+            }
+        if status_code == 50004002:
+            return {
+                "success": True,
+                "data": {"status": "EXPIRED", "message": "二维码已过期，请点击刷新二维码重试"},
+            }
+        if status_code != 2000000:
+            msg = cls._clean_message(payload, f"UC 扫码状态异常（status={status_code}）")
+            lowered = msg.lower()
+            if "expire" in lowered or "过期" in msg:
+                return {"success": True, "data": {"status": "EXPIRED", "message": "二维码已过期，请重新生成"}}
+            if "cancel" in lowered or "取消" in msg:
+                return {"success": True, "data": {"status": "CANCELED", "message": "已在手机端取消登录"}}
+            return {"success": False, "message": f"UC 扫码失败：{msg}"}
+
+        members = ((payload.get("data") or {}).get("members") or {}) if isinstance(payload.get("data"), dict) else {}
+        service_ticket = str(members.get("service_ticket") or "").strip()
+        if not service_ticket:
+            return {"success": False, "message": "扫码已确认但未返回 service_ticket，请刷新二维码重试"}
+
+        try:
+            initial_cookies = meta.get("cookies") if isinstance(meta.get("cookies"), dict) else None
+            cookie_str = cls._exchange_web_service_ticket(service_ticket, initial_cookies=initial_cookies)
+        except Exception as exc:
+            logger.warning("[uc-web-qr] service_ticket 换取 Cookie 失败: %s", exc)
+            return {
+                "success": False,
+                "message": f"扫码已确认但换取网页 Cookie 失败：{exc}（请重试或手动粘贴浏览器 Cookie）",
+            }
+
+        if not any(k in cookie_str for k in ("__puus=", "__pus=", "__uid=", "service_ticket=")):
+            return {
+                "success": False,
+                "message": "扫码确认后未获取到核心网页 Cookie（缺少 __puus/__pus），请重试或手动粘贴浏览器 Cookie",
+            }
+
+        return {
+            "success": True,
+            "data": {
+                "status": "CONFIRMED",
+                "message": "已获取 UC 网页 Cookie，可直接用于容量查询、目录整理与 302/STRM",
+                "cookie": cookie_str,
+                "config_patch": {"cookie": cookie_str},
+            },
+        }
+
+    @classmethod
     def start_tv_qrcode_auth(cls, config: dict[str, Any] | None = None) -> dict[str, Any]:
         runtime_config = cls.normalize_config(config)
         device_id = cls._ensure_tv_device_id(runtime_config)
@@ -450,7 +712,7 @@ class UCAdapter(BaseCloudDriveAdapter):
             self.nickname = f"{self.DRIVE_NAME}(TV)"
             return {"nickname": self.nickname, "tv_only": True}
         if not str(self.cookie or "").strip():
-            self.last_init_error = "缺少 UC 网页 Cookie，请在浏览器登录 drive.uc.cn 后粘贴 Cookie"
+            self.last_init_error = "缺少 UC 网页 Cookie，请使用「扫码登录」自动获取，或在浏览器登录 drive.uc.cn 后粘贴 Cookie"
             return False
         account_info = self.get_account_info()
         if account_info:
@@ -498,7 +760,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                 "member_type": "TV 扫码模式",
                 "member_status": None,
                 "capacity_supported": False,
-                "capacity_reason": "当前为 TV 扫码凭据（无网页 Cookie），UC 网盘接口不支持通过 TV 令牌查询空间容量与 302 直链；请点「编辑」粘贴浏览器 Cookie 后再探测。",
+                "capacity_reason": "当前为 TV 扫码凭据（无网页 Cookie），UC 网盘接口不支持通过 TV 令牌查询空间容量与 302 直链；请点「扫码登录」获取网页 Cookie，或点「编辑」粘贴浏览器 Cookie 后再探测。",
                 "raw": {
                     "account_info": None,
                     "member_info": None,

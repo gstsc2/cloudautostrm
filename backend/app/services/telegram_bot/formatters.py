@@ -118,17 +118,20 @@ def _sync_stats_line(stats: dict[str, Any]) -> str | None:
 
 def home_message() -> str:
     return (
-        "TG 控制台已就绪\n\n"
-        "可通过菜单查看任务、同步、资源搜索、账号管理、系统设置和运行状态。\n"
-        "复杂输入会进入向导模式，随时可用 /cancel 取消。"
+        "🤖 cloudautostrm TG 控制台已就绪\n\n"
+        "• 点击「🤖 AI 智能体」或发送 /ai <问题>：用自然语言查询状态、搜片追剧、触发 STRM/巡检并支持内联审批；\n"
+        "• 直接发送磁力（magnet:?）或 115/夸克/天翼分享链接：秒级自动提交离线下载或网盘转存；\n"
+        "• 点击下方快捷菜单可管理任务、同步、STRM、媒体库健康、115 离线与系统设置（随时 /cancel 返回）。"
     )
 
 
 def home_keyboard() -> dict[str, Any]:
     return keyboard(
         [
+            [button("🤖 AI 智能体", "menu", "ai"), button("🔎 搜片追剧", "menu", "search")],
             [button("📋 任务管理", "menu", "tasks"), button("🔄 同步任务", "menu", "sync")],
-            [button("🔎 资源搜索", "menu", "search"), button("👥 账号管理", "menu", "accounts")],
+            [button("🎬 生成 STRM", "quick", "strm"), button("🩺 媒体库健康", "quick", "health")],
+            [button("🧲 115 离线", "quick", "offline"), button("👥 账号管理", "menu", "accounts")],
             [button("⚙️ 系统设置", "menu", "settings"), button("📊 运行状态", "menu", "status")],
         ]
     )

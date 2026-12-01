@@ -1674,6 +1674,46 @@ export async function fetchLibraryHealthJob(jobId: string) {
   return data
 }
 
+export interface LibraryMediainfoSyncResult {
+  ok: boolean
+  strm_root: string
+  total_strm: number
+  matched_emby: number
+  written: number
+  skipped_existing: number
+  unprobed_in_emby: number
+  probed_count: number
+  probed_success: number
+  unmatched_strm: number
+  rescanned: boolean
+  targets: Array<{
+    target_id: number
+    name: string
+    ok: boolean
+    matched: number
+    written: number
+    unprobed: number
+    message: string
+  }>
+  unprobed_samples: string[]
+  message: string
+}
+
+export async function syncLibraryMediainfo(payload?: {
+  root?: string
+  overwrite?: boolean
+  probe_missing?: boolean
+  max_probe?: number
+  rescan_health?: boolean
+}) {
+  const { data } = await http.post<LibraryMediainfoSyncResult>(
+    '/library-health/sync-mediainfo',
+    payload || {},
+    { timeout: 120000 },
+  )
+  return data
+}
+
 export async function downloadLibraryHealthExport(format: 'csv' | 'json' = 'csv', root = '/媒体库') {
   const { data } = await http.get<Blob>('/library-health/export', {
     params: { format, root },

@@ -504,42 +504,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         }
 
     def send_sms(self, phone: str = "") -> Dict[str, Any]:
-        """向 123 云盘请求发送登录短信验证码。"""
-        state = getattr(self, "_auth_state", None)
-        if not isinstance(state, dict) or state.get("method") != "sms":
-            raise RuntimeError("短信会话已失效，请重新发起短信登录")
-        target_phone = str(phone or state.get("phone") or self._user_name or "").strip()
-        if not re.fullmatch(r"1\d{10}", target_phone):
-            raise RuntimeError("请输入正确的 11 位中国大陆手机号")
-        state["phone"] = target_phone
-        self._user_name = target_phone
-
-        req_payload = {"passport": target_phone, "mobile": target_phone, "type": 2}
-        last_res: Dict[str, Any] = {}
-        for endpoint in (
-            "https://login.123pan.com/api/user/send_sms",
-            f"{self._api_base}/b/api/user/send_sms",
-            "https://www.123pan.com/b/api/user/send_sms",
-        ):
-            res = self._request("POST", endpoint, json_data=req_payload, timeout=20)
-            last_res = res if isinstance(res, dict) else {}
-            code = last_res.get("code")
-            if code in (0, 200):
-                return {
-                    "ok": True,
-                    "code": code,
-                    "mobile": self._mask_mobile(target_phone),
-                    "cooldown_seconds": 60,
-                    "message": "短信验证码已发送，请查收",
-                }
-            msg_low = str(last_res.get("message") or "").lower()
-            if any(k in msg_low for k in ("captcha", "滑块", "图形", "验证", "风控", "risk", "安全")):
-                raise RuntimeError(
-                    f"123 云盘触发人机/安全风控（{last_res.get('message') or code}），"
-                    "请先在浏览器登录 123pan 过一次风控，或改用账密 / Authorization 凭据"
-                )
-        err_msg = str(last_res.get("message") or f"code={last_res.get('code')}")
-        raise RuntimeError(f"123 云盘发送短信失败：{err_msg}")
+        """123 云盘官方网页发短信强制要求人机滑块风控且无公开无盾端点，不再盲猜失效接口，明确引导账密/Authorization 登录。"""
+        del phone
+        raise RuntimeError(
+            "123 云盘官方短信验证码接口强制要求网页人机滑块校验，服务端暂不支持直发短信；"
+            "请直接使用「账号密码」或浏览器 Authorization 凭据登录。"
+        )
 
     def submit_sms(self, sms_code: str) -> Any:
         """提交 123 云盘短信验证码完成登录并保存 Bearer Authorization。"""
@@ -824,13 +794,15 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             try:
                 items = self._share_list(share_key, share_pwd, cur)
                 list_calls += 1
-            except Exception:
+            except Exception as exc:
+                logger.debug("[123pan] share_list bfs skip fid=%s err=%s", cur, exc)
                 continue
 
             for it in items:
                 try:
                     fid = int(it.get("FileId", 0))
-                except Exception:
+                except Exception as exc:
+                    logger.debug("[123pan] parse share FileId failed: %s", exc)
                     continue
                 if fid <= 0:
                     continue
@@ -1178,8 +1150,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 try:
                     current_fid = int(cached)
                     continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("[123pan] parse cached fid failed path=%s err=%s", current_path, exc)
             children = self.ls_dir(str(current_fid), max_items=2000)
             found = None
             if children.get("code") == 0:
@@ -1389,8 +1361,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     try:
                         current_fid = int(cached)
                         continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("[123pan] parse cached fid failed path=%s err=%s", current_path, exc)
                 children = self.ls_dir(str(current_fid), max_items=2000)
                 if children.get("code") != 0:
                     ok = False

@@ -125,9 +125,11 @@ const qrcodeAlertTitle = computed(() => qrcodeGuideText(driveType.value))
 const qrcodeSuccessMessage = computed(() =>
   driveType.value === 'quark'
     ? '已获取夸克网页 Cookie，可直接开始整理与 302/STRM'
-    : isTvQrcodeDrive.value
-      ? 'TV 凭据已保存（整理/302 仍需补充网页 Cookie）'
-      : '扫码成功，账号已登录',
+    : driveType.value === 'uc'
+      ? '已获取 UC 网页 Cookie，可直接开始整理与 302/STRM'
+      : isTvQrcodeDrive.value
+        ? 'TV 凭据已保存（整理/302 仍需补充网页 Cookie）'
+        : '扫码成功，账号已登录',
 )
 const qrcodeImageSrc = computed(() => String(payload.value.qrcode_image || payload.value.qrcode_url || '').trim())
 

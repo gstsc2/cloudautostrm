@@ -1,0 +1,555 @@
+"""v2.37.13: 企业微信自建应用回调接入 AI 智能体（官方 WXBizMsgCrypt AES-256-CBC 加解密 + 异步主动回复）。
+
+支持：
+1. GET  /api/inbound/wecom：官方 URL 有效性校验（SHA1 验签 + AES 解密 echostr）；
+2. POST /api/inbound/wecom：接收加密 XML 消息 → MsgId 去重 → 5 秒内立即返回 success →
+   后台线程调用 AI 智能体（支持多轮对话、「新对话」「同意 <id>」「拒绝 <id>」及直发磁力/网盘链接自动转存），
+   通过企业微信应用消息 API（自动缓存 access_token + 超长消息自动分段）主动回推结果；
+3. 自动复用通知设置里已配的 QYWX_AM（corpid,corpsecret,agentid,touser）与 QYWX_ORIGIN，零数据库迁移、零新依赖。
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+import hashlib
+import hmac
+import json
+import logging
+import re
+import struct
+import threading
+import time
+from typing import Any
+import xml.etree.ElementTree as ET
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+import requests
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.crypto import decrypt_secret, encrypt_secret
+from app.core.net_safety import is_masked_secret_placeholder, mask_secrets, validate_outbound_url
+from app.db.session import SessionLocal
+from app.models.system_config import SystemConfig
+from app.services import operation_logs, telegram_capture
+from app.services.im_agent_bridge import (
+    decide_im_agent_approval,
+    format_im_agent_reply,
+    run_im_agent_chat,
+)
+from app.services.notifications.settings import get_runtime_notification_config
+
+logger = logging.getLogger(__name__)
+
+WECOM_AGENT_CONFIG_KEY = "wecom_agent_config"
+_WECOM_DEFAULT_ORIGIN = "https://qyapi.weixin.qq.com"
+
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+
+_DEDUP_LOCK = threading.Lock()
+_SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
+_SEEN_MSG_SET: set[str] = set()
+
+_APPROVE_CMD_RE = re.compile(r"^(?:同意|批准|确认|approve)\s*#?(\d+)$", re.I)
+_REJECT_CMD_RE = re.compile(r"^(?:拒绝|取消|reject)\s*#?(\d+)(?:\s+(.*))?$", re.I)
+_RESET_CMDS = {"/new", "/reset", "新对话", "重置对话", "清空对话"}
+
+
+# =============================================================================
+# 官方 WXBizMsgCrypt 加解密（SHA1 验签 + AES-256-CBC + PKCS#7 32 字节块填充）
+# =============================================================================
+
+
+def compute_wecom_signature(token: str, timestamp: str, nonce: str, encrypt_text: str) -> str:
+    items = sorted([str(token or ""), str(timestamp or ""), str(nonce or ""), str(encrypt_text or "")])
+    return hashlib.sha1("".join(items).encode("utf-8")).hexdigest()
+
+
+def verify_wecom_signature(
+    token: str,
+    timestamp: str,
+    nonce: str,
+    encrypt_text: str,
+    msg_signature: str,
+) -> bool:
+    if not (token and timestamp and nonce and encrypt_text and msg_signature):
+        return False
+    expected = compute_wecom_signature(token, timestamp, nonce, encrypt_text)
+    return hmac.compare_digest(expected, str(msg_signature).strip())
+
+
+def _decode_aes_key(encoding_aes_key: str) -> bytes:
+    raw = str(encoding_aes_key or "").strip()
+    if len(raw) != 43:
+        raise ValueError("EncodingAESKey 长度必须为 43 位")
+    key = base64.b64decode(raw + "=")
+    if len(key) != 32:
+        raise ValueError("EncodingAESKey 解码后长度必须为 32 字节")
+    return key
+
+
+def encrypt_wecom_message(encoding_aes_key: str, corp_id: str, plaintext: str) -> str:
+    """按企业微信标准格式加密文本（主要用于单元测试与自检）。"""
+    key = _decode_aes_key(encoding_aes_key)
+    iv = key[:16]
+    msg_bytes = plaintext.encode("utf-8")
+    corp_bytes = str(corp_id or "").encode("utf-8")
+    body = b"0123456789abcdef" + struct.pack(">I", len(msg_bytes)) + msg_bytes + corp_bytes
+    pad_len = 32 - (len(body) % 32)
+    padded = body + bytes([pad_len] * pad_len)
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    enc = cipher.encryptor()
+    ct = enc.update(padded) + enc.finalize()
+    return base64.b64encode(ct).decode("ascii")
+
+
+def decrypt_wecom_message(encoding_aes_key: str, corp_id: str, encrypted_b64: str) -> str:
+    """按企业微信官方 WXBizMsgCrypt 规范解密消息密文并校验 CorpID。"""
+    key = _decode_aes_key(encoding_aes_key)
+    iv = key[:16]
+    ct = base64.b64decode(str(encrypted_b64 or "").strip())
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    dec = cipher.decryptor()
+    plain = dec.update(ct) + dec.finalize()
+    if not plain:
+        raise ValueError("解密结果为空")
+    pad = plain[-1]
+    if pad < 1 or pad > 32 or pad > len(plain):
+        raise ValueError("PKCS#7 填充非法")
+    unpadded = plain[:-pad]
+    if len(unpadded) < 20:
+        raise ValueError("解密消息头长度不足")
+    msg_len = struct.unpack(">I", unpadded[16:20])[0]
+    if 20 + msg_len > len(unpadded):
+        raise ValueError("解密消息长度越界")
+    msg_bytes = unpadded[20 : 20 + msg_len]
+    recv_corp_id = unpadded[20 + msg_len :].decode("utf-8", errors="ignore")
+    if corp_id and not hmac.compare_digest(recv_corp_id, str(corp_id).strip()):
+        raise ValueError("企业微信 CorpID 校验不匹配")
+    return msg_bytes.decode("utf-8")
+
+
+# =============================================================================
+# 配置管理（Fernet 加密落库 + 自动兼容读取 QYWX_AM / QYWX_ORIGIN）
+# =============================================================================
+
+
+def _parse_qywx_am(db: Session) -> dict[str, str]:
+    notif = get_runtime_notification_config(db)
+    origin = str(notif.get("QYWX_ORIGIN") or "").strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
+    raw_am = str(notif.get("QYWX_AM") or "").strip()
+    parts = [p.strip() for p in raw_am.split(",")] if raw_am else []
+    if len(parts) >= 4 and all(parts[:4]):
+        return {
+            "corp_id": parts[0],
+            "corp_secret": parts[1],
+            "agent_id": parts[2],
+            "default_touser": parts[3],
+            "api_origin": origin,
+        }
+    return {
+        "corp_id": "",
+        "corp_secret": "",
+        "agent_id": "",
+        "default_touser": "",
+        "api_origin": origin,
+    }
+
+
+def load_wecom_agent_config(db: Session) -> dict[str, Any]:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
+    ).scalars().first()
+    raw: dict[str, Any] = {}
+    if row and row.config_json:
+        try:
+            parsed = json.loads(row.config_json)
+            if isinstance(parsed, dict):
+                raw = parsed
+        except Exception as exc:
+            logger.debug("parse wecom_agent_config failed: %s", exc)
+
+    qywx = _parse_qywx_am(db)
+
+    def _dec(key: str, fallback: str = "") -> str:
+        val = str(raw.get(key) or "").strip()
+        if not val:
+            return fallback
+        try:
+            return decrypt_secret(val) or ""
+        except Exception as exc:
+            logger.warning("decrypt wecom_agent field %s failed: %s", key, exc)
+            return ""
+
+    corp_id = str(raw.get("corp_id") or "").strip() or qywx["corp_id"]
+    corp_secret = _dec("corp_secret_enc", qywx["corp_secret"])
+    agent_id = str(raw.get("agent_id") or "").strip() or qywx["agent_id"]
+    token = _dec("token_enc", "")
+    encoding_aes_key = _dec("encoding_aes_key_enc", "")
+    api_origin = (str(raw.get("api_origin") or "").strip() or qywx["api_origin"] or _WECOM_DEFAULT_ORIGIN).rstrip("/")
+    allowed_users = [str(u).strip() for u in (raw.get("allowed_users") or []) if str(u).strip()]
+    default_touser = str(raw.get("default_touser") or "").strip() or qywx["default_touser"]
+
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "corp_id": corp_id,
+        "corp_secret": corp_secret,
+        "agent_id": agent_id,
+        "token": token,
+        "encoding_aes_key": encoding_aes_key,
+        "api_origin": api_origin,
+        "allowed_users": allowed_users,
+        "default_touser": default_touser,
+        "auto_save_links": bool(raw.get("auto_save_links", True)),
+        "inherited_from_notify": bool(qywx["corp_id"] and not str(raw.get("corp_id") or "").strip()),
+    }
+
+
+def mask_wecom_agent_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "enabled": bool(cfg.get("enabled")),
+        "corp_id": str(cfg.get("corp_id") or ""),
+        "agent_id": str(cfg.get("agent_id") or ""),
+        "api_origin": str(cfg.get("api_origin") or _WECOM_DEFAULT_ORIGIN),
+        "allowed_users": list(cfg.get("allowed_users") or []),
+        "default_touser": str(cfg.get("default_touser") or ""),
+        "auto_save_links": bool(cfg.get("auto_save_links", True)),
+        "has_corp_secret": bool(cfg.get("corp_secret")),
+        "has_token": bool(cfg.get("token")),
+        "has_encoding_aes_key": bool(cfg.get("encoding_aes_key")),
+        "corp_secret": "***" if cfg.get("corp_secret") else "",
+        "token": "***" if cfg.get("token") else "",
+        "encoding_aes_key": "***" if cfg.get("encoding_aes_key") else "",
+        "callback_path": "/api/inbound/wecom",
+        "inherited_from_notify": bool(cfg.get("inherited_from_notify")),
+    }
+
+
+def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
+    ).scalars().first()
+    stored: dict[str, Any] = {}
+    if row and row.config_json:
+        try:
+            parsed = json.loads(row.config_json)
+            if isinstance(parsed, dict):
+                stored = parsed
+        except Exception as exc:
+            logger.debug("parse existing wecom_agent_config failed: %s", exc)
+
+    if "enabled" in payload and payload["enabled"] is not None:
+        stored["enabled"] = bool(payload["enabled"])
+    if "corp_id" in payload and payload["corp_id"] is not None:
+        stored["corp_id"] = str(payload["corp_id"]).strip()
+    if "agent_id" in payload and payload["agent_id"] is not None:
+        stored["agent_id"] = str(payload["agent_id"]).strip()
+    if "default_touser" in payload and payload["default_touser"] is not None:
+        stored["default_touser"] = str(payload["default_touser"]).strip()
+    if "auto_save_links" in payload and payload["auto_save_links"] is not None:
+        stored["auto_save_links"] = bool(payload["auto_save_links"])
+    if "api_origin" in payload and payload["api_origin"] is not None:
+        origin = str(payload["api_origin"]).strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
+        validate_outbound_url(origin)
+        stored["api_origin"] = origin
+    if "allowed_users" in payload and payload["allowed_users"] is not None:
+        raw_u = payload["allowed_users"]
+        if isinstance(raw_u, str):
+            stored["allowed_users"] = [x.strip() for x in re.split(r"[\r\n,;，；]+", raw_u) if x.strip()]
+        elif isinstance(raw_u, list):
+            stored["allowed_users"] = [str(x).strip() for x in raw_u if str(x).strip()]
+
+    for plain_k, enc_k in (
+        ("corp_secret", "corp_secret_enc"),
+        ("token", "token_enc"),
+        ("encoding_aes_key", "encoding_aes_key_enc"),
+    ):
+        if plain_k in payload and payload[plain_k] is not None:
+            val = str(payload[plain_k]).strip()
+            if not val:
+                stored[enc_k] = ""
+            elif not is_masked_secret_placeholder(val):
+                if plain_k == "encoding_aes_key" and len(val) != 43:
+                    raise ValueError("EncodingAESKey 必须为 43 位字符")
+                stored[enc_k] = encrypt_secret(val)
+
+    data_json = json.dumps(stored, ensure_ascii=False)
+    if row is None:
+        db.add(SystemConfig(config_key=WECOM_AGENT_CONFIG_KEY, config_json=data_json))
+    else:
+        row.config_json = data_json
+    db.flush()
+    return load_wecom_agent_config(db)
+
+
+# =============================================================================
+# 企业微信应用消息发送（access_token 缓存 + 自动分段防 2048 字节截断）
+# =============================================================================
+
+
+def _get_wecom_access_token(origin: str, corp_id: str, corp_secret: str, timeout: int = 15) -> str:
+    cache_key = f"{origin}|{corp_id}|{hashlib.sha256(corp_secret.encode('utf-8')).hexdigest()[:12]}"
+    now = time.monotonic()
+    with _TOKEN_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(cache_key)
+        if hit and now < hit[0]:
+            return hit[1]
+
+    validate_outbound_url(origin)
+    resp = requests.get(
+        f"{origin}/cgi-bin/gettoken",
+        params={"corpid": corp_id, "corpsecret": corp_secret},
+        timeout=(8, timeout),
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.text else {}
+    if not isinstance(data, dict) or int(data.get("errcode") or 0) != 0 or not data.get("access_token"):
+        errmsg = str((data or {}).get("errmsg") or "获取企业微信 access_token 失败")
+        raise RuntimeError(f"企业微信鉴权失败：{errmsg}")
+    token = str(data["access_token"])
+    expires_in = max(300, int(data.get("expires_in") or 7200) - 300)
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE[cache_key] = (now + expires_in, token)
+    return token
+
+
+def _chunk_utf8_text(text: str, max_bytes: int = 1800) -> list[str]:
+    if not text:
+        return [""]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_bytes = 0
+    for ch in text:
+        b = len(ch.encode("utf-8"))
+        if cur and cur_bytes + b > max_bytes:
+            chunks.append("".join(cur))
+            cur = [ch]
+            cur_bytes = b
+        else:
+            cur.append(ch)
+            cur_bytes += b
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def send_wecom_app_text(
+    cfg: dict[str, Any],
+    *,
+    to_user: str,
+    content: str,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    origin = str(cfg.get("api_origin") or _WECOM_DEFAULT_ORIGIN).rstrip("/")
+    corp_id = str(cfg.get("corp_id") or "").strip()
+    corp_secret = str(cfg.get("corp_secret") or "").strip()
+    agent_id = str(cfg.get("agent_id") or "").strip()
+    if not (corp_id and corp_secret and agent_id):
+        raise ValueError("企业微信应用凭据不完整（需填写 CorpID、Secret 与 AgentID）")
+    if not to_user:
+        raise ValueError("缺少企业微信接收用户 UserID")
+
+    access_token = _get_wecom_access_token(origin, corp_id, corp_secret, timeout=timeout)
+    chunks = _chunk_utf8_text(content, max_bytes=1800)
+    total = len(chunks)
+    for idx, part in enumerate(chunks, 1):
+        body_text = f"[{idx}/{total}]\n{part}" if total > 1 else part
+        resp = requests.post(
+            f"{origin}/cgi-bin/message/send",
+            params={"access_token": access_token},
+            json={
+                "touser": to_user,
+                "msgtype": "text",
+                "agentid": int(agent_id) if agent_id.isdigit() else agent_id,
+                "text": {"content": body_text},
+                "safe": 0,
+            },
+            timeout=(8, timeout),
+        )
+        resp.raise_for_status()
+        res_json = resp.json() if resp.text else {}
+        if not isinstance(res_json, dict) or int(res_json.get("errcode") or 0) != 0:
+            raise RuntimeError(str((res_json or {}).get("errmsg") or f"errcode={res_json.get('errcode')}"))
+    return {"ok": True, "chunks": total, "to_user": to_user}
+
+
+def test_wecom_agent_send(db: Session, *, to_user: str | None = None) -> dict[str, Any]:
+    cfg = load_wecom_agent_config(db)
+    target_user = str(to_user or cfg.get("default_touser") or "").strip()
+    if not target_user:
+        return {"ok": False, "message": "请填写测试接收人 UserID（或在默认接收人/通知设置 QYWX_AM 中配置）"}
+    try:
+        send_wecom_app_text(
+            cfg,
+            to_user=target_user,
+            content="✅ cloudautostrm 企业微信 AI 智能体通道测试成功！现在可直接给本应用发消息调用智能体（如查询追剧任务、媒体库健康、资源搜索等）。",
+        )
+        return {"ok": True, "message": f"企业微信测试消息已发送至 {target_user}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"企业微信发送失败：{mask_secrets(str(exc))[:200]}"}
+
+
+# =============================================================================
+# 回调验签、解密与异步处理
+# =============================================================================
+
+
+def verify_wecom_callback_url(
+    db: Session,
+    *,
+    msg_signature: str,
+    timestamp: str,
+    nonce: str,
+    echostr: str,
+) -> str:
+    cfg = load_wecom_agent_config(db)
+    if not (cfg.get("token") and cfg.get("encoding_aes_key") and cfg.get("corp_id")):
+        raise ValueError("企业微信回调尚未配置 Token / EncodingAESKey / CorpID")
+    if not verify_wecom_signature(cfg["token"], timestamp, nonce, echostr, msg_signature):
+        raise PermissionError("企业微信回调签名校验失败")
+    return decrypt_wecom_message(cfg["encoding_aes_key"], cfg["corp_id"], echostr)
+
+
+def _mark_msg_seen(msg_id: str) -> bool:
+    if not msg_id:
+        return False
+    with _DEDUP_LOCK:
+        if msg_id in _SEEN_MSG_SET:
+            return True
+        if len(_SEEN_MSG_IDS) == _SEEN_MSG_IDS.maxlen:
+            old = _SEEN_MSG_IDS.popleft()
+            _SEEN_MSG_SET.discard(old)
+        _SEEN_MSG_IDS.append(msg_id)
+        _SEEN_MSG_SET.add(msg_id)
+        return False
+
+
+def _process_wecom_text_background(cfg: dict[str, Any], from_user: str, content: str, msg_id: str) -> None:
+    try:
+        with SessionLocal() as db:
+            text = content.strip()
+            if not text:
+                return
+
+            reply_text = ""
+            # 1) 重置对话
+            if text.lower() in _RESET_CMDS:
+                res = run_im_agent_chat(
+                    db,
+                    channel="wecom",
+                    peer_id=from_user,
+                    text="你好，请简要介绍你能帮我管理的 cloudautostrm 能力。",
+                    reset=True,
+                )
+                reply_text = "🆕 已开启全新 AI 智能体会话。\n\n" + format_im_agent_reply(res, channel="wecom")
+            # 2) 审批指令：同意 <id> / 拒绝 <id>
+            elif (m_app := _APPROVE_CMD_RE.match(text)) is not None:
+                aid = int(m_app.group(1))
+                res = decide_im_agent_approval(db, channel="wecom", peer_id=from_user, approval_id=aid, approve=True)
+                reply_text = format_im_agent_reply(res, channel="wecom")
+            elif (m_rej := _REJECT_CMD_RE.match(text)) is not None:
+                aid = int(m_rej.group(1))
+                reason = (m_rej.group(2) or "").strip()
+                res = decide_im_agent_approval(
+                    db, channel="wecom", peer_id=from_user, approval_id=aid, approve=False, reason=reason
+                )
+                reply_text = format_im_agent_reply(res, channel="wecom")
+            # 3) 直接发送磁力/网盘链接自动转存或离线
+            elif cfg.get("auto_save_links") and telegram_capture.extract_resource_links(text):
+                cap = telegram_capture.process_captured_message(
+                    db,
+                    source="wecom_app",
+                    chat_id=from_user,
+                    chat_title=f"企微({from_user})",
+                    message_id=msg_id,
+                    text=text,
+                    dry_run=False,
+                )
+                db.commit()
+                lines = [f"⚡ 检测到 {cap.get('matched_links', 0)} 条资源链接："]
+                for item in (cap.get("results") or [])[:8]:
+                    lines.append(f"• [{item.get('drive_type')}] {item.get('title')} → {item.get('message')}")
+                reply_text = "\n".join(lines)
+            # 4) 默认调用 AI 智能体
+            else:
+                res = run_im_agent_chat(db, channel="wecom", peer_id=from_user, text=text)
+                reply_text = format_im_agent_reply(res, channel="wecom")
+
+            send_wecom_app_text(cfg, to_user=from_user, content=reply_text)
+            operation_logs.write_operation_log(
+                db,
+                module="telegram",
+                action="wecom_agent",
+                status="success",
+                trigger="webhook",
+                target_type="wecom_user",
+                target_id=from_user,
+                target_name=f"企业微信({from_user})",
+                summary=f"企微智能体已回复（消息：{text[:40]}）",
+            )
+            db.commit()
+    except Exception as exc:
+        safe = mask_secrets(str(exc))[:240]
+        logger.warning("wecom agent background process failed user=%s err=%s", from_user, safe)
+        try:
+            send_wecom_app_text(cfg, to_user=from_user, content=f"❌ 处理失败：{safe}")
+        except Exception as send_exc:
+            logger.debug("wecom error reply failed: %s", send_exc)
+
+
+def handle_wecom_callback_post(
+    db: Session,
+    *,
+    msg_signature: str,
+    timestamp: str,
+    nonce: str,
+    body_xml: str,
+    sync_for_test: bool = False,
+) -> dict[str, Any]:
+    """校验并解密企业微信加密 XML，去重后异步调用 AI 智能体并立即返回 success。"""
+    cfg = load_wecom_agent_config(db)
+    if not cfg.get("enabled"):
+        return {"ok": False, "action": "disabled", "message": "企业微信智能体回调未启用"}
+    if not (cfg.get("token") and cfg.get("encoding_aes_key") and cfg.get("corp_id")):
+        return {"ok": False, "action": "not_configured", "message": "企业微信回调凭据不完整"}
+
+    try:
+        outer = ET.fromstring(body_xml or "")
+        enc_el = outer.find("Encrypt")
+        encrypt_text = (enc_el.text or "").strip() if enc_el is not None else ""
+    except Exception as exc:
+        raise ValueError(f"解析企业微信加密 XML 失败：{exc}") from exc
+
+    if not verify_wecom_signature(cfg["token"], timestamp, nonce, encrypt_text, msg_signature):
+        raise PermissionError("企业微信消息签名校验失败")
+
+    inner_xml = decrypt_wecom_message(cfg["encoding_aes_key"], cfg["corp_id"], encrypt_text)
+    inner = ET.fromstring(inner_xml)
+    msg_type = (inner.findtext("MsgType") or "").strip().lower()
+    from_user = (inner.findtext("FromUserName") or "").strip()
+    content = (inner.findtext("Content") or "").strip()
+    msg_id = (inner.findtext("MsgId") or "").strip()
+
+    if msg_type != "text" or not content or not from_user:
+        return {"ok": True, "action": "ignored", "msg_type": msg_type}
+
+    allowed = list(cfg.get("allowed_users") or [])
+    if allowed and from_user not in allowed:
+        logger.info("wecom user %s not in allowed_users whitelist, skipped", from_user)
+        return {"ok": True, "action": "forbidden_user", "from_user": from_user}
+
+    if _mark_msg_seen(msg_id):
+        return {"ok": True, "action": "duplicate", "msg_id": msg_id}
+
+    if sync_for_test:
+        _process_wecom_text_background(cfg, from_user, content, msg_id)
+    else:
+        threading.Thread(
+            target=_process_wecom_text_background,
+            args=(cfg, from_user, content, msg_id),
+            name=f"wecom-agent-{msg_id or 'msg'}",
+            daemon=True,
+        ).start()
+    return {"ok": True, "action": "queued", "from_user": from_user, "msg_id": msg_id}

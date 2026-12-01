@@ -13,10 +13,11 @@ import type { ResourceSearchSourceKey } from '@/types/resourceSearch'
 
 const { toast } = useToast()
 
-const { data: rsData, isLoading, refetch } = useResourceSearchSourcesQuery()
+const { data: rsData, isLoading, isFetching, refetch } = useResourceSearchSourcesQuery()
 const mutation = usePatchResourceSearchSourceMutation()
 const checkingInJuying = ref(false)
 const checkingInRe0 = ref(false)
+const refreshing = ref(false)
 
 const DRIVE_SCOPE_OPTIONS: Array<{ key: string; label: string }> = [
   { key: '115', label: '115 网盘' },
@@ -101,7 +102,7 @@ function resetDriveScopesToDefault(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 
   )
 }
 
-watch(rsData, (d) => {
+function syncFormFromSources(d: typeof rsData.value) {
   if (!d?.sources) return
   const net = d.sources.find((s) => s.key === 'net')
   if (net) {
@@ -159,7 +160,25 @@ watch(rsData, (d) => {
     form.re0.last_checkin_at = r0.last_checkin_at || null
     form.re0.last_checkin_result = r0.last_checkin_result || null
   }
-}, { immediate: true })
+}
+
+watch(rsData, (d) => syncFormFromSources(d), { immediate: true })
+
+async function handleRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const res = await refetch()
+    if (res.error) {
+      toast.error((res.error as any)?.response?.data?.message || (res.error as any)?.message || '刷新资源搜索配置失败')
+      return
+    }
+    syncFormFromSources(res.data || rsData.value)
+    toast.success('已刷新资源搜索配置')
+  } finally {
+    refreshing.value = false
+  }
+}
 
 // v2.37.12: 聚影 / RE0 主开关关闭时前端立即联动关闭自动签到
 watch(() => form.juying.enabled, (on) => {
@@ -254,8 +273,14 @@ async function handleRe0Checkin() {
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索</h2>
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">配置资源搜索来源与服务端点</p>
       </div>
-      <Button variant="outline" size="sm" @click="refetch()">
-        <RefreshCw class="h-4 w-4" />
+      <Button
+        variant="outline"
+        size="sm"
+        title="刷新资源搜索配置"
+        :disabled="refreshing || isFetching"
+        @click="handleRefresh"
+      >
+        <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
       </Button>
     </div>
 

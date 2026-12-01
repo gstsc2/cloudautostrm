@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -18,7 +19,7 @@ from app.schemas.ai_agent import (
     AgentSettingsTestIn,
     AgentSettingsUpdateIn,
 )
-from app.services import audit
+from app.services import audit, wecom_agent
 from app.services.ai_agent import (
     approve_action,
     create_session,
@@ -169,3 +170,61 @@ def post_agent_approval_reject(
         ip=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
+
+
+class WecomAgentConfigIn(BaseModel):
+    enabled: bool | None = None
+    corp_id: str | None = Field(default=None, max_length=128)
+    corp_secret: str | None = Field(default=None, max_length=256)
+    agent_id: str | None = Field(default=None, max_length=64)
+    token: str | None = Field(default=None, max_length=128)
+    encoding_aes_key: str | None = Field(default=None, max_length=64)
+    api_origin: str | None = Field(default=None, max_length=256)
+    allowed_users: list[str] | str | None = None
+    default_touser: str | None = Field(default=None, max_length=128)
+    auto_save_links: bool | None = None
+
+
+class WecomAgentTestIn(BaseModel):
+    to_user: str | None = Field(default=None, max_length=128)
+
+
+@router.get("/wecom", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_wecom_agent_config_api(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """v2.37.13: 获取企业微信 AI 智能体回调配置（敏感字段脱敏，支持自动继承通知设置 QYWX_AM）。"""
+    return wecom_agent.mask_wecom_agent_config(wecom_agent.load_wecom_agent_config(db))
+
+
+@router.put("/wecom", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def put_wecom_agent_config_api(
+    payload: WecomAgentConfigIn,
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """v2.37.13: 保存企业微信 AI 智能体回调配置（凭据经 Fernet 加密落库）。"""
+    try:
+        saved = wecom_agent.save_wecom_agent_config(db, payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise bad_request("AI_AGENT_CONFIG_INVALID", str(exc))
+    audit.write_audit_log(
+        db,
+        actor_user_id=int(current.user.id),
+        action="ai_agent.wecom_update",
+        target_type="system_config",
+        target_id="wecom_agent_config",
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return wecom_agent.mask_wecom_agent_config(saved)
+
+
+@router.post("/wecom/test", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_wecom_agent_test_api(
+    payload: WecomAgentTestIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """v2.37.13: 发送企业微信自建应用测试消息，验证 CorpID/Secret/AgentID 连通性。"""
+    return wecom_agent.test_wecom_agent_send(db, to_user=payload.to_user if payload else None)

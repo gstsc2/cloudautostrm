@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.13',
+    tag: 'MediaInfo 同步 & TG/企微 AI & UC 扫码',
+    title: 'Emby 一键补齐 MediaInfo + Telegram/企微 AI 智能体与诊断日志 + MTProto 会话保活 + UC 官方网页扫码自动得 Cookie（零新迁移）',
+    highlights: [
+      '媒体库健康新增 POST /api/library-health/sync-mediainfo：默认零网盘流量直接从 Emby MediaSources 补齐 *-mediainfo.json，支持限额低频触发 Emby 探测缺失项',
+      'Telegram Bot 接入全局代理回退、双步诊断与诊断日志页签，升级 10 键控制台 + /ai 多轮智能体对话与 inline 审批，同步新增企业微信自建应用双向回调（WXBizMsgCrypt 零新依赖）',
+      'MTProto 个人账号保存配置保留 session_string 防失效；UC 网盘升级 api.open.uc.cn 官方网页扫码自动拿 Cookie，收口失效的 123 短信入口；OpenAPI 扩展至 397 路由',
+    ],
+  },
+  {
     version: 'v2.37.12',
     tag: '主开关联动 & 零限额检查 & D-51',
     title: '聚影/RE0 主开关↔自动签到三层联动 + GitHub 零限额版本检查回退 + D-51 天翼官方原生回收站查看与清空（零新迁移）',
@@ -160,7 +170,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.12）
+                更新记录（最新 v2.37.13）
               </h2>
             </div>
             <button

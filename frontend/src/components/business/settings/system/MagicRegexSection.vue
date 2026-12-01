@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, computed } from 'vue'
+import { reactive, ref, computed } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -12,9 +12,22 @@ import type { MagicRegexRuleSetting } from '@/types/magicRegex'
 
 const { toast } = useToast()
 
-const { data: regexData, isLoading, refetch } = useMagicRegexRulesQuery()
+const { data: regexData, isLoading, isFetching, refetch } = useMagicRegexRulesQuery()
 const upsertMutation = useUpsertMagicRegexRuleMutation()
 const deleteMutation = useDeleteMagicRegexRuleMutation()
+const refreshing = ref(false)
+
+async function handleRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const res = await refetch()
+    if (res.error) toast.error((res.error as any)?.message || '刷新失败')
+    else toast.success('已刷新重命名规则')
+  } finally {
+    refreshing.value = false
+  }
+}
 
 const rules = computed(() => regexData.value?.rules || [])
 const builtinRules = computed(() => rules.value.filter((r) => r.built_in))
@@ -97,7 +110,9 @@ function testRegex() {
         </p>
       </div>
       <div class="flex gap-2">
-        <Button variant="outline" size="sm" @click="refetch()"><RefreshCw class="h-4 w-4" /></Button>
+        <Button variant="outline" size="sm" title="刷新重命名规则" :disabled="refreshing || isFetching" @click="handleRefresh">
+          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
+        </Button>
         <Button size="sm" @click="openCreateRule"><Plus class="mr-1 h-4 w-4" /> 新增规则</Button>
       </div>
     </div>

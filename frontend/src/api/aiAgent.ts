@@ -191,3 +191,49 @@ export async function rejectAgentAction(approvalId: number, reason?: string) {
   })
   return data
 }
+
+export interface WecomAgentConfig {
+  enabled: boolean
+  corp_id: string
+  agent_id: string
+  api_origin: string
+  allowed_users: string[]
+  default_touser: string
+  auto_save_links: boolean
+  has_corp_secret: boolean
+  has_token: boolean
+  has_encoding_aes_key: boolean
+  corp_secret: string
+  token: string
+  encoding_aes_key: string
+  callback_path: string
+  inherited_from_notify: boolean
+}
+
+export async function fetchWecomAgentConfig() {
+  const { data } = await http.get<WecomAgentConfig>('/ai-agent/wecom')
+  return data
+}
+
+export async function updateWecomAgentConfig(payload: {
+  enabled?: boolean
+  corp_id?: string
+  corp_secret?: string
+  agent_id?: string
+  token?: string
+  encoding_aes_key?: string
+  api_origin?: string
+  allowed_users?: string[] | string
+  default_touser?: string
+  auto_save_links?: boolean
+}) {
+  const { data } = await http.put<WecomAgentConfig>('/ai-agent/wecom', payload)
+  return data
+}
+
+export async function testWecomAgentSend(toUser?: string) {
+  const { data } = await http.post<{ ok: boolean; message: string }>('/ai-agent/wecom/test', {
+    to_user: toUser || undefined,
+  })
+  return data
+}

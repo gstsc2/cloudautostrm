@@ -2,27 +2,38 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import is_masked_secret_placeholder
 from app.core.permissions import NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE
 from app.db.session import get_db
+from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
+from app.models.operation_log import OperationLog
 from app.models.telegram_bot_state import TelegramBotState
-from app.services import audit, telegram_capture, telegram_user_monitor
+from app.services import audit, operation_logs, telegram_capture, telegram_user_monitor
 from app.services.notifications.settings import (
     get_runtime_notification_config,
     mask_notification_config,
     update_notification_setting,
 )
 from app.services.telegram_bot.client import TelegramBotClient
-from app.services.telegram_bot.config import load_telegram_bot_config
+from app.services.telegram_bot.config import (
+    humanize_telegram_error,
+    load_telegram_bot_config,
+    sanitize_telegram_error,
+)
+from app.services.telegram_bot.session_store import mark_poll_error, mark_polled
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class TelegramBotConfigIn(BaseModel):
@@ -162,6 +173,26 @@ def put_telegram_bot_config_api(
     if cap_fields:
         telegram_capture.save_capture_config(db, cap_fields)
 
+    bot_cfg = load_telegram_bot_config(db)
+    operation_logs.write_operation_log(
+        db,
+        module="telegram",
+        action="bot_config",
+        status="success",
+        trigger="manual",
+        target_type="telegram_bot",
+        target_id="default",
+        target_name="Telegram 机器人",
+        summary=f"已保存机器人配置（启用={bot_cfg.enabled}，出口={bot_cfg.proxy_summary}）",
+        detail={
+            "enabled": bot_cfg.enabled,
+            "channel_enabled": bot_cfg.channel_enabled,
+            "has_token": bool(bot_cfg.token),
+            "user_id": bot_cfg.user_id,
+            "proxy_source": bot_cfg.proxy_source,
+            "proxy_summary": bot_cfg.proxy_summary,
+        },
+    )
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -173,6 +204,7 @@ def put_telegram_bot_config_api(
         success=True,
     )
     db.commit()
+    telegram_bot_manager.reload()
     return get_telegram_bot_config_api(db)
 
 
@@ -180,14 +212,24 @@ def put_telegram_bot_config_api(
 def get_telegram_bot_status_api(db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = load_telegram_bot_config(db)
     state = db.get(TelegramBotState, 1)
+    raw_err = getattr(state, "last_error", None) if state else None
+    safe_err = sanitize_telegram_error(raw_err) or None
+    err_hint = humanize_telegram_error(safe_err) if safe_err else None
+    polled_at = state.last_polled_at.isoformat() + "Z" if (state and state.last_polled_at) else None
+    if polled_at and polled_at.endswith("+00:00Z"):
+        polled_at = polled_at[:-7] + "Z"
     return {
         "enabled": cfg.enabled,
         "channel_enabled": cfg.channel_enabled,
         "has_token": bool(cfg.token),
         "user_id": cfg.user_id,
+        "proxy_source": cfg.proxy_source,
+        "proxy_summary": cfg.proxy_summary,
+        "healthy": bool(cfg.enabled and polled_at and not safe_err),
         "last_update_id": int(getattr(state, "last_update_id", 0) or 0) if state else 0,
-        "last_polled_at": state.last_polled_at.isoformat() if (state and state.last_polled_at) else None,
-        "last_error": getattr(state, "last_error", None) if state else None,
+        "last_polled_at": polled_at,
+        "last_error": safe_err,
+        "last_error_hint": err_hint,
     }
 
 
@@ -195,16 +237,176 @@ def get_telegram_bot_status_api(db: Session = Depends(get_db)) -> dict[str, Any]
 def post_telegram_bot_test_api(db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = load_telegram_bot_config(db)
     if not cfg.enabled:
-        return {"ok": False, "message": "请先配置 TG_BOT_TOKEN、管理员 User ID 并启用 Telegram 机器人"}
+        missing: list[str] = []
+        if not cfg.channel_enabled:
+            missing.append("未开启「启用机器人」开关")
+        if not cfg.token:
+            missing.append("缺少 Bot Token")
+        if not cfg.user_id:
+            missing.append("缺少有效的数字管理员 User ID")
+        msg = "无法测试：" + ("；".join(missing) if missing else "请先保存 Telegram 机器人配置")
+        return {
+            "ok": False,
+            "step": "config",
+            "proxy_source": cfg.proxy_source,
+            "proxy_summary": cfg.proxy_summary,
+            "message": msg,
+            "raw_error": None,
+        }
+
+    client = TelegramBotClient(cfg)
+    bot_username = ""
+    bot_name = ""
+    # 第 1 步：调用 getMe 校验网络/代理与 Bot Token
     try:
-        client = TelegramBotClient(cfg)
+        me = client.get_me()
+        bot_username = str(me.get("username") or "").strip()
+        bot_name = str(me.get("first_name") or "").strip()
+    except Exception as exc:
+        safe_err = sanitize_telegram_error(str(exc))
+        hint = humanize_telegram_error(safe_err)
+        mark_poll_error(db, safe_err)
+        operation_logs.write_operation_log(
+            db,
+            module="telegram",
+            action="bot_test",
+            status="failed",
+            trigger="manual",
+            target_type="telegram_bot",
+            target_id="default",
+            target_name="Telegram 机器人测试",
+            summary=f"测试连接失败（getMe，出口：{cfg.proxy_summary}）：{hint}",
+            error_message=safe_err,
+            detail={"step": "getMe", "proxy_source": cfg.proxy_source, "proxy_summary": cfg.proxy_summary},
+        )
+        db.commit()
+        return {
+            "ok": False,
+            "step": "getMe",
+            "proxy_source": cfg.proxy_source,
+            "proxy_summary": cfg.proxy_summary,
+            "message": f"连接机器人失败（{cfg.proxy_summary}）：{hint}",
+            "raw_error": safe_err,
+        }
+
+    # 第 2 步：向管理员 User ID 发送测试消息
+    try:
         res = client.send_message(
             chat_id=cfg.user_id,
             text="✅ cloudautostrm Telegram 机器人连接测试成功！现在可直接发送磁力链接或网盘分享链接实现自动离线/转存。",
         )
-        return {"ok": True, "message_id": res.get("message_id"), "message": "测试消息发送成功"}
+        mark_polled(db)
+        bot_tag = f"@{bot_username}" if bot_username else (bot_name or "Bot")
+        ok_msg = f"测试消息发送成功（机器人 {bot_tag}，出口：{cfg.proxy_summary}）"
+        operation_logs.write_operation_log(
+            db,
+            module="telegram",
+            action="bot_test",
+            status="success",
+            trigger="manual",
+            target_type="telegram_bot",
+            target_id="default",
+            target_name="Telegram 机器人测试",
+            summary=ok_msg,
+            detail={
+                "step": "sendMessage",
+                "bot_username": bot_username,
+                "message_id": res.get("message_id"),
+                "proxy_source": cfg.proxy_source,
+                "proxy_summary": cfg.proxy_summary,
+            },
+        )
+        db.commit()
+        telegram_bot_manager.reload()
+        return {
+            "ok": True,
+            "step": "sendMessage",
+            "bot_username": bot_username or None,
+            "bot_name": bot_name or None,
+            "message_id": res.get("message_id"),
+            "proxy_source": cfg.proxy_source,
+            "proxy_summary": cfg.proxy_summary,
+            "message": ok_msg,
+            "raw_error": None,
+        }
     except Exception as exc:
-        return {"ok": False, "message": f"测试发送失败：{exc}"}
+        safe_err = sanitize_telegram_error(str(exc))
+        hint = humanize_telegram_error(safe_err)
+        bot_tag = f"@{bot_username}" if bot_username else (bot_name or "Bot")
+        mark_poll_error(db, safe_err)
+        operation_logs.write_operation_log(
+            db,
+            module="telegram",
+            action="bot_test",
+            status="failed",
+            trigger="manual",
+            target_type="telegram_bot",
+            target_id="default",
+            target_name="Telegram 机器人测试",
+            summary=f"机器人 {bot_tag} 已连通，但发消息给 {cfg.user_id} 失败：{hint}",
+            error_message=safe_err,
+            detail={
+                "step": "sendMessage",
+                "bot_username": bot_username,
+                "user_id": cfg.user_id,
+                "proxy_source": cfg.proxy_source,
+                "proxy_summary": cfg.proxy_summary,
+            },
+        )
+        db.commit()
+        return {
+            "ok": False,
+            "step": "sendMessage",
+            "bot_username": bot_username or None,
+            "bot_name": bot_name or None,
+            "proxy_source": cfg.proxy_source,
+            "proxy_summary": cfg.proxy_summary,
+            "message": f"机器人 {bot_tag} 已连通，但发送测试消息失败：{hint}",
+            "raw_error": safe_err,
+        }
+
+
+@router.get("/logs", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_telegram_logs_api(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """v2.37.13: 获取 Telegram 机器人与群组监控的运行与诊断日志（已脱敏，按时间倒序）。"""
+    rows = list(
+        db.scalars(
+            select(OperationLog)
+            .where(OperationLog.module == "telegram")
+            .order_by(OperationLog.id.desc())
+            .limit(limit)
+        ).all()
+    )
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        dt = r.started_at or r.finished_at
+        created = dt.isoformat() + "Z" if dt else None
+        if created and created.endswith("+00:00Z"):
+            created = created[:-7] + "Z"
+        detail_obj: dict[str, Any] = {}
+        if r.detail_json:
+            try:
+                parsed = json.loads(r.detail_json)
+                if isinstance(parsed, dict):
+                    detail_obj = parsed
+            except Exception as exc:
+                logger.debug("parse telegram log detail_json failed id=%s: %s", r.id, exc)
+        items.append(
+            {
+                "id": int(r.id),
+                "created_at": created,
+                "action": str(r.action or ""),
+                "status": str(r.status or ""),
+                "trigger": str(r.trigger or ""),
+                "summary": sanitize_telegram_error(r.summary),
+                "error_message": sanitize_telegram_error(r.error_message) or None,
+                "detail": detail_obj,
+            }
+        )
+    return {"items": items}
 
 
 @router.get("/user-monitor/config", dependencies=[Depends(require_permissions(TASK_READ))])

@@ -1338,7 +1338,7 @@ def clean_drive_native_recycle(
     duration_ms = int((time.monotonic() - t0) * 1000)
 
     try:
-        op_logs.record(
+        operation_logs.write_operation_log(
             db,
             module="drive_trash",
             action="native_recycle_clean",

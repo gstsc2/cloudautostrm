@@ -1362,7 +1362,7 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     return _out(account, db=db)
 
 
-_SMS_LOGIN_SUPPORTED_DRIVES = {"cloud189", "cloud139", "123pan", "guangya"}
+_SMS_LOGIN_SUPPORTED_DRIVES = {"cloud189", "cloud139", "guangya"}
 
 
 @router.post('/{account_id}/auth/sms/start', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
@@ -1373,7 +1373,7 @@ def post_account_auth_sms_start(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """v2.30.0: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 123 云盘 / 光鸭）。"""
+    """v2.30.0 / v2.37.13: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 光鸭；123 云盘官方短信受滑块风控限制请用账密登录）。"""
     account = get_drive_account(db, account_id)
     drive_type = str(account.drive_type or "").strip().lower()
     if drive_type not in _SMS_LOGIN_SUPPORTED_DRIVES:

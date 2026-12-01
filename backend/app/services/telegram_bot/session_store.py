@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +10,9 @@ from sqlalchemy.orm import Session
 
 from app.models.telegram_bot_session import TelegramBotSession
 from app.models.telegram_bot_state import TelegramBotState
+from app.services.telegram_bot.config import sanitize_telegram_error
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_TELEGRAM_BOT_STATE_ID = 1
@@ -29,7 +33,8 @@ def _loads(value: str | None) -> dict[str, Any]:
         return {}
     try:
         payload = json.loads(value)
-    except Exception:
+    except Exception as exc:
+        logger.debug("parse telegram session context json failed: %s", exc)
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -71,7 +76,8 @@ def mark_polled(db: Session) -> TelegramBotState:
 
 def mark_poll_error(db: Session, message: str) -> TelegramBotState:
     item = get_or_create_bot_state(db)
-    item.last_error = str(message or "")[:1024] or None
+    safe = sanitize_telegram_error(message)
+    item.last_error = safe[:1024] or None
     item.last_polled_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.flush()
     return item

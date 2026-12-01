@@ -134,9 +134,36 @@ export interface TelegramBotStatus {
   channel_enabled: boolean
   has_token: boolean
   user_id: number
+  proxy_source?: 'telegram' | 'outbound_proxy' | 'direct' | string
+  proxy_summary?: string
+  healthy?: boolean
   last_update_id: number
   last_polled_at: string | null
   last_error: string | null
+  last_error_hint?: string | null
+}
+
+export interface TelegramBotTestResult {
+  ok: boolean
+  step?: string
+  bot_username?: string | null
+  bot_name?: string | null
+  message_id?: number | null
+  proxy_source?: string
+  proxy_summary?: string
+  message: string
+  raw_error?: string | null
+}
+
+export interface TelegramLogItem {
+  id: number
+  created_at: string | null
+  action: string
+  status: string
+  trigger: string
+  summary: string
+  error_message: string | null
+  detail: Record<string, any>
 }
 
 export interface TelegramChatItem {
@@ -212,8 +239,13 @@ export async function fetchTelegramBotStatus() {
 }
 
 export async function testTelegramBot() {
-  const { data } = await http.post<{ ok: boolean; message: string }>('/telegram/bot/test')
+  const { data } = await http.post<TelegramBotTestResult>('/telegram/bot/test', undefined, { timeout: 35000 })
   return data
+}
+
+export async function fetchTelegramLogs(limit = 50) {
+  const { data } = await http.get<{ items: TelegramLogItem[] }>('/telegram/logs', { params: { limit } })
+  return data.items || []
 }
 
 export async function fetchTelegramUserMonitorConfig() {

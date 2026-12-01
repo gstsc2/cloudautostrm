@@ -42,7 +42,7 @@ FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.37.12
+ARG BUILD_TAG=v2.37.13
 LABEL org.opencontainers.image.title="cloudautostrm" \
       org.opencontainers.image.description="网盘自动转存、监控整理、工作流编排、NFO 刮削与 302/STRM 媒体库管理系统" \
       org.opencontainers.image.revision="$BUILD_SHA" \

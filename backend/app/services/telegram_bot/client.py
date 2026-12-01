@@ -19,13 +19,16 @@ class TelegramBotClient:
         self._session = requests.Session()
 
     def _proxies(self) -> dict[str, str] | None:
-        if not (self.config.proxy_host and self.config.proxy_port):
-            return None
-        scheme = str(getattr(self.config, "proxy_scheme", "") or "").strip().lower() or "http"
-        proxy_url = f"{scheme}://{self.config.proxy_host}:{self.config.proxy_port}"
-        if self.config.proxy_auth:
-            proxy_url = f"{scheme}://{self.config.proxy_auth}@{self.config.proxy_host}:{self.config.proxy_port}"
-        return {"http": proxy_url, "https": proxy_url}
+        if self.config.proxy_host and self.config.proxy_port:
+            scheme = str(getattr(self.config, "proxy_scheme", "") or "").strip().lower() or "http"
+            proxy_url = f"{scheme}://{self.config.proxy_host}:{self.config.proxy_port}"
+            if self.config.proxy_auth:
+                proxy_url = f"{scheme}://{self.config.proxy_auth}@{self.config.proxy_host}:{self.config.proxy_port}"
+            return {"http": proxy_url, "https": proxy_url}
+        fb = str(getattr(self.config, "fallback_proxy_url", "") or "").strip()
+        if fb:
+            return {"http": fb, "https": fb}
+        return None
 
     def _request(
         self,
@@ -55,6 +58,11 @@ class TelegramBotClient:
             description = str(payload.get("description") or "telegram api request failed")
             raise RuntimeError(description)
         return payload
+
+    def get_me(self) -> dict[str, Any]:
+        payload = self._request("GET", "getMe", timeout=15)
+        result = payload.get("result")
+        return result if isinstance(result, dict) else {}
 
     def get_updates(self, *, offset: int = 0, timeout: int = 20) -> list[dict[str, Any]]:
         payload = self._request("POST", "getUpdates", json_body={"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}, timeout=timeout + 10)

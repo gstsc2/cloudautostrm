@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -11,14 +11,30 @@ import { usePatchOpenListConfigMutation } from '@/hooks/mutations/settings'
 
 const { toast } = useToast()
 
-const { data: olData, isLoading, refetch } = useOpenListConfigQuery()
+const { data: olData, isLoading, isFetching, refetch } = useOpenListConfigQuery()
 const mutation = usePatchOpenListConfigMutation()
+const refreshing = ref(false)
 
 const form = reactive({ url: '', tokenInput: '' })
 
 watch(olData, (d) => {
   if (d) form.url = d.url || ''
 }, { immediate: true })
+
+async function handleRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const res = await refetch()
+    if (res.error) toast.error((res.error as any)?.message || '刷新失败')
+    else {
+      if (res.data) form.url = res.data.url || ''
+      toast.success('已刷新 OpenList 配置')
+    }
+  } finally {
+    refreshing.value = false
+  }
+}
 
 function save() {
   const payload: any = { url: form.url.trim() || null }
@@ -35,8 +51,8 @@ function save() {
   <div class="mx-auto max-w-3xl space-y-6">
     <SettingCard title="🗂️ OpenList 配置" description="配置 OpenList 服务地址和认证信息" :icon="FolderTree">
       <template #actions>
-        <Button variant="outline" size="sm" @click="refetch()">
-          <RefreshCw class="h-4 w-4" />
+        <Button variant="outline" size="sm" title="刷新 OpenList 配置" :disabled="refreshing || isFetching" @click="handleRefresh">
+          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
         </Button>
       </template>
 

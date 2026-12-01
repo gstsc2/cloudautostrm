@@ -7,14 +7,14 @@ type ApiErrorBody = {
   detail?: string
 }
 
-/** 支持 TV 扫码登录的驱动（仅保存 TV 凭据，整理/容量/302 仍需网页 Cookie） */
-export const TV_QRCODE_DRIVES = ['uc']
+/** 支持 TV 扫码登录的驱动（仅保存 TV 凭据，整理/容量/302 仍需网页 Cookie；夸克/UC 已全部升级为网页扫码直接获取 Cookie） */
+export const TV_QRCODE_DRIVES: string[] = []
 /** 支持完整扫码登录（直接获取并写入网页 Cookie / Refresh Token）的驱动 */
-export const FULL_QRCODE_DRIVES = ['quark', 'aliyun', '115', 'cloud189']
+export const FULL_QRCODE_DRIVES = ['quark', 'uc', 'aliyun', '115', 'cloud189']
 /** 全部支持扫码的驱动 */
 export const QRCODE_DRIVES = [...FULL_QRCODE_DRIVES, ...TV_QRCODE_DRIVES]
-/** 支持「手机号 + 短信验证码」一键登录的驱动 */
-export const SMS_LOGIN_DRIVES = ['cloud189', 'cloud139', '123pan', 'guangya']
+/** 支持「手机号 + 短信验证码」一键登录的驱动（123 云盘官方短信受滑块风控限制，请使用账号密码登录） */
+export const SMS_LOGIN_DRIVES = ['cloud189', 'cloud139', 'guangya']
 
 /** 115 网盘扫码可选客户端端型（不同端型互不踢下线） */
 export const CLOUD115_CLIENT_OPTIONS: Array<{ value: string; label: string }> = [
@@ -63,7 +63,7 @@ export function qrcodeGuideText(driveType?: string | null): string {
     case 'quark':
       return '请使用手机夸克 App 扫描二维码，确认后将自动获取并填入网页 Cookie（支持容量查询、目录整理与 302/STRM）。'
     case 'uc':
-      return 'UC 仅支持 TV 扫码（不含网页 Cookie，无法用于目录整理与 302/STRM）；如需完整功能，请浏览器登录 drive.uc.cn 后粘贴 Cookie。'
+      return '请使用手机 UC 浏览器 / UC 网盘 App 扫描二维码，确认后将自动获取并填入网页 Cookie（支持容量查询、目录整理与 302/STRM）。'
     default:
       return '请使用手机扫描二维码完成登录。'
   }

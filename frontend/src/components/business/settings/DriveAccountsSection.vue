@@ -952,7 +952,7 @@ async function saveScheduler() {
                 <span class="font-semibold">未获取网页 Cookie（TV 模式）</span>
                 <div v-if="canWrite" class="flex shrink-0 items-center gap-2">
                   <button
-                    v-if="account.drive_type === 'quark'"
+                    v-if="account.drive_type === 'quark' || account.drive_type === 'uc'"
                     type="button"
                     class="font-semibold text-[hsl(var(--primary))] underline-offset-2 hover:underline cursor-pointer"
                     @click="openAuth(account, true)"
@@ -1034,7 +1034,7 @@ async function saveScheduler() {
               variant="ghost"
               size="sm"
               class="h-7 px-2 text-xs text-sky-600 hover:text-sky-700 dark:text-sky-400"
-              title="使用手机号 + 短信验证码一键登录（支持天翼 189 / 移动 139 / 123 云盘 / 光鸭）"
+              title="使用手机号 + 短信验证码一键登录（支持天翼 189 / 移动 139 / 光鸭）"
               @click="openAuth(account, false, true)"
             >
               <Smartphone class="mr-1 h-3 w-3" />

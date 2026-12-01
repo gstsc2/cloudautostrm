@@ -5,6 +5,30 @@
 
 ---
 
+## [v2.37.13] - 2026-12-01（Emby 一键补齐 MediaInfo + Telegram/企微 AI 智能体与诊断日志 + MTProto 会话保活 + UC 官方网页扫码自动得 Cookie，零新迁移）
+
+> **交付范围**：
+> 1. **媒体库健康一键从 Emby 补齐 `*-mediainfo.json`（零网盘流量 + 可选低频探测）**：
+>    - 新增 [mediainfo_sync.py](./backend/app/services/mediainfo_sync.py) 与 `POST /api/library-health/sync-mediainfo`（[library_health.py](./backend/app/api/routes/library_health.py)）：直接读取 Emby 已有 `MediaSources` 在 `strm_root` 安全边界内原子写入 `*-mediainfo.json`，默认零网盘流量；可选 `probe_missing=true` 以 1.5s 间隔低频触发 Emby 探测缺失项（上限 15–30 项），补齐后自动重扫健康报告（日志归入 `module="strm_scrape"` 不污染健康周报历史）；顺手修复 [drive_trash.py](./backend/app/services/drive_trash.py) `op_logs.record` → `operation_logs.write_operation_log`；
+>    - [LibraryHealthSection.vue](./frontend/src/components/business/mediaTargets/LibraryHealthSection.vue) 新增「补齐 MediaInfo」按钮、结果明细横幅及「让 Emby 低频探测缺失项（限 15 项）」入口。
+> 2. **Telegram 机器人全局代理回退、Token 脱敏、双步连通诊断与「运行与诊断日志」页签**：
+>    - [telegram_bot/config.py](./backend/app/services/telegram_bot/config.py) / [client.py](./backend/app/services/telegram_bot/client.py) / [session_store.py](./backend/app/services/telegram_bot/session_store.py) / [telegram_bot_manager.py](./backend/app/extensions/runtime/telegram_bot_manager.py)：未填专用代理时自动回退系统全局出站代理；全链路脱敏 `/bot<id>:<token>` 防明文泄漏；保存配置立即唤醒 `reload()`（消除 30s 退避卡滞）；异常写入 `operation_logs`（`module="telegram"`）；
+>    - [routes/telegram.py](./backend/app/api/routes/telegram.py) 与 [TelegramPage.vue](./frontend/src/pages/TelegramPage.vue)：`POST /bot/test` 升级 `getMe` + `sendMessage` 双步诊断、`GET /bot/status` 透出 `healthy`/`last_error_hint`/`proxy_summary` 消除伪绿、新增 `GET /api/telegram/logs` 与 Tab 4「运行与诊断日志」。
+> 3. **Telegram 机器人 10 键控制台 + Telegram / 企业微信双向 AI 智能体桥接（零新依赖）**：
+>    - 新增 [im_agent_bridge.py](./backend/app/services/im_agent_bridge.py)（基于 `SystemConfig("im_agent_sessions")` 零迁移持久化各会话多轮上下文，完整继承 AI 智能体 24 项业务工具与三档安全审批）；
+>    - [telegram_bot/formatters.py](./backend/app/services/telegram_bot/formatters.py) & [handlers.py](./backend/app/services/telegram_bot/handlers.py)：主菜单扩展为 10 键 5 行控制台（新增 `🤖 AI 智能体`、`🎬 生成 STRM`、`🩺 媒体库健康`、`🧲 115 离线` 等），支持 `/ai` / `/agent` 多轮对话模式、异步后台执行与 inline 按钮一键「✅ 批准执行 #id / ❌ 拒绝 #id」；
+>    - 新增 [wecom_agent.py](./backend/app/services/wecom_agent.py)（纯 Python 官方 `WXBizMsgCrypt` SHA1 验签 + AES-256-CBC 加解密，复用 `cryptography` 零新依赖，`MsgId` 去重，<5s 立即回 `success` + 异步 AI 推送与 1800 字节分片，支持 `新对话`/`同意 <id>`/`拒绝 <id>` 与分享/磁力秒抓），新增 `GET/POST /api/inbound/wecom`、`GET/PUT /api/ai-agent/wecom`、`POST /api/ai-agent/wecom/test` 及 [AgentSettingsPanel.vue](./frontend/src/components/business/agent/AgentSettingsPanel.vue) 企微智能体配置卡片。
+> 4. **MTProto 个人账号监控保存配置丢失登录态修复 + 静默刷新按钮反馈补全**：
+>    - [telegram_user_monitor.py](./backend/app/services/telegram_user_monitor.py) `update_user_monitor_config()` 改为基于 `dict(existing)` 增量合并，保存监控频道/开关时完整保留 `session_string` 与未修改的 `api_hash`/`proxy_password`，彻底解决保存后「预演扫描」变灰及刷新后显示未登录的问题；
+>    - 修复 [ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue)、[OpenListSection.vue](./frontend/src/components/business/settings/system/OpenListSection.vue) 与 [MagicRegexSection.vue](./frontend/src/components/business/settings/system/MagicRegexSection.vue) 刷新按钮点击无反馈的问题（加载旋转、防重复点击、强制重同步服务端表单并弹出 toast）。
+> 5. **UC 网盘官方网页扫码自动获取 Cookie + 123 云盘短信入口实事求是收口 + 缓存报错中文美化**：
+>    - [uc_adapter.py](./backend/app/extensions/adapters/uc_adapter.py) 对接 UC 官方网页 CAS 扫码链路（`api.open.uc.cn/cas/ajax/getTokenForQrcodeLogin` `client_id=381` → `su.uc.cn/1_n0ZCv` 二维码 → `getServiceTicketByQrcodeToken` → `drive.uc.cn/account/info?st=` + `pc-api.uc.cn` 预热自动提取含 `__puus/__pus` 完整网页 Cookie，兼容保留旧 TV 扫码方法）；[driveAuth.ts](./frontend/src/lib/driveAuth.ts)、[DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue)、[DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue)、[DriveAccountAuthDialog.vue](./frontend/src/components/business/settings/DriveAccountAuthDialog.vue) 全面升级 UC 为完整网页扫码（存量 UC TV 卡片也直接展示一键「扫码登录」升级按钮）；
+>    - 核实 123 云盘短信发码受官方人机滑块限制无公开直发接口，从 `_SMS_LOGIN_SUPPORTED_DRIVES`（[drive_accounts.py](./backend/app/api/routes/drive_accounts.py)）与 `SMS_LOGIN_DRIVES`（[driveAuth.ts](./frontend/src/lib/driveAuth.ts)）移除失效的 `123pan` 短信登录入口，引导使用正常的账号密码或 Authorization 登录；同步更新 [DocsPage.vue](./frontend/src/pages/DocsPage.vue) 与 [lsdirCache.ts](./frontend/src/lib/lsdirCache.ts)（将 `account_unavailable` 等底层英文码翻译为清晰中文指引）。
+> 6. **验证与基线**：
+>    - 5 套相关后端单测（`test_v2300_sms_and_dl2.py`、`test_v2370_d37_to_d44.py`、`test_v2360_magnet_telegram_and_d14.py`、`test_qrcode_and_gap_fixes.py`、`test_v210_security_and_contract.py`）共 **87/87 passed**；四道静态门禁全绿（`ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW current=225, new=0`）；前端 `pnpm build` 0 错通过；单一 Alembic head `20260911_ai_agent`，OpenAPI **397** 路由。
+
+---
+
 ## [v2.37.12] - 2026-12-01（聚影/RE0 主开关↔自动签到三层联动 + GitHub 版本检查零限额回退 + D-51 天翼官方原生回收站查看与清空，零新迁移）
 
 > **交付范围**：

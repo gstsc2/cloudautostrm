@@ -152,7 +152,17 @@ def get_user_monitor_config(db: Session) -> dict[str, Any]:
 def update_user_monitor_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     existing = _load_raw_user_monitor_config(db)
     incoming = dict(payload or {})
-    merged = merge_preserved_secrets(incoming, existing)
+    # v2.37.13: 以 existing 为底合并，绝不丢弃未随表单提交的 session_string（仅 logout_user_monitor 可清除登录态）
+    # 同时对 api_hash / proxy_password 兼容「留空或脱敏占位符均保持原值」
+    merged = dict(existing)
+    preserved = merge_preserved_secrets(incoming, existing, explicit_secret_keys=_SECRET_FIELDS)
+    for k, v in preserved.items():
+        if k == "session_string":
+            continue
+        if k in ("api_hash", "proxy_password") and not str(v or "").strip() and str(existing.get(k) or "").strip():
+            continue
+        merged[k] = v
+    merged["session_string"] = existing.get("session_string") or ""
     if "monitored_chats" in incoming:
         merged["monitored_chats"] = _normalize_monitored_chats(incoming["monitored_chats"])
     if "include_keywords" in incoming:

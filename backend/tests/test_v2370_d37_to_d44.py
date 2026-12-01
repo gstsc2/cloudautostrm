@@ -2159,6 +2159,430 @@ def test_v23712_d51_cloud189_trash_soft_delete_and_native_view_clean(db_session,
     assert cleaned_calls == [["rec_189_1"]]
 
 
+def test_v23713_sync_mediainfo_from_emby_and_probe_missing(db_session, tmp_path, monkeypatch):
+    from app.models.media_post import ExternalMediaTarget
+    from app.services import library_health, mediainfo_sync
+
+    # 1) 构造本地 STRM 目录树（2 个视频 .strm）
+    strm_root = tmp_path / "strm"
+    mv_dir = strm_root / "电影" / "外语电影" / "沙丘2 (2024)"
+    tv_dir = strm_root / "电视剧" / "日韩剧" / "冬季 (2026)" / "Season 01"
+    mv_dir.mkdir(parents=True)
+    tv_dir.mkdir(parents=True)
+    mv_strm = mv_dir / "沙丘2.2024.strm"
+    tv_strm = tv_dir / "冬季.S01E01.strm"
+    mv_strm.write_text("http://127.0.0.1:5116/dl2/quark/a.mkv\n", encoding="utf-8")
+    tv_strm.write_text("http://127.0.0.1:5116/dl2/189/b.mkv\n", encoding="utf-8")
+
+    # 2) 配置 1 个启用中的 Emby 目标
+    tgt = ExternalMediaTarget(
+        name="主Emby",
+        kind="emby",
+        url="http://192.168.9.117:8096",
+        token="emby_secret_token",
+        enabled=True,
+    )
+    db_session.add(tgt)
+    db_session.commit()
+
+    monkeypatch.setattr(mediainfo_sync, "validate_outbound_url", lambda u: None)
+    monkeypatch.setattr(
+        mediainfo_sync,
+        "_emby_libraries",
+        lambda url, token, timeout: [
+            {"id": "lib1", "name": "电影与剧集", "locations": ["/media/strm/cloudautostrm"]},
+        ],
+    )
+    monkeypatch.setattr(
+        mediainfo_sync,
+        "_emby_items_with_media_sources",
+        lambda url, token, lib_id, timeout: [
+            {
+                "Id": "item_mv_1",
+                "Path": "/media/strm/cloudautostrm/电影/外语电影/沙丘2 (2024)/沙丘2.2024.strm",
+                "MediaSources": [
+                    {
+                        "Container": "mkv",
+                        "Size": 18_000_000_000,
+                        "Bitrate": 16_500_000,
+                        "RunTimeTicks": 99_600_000_000,
+                        "MediaStreams": [
+                            {"Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160},
+                            {"Type": "Subtitle", "Codec": "subrip", "Language": "chi", "DisplayTitle": "简体中文"},
+                        ],
+                    }
+                ],
+            },
+            {
+                # 尚未在 Emby 探测的剧集（无 MediaSources/Bitrate）
+                "Id": "item_tv_1",
+                "Path": "/media/strm/cloudautostrm/电视剧/日韩剧/冬季 (2026)/Season 01/冬季.S01E01.strm",
+                "MediaSources": [],
+            },
+        ],
+    )
+
+    # 默认模式（probe_missing=False，零网盘请求）：沙丘2 写入，冬季统计到 unprobed_in_emby
+    res1 = mediainfo_sync.sync_mediainfo_from_emby(
+        db_session,
+        root="/媒体库",
+        probe_missing=False,
+        rescan_health=True,
+        strm_root_override=str(strm_root),
+    )
+    assert res1["ok"] is True
+    assert res1["written"] == 1
+    assert res1["unprobed_in_emby"] == 1
+    assert res1["probed_count"] == 0
+    assert res1["rescanned"] is True
+
+    mv_mi = mv_dir / "沙丘2.2024-mediainfo.json"
+    assert mv_mi.exists()
+    parsed = library_health._parse_mediainfo_file(mv_mi)
+    assert parsed is not None
+    assert parsed["width"] == 3840 and parsed["height"] == 2160
+    assert parsed["bit_rate"] == 16_500_000
+    assert parsed["subtitle_count"] == 1
+
+    # 3) 开启 probe_missing=True：已有的沙丘2跳过，仅对冬季触发 Emby PlaybackInfo 探测并回写
+    probe_calls: list[str] = []
+    monkeypatch.setattr(mediainfo_sync, "_emby_pick_admin_user_id", lambda url, token, timeout: "admin_uid_1")
+    monkeypatch.setattr(
+        mediainfo_sync,
+        "_emby_probe_item_media_sources",
+        lambda url, token, uid, item_id, timeout: probe_calls.append(item_id)
+        or [
+            {
+                "Container": "mkv",
+                "Size": 1_600_000_000,
+                "Bitrate": 5_200_000,
+                "RunTimeTicks": 27_000_000_000,
+                "MediaStreams": [
+                    {"Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080},
+                    {"Type": "Subtitle", "Codec": "ass", "Language": "chi"},
+                ],
+            }
+        ],
+    )
+
+    res2 = mediainfo_sync.sync_mediainfo_from_emby(
+        db_session,
+        root="/媒体库",
+        probe_missing=True,
+        max_probe=15,
+        rescan_health=True,
+        strm_root_override=str(strm_root),
+    )
+    assert res2["ok"] is True
+    assert res2["skipped_existing"] == 1
+    assert res2["probed_count"] == 1
+    assert res2["probed_success"] == 1
+    assert res2["written"] == 1
+    assert res2["unprobed_in_emby"] == 0
+    assert probe_calls == ["item_tv_1"]
+    assert (tv_dir / "冬季.S01E01-mediainfo.json").exists()
+
+
+def test_v23713_telegram_bot_proxy_fallback_masking_and_logs(db_session, monkeypatch):
+    from app.api.routes import telegram as tg_route
+    from app.core import outbound
+    from app.services.notifications.settings import update_notification_setting
+    from app.services.telegram_bot.client import TelegramBotClient
+    from app.services.telegram_bot.config import (
+        humanize_telegram_error,
+        load_telegram_bot_config,
+        sanitize_telegram_error,
+    )
+    from app.services.telegram_bot.session_store import mark_poll_error
+
+    # 1) Token 脱敏 + 中文诊断翻译
+    raw_err = "HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: /bot9098108756:AAG3SecretTokenXYZ/getUpdates (Errno 101 Network unreachable)"
+    masked = sanitize_telegram_error(raw_err)
+    assert "AAG3SecretTokenXYZ" not in masked
+    assert "/bot***/getUpdates" in masked
+    assert "代理" in humanize_telegram_error(raw_err)
+    assert "/start" in humanize_telegram_error("Bad Request: chat not found")
+
+    # 2) 未单独配 TG_PROXY 时自动继承全局出站代理
+    outbound.save_outbound_proxy_config(
+        db_session,
+        {"enabled": True, "url": "http://192.168.9.122:7890", "scope": ["tmdb"]},
+    )
+    update_notification_setting(
+        db_session,
+        config={
+            "__channel_enabled": {"telegram": True},
+            "TG_BOT_TOKEN": "123456:SecretTokenDemo",
+            "TG_USER_ID": "998877",
+            "TG_API_HOST": "https://api.telegram.org",
+            "TG_PROXY_HOST": "",
+            "TG_PROXY_PORT": "",
+        },
+    )
+    db_session.commit()
+
+    cfg = load_telegram_bot_config(db_session)
+    assert cfg.proxy_source == "outbound_proxy"
+    assert "192.168.9.122:7890" in cfg.proxy_summary
+    client = TelegramBotClient(cfg)
+    assert client._proxies() == {"http": "http://192.168.9.122:7890", "https": "http://192.168.9.122:7890"}
+
+    # 3) mark_poll_error 自动脱敏 + GET /bot/status 返回 healthy=False 与 last_error_hint
+    mark_poll_error(db_session, raw_err)
+    db_session.commit()
+    st = tg_route.get_telegram_bot_status_api(db=db_session)
+    assert st["healthy"] is False
+    assert "AAG3SecretTokenXYZ" not in (st["last_error"] or "")
+    assert st["last_error_hint"]
+
+    # 4) POST /bot/test 两步诊断（getMe 成功、sendMessage 报 chat not found）+ 写入 GET /telegram/logs
+    monkeypatch.setattr(TelegramBotClient, "get_me", lambda self: {"username": "demo_strm_bot", "first_name": "Demo"})
+    monkeypatch.setattr(
+        TelegramBotClient,
+        "send_message",
+        lambda self, **kw: (_ for _ in ()).throw(RuntimeError("Bad Request: chat not found")),
+    )
+    res_test = tg_route.post_telegram_bot_test_api(db=db_session)
+    assert res_test["ok"] is False
+    assert res_test["step"] == "sendMessage"
+    assert res_test["bot_username"] == "demo_strm_bot"
+    assert "/start" in res_test["message"]
+
+    logs_out = tg_route.get_telegram_logs_api(limit=20, db=db_session)
+    assert len(logs_out["items"]) >= 1
+    assert logs_out["items"][0]["action"] == "bot_test"
+    assert logs_out["items"][0]["status"] == "failed"
+    assert "SecretToken" not in logs_out["items"][0]["summary"]
+
+
+def test_v23713_tg_ai_menu_and_wecom_agent_crypto_callback(db_session, monkeypatch):
+    from app.services import im_agent_bridge, wecom_agent
+    from app.services.telegram_bot.formatters import home_keyboard
+
+    # 1) TG 首页菜单包含 AI 智能体、STRM、媒体库健康与 115 离线快捷入口
+    kb = home_keyboard()
+    all_texts = [btn["text"] for row in kb["inline_keyboard"] for btn in row]
+    assert any("AI 智能体" in t for t in all_texts)
+    assert any("STRM" in t for t in all_texts)
+    assert any("媒体库健康" in t for t in all_texts)
+    assert any("115 离线" in t for t in all_texts)
+
+    # 2) 企业微信官方 WXBizMsgCrypt AES-256-CBC 加解密 + SHA1 验签 + URL 校验
+    aes_key_43 = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+    corp_id = "ww_test_corp_01"
+    cb_token = "wecom_cb_tok_99"
+    wecom_agent.save_wecom_agent_config(
+        db_session,
+        {
+            "enabled": True,
+            "corp_id": corp_id,
+            "corp_secret": "sec_test_123",
+            "agent_id": "1000002",
+            "token": cb_token,
+            "encoding_aes_key": aes_key_43,
+            "allowed_users": ["chao"],
+        },
+    )
+    db_session.commit()
+
+    masked = wecom_agent.mask_wecom_agent_config(wecom_agent.load_wecom_agent_config(db_session))
+    assert masked["enabled"] is True
+    assert masked["corp_secret"] == "***"
+    assert masked["token"] == "***"
+    assert masked["encoding_aes_key"] == "***"
+    assert masked["callback_path"] == "/api/inbound/wecom"
+
+    # GET URL 校验
+    ts, nonce, echo_plain = "1733060000", "nonce123", "echo_hello_wecom"
+    echo_enc = wecom_agent.encrypt_wecom_message(aes_key_43, corp_id, echo_plain)
+    sig = wecom_agent.compute_wecom_signature(cb_token, ts, nonce, echo_enc)
+    assert wecom_agent.verify_wecom_callback_url(
+        db_session, msg_signature=sig, timestamp=ts, nonce=nonce, echostr=echo_enc
+    ) == echo_plain
+
+    # 3) POST 加密文本消息 → 调用 AI 智能体并回推（含审批指令格式化与 MsgId 去重）
+    sent_replies: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        wecom_agent,
+        "send_wecom_app_text",
+        lambda cfg, to_user, content, timeout=15: sent_replies.append((to_user, content)) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        wecom_agent,
+        "run_im_agent_chat",
+        lambda db, channel, peer_id, text, reset=False: {
+            "ok": True,
+            "session_id": 1,
+            "reply": f"已收到：{text}",
+            "pending_approvals": [{"id": 7, "title": "触发增量 STRM", "risk_level": "medium", "summary": "共 3 项"}],
+            "error_code": None,
+        },
+    )
+
+    inner_xml = (
+        "<xml><ToUserName><![CDATA[ww_test_corp_01]]></ToUserName>"
+        "<FromUserName><![CDATA[chao]]></FromUserName>"
+        "<CreateTime>1733060001</CreateTime>"
+        "<MsgType><![CDATA[text]]></MsgType>"
+        "<Content><![CDATA[帮我看看媒体库健康状态]]></Content>"
+        "<MsgId>9988776655</MsgId></xml>"
+    )
+    enc_xml = wecom_agent.encrypt_wecom_message(aes_key_43, corp_id, inner_xml)
+    post_sig = wecom_agent.compute_wecom_signature(cb_token, ts, nonce, enc_xml)
+    outer_xml = f"<xml><Encrypt><![CDATA[{enc_xml}]]></Encrypt></xml>"
+
+    out1 = wecom_agent.handle_wecom_callback_post(
+        db_session, msg_signature=post_sig, timestamp=ts, nonce=nonce, body_xml=outer_xml, sync_for_test=True
+    )
+    assert out1["ok"] is True and out1["action"] == "queued"
+    assert len(sent_replies) == 1
+    assert sent_replies[0][0] == "chao"
+    assert "帮我看看媒体库健康状态" in sent_replies[0][1]
+    assert "同意 7" in sent_replies[0][1]
+
+    # 同一 MsgId 重复投递自动去重
+    out_dup = wecom_agent.handle_wecom_callback_post(
+        db_session, msg_signature=post_sig, timestamp=ts, nonce=nonce, body_xml=outer_xml, sync_for_test=True
+    )
+    assert out_dup["action"] == "duplicate"
+    assert len(sent_replies) == 1
+
+    # 审批文本格式化检查（Telegram 提示按钮 vs 企微提示回复指令）
+    tg_txt = im_agent_bridge.format_im_agent_reply(
+        {"reply": "准备执行", "pending_approvals": [{"id": 9, "title": "删除", "risk_level": "high", "summary": ""}]},
+        channel="telegram",
+    )
+    assert "批准执行" in tg_txt
+
+
+def test_v23713_telegram_user_monitor_save_preserves_session_string(db_session):
+    from app.services import telegram_user_monitor as tum
+
+    # 1) 模拟已通过验证码登录并写入 session_string 与 api_hash
+    raw = tum.default_user_monitor_config()
+    raw.update(
+        {
+            "api_id": "19596870",
+            "api_hash": "real_secret_api_hash_xyz",
+            "phone": "+8613800138000",
+            "session_string": "1BVtsOHoBu_fake_telethon_session_string_valid",
+            "proxy_scheme": "http",
+            "proxy_host": "192.168.9.123",
+            "proxy_port": "7890",
+        }
+    )
+    tum._save_raw_user_monitor_config(db_session, raw)
+    db_session.commit()
+
+    # 2) 模拟前端点击「保存监控配置并生效」（payload 不含 session_string，api_hash 可能是脱敏占位或留空）
+    res = tum.update_user_monitor_config(
+        db_session,
+        {
+            "enabled": True,
+            "api_id": "19596870",
+            "api_hash": "",
+            "phone": "+8613800138000",
+            "proxy_scheme": "http",
+            "proxy_host": "192.168.9.123",
+            "proxy_port": "7890",
+            "monitored_chats": [{"id": "-1002245898899", "title": "115资源频道", "type": "channel", "enabled": True}],
+        },
+    )
+    db_session.commit()
+
+    assert res["logged_in"] is True
+    assert res["enabled"] is True
+    assert len(res["monitored_chats"]) == 1
+
+    # 3) 刷新重新读取配置与状态，session_string 与 api_hash 均完整保留，绝不丢失登录态
+    reloaded_raw = tum._load_raw_user_monitor_config(db_session)
+    assert reloaded_raw["session_string"] == "1BVtsOHoBu_fake_telethon_session_string_valid"
+    assert reloaded_raw["api_hash"] == "real_secret_api_hash_xyz"
+    reloaded_masked = tum.get_user_monitor_config(db_session)
+    assert reloaded_masked["logged_in"] is True
+
+
+def test_v23713_uc_web_qrcode_auth_flow(monkeypatch):
+    """v2.37.13: UC 网盘官方网页扫码登录（api.open.uc.cn + su.uc.cn/1_n0ZCv -> drive.uc.cn/account/info + pc-api.uc.cn 预热 __puus）。"""
+    import requests
+    from app.api.routes.drive_accounts import _resolve_qrcode_auth_adapter
+    from app.extensions.adapters.uc_adapter import UCAdapter
+
+    # 1) 路由解析自动优先选择 standard（网页扫码获取完整 Cookie），而不是 tv
+    cls, mode = _resolve_qrcode_auth_adapter("uc")
+    assert cls is UCAdapter
+    assert mode == "standard"
+
+    # 2) start_qrcode_auth 生成官方 su.uc.cn/1_n0ZCv 二维码与 SVG 图片
+    fake_tok = MagicMock()
+    fake_tok.raise_for_status.return_value = None
+    fake_tok.json.return_value = {
+        "status": 2000000,
+        "message": "ok",
+        "data": {"members": {"token": "sta_uc_test_token_123"}},
+    }
+    with patch("app.extensions.adapters.uc_adapter.requests.Session.get", return_value=fake_tok):
+        started = UCAdapter.start_qrcode_auth()
+    assert started["success"] is True
+    sdata = started["data"]
+    assert sdata["auth_mode"] == "web"
+    assert sdata["qrcode_image"].startswith("data:image/svg+xml;base64,")
+    assert "https://su.uc.cn/1_n0ZCv" in sdata["qrcode_text"]
+    assert "token=sta_uc_test_token_123" in sdata["qrcode_text"]
+    assert "client_id=381" in sdata["qrcode_text"]
+    meta = sdata["_session_meta"]
+
+    # 3) poll_qrcode_auth：未扫码返回 WAITING，过期返回 EXPIRED，确认后自动换取含 __puus/__pus 的网页 Cookie
+    fake_wait = MagicMock()
+    fake_wait.raise_for_status.return_value = None
+    fake_wait.json.return_value = {"status": 50004001, "message": "Query result is empty"}
+    with patch("app.extensions.adapters.uc_adapter.requests.get", return_value=fake_wait):
+        res_wait = UCAdapter.poll_qrcode_auth(meta)
+    assert res_wait["success"] is True
+    assert res_wait["data"]["status"] == "WAITING"
+
+    fake_exp = MagicMock()
+    fake_exp.raise_for_status.return_value = None
+    fake_exp.json.return_value = {"status": 50004002, "message": "Token expired"}
+    with patch("app.extensions.adapters.uc_adapter.requests.get", return_value=fake_exp):
+        res_exp = UCAdapter.poll_qrcode_auth(meta)
+    assert res_exp["success"] is True
+    assert res_exp["data"]["status"] == "EXPIRED"
+
+    fake_ok = MagicMock()
+    fake_ok.raise_for_status.return_value = None
+    fake_ok.json.return_value = {
+        "status": 2000000,
+        "message": "ok",
+        "data": {"members": {"service_ticket": "st_uc_confirmed_999"}},
+    }
+    fake_jar = requests.Session()
+    fake_jar.cookies.set("__pus", "uc_pus_val", domain=".uc.cn")
+    fake_jar.cookies.set("__puus", "uc_puus_val", domain="pc-api.uc.cn")
+    fake_jar.cookies.set("__uid", "uc_uid_val", domain=".uc.cn")
+
+    def _fake_exchange(st, initial_cookies=None):
+        assert st == "st_uc_confirmed_999"
+        return UCAdapter._assemble_web_cookie_string(fake_jar.cookies)
+
+    with (
+        patch("app.extensions.adapters.uc_adapter.requests.get", return_value=fake_ok),
+        patch.object(UCAdapter, "_exchange_web_service_ticket", side_effect=_fake_exchange),
+    ):
+        res_ok = UCAdapter.poll_qrcode_auth(meta)
+    assert res_ok["success"] is True
+    assert res_ok["data"]["status"] == "CONFIRMED"
+    cookie_str = res_ok["data"]["config_patch"]["cookie"]
+    assert "__puus=uc_puus_val" in cookie_str
+    assert "__pus=uc_pus_val" in cookie_str
+    assert "__uid=uc_uid_val" in cookie_str
+
+
+
+
+
+
+
 
 
 

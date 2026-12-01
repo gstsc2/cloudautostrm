@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Bot, CheckCircle2, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
+import { AlertTriangle, Bot, CheckCircle2, FileText, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
 import {
   fetchTelegramBotConfig,
   fetchTelegramBotStatus,
   fetchTelegramCaptures,
+  fetchTelegramLogs,
   fetchTelegramUserDialogs,
   fetchTelegramUserMonitorConfig,
   fetchTelegramUserMonitorStatus,
@@ -18,8 +19,10 @@ import {
   testTelegramExtract,
   verifyTelegramUserAuthCode,
   type TelegramBotStatus,
+  type TelegramBotTestResult,
   type TelegramCaptureItem,
   type TelegramChatItem,
+  type TelegramLogItem,
   type TelegramUserMonitorStatus,
 } from '@/api/magnetTelegram'
 import { Button } from '@/components/ui/button'
@@ -31,7 +34,7 @@ import { NOTIFY_WRITE, TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 
-type TabKey = 'bot' | 'monitor' | 'captures'
+type TabKey = 'bot' | 'monitor' | 'captures' | 'logs'
 
 const auth = useAuthStore()
 const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE) || auth.permissions.includes(TASK_WRITE))
@@ -43,6 +46,21 @@ const loading = ref(false)
 const botStatus = ref<TelegramBotStatus | null>(null)
 const monitorStatus = ref<TelegramUserMonitorStatus | null>(null)
 const captures = ref<TelegramCaptureItem[]>([])
+const tgLogs = ref<TelegramLogItem[]>([])
+const botTestResult = ref<TelegramBotTestResult | null>(null)
+
+const failedLogCount = computed(() => tgLogs.value.filter((l) => l.status === 'failed').length)
+
+function formatLogAction(action: string): string {
+  const map: Record<string, string> = {
+    bot_test: '连接测试',
+    bot_poll: '后台轮询',
+    bot_connect: '初始化连接',
+    bot_config: '保存配置',
+    bot_update: '消息处理',
+  }
+  return map[action] || action || '事件'
+}
 
 const botForm = reactive({
   enabled: true,
@@ -107,16 +125,18 @@ const testResult = ref<{ matched_links: number; processed: number; skipped_reaso
 async function loadAll() {
   loading.value = true
   try {
-    const [bCfg, bSt, mCfg, mSt, caps] = await Promise.all([
+    const [bCfg, bSt, mCfg, mSt, caps, logs] = await Promise.all([
       fetchTelegramBotConfig(),
       fetchTelegramBotStatus(),
       fetchTelegramUserMonitorConfig(),
       fetchTelegramUserMonitorStatus(),
       fetchTelegramCaptures(100),
+      fetchTelegramLogs(80).catch(() => [] as TelegramLogItem[]),
     ])
     botStatus.value = bSt
     monitorStatus.value = mSt
     captures.value = caps
+    tgLogs.value = logs
 
     botForm.enabled = bCfg.enabled
     botForm.token = bCfg.token || ''
@@ -190,7 +210,8 @@ async function handleSaveBot() {
       auto_execute_share: botForm.auto_execute_share,
       reply_in_chat: botForm.reply_in_chat,
     })
-    toast.success('Telegram 机器人配置已保存并生效')
+    toast.success('Telegram 机器人配置已保存并立即重载轮询')
+    botTestResult.value = null
     await loadAll()
   } catch {
     // 全局提示
@@ -203,8 +224,14 @@ async function handleTestBot() {
   testingBot.value = true
   try {
     const res = await testTelegramBot()
+    botTestResult.value = res
     if (res.ok) toast.success(res.message)
     else toast.error(res.message)
+    await loadAll()
+  } catch (err: any) {
+    const msg = err?.response?.data?.message || err?.message || '测试请求失败'
+    botTestResult.value = { ok: false, step: 'request', message: msg }
+    toast.error(msg)
   } finally {
     testingBot.value = false
   }
@@ -419,6 +446,21 @@ onMounted(() => void loadAll())
             <History class="h-4 w-4" />
             <span>捕获记录与测试</span>
           </button>
+          <button
+            type="button"
+            class="mp-tab shrink-0"
+            :class="{ 'mp-tab--active': activeTab === 'logs' }"
+            @click="activeTab = 'logs'"
+          >
+            <FileText class="h-4 w-4" />
+            <span>运行与诊断日志</span>
+            <span
+              v-if="failedLogCount > 0"
+              class="ml-1 rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
+            >
+              {{ failedLogCount }}
+            </span>
+          </button>
         </div>
       </template>
     </PageHeader>
@@ -430,13 +472,40 @@ onMounted(() => void loadAll())
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
         <div class="flex items-center justify-between">
           <span class="font-semibold flex items-center gap-1.5"><Bot class="h-4 w-4 text-primary" />Telegram 机器人</span>
-          <span :class="botStatus?.enabled ? 'text-emerald-500 font-medium' : 'text-[hsl(var(--muted-foreground))]'">
-            {{ botStatus?.enabled ? '运行中' : '未启用' }}
+          <span
+            :class="
+              !botStatus?.enabled
+                ? 'text-[hsl(var(--muted-foreground))]'
+                : botStatus?.last_error
+                  ? 'text-rose-600 dark:text-rose-400 font-medium'
+                  : botStatus?.healthy
+                    ? 'text-emerald-500 font-medium'
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+            "
+          >
+            {{
+              !botStatus?.enabled
+                ? '未启用'
+                : botStatus?.last_error
+                  ? '连接异常'
+                  : botStatus?.healthy
+                    ? '运行中'
+                    : '待连接'
+            }}
           </span>
         </div>
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
-          最近轮询：{{ botStatus?.last_polled_at ? formatTime(botStatus.last_polled_at) : '—' }}
+          出口：{{ botStatus?.proxy_summary || '—' }} · 最近轮询：{{ botStatus?.last_polled_at ? formatTime(botStatus.last_polled_at) : '—' }}
         </div>
+        <button
+          v-if="botStatus?.last_error"
+          type="button"
+          class="mt-1 flex items-center gap-1 text-left text-[11px] text-rose-600 hover:underline dark:text-rose-400"
+          @click="activeTab = 'logs'"
+        >
+          <AlertTriangle class="h-3 w-3 shrink-0" />
+          <span class="truncate">{{ botStatus.last_error_hint || botStatus.last_error }}</span>
+        </button>
       </div>
 
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
@@ -470,6 +539,46 @@ onMounted(() => void loadAll())
           <label class="inline-flex items-center gap-2">启用机器人 <ToggleSwitch v-model="botForm.enabled" :disabled="!canWriteBot" /></label>
           <label class="inline-flex items-center gap-2">自动捕获链接 <ToggleSwitch v-model="botForm.auto_save_enabled" :disabled="!canWriteBot" /></label>
         </div>
+      </div>
+
+      <!-- 实时连接测试 / 轮询异常诊断提示 -->
+      <div
+        v-if="botTestResult"
+        class="rounded-lg border px-3.5 py-2.5 text-xs space-y-1"
+        :class="
+          botTestResult.ok
+            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+            : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+        "
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 font-medium">
+          <span>{{ botTestResult.message }}</span>
+          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="activeTab = 'logs'">
+            查看完整日志
+          </button>
+        </div>
+        <details v-if="botTestResult.raw_error" class="text-[11px] opacity-85">
+          <summary class="cursor-pointer select-none">展开技术错误详情（已脱敏）</summary>
+          <pre class="mt-1 whitespace-pre-wrap break-all font-mono text-[10px]">{{ botTestResult.raw_error }}</pre>
+        </details>
+      </div>
+      <div
+        v-else-if="botStatus?.last_error"
+        class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300 space-y-1"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 font-medium">
+          <span class="flex items-center gap-1.5">
+            <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+            最近轮询失败：{{ botStatus.last_error_hint || botStatus.last_error }}
+          </span>
+          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="activeTab = 'logs'">
+            查看运行日志
+          </button>
+        </div>
+        <details class="text-[11px] opacity-85">
+          <summary class="cursor-pointer select-none">展开技术错误详情（已脱敏）</summary>
+          <pre class="mt-1 whitespace-pre-wrap break-all font-mono text-[10px]">{{ botStatus.last_error }}</pre>
+        </details>
       </div>
 
       <div class="grid gap-3 md:grid-cols-2">
@@ -506,9 +615,9 @@ onMounted(() => void loadAll())
           <Input v-model="botForm.excludeKwText" placeholder="广告, 抢先版, 宣传" class="text-xs" />
         </div>
         <div class="space-y-1">
-          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">代理类型 / 主机 / 端口（如 socks5 / 127.0.0.1 / 7890）</label>
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">独立代理（可选，留空自动继承「设置 → 出站代理」，如 http / 192.168.9.122 / 7890）</label>
           <div class="grid grid-cols-3 gap-2">
-            <Input v-model="botForm.proxy_scheme" placeholder="socks5" class="text-xs" />
+            <Input v-model="botForm.proxy_scheme" placeholder="http / socks5" class="text-xs" />
             <Input v-model="botForm.proxy_host" placeholder="主机" class="text-xs" />
             <Input v-model="botForm.proxy_port" placeholder="端口" class="text-xs" />
           </div>
@@ -533,6 +642,15 @@ onMounted(() => void loadAll())
 
     <!-- Tab 2: MTProto User Monitor -->
     <div v-else-if="activeTab === 'monitor'" class="space-y-4 text-xs">
+      <div
+        v-if="monitorStatus?.last_error"
+        class="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+      >
+        <div class="font-medium flex items-center gap-1.5">
+          <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+          个人账号监控异常：{{ monitorStatus.last_error }}
+        </div>
+      </div>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 text-sm font-semibold">
@@ -645,7 +763,7 @@ onMounted(() => void loadAll())
     </div>
 
     <!-- Tab 3: Captures & Extract Test -->
-    <div v-else class="space-y-4 text-xs">
+    <div v-else-if="activeTab === 'captures'" class="space-y-4 text-xs">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
         <div class="flex items-center gap-2 text-sm font-semibold">
           <MessageSquareCode class="h-4 w-4 text-primary" />
@@ -702,6 +820,55 @@ onMounted(() => void loadAll())
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- Tab 4: Runtime & Diagnostic Logs -->
+    <div v-else class="space-y-4 text-xs">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3">
+          <div class="flex items-center gap-2 font-semibold text-sm">
+            <FileText class="h-4 w-4 text-primary" />
+            <span>Telegram 运行与诊断日志（最近 {{ tgLogs.length }} 条，已自动脱敏 Bot Token）</span>
+          </div>
+          <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+            <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+            刷新日志
+          </Button>
+        </div>
+
+        <div v-if="!tgLogs.length" class="py-12 text-center text-[hsl(var(--muted-foreground))]">
+          暂无运行日志；点击「保存 Bot 配置」或「发送测试消息」后会在此记录详细连接与排查结果。
+        </div>
+        <div v-else class="divide-y divide-[hsl(var(--border))]/60">
+          <div v-for="log in tgLogs" :key="log.id" class="px-4 py-3 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                :class="
+                  log.status === 'failed'
+                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                "
+              >
+                {{ log.status === 'failed' ? '失败' : '正常' }}
+              </span>
+              <span class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--foreground))]">
+                {{ formatLogAction(log.action) }}
+              </span>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))] font-mono">
+                {{ log.created_at ? formatTime(log.created_at) : '—' }}
+              </span>
+            </div>
+            <div class="text-xs text-[hsl(var(--foreground))] leading-relaxed">{{ log.summary }}</div>
+            <div
+              v-if="log.error_message && log.error_message !== log.summary"
+              class="rounded bg-[hsl(var(--muted))]/50 px-2.5 py-1.5 font-mono text-[10px] text-[hsl(var(--muted-foreground))] break-all"
+            >
+              {{ log.error_message }}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
       </div>

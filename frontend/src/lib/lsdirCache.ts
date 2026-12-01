@@ -32,6 +32,17 @@ function buildTitle(status: DriveAccountLsdirCacheStatus): string {
 }
 
 /** 账号卡片上的缓存刷新徽标；idle 或无状态时返回 null（不占位）。 */
+function humanizeLsdirError(raw?: string | null): string {
+  const txt = String(raw || '').trim()
+  if (!txt) return '未知错误'
+  if (txt === 'account_unavailable') {
+    return '账号尚未完成在线探测（请先点「探测」；若为 UC TV 模式可点「扫码登录」自动获取网页 Cookie）'
+  }
+  if (txt === 'adapter_unavailable') return '网盘适配器未就绪'
+  if (txt === 'adapter_init_failed') return '网盘登录态校验失败（请重新探测或更新 Cookie）'
+  return txt
+}
+
 export function lsdirRefreshBadge(status?: DriveAccountLsdirCacheStatus | null): LsdirRefreshBadge | null {
   if (!status || status.status === 'idle') return null
   const scanned = status.scanned_dirs ?? 0
@@ -63,7 +74,7 @@ export function lsdirRefreshBadge(status?: DriveAccountLsdirCacheStatus | null):
   }
   if (status.status === 'failed') {
     return {
-      label: `缓存刷新失败：${status.last_error || '未知错误'}`,
+      label: `缓存刷新失败：${humanizeLsdirError(status.last_error)}`,
       className: 'border-transparent bg-red-500/10 text-red-600 dark:text-red-400',
       title,
     }

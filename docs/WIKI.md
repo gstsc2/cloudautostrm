@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能百科（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.12`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.13`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -265,7 +265,7 @@ TMDB（The Movie Database）驱动海报墙、影视发现与智能改名。在�
 
 80% 的播放 404 或同步错目录都源于没分清「缓存路径」与「STRM 扫描路径」。此外本节还详解各大网盘扫码/短信认证方式以及防误删回收站机制。
 
-- 手机号短信 + 二维码扫码全打通：夸克支持「网页扫码登录」直接拿到不过期的完整 Cookie；115 支持 8 端型二维码；天翼、中国移动 139（自动换取 Authorization）、123、光鸭均支持直接在「添加/编辑网盘账号」抽屉内发短信登录；天翼账密登录触发二次风控时自动弹短信/图形码窗口。
+- 手机号短信 + 二维码扫码全打通：夸克与 UC（v2.37.13 升级 api.open.uc.cn 官方网页扫码）均支持「网页扫码登录」直接拿到完整网页 Cookie；115 支持 8 端型二维码；天翼、中国移动 139（自动换取 Authorization）、光鸭均支持直接在「添加/编辑网盘账号」抽屉内发短信登录；123 云盘使用账号密码或 Authorization 登录；天翼账密登录触发二次风控时自动弹短信/图形码窗口。
 - 删除语义分级保护：夸克、UC、阿里云盘、115 删除默认进入各自原生回收站（支持页面还原；v2.37.6 起 115 原生对接 /rb / /rb/revert / /rb/secret_del 支持每日 03:15 按保留天数及可选 6 位安全密钥定时清空）；v2.37.10~v2.37.12（D-51）起天翼云盘既保留 /_回收/YYYY-MM-DD/ 30 天软删隔离区防误删，也支持在回收站弹窗切换查看官方原生回收站、确认彻底删除及每日 03:15 定时清空。
 
 ### 账号编辑页三个容易混淆的路径配置对比
@@ -277,7 +277,7 @@ TMDB（The Movie Database）驱动海报墙、影视发现与智能改名。在�
 | 302_path（历史旧参数） | 已废弃！仅在缓存路径完全留空时做兼容回退 | 新配置请彻底留空勿用 |
 
 > **⚠️ 注意 · 新手最常见路径踩坑 & 夸克/UC TV 凭据限制**  
-> ① STRM 扫描路径的第一行会被用作 302 基路径，若缓存路径不在其下，播放解析会拼错前缀——建议两项填完全一致（例如同填 /媒体库）！② 夸克与 UC 仅凭 TV 扫码 Token 无法做目录整理与代理切片，系统会自动跳过仅 TV 凭据账号以防生废 .strm，请在夸克用「网页扫码」或在 UC 补填网页 Cookie。
+> ① STRM 扫描路径的第一行会被用作 302 基路径，若缓存路径不在其下，播放解析会拼错前缀——建议两项填完全一致（例如同填 /媒体库）！② 夸克与 UC 仅凭旧 TV 扫码 Token 无法做目录整理与代理切片，系统会自动跳过仅 TV 凭据账号以防生废 .strm，请直接在网页端使用「网页扫码」获取完整 Cookie（存量 UC TV 卡片也支持一键升级扫码）。
 
 ---
 
@@ -291,7 +291,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 - v2.37.8 ~ v2.37.9（D-39）分盘离线协议矩阵：115 账号（Cloud115Adapter）声明支持 magnet / http / https / ed2k / ftp 5 类协议，query_offline 兼容 info_hash 与 URL 回退匹配；validate_offline_url() 自动拦截空主机、含空白字符以及 localhost / 回环 / 链路本地 / 私有内网段 (10/8, 172.16/12, 192.168/16) / *.local SSRF 地址（400 OFFLINE_URL_INVALID）；仅支持磁力的盘维持 OFFLINE_MAGNET_REQUIRED。
 - Torznab & Magnet RSS 订阅：对接 Prowlarr / Jackett 或 DMHY / Nyaa / AcgnX RSS，支持正则标题、体积上下限过滤与 info_hash 历史去重，每 30 分钟自动提交 115 离线。
 - 115 离线智能广告过滤：离线完成进入整理前，自动清理推广扩展名（.apk/.exe/.url/.torrent/.html）、推广关键词、小体积广告片头、小型宣传 .txt 与空广告目录；白名单严格保护 .srt / .ass / .ssa / .vtt / .nfo 绝不误删，支持 dry_run 预览。
-- Telegram 机器人 + MTProto 个人号（/telegram）：Bot 支持管理员私聊直丢磁力/8 盘链及频道 channel_post 自动执行；个人号基于 Telethon，在 Web 页填手机验证码/2FA 登录并 Fernet 加密保存 Session，可直接勾选私密群组与频道实时监控。
+- Telegram 机器人 + MTProto 个人号（/telegram）：v2.37.13 起 Bot 自动回退系统全局出站代理、提供 getMe + sendMessage 双步诊断与 Tab 4「运行与诊断日志」，主菜单升级为 10 键 5 行控制台（支持 /ai 多轮智能体对话与 inline 一键审批 ✅/❌）；MTProto 个人号基于 Telethon 完整保留 session_string，支持私密群组与频道实时监控。
 
 ### 离线下载协议支持与校验规则（v2.37.8）
 
@@ -310,7 +310,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 
 可通过「AI 助手（/agent）」或顶栏悬浮抽屉对话调用 24 项系统能力，也可通过可视化工作流或「设置 → 插件管理」下载模板上传自己的 Python 扩展。
 
-- AI 智能体 24 项真实工具覆盖：监控源/整理任务查看运行、文件名测试、库内重整预览与执行、综艺重编号、STRM 刮削/同步/三方对账/Emby 漂移核查、/dl2/ 与 CAS 试算、跨盘搬运、追剧任务/工作流/求片审批、日志查询与 11 项一键系统自检。
+- AI 智能体 24 项真实工具 & Telegram/企微双向远程调度：支持在 Web /agent、Telegram Bot（/ai 命令与 inline 按钮审批）或企业微信自建应用（v2.37.13 新增纯 Python WXBizMsgCrypt 加密回调，零新依赖）远程调起 24 项工具，涵盖监控整理、库内重整、STRM 刮削/三方对账、/dl2/ 与 CAS 试算、跨盘搬运、追剧审批与 11 项系统自检。
 - AI 三档安全审批：① read 只读查询与 dry_run=true 始终自动执行；② medium 常规写入（刷缓存/建 STRM/刮削/重命名整理/不删源搬运）可在设置选自动或确认；③ high 高危删除（删片源、搬运删源）强制弹窗人工点击「批准执行」并写审计日志。
 - 自定义插件开发规范：文件名小写字母/数字/下划线（如 my_webhook.py），顶层主类大驼峰（如 MyWebhook），至少实现 task_before / run / task_after 之一；default_config 每行结尾 # 注释自动生成前端配置表单字段，键名含 token/password/secret/cookie 自动加密脱敏；持久化于 data/custom_plugins/ 升级保留。
 - 可视化工作流编排（/workflows）：拖拽串联 9 大模块（扫盘/搜源/转存/整理/STRM/NFO/刷库/CAS/通知），内置 6 层防死循环护栏、10 分钟僵尸锁回收与 lsdir 等待超时平滑降级 partial 继续走后续 STRM。
@@ -400,7 +400,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 | --- | --- | --- |
 | 一键全量自检 | 运行日志与运维 → 系统自检 (11 项) | 涵盖静态门禁 / API 冒烟 / 账号 STRM 三方对账 / 数据库完整性与密钥体检 |
 | .strm 批量迁移 | 302 代理 → STRM 前缀迁移向导 | 换 NAS IP 或端口先预览再替换，自动先打包 ZIP 备份且不重扫网盘 |
-| 媒体库健康阈值 | LIBRARY_HEALTH_MOVIE_SD_MIN_MBPS 等 | 支持库根 .healthignore 排除综艺/花絮；区分「需处理 (severe)」与「仅提示 (info)」 |
+| 媒体库健康与 MediaInfo | LIBRARY_HEALTH_* & 一键补齐 | v2.37.13 新增从 Emby MediaSources 零流量一键补齐 *-mediainfo.json 与低频探测缺失项；支持 .healthignore 区分「需处理」与「仅提示」 |
 | 出站代理作用域 | 设置 → 出站代理（HTTP/SOCKS5） | 支持按 TMDB / TG / 聚影 / RE0 独立勾选走代理，内网 IP 自动直连 |
 
 ---

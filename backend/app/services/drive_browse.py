@@ -177,7 +177,7 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
             if not str(parsed_cfg.get("cookie") or "").strip():
                 raise bad_request(
                     "DRIVE_ACCOUNT_COOKIE_MISSING",
-                    f"账号「{account_name}」仅完成 TV 扫码（缺少网页 Cookie），无法浏览目录或云端整理；请在「网盘账号」点「编辑」粘贴浏览器 Cookie 后重试。",
+                    f"账号「{account_name}」仅完成 TV 扫码（缺少网页 Cookie），无法浏览目录或云端整理；请在「网盘账号」点「扫码/认证」获取网页 Cookie，或点「编辑」粘贴浏览器 Cookie 后重试。",
                 )
 
     manager = DatabaseAccountManager(db)

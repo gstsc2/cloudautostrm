@@ -56,6 +56,7 @@ OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("selfcheck", "系统体检"),
     ("credentials", "凭据安全"),
     ("webpush", "浏览器推送"),
+    ("telegram", "Telegram 监控"),
 )
 OPERATION_MODULE_LABELS = dict(OPERATION_MODULES)
 
@@ -235,8 +236,8 @@ def write_operation_log(
             if is_lock_error(exc):
                 try:
                     db.rollback()
-                except Exception:
-                    pass
+                except Exception as rb_exc:
+                    logger.debug("operation_logs outer rollback failed: %s", rb_exc)
                 # 退回独立短会话重试写入，避免外部会话继续带毒
                 own_session = True
             else:
@@ -267,8 +268,8 @@ def write_operation_log(
         except Exception as exc:
             try:
                 sess.rollback()
-            except Exception:
-                pass
+            except Exception as rb_exc:
+                logger.debug("operation_logs retry rollback failed: %s", rb_exc)
             if is_lock_error(exc) and attempt < 2:
                 time.sleep(0.15 * (attempt + 1))
                 continue

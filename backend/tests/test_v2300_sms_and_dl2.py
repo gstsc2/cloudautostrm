@@ -104,11 +104,11 @@ def test_pan123_sms_login_and_download_info():
     payload = adapter.start_sms_login(phone="13700137000")
     assert payload["mobile"] == "137****7000"
 
-    with patch.object(adapter, "_request") as mock_req:
-        mock_req.return_value = {"code": 200, "message": "ok"}
-        send_res = adapter.send_sms(phone="13700137000")
-        assert send_res["ok"] is True
+    # v2.37.13: 123 云盘官方短信受滑块风控限制，明确拒绝并引导账号密码登录
+    with pytest.raises(RuntimeError, match="账号密码"):
+        adapter.send_sms(phone="13700137000")
 
+    with patch.object(adapter, "_request") as mock_req:
         mock_req.return_value = {"code": 200, "data": {"token": "JWT-123-TOKEN"}}
         ok = adapter.submit_sms("888888")
         assert ok is True

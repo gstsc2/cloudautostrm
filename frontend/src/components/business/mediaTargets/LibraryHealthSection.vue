@@ -4,8 +4,11 @@ import {
   Activity,
   CheckCircle2,
   Download,
+  FileVideo,
+  Loader2,
   RefreshCw,
   ScanSearch,
+  Sparkles,
   TrendingUp,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
@@ -15,8 +18,10 @@ import {
   fetchLibraryHealthJob,
   fetchLibraryHealthLatest,
   startLibraryHealthScan,
+  syncLibraryMediainfo,
   type LibraryHealthCounts,
   type LibraryHealthLatestResult,
+  type LibraryMediainfoSyncResult,
 } from '@/api/opsCenter'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
@@ -30,8 +35,11 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const loading = ref(false)
 const scanning = ref(false)
+const syncingMediainfo = ref(false)
+const probingMediainfo = ref(false)
 const exporting = ref(false)
 const data = ref<LibraryHealthLatestResult | null>(null)
+const lastMediainfoSync = ref<LibraryMediainfoSyncResult | null>(null)
 const activeCategory = ref<keyof LibraryHealthCounts>('duplicate')
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -48,9 +56,9 @@ onBeforeUnmount(() => stopPoll())
 const CATEGORY_META: Array<{ key: keyof LibraryHealthCounts; label: string; desc: string; tone: string }> = [
   { key: 'duplicate', label: '重复文件', desc: '同作品同季集 >=2 或同体积高相似', tone: 'text-rose-600 dark:text-rose-400' },
   { key: 'low_bitrate', label: '低码率', desc: '按分辨率分档（FHD 8/4，SD 3/2 Mbps）', tone: 'text-amber-600 dark:text-amber-400' },
-  { key: 'quality_unknown', label: '质量未知', desc: '缺 mediainfo，不计入低码率告警', tone: 'text-slate-600 dark:text-slate-300' },
+  { key: 'quality_unknown', label: '质量未知', desc: '缺 mediainfo，可点上方「补齐 MediaInfo」同步', tone: 'text-slate-600 dark:text-slate-300' },
   { key: 'no_subtitle', label: '无字幕', desc: '已检 mediainfo 确认无外挂/内嵌字幕', tone: 'text-sky-600 dark:text-sky-400' },
-  { key: 'unknown_subtitle', label: '字幕未知', desc: '缺 mediainfo，建议补齐后再判内嵌字幕', tone: 'text-slate-600 dark:text-slate-300' },
+  { key: 'unknown_subtitle', label: '字幕未知', desc: '缺 mediainfo，可点上方「补齐 MediaInfo」同步', tone: 'text-slate-600 dark:text-slate-300' },
   { key: 'no_poster', label: '无封面', desc: '缺 poster/folder/fanart/<名>.jpg', tone: 'text-violet-600 dark:text-violet-400' },
   { key: 'bad_naming', label: '命名不规范', desc: '不符合 SxxExx / .YYYY. 规范', tone: 'text-orange-600 dark:text-orange-400' },
 ]
@@ -98,6 +106,33 @@ async function handleScanNow() {
   } catch (e: any) {
     scanning.value = false
     toast.error(e?.message || '启动库健康扫描失败')
+  }
+}
+
+async function handleSyncMediainfo(probeMissing = false) {
+  if (syncingMediainfo.value || probingMediainfo.value) return
+  if (probeMissing) probingMediainfo.value = true
+  else syncingMediainfo.value = true
+  try {
+    const res = await syncLibraryMediainfo({
+      root: data.value?.latest?.root || '/媒体库',
+      overwrite: false,
+      probe_missing: probeMissing,
+      max_probe: 15,
+      rescan_health: true,
+    })
+    lastMediainfoSync.value = res
+    if (res.ok) {
+      toast.success(res.message)
+      await loadLatest()
+    } else {
+      toast.error(res.message || '同步 MediaInfo 失败')
+    }
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '同步 MediaInfo 失败')
+  } finally {
+    syncingMediainfo.value = false
+    probingMediainfo.value = false
   }
 }
 
@@ -162,7 +197,18 @@ onMounted(() => {
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
           刷新
         </Button>
-        <Button size="sm" :disabled="!canWrite || scanning" @click="handleScanNow">
+        <Button
+          variant="outline"
+          size="sm"
+          :disabled="!canWrite || syncingMediainfo || probingMediainfo || scanning"
+          title="从已启用的 Emby 媒体库同步分辨率、码率与内嵌字幕信息并写入 *-mediainfo.json（默认零网盘请求）"
+          @click="handleSyncMediainfo(false)"
+        >
+          <Loader2 v-if="syncingMediainfo" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+          <FileVideo v-else class="mr-1.5 h-3.5 w-3.5" />
+          {{ syncingMediainfo ? '同步中...' : '补齐 MediaInfo' }}
+        </Button>
+        <Button size="sm" :disabled="!canWrite || scanning || syncingMediainfo || probingMediainfo" @click="handleScanNow">
           <ScanSearch class="mr-1.5 h-3.5 w-3.5" :class="scanning ? 'animate-pulse' : ''" />
           {{ scanning ? '后台扫描中...' : '立即扫描' }}
         </Button>
@@ -171,6 +217,39 @@ onMounted(() => {
           导出 CSV
         </Button>
       </div>
+    </div>
+
+    <!-- MediaInfo 同步结果与按需低频探测引导 -->
+    <div
+      v-if="lastMediainfoSync"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
+      :class="
+        lastMediainfoSync.ok
+          ? 'border-emerald-500/30 bg-emerald-500/5 text-[hsl(var(--foreground))]'
+          : 'border-rose-500/35 bg-rose-500/5 text-rose-700 dark:text-rose-300'
+      "
+    >
+      <div class="space-y-0.5">
+        <div class="font-medium">{{ lastMediainfoSync.message }}</div>
+        <div
+          v-if="lastMediainfoSync.ok && lastMediainfoSync.unprobed_in_emby > 0"
+          class="text-[11px] text-[hsl(var(--muted-foreground))]"
+        >
+          有 {{ lastMediainfoSync.unprobed_in_emby }} 项尚未在 Emby 中提取媒体流信息；可点击右侧按 1.5s 间隔让 Emby 低频探测缺失项（每次最多 15 项，避免触发网盘限流）。
+        </div>
+      </div>
+      <Button
+        v-if="canWrite && lastMediainfoSync.ok && lastMediainfoSync.unprobed_in_emby > 0"
+        size="sm"
+        variant="outline"
+        class="h-7 shrink-0 text-xs"
+        :disabled="probingMediainfo || syncingMediainfo"
+        @click="handleSyncMediainfo(true)"
+      >
+        <Loader2 v-if="probingMediainfo" class="mr-1.5 h-3 w-3 animate-spin" />
+        <Sparkles v-else class="mr-1.5 h-3 w-3" />
+        {{ probingMediainfo ? '低频探测中...' : '让 Emby 低频探测缺失项（限 15 项）' }}
+      </Button>
     </div>
 
     <div v-if="loading && !data" class="grid grid-cols-2 gap-3 lg:grid-cols-5">
