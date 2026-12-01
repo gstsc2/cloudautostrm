@@ -10,6 +10,9 @@ import {
   AlertTriangle,
   Code2,
   X,
+  Copy,
+  Check,
+  Terminal,
 } from 'lucide-vue-next'
 import { WIKI_SECTIONS } from '../data/wikiData'
 import { useSiteExperience } from '../composables/useSiteExperience'
@@ -18,6 +21,7 @@ const { playTick } = useSiteExperience()
 
 const activeSectionId = ref(WIKI_SECTIONS[0].id)
 const searchQuery = ref('')
+const copiedKey = ref('')
 
 const filteredSections = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -25,16 +29,28 @@ const filteredSections = computed(() => {
   return WIKI_SECTIONS.filter((sec) => {
     const hay = [
       sec.title,
+      sec.shortLabel,
       sec.group,
       sec.summary,
       ...sec.bullets,
-      ...(sec.tableRows?.flatMap((r) => [r.key, r.meaning, r.defaultOrExample, r.note]) ?? []),
+      ...(sec.tables?.flatMap((t) => [t.title, ...t.headers, ...t.rows.flat()]) ?? []),
+      ...(sec.examples?.flatMap((e) => [e.title, e.code, e.result ?? '', e.note ?? '']) ?? []),
       ...(sec.callouts?.flatMap((c) => [c.title, c.body]) ?? []),
     ]
       .join(' ')
       .toLowerCase()
     return hay.includes(q)
   })
+})
+
+const groupedNav = computed(() => {
+  const map = new Map<string, typeof filteredSections.value>()
+  for (const sec of filteredSections.value) {
+    const list = map.get(sec.group) ?? []
+    list.push(sec)
+    map.set(sec.group, list)
+  }
+  return Array.from(map.entries()).map(([group, items]) => ({ group, items }))
 })
 
 const currentSection = computed(() => {
@@ -60,35 +76,47 @@ function stepSection(delta: number) {
   const nextIdx = (currentIdxInFiltered.value + delta + list.length) % list.length
   selectSection(list[nextIdx].id)
 }
+
+async function copyText(key: string, text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    playTick(680)
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 1600)
+  } catch {
+    // ignore clipboard errors
+  }
+}
 </script>
 
 <template>
   <section id="wiki" class="relative scroll-mt-20 py-24 lg:py-32">
     <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-      <!-- Header + Inline Live Wiki Filter -->
+      <!-- Header + Instant Search -->
       <div class="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
         <div class="max-w-3xl">
           <div class="t-subbox-alt t-border t-body mb-4 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium uppercase tracking-wider shadow-2xs">
             <BookOpen class="t-accent-text h-3.5 w-3.5" />
-            OFFICIAL WIKI · 全功能详细参数与机制说明书
+            COMPLETE WIKI · 与系统内用户手册对齐并扩展至 v2.37.8
           </div>
           <h2 class="apple-display t-ink text-3xl sm:text-5xl">
-            官网详细功能文档（Wiki）<br />
-            <span class="apple-gradient-text">每一项开关、路径、规则都讲清楚</span>
+            官网全功能详细百科（Wiki）<br />
+            <span class="apple-gradient-text">12 章手册，比站内文档更全更细</span>
           </h2>
           <p class="t-muted mt-3 text-sm leading-relaxed sm:text-base">
-            涵盖 <code class="t-accent-text font-mono font-semibold">v2.37.8</code> 全部八大功能域的真实参数口径、<code class="t-accent-text font-mono font-semibold">/dl2/</code> 与 CAS 原理解析、以及网盘回收站与路径配置细则，支持按关键词秒搜定位。
+            完整收录 <code class="t-accent-text font-mono font-semibold">v2.37.8</code> 站内用户手册全量表格与实战示例：正则入门 10 符号、11 个魔法变量、23 个 TMDB 变量、三路径区别、18 种通知、插件 5 层护栏、5 段 crontab 与运维自检，输入关键词即可秒筛。
           </p>
         </div>
 
-        <!-- Instant Search Box -->
-        <div class="w-full lg:w-80">
+        <div class="w-full lg:w-88">
           <div class="liquid-glass-panel flex items-center gap-2 rounded-full px-4 py-2.5">
             <Search class="t-muted h-4 w-4 shrink-0" />
             <input
               v-model="searchQuery"
               type="text"
-              placeholder="搜索：302 / CAS / 115 / dry_run / NFO..."
+              placeholder="搜：{TASKNAME} / Guessit / 115 / /dl2/ / 5225 / 回收..."
               class="t-ink w-full bg-transparent text-xs placeholder:opacity-60 focus:outline-none sm:text-sm"
             />
             <button
@@ -119,48 +147,50 @@ function stepSection(delta: number) {
           @click="selectSection(sec.id)"
         >
           <span class="font-mono text-[10px] opacity-75">{{ sec.stepNo }}</span>
-          <span>{{ sec.title.split('与')[0].split('（')[0] }}</span>
+          <span>{{ sec.shortLabel }}</span>
         </button>
       </div>
 
-      <!-- Main Wiki Layout: Left Glass Rail + Right Liquid Glass Doc Card -->
+      <!-- Main Reader Grid -->
       <div class="mt-6 grid gap-6 lg:mt-10 lg:grid-cols-12 lg:items-start">
-        <!-- Desktop Sidebar -->
-        <aside class="liquid-glass-panel hidden rounded-3xl p-4 lg:sticky lg:top-24 lg:col-span-4 lg:block">
+        <!-- Desktop Left Grouped Sidebar -->
+        <aside class="liquid-glass-panel hidden rounded-3xl p-4 lg:sticky lg:top-24 lg:col-span-4 lg:block lg:max-h-[calc(100vh-7.5rem)] lg:overflow-y-auto">
           <div class="t-border t-muted mb-3 flex items-center justify-between border-b pb-2.5 text-[11px] font-semibold uppercase tracking-wider">
-            <span>文档章节（{{ filteredSections.length }} / {{ WIKI_SECTIONS.length }}）</span>
+            <span>全书目录（{{ filteredSections.length }} / {{ WIKI_SECTIONS.length }} 章）</span>
             <span class="t-accent-text font-mono">v2.37.8</span>
           </div>
 
-          <div v-if="filteredSections.length === 0" class="t-muted py-8 text-center text-xs">
-            没有匹配「{{ searchQuery }}」的章节，请换个关键词试试。
+          <div v-if="filteredSections.length === 0" class="t-muted py-10 text-center text-xs">
+            没有匹配「{{ searchQuery }}」的章节，请尝试换个关键词。
           </div>
 
-          <nav aria-label="Wiki 章节目录" class="space-y-1.5">
-            <button
-              v-for="sec in filteredSections"
-              :key="sec.id"
-              type="button"
-              class="w-full rounded-2xl border px-3.5 py-3 text-left transition-all duration-200"
-              :class="
-                currentSection.id === sec.id
-                  ? 't-badge-accent shadow-sm'
-                  : 't-border border-transparent hover:border-emerald-600/25 hover:bg-white/40 dark:hover:bg-white/[0.04]'
-              "
-              @click="selectSection(sec.id)"
-            >
-              <div class="flex items-center justify-between text-[10px] font-semibold opacity-80">
-                <span>{{ sec.group }}</span>
-                <span class="font-mono">{{ sec.stepNo }}</span>
+          <nav aria-label="Wiki 分组章节目录" class="space-y-4">
+            <div v-for="grp in groupedNav" :key="grp.group">
+              <div class="t-muted px-2 pb-1.5 text-[11px] font-bold tracking-wide">
+                {{ grp.group }}
               </div>
-              <div class="t-ink mt-1 text-xs font-bold leading-snug">
-                {{ sec.title }}
+              <div class="space-y-1">
+                <button
+                  v-for="sec in grp.items"
+                  :key="sec.id"
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all duration-200"
+                  :class="
+                    currentSection.id === sec.id
+                      ? 't-badge-accent shadow-xs'
+                      : 't-border border-transparent hover:border-emerald-600/25 hover:bg-white/40 dark:hover:bg-white/[0.04]'
+                  "
+                  @click="selectSection(sec.id)"
+                >
+                  <span class="t-ink truncate text-xs font-semibold">{{ sec.shortLabel }}</span>
+                  <span class="t-muted shrink-0 font-mono text-[10px]">{{ sec.stepNo }}</span>
+                </button>
               </div>
-            </button>
+            </div>
           </nav>
         </aside>
 
-        <!-- Right Detailed Document Card -->
+        <!-- Right Rich Document Card -->
         <div class="min-w-0 lg:col-span-8">
           <article class="liquid-glass-panel overflow-hidden rounded-3xl p-5 sm:p-8">
             <div class="t-border flex flex-wrap items-center justify-between gap-2 border-b pb-4">
@@ -201,7 +231,7 @@ function stepSection(delta: number) {
               {{ currentSection.summary }}
             </p>
 
-            <!-- Core Mechanisms List -->
+            <!-- Bullets -->
             <div class="mt-6 space-y-3">
               <div
                 v-for="item in currentSection.bullets"
@@ -213,27 +243,74 @@ function stepSection(delta: number) {
               </div>
             </div>
 
-            <!-- Parameter Table -->
-            <div v-if="currentSection.tableRows && currentSection.tableRows.length" class="mt-8">
-              <div class="t-ink mb-3 text-sm font-bold">{{ currentSection.tableTitle }}</div>
-              <div class="t-border overflow-x-auto rounded-2xl border">
-                <table class="w-full min-w-[560px] text-left text-xs">
-                  <thead class="t-subbox t-ink">
-                    <tr>
-                      <th v-for="col in currentSection.tableHeaders" :key="col" class="px-4 py-3 font-semibold">
-                        {{ col }}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody class="t-subbox-alt t-border t-body divide-y">
-                    <tr v-for="row in currentSection.tableRows" :key="row.key">
-                      <td class="t-accent-text px-4 py-3 font-mono font-semibold">{{ row.key }}</td>
-                      <td class="t-ink px-4 py-3 font-medium">{{ row.meaning }}</td>
-                      <td class="px-4 py-3 font-mono text-[11px]">{{ row.defaultOrExample }}</td>
-                      <td class="t-muted px-4 py-3">{{ row.note }}</td>
-                    </tr>
-                  </tbody>
-                </table>
+            <!-- Multiple Structured Reference Tables -->
+            <div v-if="currentSection.tables && currentSection.tables.length" class="mt-8 space-y-6">
+              <div v-for="tbl in currentSection.tables" :key="tbl.title">
+                <div class="t-ink mb-2.5 text-sm font-bold">{{ tbl.title }}</div>
+                <div class="t-border overflow-x-auto rounded-2xl border">
+                  <table class="w-full min-w-[560px] text-left text-xs">
+                    <thead class="t-subbox t-ink">
+                      <tr>
+                        <th v-for="col in tbl.headers" :key="col" class="px-4 py-3 font-semibold">
+                          {{ col }}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody class="t-subbox-alt t-border t-body divide-y">
+                      <tr v-for="(row, rIdx) in tbl.rows" :key="rIdx">
+                        <td
+                          v-for="(cell, cIdx) in row"
+                          :key="cIdx"
+                          class="px-4 py-2.5 leading-relaxed"
+                          :class="
+                            cIdx === 0
+                              ? 't-accent-text font-mono font-semibold whitespace-nowrap'
+                              : cIdx === 1
+                                ? 't-ink font-medium'
+                                : 't-muted'
+                          "
+                        >
+                          {{ cell }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- Copyable Regex / Template Practical Examples -->
+            <div v-if="currentSection.examples && currentSection.examples.length" class="mt-8 space-y-3">
+              <div class="t-ink flex items-center gap-2 text-sm font-bold">
+                <Terminal class="t-accent-text h-4 w-4" />
+                可直接套用的实战示例（点击复制）
+              </div>
+              <div class="grid gap-3">
+                <div
+                  v-for="ex in currentSection.examples"
+                  :key="ex.title"
+                  class="t-subbox t-border rounded-2xl border p-4"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="t-ink text-xs font-bold">{{ ex.title }}</span>
+                    <button
+                      type="button"
+                      class="t-subbox-alt t-border t-body inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:border-emerald-500/40"
+                      @click="copyText(ex.title, ex.code)"
+                    >
+                      <Check v-if="copiedKey === ex.title" class="t-accent-text h-3 w-3" />
+                      <Copy v-else class="h-3 w-3" />
+                      {{ copiedKey === ex.title ? '已复制' : '复制写法' }}
+                    </button>
+                  </div>
+                  <div class="vibe-terminal mt-2 overflow-x-auto rounded-xl px-3.5 py-2 font-mono text-[11px] text-[#f3d999]">
+                    {{ ex.code }}
+                  </div>
+                  <p v-if="ex.result" class="t-accent-text mt-1.5 font-mono text-[11px] font-semibold">
+                    结果：{{ ex.result }}
+                  </p>
+                  <p v-if="ex.note" class="t-muted mt-1 text-[11px]">{{ ex.note }}</p>
+                </div>
               </div>
             </div>
 
