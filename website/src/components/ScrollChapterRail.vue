@@ -4,13 +4,14 @@ import { ref, onMounted, onBeforeUnmount } from 'vue'
 const chapters = [
   { id: 'top', num: '01', label: '首屏' },
   { id: 'showcase', num: '02', label: '界面' },
-  { id: 'pipeline', num: '03', label: '流程' },
-  { id: 'drives', num: '04', label: '网盘' },
-  { id: 'features', num: '05', label: '功能' },
-  { id: 'ai-agent', num: '06', label: 'AI/TG' },
+  { id: 'deck', num: '03', label: '堆叠' },
+  { id: 'pipeline', num: '04', label: '流程' },
+  { id: 'drives', num: '05', label: '网盘' },
+  { id: 'ai-agent', num: '06', label: 'Vibe' },
   { id: 'deploy', num: '07', label: '部署' },
   { id: 'tutorials', num: '08', label: '教程' },
-  { id: 'changelog', num: '09', label: '记录' },
+  { id: 'wiki', num: '09', label: 'Wiki' },
+  { id: 'changelog', num: '10', label: '记录' },
 ]
 
 const activeId = ref('top')

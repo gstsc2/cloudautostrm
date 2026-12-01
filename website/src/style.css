@@ -17,9 +17,13 @@
     --accent-main: #15803d;
     --accent-warm: #b45309;
     --line-soft: rgba(15, 23, 42, 0.1);
-    --line-card: rgba(15, 23, 42, 0.09);
+    --line-card: rgba(255, 255, 255, 0.62);
     --dot-color: rgba(15, 23, 42, 0.11);
     --grid-color: rgba(17, 19, 21, 0.045);
+
+    --glass-specular: rgba(255, 255, 255, 0.88);
+    --glass-rim: linear-gradient(135deg, rgba(255, 255, 255, 0.9) 0%, rgba(255, 255, 255, 0.28) 45%, rgba(21, 128, 61, 0.16) 100%);
+    --glass-shadow: 0 22px 48px -20px rgba(15, 23, 42, 0.16), 0 4px 14px -4px rgba(15, 23, 42, 0.06), inset 0 1.5px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(15, 23, 42, 0.04);
 
     --grad-text: linear-gradient(108deg, #111315 0%, #14532d 48%, #15803d 82%, #b45309 100%);
     --grad-gold: linear-gradient(125deg, #166534 0%, #15803d 55%, #b45309 100%);
@@ -44,9 +48,13 @@
     --accent-main: #f3d999;
     --accent-warm: #e6bf73;
     --line-soft: rgba(255, 245, 224, 0.12);
-    --line-card: rgba(255, 245, 224, 0.11);
+    --line-card: rgba(255, 245, 224, 0.14);
     --dot-color: rgba(230, 191, 115, 0.14);
     --grid-color: rgba(255, 245, 224, 0.04);
+
+    --glass-specular: rgba(255, 246, 221, 0.24);
+    --glass-rim: linear-gradient(135deg, rgba(243, 217, 153, 0.34) 0%, rgba(255, 245, 224, 0.08) 45%, rgba(16, 185, 129, 0.16) 100%);
+    --glass-shadow: 0 24px 52px -20px rgba(0, 0, 0, 0.65), 0 6px 18px -6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 246, 221, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
 
     --grad-text: linear-gradient(108deg, #fffaf0 0%, #f3d999 42%, #e6bf73 78%, #d99b38 100%);
     --grad-gold: linear-gradient(135deg, #fff6dd 0%, #e6bf73 55%, #c9973e 100%);
@@ -148,9 +156,11 @@
 .cinema-topbar {
   border: 1px solid var(--line-card);
   background: var(--bg-topbar);
-  backdrop-filter: blur(28px) saturate(165%);
-  -webkit-backdrop-filter: blur(28px) saturate(165%);
-  box-shadow: 0 14px 36px -14px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  box-shadow:
+    0 16px 38px -14px rgba(0, 0, 0, 0.2),
+    inset 0 1px 0 var(--glass-specular);
 }
 
 .hero-grid-bg {
@@ -169,17 +179,42 @@
 .glass-card {
   background: linear-gradient(155deg, var(--bg-card-top) 0%, var(--bg-card-bot) 100%);
   border: 1px solid var(--line-card);
-  box-shadow: 0 20px 44px -22px rgba(0, 0, 0, 0.22);
-  backdrop-filter: blur(22px) saturate(165%);
-  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(26px) saturate(175%);
+  -webkit-backdrop-filter: blur(26px) saturate(175%);
+}
+
+@layer components {
+  .liquid-glass-panel {
+    position: relative;
+    background: linear-gradient(148deg, var(--bg-card-top) 0%, var(--bg-card-bot) 100%);
+    border: 1px solid var(--line-card);
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: blur(28px) saturate(185%);
+    -webkit-backdrop-filter: blur(28px) saturate(185%);
+  }
+
+  .liquid-glass-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-rim);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
 }
 
 @media (max-width: 768px) {
-  .glass-card {
-    background: var(--bg-subbox-alt);
+  .glass-card,
+  .liquid-glass-panel {
+    background: linear-gradient(160deg, var(--bg-subbox-alt) 0%, var(--bg-card-bot) 100%);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    box-shadow: 0 12px 28px -18px rgba(0, 0, 0, 0.16);
+    box-shadow: 0 14px 30px -18px rgba(0, 0, 0, 0.18), inset 0 1px 0 var(--glass-specular);
   }
 }
 
@@ -307,4 +342,12 @@ html.theme-cinema .t-badge-accent {
 
 .hud-scan-line {
   animation: hud-scan 6s linear infinite;
+}
+
+.vibe-terminal {
+  background: linear-gradient(160deg, rgba(16, 15, 14, 0.97) 0%, rgba(10, 10, 11, 0.98) 100%);
+  border: 1px solid rgba(255, 245, 224, 0.14);
+  box-shadow:
+    0 24px 56px -22px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 245, 224, 0.16);
 }

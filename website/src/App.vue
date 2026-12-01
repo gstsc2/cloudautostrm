@@ -27,10 +27,12 @@ import KineticCursor from './components/KineticCursor.vue'
 import PipelineTelemetryArc from './components/PipelineTelemetryArc.vue'
 import ScrollChapterRail from './components/ScrollChapterRail.vue'
 import ShowcaseSection from './components/ShowcaseSection.vue'
+import FeatureDeckSection from './components/FeatureDeckSection.vue'
 import DriveMatrixSection from './components/DriveMatrixSection.vue'
 import AiTelegramPluginSection from './components/AiTelegramPluginSection.vue'
 import DeploymentSection from './components/DeploymentSection.vue'
 import TutorialsSection from './components/TutorialsSection.vue'
+import WikiDocsSection from './components/WikiDocsSection.vue'
 import ChangelogSection from './components/ChangelogSection.vue'
 import { useSiteExperience } from './composables/useSiteExperience'
 import {
@@ -212,20 +214,20 @@ onBeforeUnmount(() => {
               3 分钟跑起来
             </a>
             <a
-              href="#tutorials"
-              data-cursor="QUICK GUIDE"
+              href="#wiki"
+              data-cursor="DETAILED WIKI"
               class="t-subbox-alt t-ink t-border inline-flex items-center gap-2 rounded-full border px-6 py-3 text-sm font-semibold shadow-xs backdrop-blur-md transition hover:border-emerald-600/45"
             >
               <BookOpen class="t-accent-text h-4 w-4" />
-              看新手教程
+              详细功能 Wiki
             </a>
             <a
-              href="#drives"
-              data-cursor="10 DRIVES"
+              href="#deck"
+              data-cursor="CARD STACK"
               class="t-subbox t-body t-border inline-flex items-center gap-2 rounded-full border px-5 py-3 text-sm font-medium backdrop-blur-md transition hover:t-ink"
             >
               <Layers class="h-4 w-4 text-amber-600 dark:text-[#e6bf73]" />
-              查网盘支持表
+              堆叠精读 · 10 盘
             </a>
           </div>
 
@@ -300,6 +302,9 @@ onBeforeUnmount(() => {
 
         <ShowcaseSection />
       </section>
+
+      <!-- ================= STACKED LIQUID GLASS CARD DECK ================= -->
+      <FeatureDeckSection />
 
       <!-- ================= 5-STEP PIPELINE & STRM X-RAY SLIDER ================= -->
       <section id="pipeline" class="t-border theme-band-soft relative scroll-mt-20 border-t py-24 lg:py-28">
@@ -422,6 +427,9 @@ onBeforeUnmount(() => {
       <!-- ================= NEW USER TUTORIALS & PLAYBOOKS ================= -->
       <TutorialsSection />
 
+      <!-- ================= FULL DETAILED WIKI DOCUMENTATION ================= -->
+      <WikiDocsSection />
+
       <!-- ================= RELEASE TIMELINE & ENV REFERENCE ================= -->
       <ChangelogSection />
 
@@ -470,11 +478,11 @@ onBeforeUnmount(() => {
               <img src="/logo.png" alt="cloudautostrm" class="t-border h-9 w-9 rounded-xl border shadow-xs" />
               <div>
                 <div class="t-ink text-base font-bold">cloudautostrm</div>
-                <div class="t-muted text-xs font-medium">v2.37.0 · 网盘自动追剧、整理与 302 播放</div>
+                <div class="t-muted text-xs font-medium">v2.37.6 · 网盘自动追剧、整理与 302 播放</div>
               </div>
             </div>
             <p class="t-muted mt-4 max-w-md text-xs leading-relaxed">
-              基于 FastAPI + Vue 3 开发的开源个人媒体库工具，项目思路参考了 Cp0204/quark-auto-save 与 OzoO0/cloud-auto-save-x。仅供个人学习与家庭影音整理使用，请遵守各网盘服务条款，切勿把定时任务频率调得过高。
+              基于 FastAPI + Vue 3 开发的开源个人媒体库工具，衍生自 OzoO0/cloud-auto-save-x（AGPL-3.0 归档前公开基线）并持续自研重构。仅供个人学习与家庭影音整理使用，请遵守各网盘服务条款。
             </p>
           </div>
 
@@ -483,20 +491,20 @@ onBeforeUnmount(() => {
               <div class="t-ink text-xs font-bold uppercase tracking-wider">功能导览</div>
               <ul class="t-muted mt-3 space-y-2 text-xs">
                 <li><a href="#showcase" class="transition hover:t-accent-text">界面长什么样</a></li>
+                <li><a href="#deck" class="transition hover:t-accent-text">堆叠换卡精读</a></li>
                 <li><a href="#pipeline" class="transition hover:t-accent-text">五步跑通流程</a></li>
                 <li><a href="#drives" class="transition hover:t-accent-text">10 家网盘支持表</a></li>
-                <li><a href="#features" class="transition hover:t-accent-text">核心功能介绍</a></li>
-                <li><a href="#ai-agent" class="transition hover:t-accent-text">AI 助手与插件</a></li>
+                <li><a href="#ai-agent" class="transition hover:t-accent-text">Vibe AI 与插件</a></li>
               </ul>
             </div>
 
             <div>
-              <div class="t-ink text-xs font-bold uppercase tracking-wider">部署与教程</div>
+              <div class="t-ink text-xs font-bold uppercase tracking-wider">部署与百科</div>
               <ul class="t-muted mt-3 space-y-2 text-xs">
                 <li><a href="#deploy" class="transition hover:t-accent-text">Docker Compose 部署</a></li>
                 <li><a href="#deploy" class="transition hover:t-accent-text">MySQL 8.0 版配置</a></li>
                 <li><a href="#tutorials" class="transition hover:t-accent-text">新手五步上手</a></li>
-                <li><a href="#tutorials" class="transition hover:t-accent-text">五个常见玩法</a></li>
+                <li><a href="#wiki" class="transition hover:t-accent-text">详细功能指南 Wiki</a></li>
                 <li><a href="#tutorials" class="transition hover:t-accent-text">避坑 FAQ &amp; 排查</a></li>
               </ul>
             </div>
@@ -508,15 +516,15 @@ onBeforeUnmount(() => {
                 <li>SQLite / MySQL 8.0 双库</li>
                 <li>自研 /dl2/ &amp; Native CAS</li>
                 <li>12 表 Fernet 凭据加密</li>
-                <li>OpenAPI 388 条接口</li>
+                <li>OpenAPI 390 条接口</li>
               </ul>
             </div>
           </div>
         </div>
 
         <div class="t-border t-muted mt-12 flex flex-col items-center justify-between gap-4 border-t pt-8 text-xs sm:flex-row">
-          <div>© 2026 cloudautostrm · 仅供个人学习研究与家庭影音整理</div>
-          <div class="t-body font-mono text-[11px] font-medium">Daylight × Cinema Dual Engine · v2.37.0</div>
+          <div>© 2026 cloudautostrm · AGPL-3.0 开源 · 仅供个人学习研究与家庭影音整理</div>
+          <div class="t-body font-mono text-[11px] font-medium">Liquid Glass × Vibe Docs · v2.37.6</div>
         </div>
       </div>
     </footer>

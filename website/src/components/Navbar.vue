@@ -10,13 +10,12 @@ const scrollProgress = ref(0)
 const mobileOpen = ref(false)
 
 const navLinks = [
-  { label: '界面长啥样', href: '#showcase' },
-  { label: '五步流程', href: '#pipeline' },
+  { label: '界面演示', href: '#showcase' },
+  { label: '堆叠精读', href: '#deck' },
   { label: '网盘支持', href: '#drives' },
-  { label: '核心功能', href: '#features' },
-  { label: 'AI 与 TG', href: '#ai-agent' },
+  { label: 'Vibe AI', href: '#ai-agent' },
   { label: '三分钟部署', href: '#deploy' },
-  { label: '新手教程', href: '#tutorials' },
+  { label: '详细 Wiki', href: '#wiki' },
 ]
 
 function handleScroll() {
@@ -54,7 +53,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2">
           <span class="t-ink text-base font-bold tracking-tight">cloudautostrm</span>
           <span class="t-badge-accent hidden rounded-full border px-2 py-0.5 text-[11px] font-semibold sm:inline-flex">
-            v2.37.0
+            v2.37.6
           </span>
         </div>
       </a>
