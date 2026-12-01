@@ -7,7 +7,6 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
-from app.core.errors import bad_request
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.services import audit
@@ -27,6 +26,7 @@ from app.services.offline_downloads import (
     list_offline_tasks_view,
     poll_offline_tasks,
     submit_offline_task,
+    validate_offline_url,
 )
 from app.services.resource_search_providers import MAGNET_RSS_PRESETS
 from app.services.tasks import create_task, delete_task, get_task
@@ -55,15 +55,15 @@ def post_offline_task(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not str(payload.shareurl or "").strip().lower().startswith("magnet:?"):
-        raise bad_request("OFFLINE_MAGNET_REQUIRED", "请输入合法的 magnet:? 磁力链接")
+    account_name = (payload.account_name or "").strip() or None
+    clean_url = validate_offline_url(db, payload.shareurl, account_name=account_name)
     task = create_task(
         db,
         task_type="offline",
         taskname=payload.taskname.strip(),
-        shareurl=payload.shareurl.strip(),
+        shareurl=clean_url,
         savepath=payload.savepath.strip() or "/离线下载",
-        account_name=(payload.account_name or "").strip() or None,
+        account_name=account_name,
         enabled=True,
         force=bool(payload.force),
     )

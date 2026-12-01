@@ -58,6 +58,8 @@ _CIRCUIT_FAIL_COUNTS: dict[str, int] = {}
 _CIRCUIT_OPEN_UNTIL: dict[str, float] = {}
 _CIRCUIT_FAIL_THRESHOLD = 3
 _CIRCUIT_OPEN_SECONDS = 600.0
+_SELF_HOSTED_PROVIDER_KEYS = {"cloudsaver", "pansou"}
+_SELF_HOSTED_CIRCUIT_OPEN_SECONDS = 60.0
 _LAST_HEALTH_SNAPSHOT: dict[str, Any] | None = None
 
 
@@ -80,7 +82,8 @@ def _loads(value: str) -> dict[str, Any]:
     try:
         obj = json.loads(value or "")
         return obj if isinstance(obj, dict) else {}
-    except Exception:
+    except Exception as exc:
+        logger.debug("resource_search _loads json failed: %s", exc)
         return {}
 
 
@@ -458,7 +461,10 @@ def fetch_task_suggestions(
         with _CIRCUIT_BREAKER_LOCK:
             open_until = _CIRCUIT_OPEN_UNTIL.get(provider.key, 0.0)
         if not refresh and open_until > now_mono:
-            remain_min = max(1, int((open_until - now_mono) / 60) + 1)
+            remain_sec = max(1.0, open_until - now_mono)
+            if remain_sec < 60.0:
+                return (provider.key, ProviderResult(error=f"连续失败已熔断跳过（约 {int(round(remain_sec))} 秒后重试）"))
+            remain_min = max(1, int(remain_sec / 60) + 1)
             return (provider.key, ProviderResult(error=f"连续失败已熔断跳过（约 {remain_min} 分钟后重试）"))
 
         try:
@@ -480,8 +486,13 @@ def fetch_task_suggestions(
                 cnt = int(_CIRCUIT_FAIL_COUNTS.get(provider.key, 0)) + 1
                 _CIRCUIT_FAIL_COUNTS[provider.key] = cnt
                 if cnt >= _CIRCUIT_FAIL_THRESHOLD:
-                    _CIRCUIT_OPEN_UNTIL[provider.key] = time.monotonic() + _CIRCUIT_OPEN_SECONDS
-                    logger.warning("搜索源 %s 连续失败 %d 次，已触发 %ds 熔断", provider.key, cnt, int(_CIRCUIT_OPEN_SECONDS))
+                    open_secs = (
+                        _SELF_HOSTED_CIRCUIT_OPEN_SECONDS
+                        if provider.key in _SELF_HOSTED_PROVIDER_KEYS
+                        else _CIRCUIT_OPEN_SECONDS
+                    )
+                    _CIRCUIT_OPEN_UNTIL[provider.key] = time.monotonic() + open_secs
+                    logger.warning("搜索源 %s 连续失败 %d 次，已触发 %ds 熔断", provider.key, cnt, int(open_secs))
             else:
                 _CIRCUIT_FAIL_COUNTS[provider.key] = 0
                 _CIRCUIT_OPEN_UNTIL.pop(provider.key, None)

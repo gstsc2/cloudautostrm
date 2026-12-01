@@ -76,8 +76,8 @@ DEFAULT_CATEGORY_RULES: dict[str, list[dict[str, Any]]] = {
             "match": {"original_language": ["zh", "cn"], "origin_country": ["CN", "HK", "TW"]},
         },
         {
-            "name": "韩剧",
-            "target": "电视剧/韩剧",
+            "name": "日韩剧",
+            "target": "电视剧/日韩剧",
             "match": {"original_language": ["ko", "ja"], "origin_country": ["KR", "JP"]},
         },
         {

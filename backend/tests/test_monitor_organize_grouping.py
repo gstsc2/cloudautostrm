@@ -94,7 +94,7 @@ def test_default_rules_use_multi_segment_targets(db_session):
     tv_targets = [rule.target for rule in classify.load_rules(db_session, media_type="tv")["tv"]]
     for expected in (
         "电视剧/综艺",
-        "电视剧/韩剧",
+        "电视剧/日韩剧",
         "电视剧/欧美剧",
         "电视剧/国漫",
         "电视剧/国产剧",
@@ -307,6 +307,6 @@ def test_match_rule_by_path_prefers_category_directory(db_session):
     rules = classify.load_rules(db_session, media_type="tv")["tv"]
     rule = classify.match_rule_by_path(rules, classify.path_segments("/媒体库/电视剧/综艺/后会友期"))
     assert rule is not None and rule.target == "电视剧/综艺"
-    rule2 = classify.match_rule_by_path(rules, classify.path_segments("/媒体库/电视剧/韩剧/某剧"))
-    assert rule2 is not None and rule2.target == "电视剧/韩剧"
+    rule2 = classify.match_rule_by_path(rules, classify.path_segments("/媒体库/电视剧/日韩剧/某剧"))
+    assert rule2 is not None and rule2.target == "电视剧/日韩剧"
     assert classify.match_rule_by_path(rules, classify.path_segments("/媒体库/未知目录")) is None

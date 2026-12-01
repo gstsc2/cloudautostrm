@@ -6,6 +6,26 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.7',
+    tag: '已完结口径 & CloudSaver',
+    title: '追剧「已完结」精准口径（绝不误停待搜源）+ CloudSaver 25s 读超时与 60s 短熔断 + 默认分类规则日韩剧统一',
+    highlights: [
+      '任务卡片新增 subscription_completed：电影需 TMDB 已上映且存在实际转存记录才进「已完结」（未转存显示「已上映」/「全集已出」留在「进行中」），stop-completed 二次把关绝不误停待补链任务',
+      '自建搜索源 CloudSaver 读超时从 8s 放宽至 25s（支持 CLOUDSAVER_READ_TIMEOUT_SECONDS=3..120 覆盖），自建源（cloudsaver / pansou）熔断窗口由 10 分钟缩短至 60s',
+      '新用户空库默认分类规则第 7 条统一为「日韩剧」（电视剧/日韩剧），绝不覆盖存量用户自定义分类规则',
+    ],
+  },
+  {
+    version: 'v2.37.1 ~ v2.37.6',
+    tag: 'D-12 分档健康 & 115 回收站',
+    title: 'D-12 分辨率分档健康巡检 + 115 回收站定时清空 + 完结自删 + D-46/47 115 秒传 + 库内重整异步引擎 + 全仓防封号限流',
+    highlights: [
+      'D-12 媒体库健康方案 B 按 UHD/FHD/SD 分档码率阈值并支持 .healthignore 与「质量未知（仅提示）」分桶；TMDB 关联搜索支持 movie+tv multi 同搜；115 原生回收站支持查看/还原及 03:15 定时清空',
+      '彻底根治 D-46 115 initupload token invalid 与 D-47 跨盘 cas_hash_cache 零下载秒传；追剧支持「完结自删任务」开关并覆盖卡片运行/批量/停止已完结全入口',
+      '库内重整升级异步有界作业防卡死，全仓 5 项网盘/搜源/TG 并发限流与 429 退避防封号加固，全量回归零新迁移',
+    ],
+  },
+  {
     version: 'v2.37.0',
     tag: '115 上传与误删防线',
     title: '纯 Python 115 原生上传器 + 115/阿里真实移动核验 + STRM 子集禁删保护 + 图片 sidecar 清理',
@@ -74,6 +94,7 @@ const envVars = [
   { name: 'DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY', def: '2', desc: '跨账号全局扫盘最大并发闸门，防大盘首扫压垮网盘接口' },
   { name: 'REVERSE_PROXY_302_ENABLED', def: '0', desc: '是否启用可选纯 Python Emby/Jellyfin 播放器反代 302 插件' },
   { name: 'SOFT_DELETE_KEEP_DAYS', def: '30', desc: '天翼等永久删除网盘软删除隔离区 /_回收/ 保留天数' },
+  { name: 'CLOUDSAVER_READ_TIMEOUT_SECONDS', def: '25', desc: 'v2.37.7 新增：自建 CloudSaver 搜源读超时上限（范围 3..120s），自建源熔断缩短为 60s' },
 ]
 </script>
 
@@ -89,7 +110,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.0）
+                更新记录（最新 v2.37.7）
               </h2>
             </div>
             <button

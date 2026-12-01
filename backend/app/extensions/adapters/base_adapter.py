@@ -57,8 +57,9 @@ class BaseCloudDriveAdapter(ABC):
     DRIVE_TYPE = "base"
     DRIVE_NAME = "基础网盘"
     CONFIG_FORMAT = "raw"
-    # F-067: 磁力离线下载能力标记（子类按支持度覆盖）
+    # F-067: 离线下载能力标记（子类按支持度覆盖）
     supports_offline: bool = False
+    offline_supported_schemes: tuple[str, ...] = ("magnet",)
     # R2-128: 文件移动能力标记（子类实现 move_files 后必须置 True；基类默认不支持并抛 NotImplementedError）
     supports_move: bool = False
     # R2-149 / R2-151: 删除语义与原生回收站能力位（子类按真实行为覆盖）

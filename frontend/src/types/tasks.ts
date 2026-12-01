@@ -67,6 +67,7 @@ export type TaskItem = {
   tmdb_media_type?: string | null
   tmdb_status?: string | null
   tmdb_is_ended?: boolean | null
+  subscription_completed?: boolean
   drama_update_progress?: {
     available: boolean
     tmdb_season?: number | null

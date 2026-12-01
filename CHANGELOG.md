@@ -5,6 +5,23 @@
 
 ---
 
+## [v2.37.7] - 2026-12-01（追剧「已完结」精准口径 + 自建 CloudSaver 读超时放宽与短熔断 + 默认分类规则日韩剧统一，零新迁移）
+
+> **交付范围**：
+> 1. **未实际转存/未追平的追剧任务不再误进「已完结」分组，并收紧「停止已完结」按钮**：
+>    - [schemas/task.py](./backend/app/schemas/task.py) 与 [api/routes/tasks.py](./backend/app/api/routes/tasks.py) 新增 `subscription_completed: bool` 字段：电影需 TMDB 已上映（`Released`）且存在实际转存/成功执行/入库记录，剧集需 TMDB 已完结且 `drama_update_progress.is_latest=True` 才视为订阅已完成；`GET /api/tasks/progress-summary` 同步按相同口径统计 `ended`；
+>    - `POST /api/tasks/drama/stop-completed` 接入 `evaluate_drama_task_completed()` 二次把关，仅停止或自动删除真正已完成转存的任务，绝不误停仍在等待自动搜源回填的零链接电影/未追平剧集；
+>    - 前端 [TasksPage.vue](./frontend/src/pages/TasksPage.vue) 按 `subscription_completed` 划分「进行中 / 已完结」，[TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue) 对 TMDB 已上映但未转存的电影显示 **`已上映`**、对 TMDB 已完结但未追齐的剧集显示 **`全集已出`**，消除误导；[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 仅对已实际完成任务弹立即删除引导。
+> 2. **自建搜索源 CloudSaver 读超时放宽与短熔断优化**：
+>    - [resource_search_providers.py](./backend/app/services/resource_search_providers.py) 将 `CLOUDSAVER_TIMEOUT` 读超时由 `8s` 放宽至 **`25s`**（支持 `CLOUDSAVER_READ_TIMEOUT_SECONDS` 环境变量覆盖，范围 `3..120s`），不再掐断自建 CloudSaver 并发搜索 TG 频道，超时报错明确提示「`CloudSaver 搜索超过 25s 超时`」；
+>    - [resource_search.py](./backend/app/services/resource_search.py) 将自建源（`cloudsaver` / `pansou`）的熔断窗口由 10 分钟缩短至 **60 秒**（外部公网/会员站保持 10 分钟），剩余 `< 60s` 时按秒精确提示。
+> 3. **新用户默认分类规则第 7 条统一为 `日韩剧`**：
+>    - [classify.py](./backend/app/services/monitor_organize/classify.py) `DEFAULT_CATEGORY_RULES["tv"]` 第 7 条默认名称与目录由 `韩剧`（`电视剧/韩剧`）统一改为 **`日韩剧`（`电视剧/日韩剧`）**（仅对全新部署空库生效，绝不覆盖存量用户自定义规则）。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增零链接已上映电影不进完结且不被 `stop-completed` 误停、`CLOUDSAVER_READ_TIMEOUT_SECONDS` 覆盖与精确超时文案、自建源 60s 短熔断单测，受影响 5 套测试 **72/72 passed**（`PYTEST_RC=0`）；四道静态门禁全绿（`SWALLOW_BASELINE_OK (baseline=305, current=233, new=0)`）；前端 `pnpm build` 0 错通过；OpenAPI 保持 **390 路由**，零新迁移、零新依赖。
+
+---
+
 ## [v2.37.6] - 2026-12-01（D-12 媒体库健康方案 B + TMDB 关联搜索改搜全部 + 115 回收站查看/还原/定时自动清空，零新迁移）
 
 > **交付范围**：

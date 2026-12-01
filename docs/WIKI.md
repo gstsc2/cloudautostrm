@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能指南（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.6`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.7`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见仓库根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -70,8 +70,11 @@ CloudSaver / PanSou / 聚影 / RE0     └─（可选）AI 兜底识别        
    - 记录文件指纹，未变化文件下次自动跳过；支持扩展名白名单/黑名单、断点续扫与扫描截断显式告警。
 2. **三阶识别（`identify.py`）**：
    - **① 规则阶**：清除字幕组前缀、分辨率/编码/音轨杂词，抽取标题/年份/季集（`Season`/`第N期` 不污染剧名）；
-   - **② TMDB 阶**：命中结果缓存至 90 天双层 `identify_cache`；
+   - **② TMDB 阶**：命中结果缓存至 90 天双层 `identify_cache`；空库新用户默认第 7 条剧集分类已统一为 `日韩剧`（`电视剧/日韩剧`）；
    - **③ AI 兜底阶**（默认关闭）：对接 OpenAI 兼容网关，带调用上限与冷却，置信度 `< 0.6` 自动进入 `needs_confirm`（宁可不动也不乱搬）。
+3. **精准完结判断与 CloudSaver 长读优化（`v2.37.7`）**：
+   - **精准 `subscription_completed` 口径**：电影需 TMDB 已上映且存在实际转存记录才进「已完结」（未转存显示「已上映」留在进行中）；剧集未追齐显示「全集已出」，绝不被「停止已完结」误删/误停待自动搜源任务；
+   - **CloudSaver 25s 读超时与 60s 短熔断**：默认读超时从 8s 放宽至 `25s`（支持 `CLOUDSAVER_READ_TIMEOUT_SECONDS=3..120` 覆盖），自建源 `cloudsaver`/`pansou` 异常熔断由 10 分钟缩至 `60s`。
 3. **强制预演与安全执行**：
    - 任何整理任务**必须先有一次成功的 `dry_run` 预演**，核对计划明细（含对 `needs_confirm` 右侧抽屉手动纠偏 TMDB）后才能切换到 `apply` 真搬运；
    - 支持洗版（`keep_best` 按分辨率 > 体积 > 更新时间择优）、同文件名冲突策略（跳过/覆盖/共存）、空目录清理。

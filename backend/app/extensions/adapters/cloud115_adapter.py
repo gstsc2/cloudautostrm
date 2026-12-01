@@ -1481,8 +1481,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 return cat
         return ""
 
-    # ── F-067: 115 磁力离线下载完整实现（v2.9.0 实调对接 + 定时轮询 + 整理联动） ──
+    # ── F-067 / D-39: 115 离线下载完整实现（支持 magnet / http / https / ed2k / ftp + 定时轮询 + 整理联动） ──
     supports_offline: bool = True
+    offline_supported_schemes: tuple[str, ...] = ("magnet", "http", "https", "ed2k", "ftp")
 
     def _extract_uid_from_cookie(self) -> str:
         raw = str(self.auth_session.cookies.get("UID") or "")
@@ -1536,7 +1537,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
         clean_urls = [str(u or "").strip() for u in (urls or []) if str(u or "").strip()]
         if not clean_urls:
-            raise ValueError("OFFLINE_SUBMIT_FAILED: 磁力链接列表不能为空")
+            raise ValueError("OFFLINE_SUBMIT_FAILED: 离线下载链接列表不能为空")
         wp_path_id = self._resolve_or_create_offline_cid(save_dir)
         uid, sign, ts = self._fetch_offline_sign()
         form: dict[str, Any] = {
@@ -1598,6 +1599,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             out.append(
                 {
                     "task_id": str(item.get("info_hash") or ""),
+                    "url": str(item.get("url") or ""),
                     "name": str(item.get("name") or ""),
                     "state": state,
                     "percent": round(pct, 1),
@@ -1610,7 +1612,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     def query_offline(self, task_id: str) -> dict[str, Any]:
         tid = str(task_id or "").strip().lower()
         for item in self.list_offline():
-            if item["task_id"].lower() == tid:
+            item_url = str(item.get("url") or "").strip().lower()
+            if item["task_id"].lower() == tid or (item_url and item_url == tid):
                 return {
                     "state": item["state"],
                     "percent": item["percent"],

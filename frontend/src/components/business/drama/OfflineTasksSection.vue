@@ -47,6 +47,46 @@ const form = reactive({
   auto_submit: true,
 })
 
+const selectedAccount = computed(() => {
+  if (form.account_name) {
+    return accounts.value.find((a) => a.name === form.account_name) || null
+  }
+  return accounts.value[0] || null
+})
+
+const allowedSchemes = computed<string[]>(() => {
+  const acc = selectedAccount.value
+  if (acc?.supported_schemes && acc.supported_schemes.length > 0) {
+    return acc.supported_schemes.map((s) => s.toLowerCase())
+  }
+  if (acc && String(acc.drive_type || '').toLowerCase() === '115') {
+    return ['magnet', 'http', 'https', 'ed2k', 'ftp']
+  }
+  return ['magnet']
+})
+
+const supportsDirectLinks = computed(() =>
+  allowedSchemes.value.some((s) => s === 'http' || s === 'https' || s === 'ed2k' || s === 'ftp'),
+)
+
+function isValidOfflineUrl(raw: string): boolean {
+  const u = raw.trim()
+  if (!u || /\s/.test(u)) return false
+  const low = u.toLowerCase()
+  if (low.startsWith('magnet:?')) return allowedSchemes.value.includes('magnet') && u.length > 8
+  if (low.startsWith('ed2k://')) return allowedSchemes.value.includes('ed2k') && u.length > 8
+  if (low.startsWith('http://') || low.startsWith('https://') || low.startsWith('ftp://')) {
+    try {
+      const parsed = new URL(u)
+      const scheme = parsed.protocol.replace(':', '').toLowerCase()
+      return allowedSchemes.value.includes(scheme) && Boolean(parsed.hostname)
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
 async function loadList() {
   loading.value = true
   try {
@@ -68,8 +108,12 @@ async function handleCreate() {
     toast.error('请输入离线任务名称')
     return
   }
-  if (!form.shareurl.trim().toLowerCase().startsWith('magnet:?')) {
-    toast.error('请输入合法的 magnet:? 磁力链接')
+  if (!isValidOfflineUrl(form.shareurl)) {
+    toast.error(
+      supportsDirectLinks.value
+        ? `请输入合法的离线下载链接（支持：${allowedSchemes.value.join(' / ')}）`
+        : '请输入合法的 magnet:? 磁力链接',
+    )
     return
   }
   creating.value = true
@@ -160,8 +204,8 @@ onMounted(() => {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <Magnet class="h-4.5 w-4.5 text-amber-500" />
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">新建 115 磁力离线任务</h3>
-          <Badge variant="outline" class="text-[11px]">每 5 分钟自动轮询 · 完成后自动唤醒离线监控整理</Badge>
+          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">新建 115 离线下载任务</h3>
+          <Badge variant="outline" class="text-[11px]">支持磁力与 HTTP(S)/ed2k/FTP 直链 · 每 5 分钟自动轮询</Badge>
         </div>
         <Button size="sm" variant="outline" :disabled="polling || loading" @click="handlePollAll">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="polling ? 'animate-spin' : ''" />
@@ -183,8 +227,13 @@ onMounted(() => {
           <Input v-model="form.taskname" placeholder="例如：沙丘2 2160p REMUX" />
         </div>
         <div class="md:col-span-2">
-          <label class="mb-1 block text-xs font-medium">磁力链接（magnet:?）</label>
-          <Input v-model="form.shareurl" placeholder="magnet:?xt=urn:btih:..." />
+          <label class="mb-1 block text-xs font-medium">
+            {{ supportsDirectLinks ? '离线链接（magnet:? / http(s):// / ed2k:// / ftp://）' : '磁力链接（magnet:?）' }}
+          </label>
+          <Input
+            v-model="form.shareurl"
+            :placeholder="supportsDirectLinks ? 'magnet:?xt=urn:btih:... 或 https://... / ed2k://...' : 'magnet:?xt=urn:btih:...'"
+          />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium">离线保存目录</label>
@@ -229,7 +278,7 @@ onMounted(() => {
       v-else-if="!items.length"
       class="rounded-2xl border border-dashed border-[hsl(var(--border))] py-12 text-center text-xs text-[hsl(var(--muted-foreground))]"
     >
-      暂无磁力离线任务；在上方粘贴 <code class="font-mono">magnet:?</code> 链接即可提交，下载完成后将自动唤醒同目录离线监控源整理入库。
+      暂无离线下载任务；在上方粘贴 <code class="font-mono">magnet:?</code> 或 115 支持的 <code class="font-mono">http(s)://</code> / <code class="font-mono">ed2k://</code> / <code class="font-mono">ftp://</code> 链接即可提交，下载完成后将自动唤醒同目录离线监控源整理入库。
     </div>
 
     <div v-else class="grid grid-cols-1 gap-3 lg:grid-cols-2">

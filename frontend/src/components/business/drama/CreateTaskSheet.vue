@@ -1467,8 +1467,8 @@ async function handleSubmit() {
   try {
     if (isEditing.value && props.editTask) {
       await updateMutation.mutateAsync({ taskId: props.editTask.id, payload })
-      if (state.auto_delete_on_complete && props.editTask.tmdb_is_ended) {
-        toast.success('保存成功（该作品已完结，点击卡片「运行」或顶部「停止已完结」即可触发自动删除）')
+      if (state.auto_delete_on_complete && props.editTask.subscription_completed) {
+        toast.success('保存成功（该订阅已完成，点击卡片「运行」或顶部「停止已完结」即可触发自动删除）')
       } else {
         toast.success('保存成功')
       }

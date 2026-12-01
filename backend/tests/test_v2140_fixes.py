@@ -256,7 +256,7 @@ def test_r2_87_cloudsaver_timeout_and_error_class():
     with patch.object(client.session, "get", side_effect=_fake_get):
         with pytest.raises(requests.exceptions.ConnectTimeout):
             client.search("后会友期")
-    assert captured.get("timeout") == (3.05, 8.0)
+    assert captured.get("timeout") == (3.05, 25.0)
 
     provider = CloudSaverProvider()
     with patch("app.services.resource_search_providers.CloudSaverClient.auto_login_search", side_effect=requests.exceptions.ReadTimeout("read timed out")):
@@ -266,7 +266,7 @@ def test_r2_87_cloudsaver_timeout_and_error_class():
             config={"server": "http://10.255.255.1:8018", "username": "u", "password": "p", "token": "t"},
         )
     assert res.error_class == "timeout"
-    assert res.error and "超时" in res.error
+    assert res.error and "25s 超时" in res.error
 
 
 def test_r2_86_drive_trash_rejects_path_traversal():

@@ -213,6 +213,9 @@ def _sanitize_provider_error(
     )
 
     if isinstance(exc_or_msg, requests.Timeout):
+        if key == "cloudsaver":
+            sec = int(round(_get_cloudsaver_timeout()[1]))
+            return (f"{provider_label} 搜索超过 {sec}s 超时", "timeout", f"rid={rid} {raw_detail}")
         return (f"{provider_label}请求超时", "timeout", f"rid={rid} {raw_detail}")
     if isinstance(exc_or_msg, requests.ConnectionError):
         return (f"{provider_label}连接失败", err_cls, f"rid={rid} {raw_detail}")
@@ -358,7 +361,20 @@ def _iso_to_cst(iso_time_str: str) -> str:
         return ""
 
 
-CLOUDSAVER_TIMEOUT = (3.05, 8.0)
+CLOUDSAVER_TIMEOUT = (3.05, 25.0)
+
+
+def _get_cloudsaver_timeout() -> tuple[float, float]:
+    """v2.37.7: CloudSaver 搜索读超时默认 25s，支持 CLOUDSAVER_READ_TIMEOUT_SECONDS 环境变量覆盖。"""
+    raw = str(os.getenv("CLOUDSAVER_READ_TIMEOUT_SECONDS", "") or "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return (CLOUDSAVER_TIMEOUT[0], max(3.0, min(120.0, v)))
+        except ValueError as exc:
+            logger.debug("invalid CLOUDSAVER_READ_TIMEOUT_SECONDS=%r: %s", raw, exc)
+    return CLOUDSAVER_TIMEOUT
 
 
 class CloudSaverClient:
@@ -379,7 +395,7 @@ class CloudSaverClient:
     def login(self) -> dict[str, Any]:
         url = f"{self.server}/api/user/login"
         _log_debug("[cloudsaver.login] request", {"url": url, "username": self.username})
-        res = self.session.post(url, json={"username": self.username, "password": self.password}, timeout=CLOUDSAVER_TIMEOUT)
+        res = self.session.post(url, json={"username": self.username, "password": self.password}, timeout=_get_cloudsaver_timeout())
         data = res.json()
         _log_debug("[cloudsaver.login] response", {"status_code": res.status_code, "json": data})
         if data.get("success"):
@@ -395,7 +411,7 @@ class CloudSaverClient:
         res = self.session.get(
             url,
             params={"keyword": keyword, "lastMessageId": last_message_id},
-            timeout=CLOUDSAVER_TIMEOUT,
+            timeout=_get_cloudsaver_timeout(),
         )
         data = res.json()
         _log_debug("[cloudsaver.search] response", {"status_code": res.status_code, "json": data})

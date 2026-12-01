@@ -1581,6 +1581,177 @@ def test_v2376_115_recycle_list_restore_and_scheduled_clean(db_session, monkeypa
     assert clean_calls_all == [("https://webapi.115.com/rb/secret_del", {"tid": "", "password": "000000"})]
 
 
+def test_v2377_untransferred_movie_not_ended_cloudsaver_timeout_and_short_breaker(db_session, monkeypatch):
+    import requests as _req
+    from types import SimpleNamespace
+    from app.api.routes import tasks as tasks_route
+    from app.models.task import Task
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services import resource_search
+    from app.services.resource_search_providers import CloudSaverClient, CloudSaverProvider, _get_cloudsaver_timeout
+
+    # 1) TMDB 已上映（Released）但零链接/未实际转存的电影：subscription_completed=False，且 stop-completed 绝不误停
+    lang, plang = tasks_route._tmdb_lang_pair(db_session)
+    db_session.add(
+        TMDBMediaCache(
+            media_type="movie",
+            tmdb_id=9501,
+            language=lang,
+            poster_language=plang,
+            display_title="心乡迷踪",
+            status="Released",
+            payload_json=json.dumps({"id": 9501, "status": "Released", "title": "心乡迷踪"}, ensure_ascii=False),
+        )
+    )
+    t_pending = Task(
+        task_uid="uid_xinxiang_pending",
+        task_type="drama",
+        taskname="心乡迷踪",
+        shareurl="",
+        savepath="/测试",
+        enabled=True,
+        tmdb_id=9501,
+        tmdb_media_type="movie",
+        transferred_history_json=None,
+        extra_json=json.dumps({"auto_delete_on_complete": True, "auto_search": True}, ensure_ascii=False),
+    )
+    db_session.add(t_pending)
+    db_session.commit()
+
+    out_dto = tasks_route._task_out(db_session, t_pending, tmdb_status_map={("movie", 9501): "Released"})
+    assert out_dto.tmdb_is_ended is True
+    assert out_dto.subscription_completed is False
+
+    fake_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={"user-agent": "pytest"})
+    fake_cur = SimpleNamespace(user=SimpleNamespace(id=1, username="admin"))
+    stop_res = tasks_route.post_stop_completed_drama_tasks(fake_req, current=fake_cur, db=db_session)
+    assert stop_res.matched == 0
+    assert stop_res.stopped == 0
+    assert stop_res.deleted == 0
+    still = db_session.get(Task, t_pending.id)
+    assert still is not None and still.enabled is True
+
+    # 2) CloudSaver 默认读超时 25s 且支持 CLOUDSAVER_READ_TIMEOUT_SECONDS 覆盖 + 明确超时提示文案
+    monkeypatch.delenv("CLOUDSAVER_READ_TIMEOUT_SECONDS", raising=False)
+    assert _get_cloudsaver_timeout() == (3.05, 25.0)
+    monkeypatch.setenv("CLOUDSAVER_READ_TIMEOUT_SECONDS", "40")
+    assert _get_cloudsaver_timeout() == (3.05, 40.0)
+    cs_provider = CloudSaverProvider()
+    monkeypatch.setattr(
+        CloudSaverClient,
+        "auto_login_search",
+        lambda self, kw: (_ for _ in ()).throw(_req.exceptions.ReadTimeout("timed out")),
+    )
+    res_to = cs_provider.search(
+        "后会友期",
+        0,
+        config={"server": "http://127.0.0.1:8018", "username": "u", "password": "p", "token": "t"},
+    )
+    assert res_to.error_class == "timeout"
+    assert res_to.error == "CloudSaver 搜索超过 40s 超时"
+
+    # 3) 自建源（cloudsaver / pansou）熔断窗口为 60s（非 600s）
+    assert "cloudsaver" in resource_search._SELF_HOSTED_PROVIDER_KEYS
+    assert "pansou" in resource_search._SELF_HOSTED_PROVIDER_KEYS
+    assert resource_search._SELF_HOSTED_CIRCUIT_OPEN_SECONDS == 60.0
+
+
+def test_v2378_d39_offline_115_direct_links_and_scheme_isolation(db_session, monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from app.api.routes import offline_tasks as offline_route
+    from app.core.errors import ApiError
+    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+    from app.models.drive_account import DriveAccount
+    from app.services.offline_downloads import (
+        list_offline_capable_accounts,
+        validate_offline_url,
+    )
+
+    fake_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={"user-agent": "pytest"})
+    fake_cur = SimpleNamespace(user=SimpleNamespace(id=1, username="admin"))
+
+    # 1) 无任何支持离线账号时，默认仅收 magnet:?，HTTP 直链返 400 OFFLINE_MAGNET_REQUIRED
+    with pytest.raises(ApiError) as ei_no_acc:
+        validate_offline_url(db_session, "https://example.com/a.mp4")
+    assert ei_no_acc.value.http_status == 400
+    assert ei_no_acc.value.code == "OFFLINE_MAGNET_REQUIRED"
+
+    # 2) 新增 115 + 夸克 账号
+    acc_115 = DriveAccount(name="115测试", drive_type="115", credential="", enabled=True, priority=10, config_json="{}")
+    acc_quark = DriveAccount(name="夸克测试", drive_type="quark", credential="", enabled=True, priority=20, config_json="{}")
+    db_session.add_all([acc_115, acc_quark])
+    db_session.commit()
+
+    capable = list_offline_capable_accounts(db_session)
+    assert len(capable) == 1
+    assert capable[0]["name"] == "115测试"
+    assert set(capable[0]["supported_schemes"]) >= {"magnet", "http", "https", "ed2k", "ftp"}
+
+    # 3) 115 放开 http/https/ed2k/ftp/magnet
+    for ok_url in (
+        "https://example.com/a.mp4",
+        "http://dl.example.org/movie.mkv",
+        "ed2k://|file|demo.mkv|123456|0123456789ABCDEF0123456789ABCDEF|/",
+        "ftp://files.example.org/demo.iso",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+    ):
+        res = offline_route.post_offline_task(
+            fake_req,
+            offline_route.OfflineTaskCreateIn(
+                taskname="d39-test",
+                shareurl=ok_url,
+                savepath="/测试/_retest",
+                account_name="115测试",
+                auto_submit=False,
+            ),
+            current=fake_cur,
+            db=db_session,
+        )
+        assert res["ok"] is True and int(res["task_id"]) > 0
+
+    # 4) 115 拦截非法协议、空主机与本地回环地址 -> 400 OFFLINE_URL_INVALID
+    for bad_url in (
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://127.0.0.1/secret.mp4",
+        "https://localhost/a.mp4",
+        "https://example.com/a b.mp4",
+    ):
+        with pytest.raises(ApiError) as ei_bad:
+            validate_offline_url(db_session, bad_url, account_name="115测试")
+        assert ei_bad.value.http_status == 400
+        assert ei_bad.value.code == "OFFLINE_URL_INVALID"
+
+    # 5) 不支持离线的网盘（如夸克）返 400 OFFLINE_UNSUPPORTED
+    with pytest.raises(ApiError) as ei_unsup:
+        validate_offline_url(db_session, "https://example.com/a.mp4", account_name="夸克测试")
+    assert ei_unsup.value.http_status == 400
+    assert ei_unsup.value.code == "OFFLINE_UNSUPPORTED"
+
+    # 6) 115 query_offline 兼容 info_hash 与 url 回退匹配
+    adapter = Cloud115Adapter(cookie="UID=1_A_1; CID=2; SEID=3", no_login=True)
+    monkeypatch.setattr(
+        adapter,
+        "list_offline",
+        lambda: [
+            {
+                "task_id": "abc123",
+                "url": "https://example.com/a.mp4",
+                "name": "a.mp4",
+                "state": "done",
+                "percent": 100.0,
+                "size": 1024,
+                "file_id": "999",
+            }
+        ],
+    )
+    q1 = adapter.query_offline("https://example.com/a.mp4")
+    assert q1["state"] == "done" and q1["percent"] == 100.0
+
+
+
+
 
 
 

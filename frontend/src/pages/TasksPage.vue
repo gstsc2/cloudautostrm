@@ -113,7 +113,8 @@ type TaskCategory = 'active' | 'ended' | 'disabled'
 
 function getTaskCategory(t: TaskItem): TaskCategory {
   if (!t.enabled) return 'disabled'
-  if (t.tmdb_is_ended === true || t.extra?.ended === true) return 'ended'
+  // v2.37.7: 仅真正已完成转存/追平的任务进入「已完结」；TMDB 已上映但尚未转存成功的任务留在「进行中」
+  if (t.subscription_completed === true) return 'ended'
   return 'active'
 }
 

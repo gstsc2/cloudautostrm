@@ -479,6 +479,7 @@ export interface OfflineCapableAccount {
   drive_type: string
   priority: number
   runtime_status: string
+  supported_schemes?: string[]
 }
 
 export async function fetchOfflineTasks() {

@@ -1,14 +1,18 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.37.6 D-12 媒体库健康方案 B + TMDB 多类型搜索 + 115 回收站定时清空版（零新迁移）**（Alembic Schema Head：`20260911_ai_agent`，OpenAPI 390 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.37.7 追剧已完结精准口径 + CloudSaver 25s 超时/60s 短熔断 + 默认日韩剧规则版（零新迁移）**（Alembic Schema Head：`20260911_ai_agent`，OpenAPI 390 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
 
+- **v2.37.7 追剧已完结精准口径 + CloudSaver 25s 超时/60s 短熔断 + 默认日韩剧规则版（零新迁移，OpenAPI 390 路由，零新依赖）**：
+  - 追剧任务新增 `subscription_completed` 精准口径：未实际转存/未追平的任务不再误进「已完结」分组（电影显示「已上映」、剧集显示「全集已出」留在「进行中」），`POST /api/tasks/drama/stop-completed` 经 `evaluate_drama_task_completed()` 把关绝不误停待搜源任务；
+  - `CLOUDSAVER_TIMEOUT` 读超时由 `8s` 放宽至 `25s`（支持 `CLOUDSAVER_READ_TIMEOUT_SECONDS` 覆盖，超时提示精确显示秒数），自建源 `cloudsaver`/`pansou` 熔断窗口由 10 分钟缩短至 `60s`；
+  - 新用户默认分类规则第 7 条统一改为 `日韩剧`（`电视剧/日韩剧`），不覆盖老用户配置。
 - **v2.37.6 D-12 媒体库健康方案 B + TMDB 多类型搜索 + 115 回收站定时清空版（零新迁移，OpenAPI 390 路由，零新依赖）**：
   - **D-12（方案 B）**：媒体库健康巡检新增分辨率分档阈值（UHD/FHD 电影 8 / 剧集 4 Mbps，SD/<1000p 电影 3 / 剧集 2 Mbps，均支持 `LIBRARY_HEALTH_*` 环境变量覆盖）、两级忽略清单（`LIBRARY_HEALTH_IGNORE_GLOBS` 默认 `**/综艺/**,**/预告/**,**/花絮/**` + 库根 `.healthignore` 高优先级）、缺 mediainfo 独立入 `quality_unknown`（info 级），每条明细输出 `severity: severe|info`，`selfcheck` 仅当 `severe > 0` 报 WARN 并输出两段文案与 `severe_counts`；前端新增「质量未知」卡片与 `需处理`/`仅提示` 徽标。
   - **TMDB 搜索改搜全部**：追剧任务编辑/新建抽屉 TMDB 搜索改用 `type="multi"` 同时返回电影与剧集并带类型徽章，点选自动同步切换类型。

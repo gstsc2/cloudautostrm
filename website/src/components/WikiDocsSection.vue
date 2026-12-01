@@ -77,7 +77,7 @@ function stepSection(delta: number) {
             <span class="apple-gradient-text">每一项开关、路径、规则都讲清楚</span>
           </h2>
           <p class="t-muted mt-3 text-sm leading-relaxed sm:text-base">
-            涵盖 <code class="t-accent-text font-mono font-semibold">v2.37.6</code> 全部八大功能域的真实参数口径、<code class="t-accent-text font-mono font-semibold">/dl2/</code> 与 CAS 原理解析、以及网盘回收站与路径配置细则，支持按关键词秒搜定位。
+            涵盖 <code class="t-accent-text font-mono font-semibold">v2.37.7</code> 全部八大功能域的真实参数口径、<code class="t-accent-text font-mono font-semibold">/dl2/</code> 与 CAS 原理解析、以及网盘回收站与路径配置细则，支持按关键词秒搜定位。
           </p>
         </div>
 
@@ -129,7 +129,7 @@ function stepSection(delta: number) {
         <aside class="liquid-glass-panel hidden rounded-3xl p-4 lg:sticky lg:top-24 lg:col-span-4 lg:block">
           <div class="t-border t-muted mb-3 flex items-center justify-between border-b pb-2.5 text-[11px] font-semibold uppercase tracking-wider">
             <span>文档章节（{{ filteredSections.length }} / {{ WIKI_SECTIONS.length }}）</span>
-            <span class="t-accent-text font-mono">v2.37.6</span>
+            <span class="t-accent-text font-mono">v2.37.7</span>
           </div>
 
           <div v-if="filteredSections.length === 0" class="t-muted py-8 text-center text-xs">

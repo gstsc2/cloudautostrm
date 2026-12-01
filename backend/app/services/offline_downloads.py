@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ipaddress
 import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -35,7 +37,8 @@ def _load_extra(task: Task) -> dict[str, Any]:
     try:
         data = json.loads(task.extra_json or "{}")
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as exc:
+        logger.debug("offline_downloads _load_extra json failed: %s", exc)
         return {}
 
 
@@ -73,6 +76,7 @@ def list_offline_capable_accounts(db: Session) -> list[dict[str, Any]]:
             continue
         cls = _adapter_cls(acc.drive_type)
         if cls is not None and bool(getattr(cls, "supports_offline", False)):
+            schemes = tuple(str(s).lower() for s in getattr(cls, "offline_supported_schemes", ("magnet",)))
             out.append(
                 {
                     "id": int(acc.id),
@@ -80,9 +84,89 @@ def list_offline_capable_accounts(db: Session) -> list[dict[str, Any]]:
                     "drive_type": acc.drive_type,
                     "priority": int(getattr(acc, "priority", 100) or 100),
                     "runtime_status": acc.runtime_status or "unknown",
+                    "supported_schemes": list(schemes),
                 }
             )
     return out
+
+
+def get_offline_supported_schemes(db: Session, account_name: str | None = None) -> tuple[str, ...]:
+    """根据目标离线网盘类型返回允许的离线链接协议集合（如 115 支持 magnet/http/https/ed2k/ftp，其他盘默认仅 magnet）。"""
+    clean_name = str(account_name or "").strip()
+    accounts = list_drive_accounts(db)
+    if clean_name:
+        acc = next((a for a in accounts if a.name == clean_name), None)
+        if acc is not None:
+            cls = _adapter_cls(acc.drive_type)
+            if cls is None or not bool(getattr(cls, "supports_offline", False)):
+                raise bad_request("OFFLINE_UNSUPPORTED", f"网盘类型「{acc.drive_type}」暂不支持离线下载")
+            return tuple(str(s).lower() for s in getattr(cls, "offline_supported_schemes", ("magnet",)))
+        return ("magnet",)
+
+    for acc in accounts:
+        if not acc.enabled:
+            continue
+        cls = _adapter_cls(acc.drive_type)
+        if cls is not None and bool(getattr(cls, "supports_offline", False)):
+            return tuple(str(s).lower() for s in getattr(cls, "offline_supported_schemes", ("magnet",)))
+    return ("magnet",)
+
+
+def _is_blocked_direct_host(host: str) -> bool:
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "localhost.localdomain"):
+        return True
+    ip = None
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError as exc:
+        logger.debug("offline direct host is domain (%s): %s", h, exc)
+    if ip is not None:
+        return bool(ip.is_loopback or ip.is_unspecified or ip.is_link_local)
+    return False
+
+
+def validate_offline_url(db: Session, raw_url: str, *, account_name: str | None = None) -> str:
+    """D-39: 按目标网盘能力校验离线下载链接（115 放开 http/https/ed2k/ftp + magnet，其余盘保持磁力限制）。"""
+    clean = str(raw_url or "").strip()
+    allowed = get_offline_supported_schemes(db, account_name)
+    magnet_only = allowed == ("magnet",)
+
+    def _reject(detail: str | None = None) -> None:
+        if magnet_only:
+            raise bad_request("OFFLINE_MAGNET_REQUIRED", detail or "请输入合法的 magnet:? 磁力链接")
+        schemes_txt = " / ".join(allowed)
+        raise bad_request(
+            "OFFLINE_URL_INVALID",
+            detail or f"请输入合法的离线下载链接（当前网盘支持：{schemes_txt}）",
+        )
+
+    if not clean or any(ch.isspace() for ch in clean):
+        _reject()
+
+    low = clean.lower()
+    if low.startswith("magnet:?"):
+        if "magnet" in allowed and len(clean) > 8:
+            return clean
+        _reject()
+
+    if low.startswith("ed2k://"):
+        if "ed2k" in allowed and len(clean) > 8:
+            return clean
+        _reject()
+
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("http", "https", "ftp") and scheme in allowed:
+        host = (parsed.hostname or "").strip()
+        if not host:
+            _reject("请输入包含有效主机名的直链地址")
+        if _is_blocked_direct_host(host):
+            _reject("离线直链不支持 localhost 或本地回环地址")
+        return clean
+
+    _reject()
+    return clean
 
 
 def _resolve_offline_account(db: Session, account_name: str | None) -> DriveAccount:
@@ -219,7 +303,7 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
             target_type="task",
             target_id=str(task.id),
             target_name=task.taskname,
-            summary=f"[{account.name}] 提交磁力离线成功：{task.taskname} → {task.savepath}",
+            summary=f"[{account.name}] 提交离线下载成功：{task.taskname} → {task.savepath}",
             detail={"account_name": account.name, "info_hash": info_hash, "savepath": task.savepath},
         )
         db.flush()
@@ -239,7 +323,7 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
             target_type="task",
             target_id=str(task.id),
             target_name=task.taskname,
-            summary=f"[{account.name}] 提交磁力离线失败：{err_msg}",
+            summary=f"[{account.name}] 提交离线下载失败：{err_msg}",
             error_message=err_msg,
         )
         db.flush()

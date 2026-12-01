@@ -123,7 +123,7 @@ def test_d14_native_cas_submit_on_go_legacy_schema(db_session, tmp_path, monkeyp
 
 
 def test_d9_japanese_drama_classified_not_unclassified(db_session):
-    """D-9: 日剧（如《父子刑警 (2014)》）必须归入「电视剧/韩剧（Emby 日韩剧库）」，不再掉进未分类。"""
+    """D-9: 日剧（如《父子刑警 (2014)》）必须归入「电视剧/日韩剧」，不再掉进未分类。"""
     tv_rules = load_rules(db_session, media_type="tv", create_defaults=True)["tv"]
     rule, _reason = match_rule(
         tv_rules,
@@ -134,7 +134,7 @@ def test_d9_japanese_drama_classified_not_unclassified(db_session):
         },
     )
     assert rule is not None
-    assert rule.target == "电视剧/韩剧"
+    assert rule.target == "电视剧/日韩剧"
     assert rule.name != "未分类"
 
 

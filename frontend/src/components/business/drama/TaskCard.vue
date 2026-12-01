@@ -78,11 +78,15 @@ const banLabel = computed(() => {
 
 const banTitle = computed(() => banLabel.value)
 
-/** 剧集播出状态：完结 / 连载（仅 TMDB 剧集类型可判定） */
+/** 作品播出/订阅状态：区分 TMDB 作品本身状态（已上映/全集已出）与本任务已转存追平（已完结/完结） */
 const airStatusLabel = computed(() => {
   const task = props.task
-  if (task.tmdb_media_type !== 'tv') return isEnded.value ? '已完结' : ''
-  if (isEnded.value) return '完结'
+  if (task.tmdb_media_type !== 'tv') {
+    if (task.subscription_completed) return '已完结'
+    return isEnded.value ? '已上映' : ''
+  }
+  if (task.subscription_completed) return '完结'
+  if (isEnded.value) return '全集已出'
   if (task.tmdb_status) return '连载'
   return ''
 })

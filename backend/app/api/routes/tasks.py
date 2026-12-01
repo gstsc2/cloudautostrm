@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 from datetime import datetime, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, Query, Request
@@ -115,7 +116,8 @@ def _tmdb_cache_key(item) -> tuple[str, int] | None:
         return None
     try:
         tid = int(tmdb_id)
-    except Exception:
+    except Exception as exc:
+        logger.debug("_tmdb_cache_key parse failed tmdb_id=%r: %s", tmdb_id, exc)
         return None
     if tid <= 0:
         return None
@@ -233,7 +235,8 @@ def _load_savepath_snapshot_map(db: Session, items: list[object]) -> dict[str, T
             .scalars()
             .all()
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug("load TaskSavepathSnapshot failed: %s", exc)
         return {}
     return {str(r.task_uid): r for r in rows if getattr(r, "task_uid", None)}
 
@@ -304,6 +307,44 @@ def _derive_is_ended(media_type: str | None, tmdb_status: str | None) -> bool | 
     return None
 
 
+def _task_has_transferred_history(item: Any) -> bool:
+    raw_hist = getattr(item, "transferred_history_json", None)
+    if not raw_hist:
+        return False
+    try:
+        obj = json.loads(str(raw_hist))
+        if isinstance(obj, (list, dict)):
+            return len(obj) > 0
+    except Exception as exc:
+        logger.debug("parse transferred_history_json failed: %s", exc)
+    return False
+
+
+def _compute_subscription_completed(
+    item: Any,
+    *,
+    tmdb_is_ended: bool | None,
+    drama_update_progress: Any,
+    extra: dict[str, Any],
+    raw_executions: list[Any],
+    saved_files_count: int = 0,
+) -> bool:
+    """v2.37.7: 区分「TMDB 作品已上映/已完结」与「本订阅任务确实已转存/追平完成」，
+    防止未搜到链接或未实际转存的新建任务误进「已完结」分组。"""
+    ended_flag = bool(tmdb_is_ended is True or extra.get("ended") is True)
+    if not ended_flag:
+        return False
+    mt = str(getattr(item, "tmdb_media_type", "") or extra.get("media_type") or "").strip().lower()
+    if mt == "movie":
+        has_success_exec = any(str(getattr(x, "status", "") or "").lower() == "success" for x in (raw_executions or []))
+        return bool(saved_files_count > 0 or _task_has_transferred_history(item) or has_success_exec)
+    if mt == "tv":
+        if drama_update_progress is not None and getattr(drama_update_progress, "available", False):
+            return bool(getattr(drama_update_progress, "is_latest", False))
+        return False
+    return bool(extra.get("ended") is True and _task_has_transferred_history(item))
+
+
 def _task_out(
     db: Session,
     item,
@@ -362,6 +403,15 @@ def _task_out(
                         library_episode_numbers=eps_map.get(str(getattr(item, "task_uid", "") or "").strip()),
                     )
 
+    parsed_extra = json.loads(item.extra_json) if item.extra_json else {}
+    subscription_completed = _compute_subscription_completed(
+        item,
+        tmdb_is_ended=tmdb_is_ended,
+        drama_update_progress=drama_update_progress,
+        extra=parsed_extra if isinstance(parsed_extra, dict) else {},
+        raw_executions=raw_executions,
+    )
+
     return TaskOut(
         id=item.id,
         task_uid=item.task_uid,
@@ -395,10 +445,11 @@ def _task_out(
         tmdb_media_type=getattr(item, "tmdb_media_type", None),
         tmdb_status=tmdb_status,
         tmdb_is_ended=tmdb_is_ended,
+        subscription_completed=subscription_completed,
         drama_update_progress=drama_update_progress,
         enabled=item.enabled,
         addition=json.loads(item.addition_json) if item.addition_json else {},
-        extra=json.loads(item.extra_json) if item.extra_json else {},
+        extra=parsed_extra,
         executions=[_execution_out(x) for x in raw_executions[:3]],
         created_at=item.created_at,
         updated_at=item.updated_at,
@@ -626,7 +677,8 @@ def _pick_size(payload: dict) -> int | None:
         return None
     try:
         return int(payload.get("size"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("_pick_size parse failed: %s", exc)
         return None
 
 
@@ -634,14 +686,14 @@ def _pick_children_count(payload: dict) -> int | None:
     if payload.get("include_items") is not None:
         try:
             return int(payload.get("include_items"))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("_pick_children_count include_items parse failed: %s", exc)
     for key in ("children_count", "child_count", "child_cnt", "count", "cnt", "total"):
         if payload.get(key) is not None:
             try:
                 return int(payload.get(key))
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("_pick_children_count key=%s parse failed: %s", key, exc)
     file_count = None
     dir_count = None
     for key in ("file_count", "file_cnt", "files", "fileCount", "fileCnt", "sub_file_cnt", "subFileCount"):
@@ -649,15 +701,15 @@ def _pick_children_count(payload: dict) -> int | None:
             try:
                 file_count = int(payload.get(key))
                 break
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("_pick_children_count file_count key=%s parse failed: %s", key, exc)
     for key in ("dir_count", "dir_cnt", "dirs", "dirCount", "dirCnt", "sub_dir_cnt", "subDirCount"):
         if payload.get(key) is not None:
             try:
                 dir_count = int(payload.get(key))
                 break
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("_pick_children_count dir_count key=%s parse failed: %s", key, exc)
     if file_count is None and dir_count is None:
         return None
     return int((file_count or 0) + (dir_count or 0))
@@ -999,11 +1051,24 @@ def post_stop_completed_drama_tasks(request: Request, current: CurrentUser = Dep
 
     stopped = 0
     deleted = 0
+    eligible_ids: list[int] = []
     if matched_ids:
-        from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
+        from app.services.drama_update_progress import (
+            evaluate_drama_task_completed,
+            maybe_auto_delete_completed_drama_task,
+        )
 
+        # v2.37.7: 严格收紧「停止已完结」口径——仅停止/删除真正已完成转存（电影已转存、剧集已完结且追平）的任务，
+        # 绝不误停仍在等待自动搜源或尚未转存成功的任务（如零链接待搜源电影）
         remaining_to_stop: list[int] = []
         for mid in matched_ids:
+            task_obj = db.get(Task, int(mid))
+            if task_obj is None:
+                continue
+            completed, _reason = evaluate_drama_task_completed(db, task_obj, execution=None)
+            if not completed:
+                continue
+            eligible_ids.append(int(mid))
             del_ok, _del_reason = maybe_auto_delete_completed_drama_task(
                 db,
                 int(mid),
@@ -1027,16 +1092,16 @@ def post_stop_completed_drama_tasks(request: Request, current: CurrentUser = Dep
         ip=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
         success=True,
-        detail=f"checked={checked}, matched={len(matched_ids)}, stopped={stopped}, deleted={deleted}",
+        detail=f"checked={checked}, matched={len(eligible_ids)}, stopped={stopped}, deleted={deleted}",
     )
     db.commit()
 
     return StopCompletedDramaTasksOut(
         checked=int(checked or 0),
-        matched=len(matched_ids),
+        matched=len(eligible_ids),
         stopped=stopped,
         deleted=deleted,
-        task_ids=matched_ids[:50],
+        task_ids=eligible_ids[:50],
     )
 
 
@@ -2442,7 +2507,8 @@ def get_drama_progress_summary(db: Session = Depends(get_db)):
                 parsed = json.loads(t.extra_json)
                 if isinstance(parsed, dict):
                     extra = parsed
-            except Exception:
+            except Exception as extra_exc:
+                logger.debug("parse extra_json failed task_id=%s: %s", getattr(t, "id", None), extra_exc)
                 extra = {}
 
         prog = compute_task_library_progress(
@@ -2453,8 +2519,19 @@ def get_drama_progress_summary(db: Session = Depends(get_db)):
             acc_id_by_name=acc_id_by_name,
         )
         saved_eps = int(prog["saved_episodes"])
-        total_saved += int(prog["saved_files_count"])
-        is_ended = bool(_derive_is_ended(prog.get("media_type"), tmdb_status) is True or extra.get("ended") is True)
+        saved_files = int(prog["saved_files_count"])
+        total_saved += saved_files
+        tmdb_ended_flag = bool(_derive_is_ended(prog.get("media_type"), tmdb_status) is True or extra.get("ended") is True)
+        execs = getattr(t, "executions", None) or []
+        has_success_exec = any(str(getattr(x, "status", "") or "").lower() == "success" for x in execs)
+        if not tmdb_ended_flag:
+            is_ended = False
+        elif not prog.get("is_series", True):
+            is_ended = bool(saved_files > 0 or _task_has_transferred_history(t) or has_success_exec)
+        else:
+            tot_eps = int(prog.get("total_episodes") or 0)
+            missing_eps = prog.get("missing_episodes") or []
+            is_ended = bool(saved_eps > 0 and not missing_eps and (tot_eps <= 0 or saved_eps >= tot_eps))
         if not t.enabled:
             disabled_cnt += 1
         elif is_ended:
@@ -2462,7 +2539,6 @@ def get_drama_progress_summary(db: Session = Depends(get_db)):
         else:
             active_cnt += 1
 
-        execs = getattr(t, "executions", None) or []
         recent = execs[0] if execs else None
         items.append(
             {
