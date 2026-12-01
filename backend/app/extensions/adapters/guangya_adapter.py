@@ -402,6 +402,9 @@ class GuangyaClientLite:
     def fs_detail(self, file_id: str) -> dict[str, Any]:
         return self._request_json("POST", f"{self.API_USERRES}/file/get_file_detail", json={"fileId": file_id})
 
+    def fs_download_url(self, file_id: str) -> dict[str, Any]:
+        return self._request_json("POST", f"{self.API_USERRES}/get_res_download_url", json={"fileId": file_id})
+
     def get_task_status(self, task_id: str) -> dict[str, Any]:
         return self._request_json("POST", f"{self.API_USERRES}/get_task_status", json={"taskId": task_id})
 
@@ -900,38 +903,42 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         self._ensure_login()
         return self._try_user_info() or {"phoneNumber": _clean_text(self.config.get("phone_number"))}
 
-    def get_download_info_by_fid(self, file_id: str, user_agent: str = "") -> Dict[str, Any]:
-        """v2.31.0: 获取光鸭云盘文件下载直链与必需头（供自研 /dl2/guangya/ 流式反代使用）。"""
+    def get_download_info_by_fid(self, file_id: str, user_agent: str = "", file_size: int | None = None) -> Dict[str, Any]:
+        """v2.31.0 / v2.37.17: 获取光鸭云盘文件下载直链与必需头（官方 nd.bizuserres.s/v1/get_res_download_url，供 /dl2/guangya/ 流式反代使用）。"""
         self._ensure_login()
         fid = _clean_text(file_id)
         if not fid:
             raise RuntimeError("file_id 不能为空")
-        payload = self._client._request_json(
-            "POST",
-            f"{self._client.API_USERRES}/file/download",
-            json_body={"file_ids": [fid], "fileIds": [fid]},
-            auth=True,
-        )
+        payload = self._client.fs_download_url(fid)
         data = _extract_data(payload)
         dl_url = ""
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            dl_url = _clean_text(_deep_get(data[0], "download_url", "downloadUrl", "url"))
+        if isinstance(data, str) and data.strip().startswith(("http://", "https://")):
+            dl_url = data.strip()
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            dl_url = _clean_text(_deep_get(data[0], "downloadUrl", "download_url", "signedURL", "signedUrl", "url"))
         elif isinstance(data, dict):
             items = data.get("list") or data.get("items") or data.get("files") or []
             if isinstance(items, list) and items and isinstance(items[0], dict):
-                dl_url = _clean_text(_deep_get(items[0], "download_url", "downloadUrl", "url"))
+                dl_url = _clean_text(_deep_get(items[0], "downloadUrl", "download_url", "signedURL", "signedUrl", "url"))
             if not dl_url:
-                dl_url = _clean_text(_deep_get(data, "download_url", "downloadUrl", "url"))
+                dl_url = _clean_text(_deep_get(data, "downloadUrl", "download_url", "signedURL", "signedUrl", "url"))
         if not dl_url:
-            raise RuntimeError(f"光鸭云盘未返回有效下载直链（fid={fid}）")
+            err_msg = _extract_message(payload, "")
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if err_msg:
+                raise RuntimeError(f"光鸭云盘：{err_msg}")
+            raise RuntimeError(f"光鸭云盘未返回有效下载直链（fid={fid}, code={code}）")
         headers: Dict[str, str] = {
-            "User-Agent": str(user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
-            "Referer": "https://www.guangyapan.com/",
+            "User-Agent": str(user_agent or self._client.USER_AGENT),
+            "Referer": f"{self._client.WEB_ORIGIN}/",
         }
-        access_token = _clean_text(self.config.get("access_token"))
+        access_token = _clean_text(self._client.token or self.config.get("access_token"))
         if access_token:
             headers["Authorization"] = f"Bearer {access_token}" if not access_token.lower().startswith("bearer ") else access_token
-        return {"fid": fid, "url": dl_url, "headers": headers}
+        resolved_size = int(file_size or 0)
+        if resolved_size <= 0 and isinstance(data, dict):
+            resolved_size = _to_int(_deep_get(data, "fileSize", "size"), 0)
+        return {"fid": fid, "url": dl_url, "size": resolved_size, "headers": headers}
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
         """v2.31.0: 按路径定位光鸭文件并返回下载直链与会话头。"""
@@ -961,7 +968,11 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                 target_item = matched
         if not target_item:
             raise RuntimeError(f"路径不存在：{normalized}")
-        return self.get_download_info_by_fid(str(target_item.get("fid") or ""), user_agent=user_agent)
+        return self.get_download_info_by_fid(
+            str(target_item.get("fid") or ""),
+            user_agent=user_agent,
+            file_size=_to_int(target_item.get("size"), 0) or None,
+        )
 
     def get_account_config(self) -> Dict[str, Any]:
         self._ensure_login()
@@ -991,6 +1002,9 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                 total_space = int(assets_data.get("totalSpaceSize") or 0)
         except Exception:
             total_space = None
+        # 光鸭空盘时接口省略 usedSpaceSize 字段；若 total_space 已获取且 used_space 缺省，默认归零展示 0 B / Total
+        if total_space is not None and total_space > 0 and used_space is None:
+            used_space = 0
 
         member_type = ""
         if _to_int(assets_data.get("svipStatus"), 0) > 0:
@@ -1263,7 +1277,8 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:
             self._ensure_login()
-        except Exception:
+        except Exception as exc:
+            logger.debug("[guangya] get_fids ensure_login failed: %s", exc)
             return []
         results: list[dict[str, str]] = []
         for path in file_paths:

@@ -5,6 +5,16 @@
 
 ---
 
+## [v2.37.17] - 2026-12-02（光鸭云盘实机联测修复：修正 `/dl2/guangya/` 官方直链接口 `get_res_download_url` + 非会员限额提示 + 空盘容量 0 B 展示，零新迁移）
+
+> **交付范围**：
+> 1. **修复光鸭云盘 `/dl2/guangya/` 换链 `TypeError: json_body` 与旧猜测路径 `/file/download`**：
+>    - [guangya_adapter.py](./backend/app/extensions/adapters/guangya_adapter.py)：新增 `GuangyaClientLite.fs_download_url()` 对接实机验证通过的官方接口 `POST https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url`（`json={"fileId": fid}`）；`get_download_info_by_fid()` 透传 `size` 兼容 `/dl2/` 0ms `HEAD` 元数据直出，并在上游返回非会员大文件限制（`code=254`）等业务码时清晰透出真实中文原因；空盘省略 `usedSpaceSize` 时自动补零显示 `0 B / Total`。
+> 2. **验证与基线**：
+>    - 新增 `test_v23717_guangya_official_download_url_and_code254_message`（[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)），44/44 单测与四道静态门禁全绿；单一 Alembic head `20260911_ai_agent`，OpenAPI **397** 路由。
+
+---
+
 ## [v2.37.16] - 2026-12-02（D-52 收口：MediaInfo 同步不完整侧车按字段补全 + `dry_run` 只读预演 + `probe_missing` 与 `overwrite` 解耦，零新迁移）
 
 > **交付范围**：

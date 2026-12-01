@@ -2831,6 +2831,40 @@ def test_d52_mediainfo_field_merge_dry_run_and_probe_decouple(db_session, tmp_pa
     assert json.loads(sc2.read_text(encoding="utf-8"))["bit_rate"] == 12000000
 
 
+def test_v23717_guangya_official_download_url_and_code254_message():
+    """v2.37.17: 光鸭云盘直链使用官方 get_res_download_url + json={'fileId': fid}，并清晰透出非会员超大文件 code=254 提示。"""
+    from app.extensions.adapters.guangya_adapter import GuangyaAdapter
+
+    ad = GuangyaAdapter(cookie="", config={"access_token": "tok_gy_1"}, no_login=True)
+    with (
+        patch.object(ad, "_ensure_login", return_value=None),
+        patch.object(
+            ad._client,
+            "_request_json",
+            return_value={"code": 0, "msg": "success", "data": {"downloadUrl": "https://cdn.guangya.test/1.mkv", "fileSize": 102400}},
+        ) as mock_req,
+    ):
+        info = ad.get_download_info_by_fid("fid_999")
+    assert info["url"] == "https://cdn.guangya.test/1.mkv"
+    assert info["size"] == 102400
+    assert mock_req.call_args.args[0] == "POST"
+    assert mock_req.call_args.args[1].endswith("/get_res_download_url")
+    assert mock_req.call_args.kwargs == {"json": {"fileId": "fid_999"}}
+
+    # 非会员大文件 code=254 透出明确中文原因，不再抛 json_body TypeError
+    with (
+        patch.object(ad, "_ensure_login", return_value=None),
+        patch.object(
+            ad._client,
+            "_request_json",
+            return_value={"code": 254, "msg": "网页端非会员下载文件大小超过限制，请开通会员或使用客户端下载"},
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="网页端非会员下载文件大小超过限制"):
+            ad.get_download_info_by_fid("fid_big")
+
+
+
 
 
 
