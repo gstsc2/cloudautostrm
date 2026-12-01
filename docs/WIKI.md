@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能百科（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.8`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.9`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -288,7 +288,7 @@ TMDB（The Movie Database）驱动海报墙、影视发现与智能改名。在�
 
 v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账号能力放开 HTTP(S)、ed2k、FTP 直链并内置防 SSRF 拦截；搭配 115 离线去广告、Torznab 订阅及 Telegram Bot / 个人号监控打造无人值守抓链流水线。
 
-- v2.37.8（D-39）分盘离线协议矩阵：115 账号（Cloud115Adapter）声明支持 magnet / http / https / ed2k / ftp 5 类协议，query_offline 兼容 info_hash 与 URL 回退匹配；validate_offline_url() 自动拦截空主机、含空白字符以及 localhost / 回环 / 链路本地 SSRF 地址（400 OFFLINE_URL_INVALID）；仅支持磁力的盘维持 OFFLINE_MAGNET_REQUIRED。
+- v2.37.8 ~ v2.37.9（D-39）分盘离线协议矩阵：115 账号（Cloud115Adapter）声明支持 magnet / http / https / ed2k / ftp 5 类协议，query_offline 兼容 info_hash 与 URL 回退匹配；validate_offline_url() 自动拦截空主机、含空白字符以及 localhost / 回环 / 链路本地 / 私有内网段 (10/8, 172.16/12, 192.168/16) / *.local SSRF 地址（400 OFFLINE_URL_INVALID）；仅支持磁力的盘维持 OFFLINE_MAGNET_REQUIRED。
 - Torznab & Magnet RSS 订阅：对接 Prowlarr / Jackett 或 DMHY / Nyaa / AcgnX RSS，支持正则标题、体积上下限过滤与 info_hash 历史去重，每 30 分钟自动提交 115 离线。
 - 115 离线智能广告过滤：离线完成进入整理前，自动清理推广扩展名（.apk/.exe/.url/.torrent/.html）、推广关键词、小体积广告片头、小型宣传 .txt 与空广告目录；白名单严格保护 .srt / .ass / .ssa / .vtt / .nfo 绝不误删，支持 dry_run 预览。
 - Telegram 机器人 + MTProto 个人号（/telegram）：Bot 支持管理员私聊直丢磁力/8 盘链及频道 channel_post 自动执行；个人号基于 Telethon，在 Web 页填手机验证码/2FA 登录并 Fernet 加密保存 Session，可直接勾选私密群组与频道实时监控。

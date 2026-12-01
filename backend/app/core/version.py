@@ -3,4 +3,4 @@
 from __future__ import annotations
 
 APP_BRAND = "cloudautostrm"
-APP_VERSION = "v2.37.8"
+APP_VERSION = "v2.37.9"

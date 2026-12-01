@@ -5,6 +5,23 @@
 
 ---
 
+## [v2.37.9] - 2026-12-01（修复 Telegram 监控页与订阅中心宽屏排版比例 + 用户手册全面同步至 v2.37.9，零新迁移）
+
+> **交付范围**：
+> 1. **修复 `TelegramPage.vue` 宽屏铺满无边距与页头缺图标/副标题问题**：
+>    - [TelegramPage.vue](./frontend/src/pages/TelegramPage.vue) 修正 `PageHeader` 传参（`description` → `subtitle` 并补齐 `:icon="Bot"`），将 3 个页签迁入 `#tabs` 胶囊标签栏（`.mp-tabs` / `.mp-tab`），主体改用与全站一致的 `flex h-full flex-col` + `px-4 py-6 sm:px-6` + `mx-auto max-w-7xl space-y-5` 居中容器，彻底解决宽屏下卡片与表单顶到左右边缘的比例失衡。
+> 2. **同类排查联动修复 `SubscriptionsHubPage.vue`**：
+>    - [SubscriptionsHubPage.vue](./frontend/src/pages/SubscriptionsHubPage.vue) 补齐 `mx-auto max-w-7xl` 主体居中容器，与页头及全站其余页面对齐。
+> 3. **用户手册（[DocsPage.vue](./frontend/src/pages/DocsPage.vue)）全面刷新至 `v2.37.9`**：
+>    - 新增 3 大完整章节（含目录分组与锚点直达）：**📺 追剧与 115 离线**（TMDB 全类型搜索、零链接订阅、「已完结」精准口径、完结自动删除、115 HTTP(S)/ed2k/FTP 直链离线、广告过滤与磁力 RSS/Torznab 订阅）、**✈️ Telegram 监控**（Bot 捕获 + MTProto 个人账号监听）、**🧹 监控整理与媒体库健康**（默认 3+9 分类规则含日韩剧、库内重整与 `ignore_path_prior` 解锁、分辨率分档健康巡检与 Emby 漂移对账）；
+>    - 全面清理旧口径并更新既有章节：移除已下线的 Go `dl302 :9000` 与 `/dl/auto` 旧表述、补充纯 Python `/dl2/` 与 `/dl2/cas/`、单文件只读秒传试算与跨盘搬运、首次全量 STRM 4 项防护、115 原生回收站定时清空、聚影/Re0 115 专属源与 CloudSaver 25s 超时/60s 短熔断说明。
+> 4. **115 离线直链主机校验与 `net_safety` 口径统一**：
+>    - [offline_downloads.py](./backend/app/services/offline_downloads.py) `_is_blocked_direct_host()` 补齐 `ip.is_private`（10/8、172.16/12、192.168/16）、`is_reserved`、`is_multicast` 与 `*.local` 拦截，与全站 `net_safety` 校验口径完全一致。
+> 5. **验证与基线**：
+>    - `test_v2370_d37_to_d44.py` 29/29 passed，四道静态门禁全绿（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW current=232, new=0`），前端 `pnpm build`（`vue-tsc -b` + `vite build`）0 错通过；零数据库迁移（单一 Alembic head `20260911_ai_agent`，OpenAPI 390 路由）。
+
+---
+
 ## [v2.37.8] - 2026-12-01（D-39 放开 115 离线下载 HTTP(S)/ed2k/FTP 直链 + 按网盘能力分协议校验，零新迁移）
 
 > **交付范围**：

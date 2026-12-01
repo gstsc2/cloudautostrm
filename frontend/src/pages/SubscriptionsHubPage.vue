@@ -526,7 +526,8 @@ onMounted(loadTab)
       </template>
     </PageHeader>
 
-    <div class="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+      <div class="mx-auto max-w-7xl space-y-4">
       <!-- T7: 播放质量回流看板（异常/慢响应 Top 20 + 一键去换链） -->
       <template v-if="activeTab === 'quality'">
         <PlaybackQualityTab />
@@ -1086,6 +1087,7 @@ onMounted(loadTab)
           </table>
         </div>
       </template>
+      </div>
     </div>
   </div>
 </template>

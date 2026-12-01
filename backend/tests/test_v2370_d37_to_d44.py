@@ -1710,12 +1710,16 @@ def test_v2378_d39_offline_115_direct_links_and_scheme_isolation(db_session, mon
         )
         assert res["ok"] is True and int(res["task_id"]) > 0
 
-    # 4) 115 拦截非法协议、空主机与本地回环地址 -> 400 OFFLINE_URL_INVALID
+    # 4) 115 拦截非法协议、空主机、.local、回环及私有内网网段 -> 400 OFFLINE_URL_INVALID
     for bad_url in (
         "javascript:alert(1)",
         "file:///etc/passwd",
         "http://127.0.0.1/secret.mp4",
         "https://localhost/a.mp4",
+        "https://nas.local/a.mp4",
+        "http://192.168.1.10/a.mp4",
+        "http://10.0.0.5/a.mp4",
+        "http://172.16.0.8/a.mp4",
         "https://example.com/a b.mp4",
     ):
         with pytest.raises(ApiError) as ei_bad:

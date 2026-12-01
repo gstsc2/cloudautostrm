@@ -377,10 +377,11 @@ onMounted(() => void loadAll())
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="flex h-full flex-col">
     <PageHeader
       title="Telegram 机器人与群组监控"
-      description="支持 Bot 私聊/进群秒抓磁力与网盘分享链接，以及个人账号（MTProto）实时监听任意公开/私密资源频道自动转存与 115 离线"
+      subtitle="支持 Bot 私聊/进群秒抓磁力与网盘分享链接，以及个人账号（MTProto）实时监听任意公开/私密资源频道自动转存与 115 离线"
+      :icon="Bot"
     >
       <template #actions>
         <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
@@ -388,11 +389,45 @@ onMounted(() => void loadAll())
           刷新状态
         </Button>
       </template>
+
+      <template #tabs>
+        <div class="mp-tabs flex-wrap">
+          <button
+            type="button"
+            class="mp-tab shrink-0"
+            :class="{ 'mp-tab--active': activeTab === 'bot' }"
+            @click="activeTab = 'bot'"
+          >
+            <Bot class="h-4 w-4" />
+            <span>Telegram 机器人</span>
+          </button>
+          <button
+            type="button"
+            class="mp-tab shrink-0"
+            :class="{ 'mp-tab--active': activeTab === 'monitor' }"
+            @click="activeTab = 'monitor'"
+          >
+            <Users class="h-4 w-4" />
+            <span>账号群组监控（MTProto）</span>
+          </button>
+          <button
+            type="button"
+            class="mp-tab shrink-0"
+            :class="{ 'mp-tab--active': activeTab === 'captures' }"
+            @click="activeTab = 'captures'"
+          >
+            <History class="h-4 w-4" />
+            <span>捕获记录与测试</span>
+          </button>
+        </div>
+      </template>
     </PageHeader>
 
+    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+      <div class="mx-auto max-w-7xl space-y-5">
     <!-- 顶部状态摘要 -->
     <div class="grid gap-3 sm:grid-cols-3">
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
         <div class="flex items-center justify-between">
           <span class="font-semibold flex items-center gap-1.5"><Bot class="h-4 w-4 text-primary" />Telegram 机器人</span>
           <span :class="botStatus?.enabled ? 'text-emerald-500 font-medium' : 'text-[hsl(var(--muted-foreground))]'">
@@ -404,7 +439,7 @@ onMounted(() => void loadAll())
         </div>
       </div>
 
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
         <div class="flex items-center justify-between">
           <span class="font-semibold flex items-center gap-1.5"><Radio class="h-4 w-4 text-sky-500" />个人账号监控（MTProto）</span>
           <span :class="monitorStatus?.connected ? 'text-emerald-500 font-medium' : 'text-[hsl(var(--muted-foreground))]'">
@@ -416,7 +451,7 @@ onMounted(() => void loadAll())
         </div>
       </div>
 
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
         <div class="flex items-center justify-between">
           <span class="font-semibold flex items-center gap-1.5"><History class="h-4 w-4 text-amber-500" />资源捕获记录</span>
           <span class="font-mono font-medium">{{ captures.length }} 条</span>
@@ -427,21 +462,8 @@ onMounted(() => void loadAll())
       </div>
     </div>
 
-    <!-- Tabs -->
-    <div class="flex flex-wrap gap-2 border-b border-[hsl(var(--border))] pb-2">
-      <Button size="sm" :variant="activeTab === 'bot' ? 'default' : 'ghost'" @click="activeTab = 'bot'">
-        <Bot class="mr-1.5 h-3.5 w-3.5" />Telegram 机器人
-      </Button>
-      <Button size="sm" :variant="activeTab === 'monitor' ? 'default' : 'ghost'" @click="activeTab = 'monitor'">
-        <Users class="mr-1.5 h-3.5 w-3.5" />账号群组监控（MTProto）
-      </Button>
-      <Button size="sm" :variant="activeTab === 'captures' ? 'default' : 'ghost'" @click="activeTab = 'captures'">
-        <History class="mr-1.5 h-3.5 w-3.5" />捕获记录与测试
-      </Button>
-    </div>
-
     <!-- Tab 1: Bot -->
-    <div v-if="activeTab === 'bot'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4 text-xs">
+    <div v-if="activeTab === 'bot'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="font-semibold text-sm">机器人连接与自动转存配置</div>
         <div class="flex items-center gap-4">
@@ -680,6 +702,8 @@ onMounted(() => void loadAll())
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
       </div>
     </div>
   </div>

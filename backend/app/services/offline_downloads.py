@@ -114,7 +114,7 @@ def get_offline_supported_schemes(db: Session, account_name: str | None = None) 
 
 def _is_blocked_direct_host(host: str) -> bool:
     h = str(host or "").strip().lower().rstrip(".")
-    if not h or h in ("localhost", "localhost.localdomain"):
+    if not h or h in ("localhost", "localhost.localdomain") or h.endswith(".local"):
         return True
     ip = None
     try:
@@ -122,7 +122,14 @@ def _is_blocked_direct_host(host: str) -> bool:
     except ValueError as exc:
         logger.debug("offline direct host is domain (%s): %s", h, exc)
     if ip is not None:
-        return bool(ip.is_loopback or ip.is_unspecified or ip.is_link_local)
+        return bool(
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+        )
     return False
 
 
@@ -162,7 +169,7 @@ def validate_offline_url(db: Session, raw_url: str, *, account_name: str | None 
         if not host:
             _reject("请输入包含有效主机名的直链地址")
         if _is_blocked_direct_host(host):
-            _reject("离线直链不支持 localhost 或本地回环地址")
+            _reject("离线直链不支持本地回环、.local 或私有内网地址")
         return clean
 
     _reject()

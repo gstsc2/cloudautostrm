@@ -37,14 +37,41 @@ const tocGroups: TocGroup[] = [
     ],
   },
   {
+    id: 'drama-offline-guide',
+    label: '追剧与 115 离线',
+    emoji: '📺',
+    children: [
+      { id: 'drama-completion', label: '追剧进度与「已完结」口径' },
+      { id: 'offline-115', label: '115 离线直链、磁力订阅与广告过滤' },
+    ],
+  },
+  {
+    id: 'telegram-guide',
+    label: 'Telegram 监控',
+    emoji: '✈️',
+    children: [
+      { id: 'telegram-bot', label: 'Telegram 机器人自动捕获' },
+      { id: 'telegram-mtproto', label: '个人账号群组监控（MTProto）' },
+    ],
+  },
+  {
+    id: 'library-ops-guide',
+    label: '整理与媒体库健康',
+    emoji: '🧹',
+    children: [
+      { id: 'monitor-classify', label: '监控分类规则与库内重整' },
+      { id: 'library-health', label: '媒体库健康分档巡检与 Emby 对账' },
+    ],
+  },
+  {
     id: 'dl302-guide',
     label: '自研 302 / CAS / STRM',
     emoji: '🌐',
     children: [
-      { id: 'dl302-overview', label: '概念速览' },
+      { id: 'dl302-overview', label: '概念速览（纯 Python 引擎）' },
       { id: 'dl2-native', label: '自研 /dl2/ 8 盘播放与提速' },
-      { id: 'cas-settings', label: '自研 CAS 秒传与多源故障转移' },
-      { id: 'strm-settings', label: 'STRM 参数说明' },
+      { id: 'cas-settings', label: '自研 CAS 秒传、试算与跨盘搬运' },
+      { id: 'strm-settings', label: 'STRM 参数与全量防护' },
       { id: 'proxy-settings', label: '反代参数说明' },
     ],
   },
@@ -54,7 +81,7 @@ const tocGroups: TocGroup[] = [
     emoji: '☁️',
     children: [
       { id: 'drive-paths', label: '三个路径配置的区别' },
-      { id: 'drive-auth', label: '扫码 / 短信登录与回收站隔离区' },
+      { id: 'drive-auth', label: '扫码/短信登录、回收站与定时清空' },
     ],
   },
   {
@@ -271,15 +298,17 @@ const cronExamples = [
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl px-4 py-6 md:px-8">
+  <div class="mx-auto max-w-6xl px-4 py-6 md:px-8">
     <!-- Page header -->
     <div class="mb-6 flex items-center gap-3">
       <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary))]/10">
         <BookOpen class="h-5 w-5 text-[hsl(var(--primary))]" />
       </div>
       <div>
-        <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">说明文档</h1>
-        <p class="text-xs text-[hsl(var(--muted-foreground))]">正则重命名、定时表达式等功能的使用说明，点击标题旁的 🔗 可复制该条目的直达链接</p>
+        <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
+        <p class="text-xs text-[hsl(var(--muted-foreground))]">
+          覆盖正则/TMDB 重命名、追剧与 115 离线、Telegram 监控、监控整理与健康巡检、自研 302/CAS/STRM、网盘回收站、AI 助手与自定义插件（同步至 v2.37.9），点击标题旁 🔗 可复制直达链接
+        </p>
       </div>
     </div>
 
@@ -650,30 +679,128 @@ const cronExamples = [
           </div>
         </section>
 
+        <!-- ================= 章节：追剧与 115 离线 ================= -->
+        <div id="drama-offline-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">📺 追剧与 115 离线下载</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="drama-completion" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            📺 追剧进度、TMDB 识别与「已完结」精准口径
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('drama-completion')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">TMDB 全类型搜索与零链接订阅</strong>：新建/编辑追剧任务搜索 TMDB 时默认同时检索<strong>电影 + 剧集</strong>（带类型徽章），选中后自动识别并同步视频类型；支持不填分享链接直接建任务，开启自动搜源后定时从已启用搜索源回填。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">「已完结」精准分组口径</strong>：电影需 TMDB 已上映（<code class="rounded bg-[hsl(var(--muted))] px-1">Released</code>）且已实际转存/入库，剧集需 TMDB 已完结且已追齐至最新集，才会归入「已完结」分组。尚未搜到资源转存的已上映电影会显示<strong>「已上映」</strong>、未追齐的完结剧显示<strong>「全集已出」</strong>，均留在「进行中」，且不会被顶部「停止已完结任务」误停。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务。</li>
+          </ul>
+        </section>
+
+        <section id="offline-115" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🧲 115 离线下载（含 HTTP 直链）、磁力订阅与广告过滤
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('offline-115')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">支持协议（按网盘能力区分）</strong>：115 网盘已全面支持 <code class="rounded bg-[hsl(var(--muted))] px-1">magnet:?</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">http://</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">https://</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">ed2k://</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">ftp://</code> 直链离线（自动拦截空主机与 <code class="rounded bg-[hsl(var(--muted))] px-1">localhost</code>/回环地址）；每 5 分钟自动轮询进度。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">离线广告文件自动过滤</strong>：可在离线下载页配置屏蔽扩展名（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.url/.html/.apk</code>）、屏蔽关键词、自定义正则、最小视频体积与小文本清理，支持先预演再执行；离线完成后自动过滤广告并唤醒同目录离线监控源整理入库。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">磁力 RSS / Torznab 订阅源</strong>：内置常见磁力 RSS 与 Torznab 预设，按关键词、包含/排除正则、文件大小范围定时抓取并按 <code class="rounded bg-[hsl(var(--muted))] px-1">info_hash</code> 幂等去重推送至 115 离线队列。</li>
+          </ul>
+        </section>
+
+        <!-- ================= 章节：Telegram 机器人与群组监控 ================= -->
+        <div id="telegram-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">✈️ Telegram 机器人与群组监控</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="telegram-bot" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🤖 Telegram 机器人自动捕获
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('telegram-bot')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li>在顶栏「自动化 → Telegram 监控」配置 <code class="rounded bg-[hsl(var(--muted))] px-1">Bot Token</code>、管理员 User ID 与允许捕获的群组/频道 ID（填 <code class="rounded bg-[hsl(var(--muted))] px-1">*</code> 允许全部进群），支持自定义 API Host 反代与 SOCKS5/HTTP 代理。</li>
+            <li>私聊发送或群组转发含磁力/网盘分享链接（115/夸克/天翼/阿里/123/UC 等）的帖子时，自动按包含/排除关键词过滤，磁力推给 115 离线、网盘分享链立即创建转存，并可选在聊天内回复执行结果。</li>
+          </ul>
+        </section>
+
+        <section id="telegram-mtproto" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            📡 个人账号群组监控（MTProto）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('telegram-mtproto')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li>镜像已内置 <code class="rounded bg-[hsl(var(--muted))] px-1">telethon</code>：填写从 <code class="rounded bg-[hsl(var(--muted))] px-1">my.telegram.org</code> 申请的 <code class="rounded bg-[hsl(var(--muted))] px-1">api_id</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">api_hash</code> 与手机号，通过验证码（含 2FA 两步验证）登录，密钥与会话全程经 Fernet 加密落库。</li>
+            <li>登录后一键「拉取我的群组与频道」，自由勾选任意公开或私密资源频道开启实时监听；也可在「捕获记录与测试」页粘贴频道帖子离线预演正则与链接提取效果，失败记录支持一键重试。</li>
+          </ul>
+        </section>
+
+        <!-- ================= 章节：监控整理与媒体库健康 ================= -->
+        <div id="library-ops-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🧹 监控整理、库内重整与媒体库健康</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="monitor-classify" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🗂️ 默认分类规则与库内重整
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('monitor-classify')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">库内重整与路径先验解锁</strong>：支持先「生成预览差异」再后台分批应用，内置单任务并发控制与频控退避、实时进度轮询及一键回滚；针对历史落入「未分类」目录的作品，勾选忽略路径先验（<code class="rounded bg-[hsl(var(--muted))] px-1">ignore_path_prior</code>）即可按 TMDB 重新归入正确分类。</li>
+          </ul>
+        </section>
+
+        <section id="library-health" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🩺 媒体库健康分档巡检与 Emby 漂移对账
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('library-health')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">分辨率分档码率口径</strong>：HD/4K 电影默认低码率阈值 <code class="rounded bg-[hsl(var(--muted))] px-1">8 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">4 Mbps</code>；标清（&lt;720p）电影 <code class="rounded bg-[hsl(var(--muted))] px-1">3 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">2 Mbps</code>（均支持环境变量自定义）。缺少码率/分辨率元数据的条目单列为 <strong>「缺少码率/分辨率」提示项</strong>，不误报为严重异常。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">两级忽略规则</strong>：默认忽略 <code class="rounded bg-[hsl(var(--muted))] px-1">**/综艺/**,**/预告/**,**/花絮/**</code>（可通过 <code class="rounded bg-[hsl(var(--muted))] px-1">LIBRARY_HEALTH_IGNORE_GLOBS</code> 调整），并支持在媒体目录放置更高优先级的 <code class="rounded bg-[hsl(var(--muted))] px-1">.healthignore</code> 文件精细排除。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">告警分级与 Emby 对账</strong>：系统自检仅在存在<strong>严重项（severe）</strong>时标黄告警，提示项（info）仅作参考展示；Emby 漂移对账会自动排除尚未挂载 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 的 Emby 媒体库，聚焦真实缺漏与死链。</li>
+          </ul>
+        </section>
+
         <!-- ================= 章节：302 代理 / CAS / STRM ================= -->
         <div id="dl302-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
-          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🌐 302 代理 / CAS / STRM</h2>
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🌐 自研 302 / CAS / STRM</h2>
           <div class="h-px flex-1 bg-[hsl(var(--border))]" />
         </div>
 
         <!-- ===== 概念速览 ===== -->
         <section id="dl302-overview" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🌐 概念速览
+            🌐 概念速览（100% 纯 Python 引擎）
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('dl302-overview')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>「设置 → 302 代理」管理 DL302 服务，涉及三个核心概念：</p>
+            <p>自 v2.33.0 起已彻底移除外部 Go <code class="rounded bg-[hsl(var(--muted))] px-1">dl302</code> 进程，全部 302 直连、流式反代、CAS 秒传与 STRM 均由内置纯 Python FastAPI + Nginx 统一承担，仅需映射统一端口（容器内 <code class="rounded bg-[hsl(var(--muted))] px-1">5115</code>，宿主机按需映射到如 <code class="rounded bg-[hsl(var(--muted))] px-1">5116</code>）：</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">302 直连</strong>：播放时不经过服务器中转流量，而是返回一个 302 跳转，让播放器直接从网盘下载，服务器只负责解析出真实下载地址，几乎不占带宽。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">CAS（秒传数据）</strong>：预先下载网盘文件计算哈希，生成 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 元数据文件并上传回网盘。之后转存同一文件时可用哈希「秒传」，无需真正下载。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">STRM</strong>：生成只包含播放地址的 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 文本文件，Emby/Jellyfin 等媒体库扫描到后直接按地址播放，无需下载整个文件。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">302 直连与流式反代（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code>）</strong>：天翼/115/移动/123/阿里 5 盘走真 302 跳转让播放器直连网盘 CDN，几乎零带宽占用；夸克/UC/光鸭 3 盘走流式反代 + 片头片尾快缓，不泄露 Cookie。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">CAS（内容寻址秒传）</strong>：单遍流式计算多网盘哈希并写入本地 WAL 缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">cas_hash_cache</code>）与 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车清单，支持跨盘零流量秒传与 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/cas/</code> 多源故障转移播放。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">STRM</strong>：生成指向 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/...</code> 的 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 文本文件，供 Emby / Jellyfin / 飞牛影视扫描入库直接播放。</li>
             </ul>
             <p class="text-[hsl(var(--muted-foreground))]">
-              302 直连需保留端口 <strong class="text-[hsl(var(--foreground))]">5115 / 9000</strong>（5115 为统一代理端口）。
-              不建议把 5115 直接暴露公网，推荐用反代代理 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl</code> 路径。
+              不建议把管理后台直接暴露公网；若需外网播放，推荐反向代理时按需仅开放 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 播放路径并配置 HTTPS。
             </p>
           </div>
         </section>
@@ -715,8 +842,8 @@ const cronExamples = [
             </table>
           </div>
           <div class="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-            <strong class="text-emerald-700 dark:text-emerald-300">✨ v2.32.0 自研 Python CAS 秒传与多源故障转移：</strong>
-            内置纯 Python CAS 引擎已全面接管 <code class="rounded bg-[hsl(var(--muted))] px-1">/api/dl302/cas/*</code>（可通过 <code class="rounded bg-[hsl(var(--muted))] px-1">GET /api/dl302/cas/engine</code> 查看缓存统计）：支持 8 大源盘流式多哈希、7 盘零流量原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘），并在 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/</code> 生成标准 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 清单；通过 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 播放 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 时会自动按「真 302 优先 → 故障自动切换备源」调度播放；跨盘搬运（夸克→天翼）也会自动复用 CAS 哈希缓存优先零流量秒传！
+            <strong class="text-emerald-700 dark:text-emerald-300">✨ 自研 Python CAS 秒传、只读试算与跨盘搬运：</strong>
+            内置纯 Python CAS 引擎支持 8 大源盘流式多哈希、7 盘零流量原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（不创建任何文件，严格区分真实命中 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与预检就绪 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及跨账号严格 MD5 核验哈希复用。通过 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/cas/{path}</code> 播放 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车时自动按「真 302 优先 → 故障自动切换备源」调度；跨盘搬运（如天翼 ↔ 115、夸克 → 天翼）也会自动复用缓存优先秒传，并支持冲突跳过防重复副本与 <code class="rounded bg-[hsl(var(--muted))] px-1">switch_strm=false</code> 不扰动现有 STRM。
           </div>
         </section>
 
@@ -769,7 +896,7 @@ const cronExamples = [
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">生成模式</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">自动：合并所有账号结果，链接统一指向 /dl/auto；独立：按账号名生成一级目录，链接带 account 参数区分账号。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">自动（flat）：合并所有账号目录结构，链接指向对应驱动 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/{drive}/...</code>；独立（independent）：按账号名隔离一级目录，多账号同名文件互不冲突。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">STRM 生成目录</td>
@@ -777,7 +904,11 @@ const cronExamples = [
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">前缀 URL</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">.strm 文件内播放地址的前缀（如 http://192.168.1.10:9978），应为媒体库服务器可访问到本服务的地址。留空时访问时自动回填。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">.strm 文件内播放地址的前缀（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.10:5115</code> 或宿主机映射端口 <code class="rounded bg-[hsl(var(--muted))] px-1">:5116</code>），应为媒体库与播放器可访问到本服务的地址。</td>
+                </tr>
+                <tr class="border-t border-[hsl(var(--border))]">
+                  <td class="px-3 py-2 font-medium">首次全量 4 项防护</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">内置单飞并发锁（防重复触发）、刷新限流退避、中断断点续传，以及按账号同步时的孤儿清理降级保护（单盘同步绝不误删其他网盘的 .strm；清理孤儿请执行不指定账号的全量同步）。</td>
                 </tr>
               </tbody>
             </table>
@@ -793,7 +924,7 @@ const cronExamples = [
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>「反代设置」用于把 Emby/Jellyfin/飞牛影视等媒体服务的请求代理出去，并在播放时拦截下载请求改为 302 直连。每个反代目标包含：</p>
+            <p>「反代设置」用于把 Emby/Jellyfin/飞牛影视等媒体服务的请求代理出去，并在播放时拦截下载请求改为 302 直连（默认关闭 <code class="rounded bg-[hsl(var(--muted))] px-1">REVERSE_PROXY_302_ENABLED=0</code> 零开销，按需开启）。每个反代目标包含：</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">系统类型</strong>：飞牛影视＝响应改写模式；Emby/Jellyfin＝下载接口 302 拦截；通用透传＝纯代理不干预。</li>
               <li><strong class="text-[hsl(var(--foreground))]">目标地址</strong>：被代理的媒体服务真实地址（如 http://192.168.1.100:8096）。</li>
@@ -866,7 +997,7 @@ const cronExamples = [
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）均支持在「添加/编辑网盘账号」抽屉内直接发短信登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">删除分级与天翼软删除隔离区</strong>：夸克/UC/115 删除走原生回收站（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">recycle/recover</code> 一键还原并轮询异步任务）；天翼云盘等永久删除网盘默认启用软删除隔离区，先移入 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 保留 30 天（可一键原路还原），彻底杜绝误删惨案。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115 回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；其中 <strong>115 网盘</strong>支持在账号编辑抽屉开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空，并填 115 6 位回收站安全密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动执行）；天翼云盘等永久删除网盘默认走软删除隔离区，先移入 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 保留 30 天并支持一键原路还原。</li>
             </ul>
           </div>
         </section>
@@ -1068,11 +1199,12 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-2 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">网络搜索 (net)</strong>：内置聚合网络资源搜索，开箱即用，仅需启用。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">CloudSaver</strong>：对接自建 CloudSaver 服务，需填服务器地址、用户名、密码。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">盘搜 (pansou)</strong>：对接 pansou 搜索服务，需填服务器地址。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">内置聚合 (net)</strong>：内置公共聚合网盘资源搜索，开箱即用，支持直接按影视名检索。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">CloudSaver / 盘搜 (PanSou)</strong>：对接自建 CloudSaver（支持多 TG 频道聚合，读超时默认放宽至 <strong>25 秒</strong>，可由 <code class="rounded bg-[hsl(var(--muted))] px-1">CLOUDSAVER_READ_TIMEOUT_SECONDS</code> 覆盖）与 PanSou；自建源连续失败 3 次触发短熔断仅 <strong>60 秒</strong> 自动恢复（外部公网/会员站为 10 分钟）。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">聚影（jying.top）与 Re0（re0.me）115 专属资源站</strong>：支持 Cookie 认证、每日定时自动签到、设置页独立出站代理与聚影 FlareSolverr 过盾接口；自动追剧搜源时仅在目标或已启用账号包含 115 网盘时按需调用，避免白耗频率与封号风险。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">磁力 RSS / Torznab</strong>：供 115 离线与磁力订阅源检索磁力种子，自动关联广告过滤与整理入库。</li>
           </ul>
-          <p class="mt-2 text-sm text-[hsl(var(--muted-foreground))]">启用后在「资源搜索」页面即可聚合检索，搜索结果可一键创建追剧任务。</p>
+          <p class="mt-2 text-sm text-[hsl(var(--muted-foreground))]">启用后在「资源搜索」弹窗或追剧自动搜源中即可聚合检索，所有凭据（JWT / Cookie / 密码）接口均已脱敏，绝不向前端明文回显。</p>
         </section>
 
         <!-- ===== OpenList ===== -->

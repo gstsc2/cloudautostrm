@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.9',
+    tag: 'UI 排版对齐 & 手册同步',
+    title: 'Telegram 监控与订阅中心宽屏居中修复 + 站内用户手册升级 + 离线直链私有网段拦截（零新迁移）',
+    highlights: [
+      'TelegramPage 与 SubscriptionsHubPage 统一接入 max-w-7xl 居中容器、标准页头图标与胶囊标签栏，解决宽屏贴边失衡问题',
+      '站内用户手册 DocsPage.vue 全面同步至 v2.37.9：新增追剧与 115 离线、Telegram 监控、监控整理与媒体库健康 3 大章节，并清除已下线 Go dl302 口径',
+      '115 离线直链主机校验 _is_blocked_direct_host() 补齐 ip.is_private (10/8, 172.16/12, 192.168/16)、保留/多播与 *.local 拦截，与全站 net_safety 一致',
+    ],
+  },
+  {
     version: 'v2.37.8',
     tag: '115 离线直链放开',
     title: 'D-39 放开 115 离线下载 HTTP(S) / ed2k / FTP 直链与按网盘能力分协议校验（零新迁移）',
@@ -120,7 +130,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.8）
+                更新记录（最新 v2.37.9）
               </h2>
             </div>
             <button
