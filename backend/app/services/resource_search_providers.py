@@ -1286,10 +1286,22 @@ class JuyingProvider(SearchProvider):
                         error_class="RateLimited",
                         elapsed_ms=int((_t.monotonic() - started) * 1000),
                     )
-                if r.status_code in (401, 403):
+                if r.status_code == 401:
                     return ProviderResult(
                         error="聚影个人 API Key 无效或已撤销，请前往 jying.top 个人中心重新获取",
                         error_class="AuthFailed",
+                        elapsed_ms=int((_t.monotonic() - started) * 1000),
+                    )
+                if r.status_code == 403:
+                    body_preview = (r.text or "").strip().lower()
+                    is_waf = "<html" in body_preview or "cloudflare" in body_preview or "just a moment" in body_preview
+                    return ProviderResult(
+                        error=(
+                            "聚影触发站点防爬盾/IP 风控拦截（HTTP 403），请在「设置 → 出站代理」配置代理或过盾服务后重试"
+                            if is_waf
+                            else "聚影个人 API Key 已被风控或无权限（HTTP 403），请前往 jying.top 检查 Key 状态"
+                        ),
+                        error_class="RateLimited" if is_waf else "AuthFailed",
                         elapsed_ms=int((_t.monotonic() - started) * 1000),
                     )
                 r.raise_for_status()

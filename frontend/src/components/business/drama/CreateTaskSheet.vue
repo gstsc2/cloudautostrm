@@ -1507,6 +1507,27 @@ function handleRunOnce() {
   emit('run-once', payload)
 }
 
+const lastSubModalClosedAt = ref(0)
+watch(showResourceSearch, (val, prev) => {
+  if (prev && !val) lastSubModalClosedAt.value = Date.now()
+})
+
+function handleOverlayClick() {
+  // 子弹窗开启中或刚关闭的 350ms 保护期内，禁止点击遮罩穿透关闭主表单，避免丢失未保存内容
+  if (showResourceSearch.value || backupPreviewVisible.value || showPathBrowser.value || showTmdbSearch.value || showPreviewModal.value) {
+    return
+  }
+  if (Date.now() - lastSubModalClosedAt.value < 350) {
+    return
+  }
+  // 已有未保存的新建/修改内容时，阻止误触空白处直接丢失表单，引导点右上角 × 或「取消」
+  if (!isEditing.value && (state.taskname.trim() || state.shareurl.trim() || state.auto_search_enabled)) {
+    toast.info('表单尚未保存，如需放弃请点击右上角 × 或左下角「取消」')
+    return
+  }
+  resetAndClose()
+}
+
 function resetAndClose() {
   resetForm()
   previewItems.value = []
@@ -1768,7 +1789,7 @@ function getTmdbPoster(item: TMDBBrief): string {
     <Transition name="sheet-right">
       <div v-if="props.open" class="fixed inset-0 z-50 flex justify-end">
         <!-- Overlay -->
-        <div class="absolute inset-0 bg-black/50 transition-opacity" @click="resetAndClose" />
+        <div class="absolute inset-0 bg-black/50 transition-opacity" @mousedown.self="handleOverlayClick" />
         <!-- Panel -->
         <div class="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
           <!-- Header -->

@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.10',
+    tag: 'SIGSEGV 根治 & 天翼回收站',
+    title: '修复 Alpine 线程栈 SIGSEGV 导致 /suggestions/verify 502 + 追剧表单防误关 + 天翼原生回收站定时清空（零新迁移）',
+    highlights: [
+      'app/main.py 提升新线程栈至 2 MiB（threading.stack_size）并开启 faulthandler，share_preview_batch 加单账号适配器锁，根治 Alpine musl 并发崩溃 502',
+      'CreateTaskSheet 遮罩防误关未保存新建表单，ResourceSearchDialog 校验异常保留可选，聚影搜索区分 401 Key 无效与 403 WAF 风控',
+      '新增天翼云盘原生回收站（listRecycleBinFiles + CLEAR_RECYCLE）按保留天数定时自动清空，保留 /_回收/ 防误删；回归 30/30 全绿',
+    ],
+  },
+  {
     version: 'v2.37.9',
     tag: 'UI 排版对齐 & 手册同步',
     title: 'Telegram 监控与订阅中心宽屏居中修复 + 站内用户手册升级 + 离线直链私有网段拦截（零新迁移）',
@@ -130,7 +140,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.9）
+                更新记录（最新 v2.37.10）
               </h2>
             </div>
             <button

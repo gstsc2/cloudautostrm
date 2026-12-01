@@ -1277,7 +1277,7 @@ def purge_expired_soft_delete_items(
         dt = str(acc.drive_type or "").strip().lower()
         semantics = get_adapter_delete_semantics(None, dt)
         supports_recycle = get_adapter_supports_recycle(None, dt)
-        if dt == "115":
+        if dt in ("115", "cloud189"):
             cfg = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
             auto_clean = _parse_bool_flag(cfg.get("recycle_auto_clean_enabled")) if isinstance(cfg, dict) else False
             if auto_clean:
@@ -1315,11 +1315,14 @@ def purge_expired_soft_delete_items(
     if not expired and not recycle_clean_targets:
         if skipped_accounts:
             skipped_names = "、".join(x["account"] for x in skipped_accounts)
-            disabled_115 = [x["account"] for x in skipped_accounts if x.get("reason") == "recycle_auto_clean_disabled"]
+            disabled_115 = [x["account"] for x in skipped_accounts if x.get("reason") == "recycle_auto_clean_disabled" and x.get("drive_type") == "115"]
+            disabled_189 = [x["account"] for x in skipped_accounts if x.get("reason") == "recycle_auto_clean_disabled" and x.get("drive_type") == "cloud189"]
             unsupported_other = [x["account"] for x in skipped_accounts if x.get("reason") == "supports_recycle=false"]
             hints: list[str] = []
             if disabled_115:
                 hints.append(f"115 账号（{'、'.join(disabled_115)}）未开启「定时自动清空回收站」（可在网盘账号设置中开启）")
+            if disabled_189:
+                hints.append(f"天翼账号（{'、'.join(disabled_189)}）未开启「定时自动清空原生回收站」（可在网盘账号设置中开启）")
             if unsupported_other:
                 hints.append(f"{'、'.join(unsupported_other)} 暂不支持接口清空回收站，需到对应 App 清空")
             msg = f"无到期软删除记录；已跳过 {len(skipped_accounts)} 个账号（{skipped_names}）：{'；'.join(hints)}"
@@ -1365,9 +1368,10 @@ def purge_expired_soft_delete_items(
             errors.append(err_msg)
             logger.warning("到期软删除真删失败 %s", err_msg)
 
-    # v2.37.6: 115 等原生回收站定时/手动按保留天数或全量清空
+    # v2.37.6 / v2.37.10: 115 与天翼云盘原生回收站定时/手动按保留天数或全量清空
     for acc, keep_days, recycle_pwd in recycle_clean_targets:
         acc_id = int(acc.id)
+        dt_label = "天翼" if str(acc.drive_type or "").lower() == "cloud189" else str(acc.drive_type or "网盘")
         touched_account_ids.add(acc_id)
         try:
             _account, adapter = _load_account_and_adapter(db, acc_id, adapter_override=adapter_override)
@@ -1376,9 +1380,16 @@ def purge_expired_soft_delete_items(
             if keep_days == 0:
                 resp = adapter.recycle_clean(record_ids=None, password=recycle_pwd)
                 if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(str((resp or {}).get("message") or "清空 115 回收站失败"))
-                recycle_cleaned_accounts += 1
-                purged_total += 1
+                    raise RuntimeError(str((resp or {}).get("message") or f"清空 {dt_label} 回收站失败"))
+                cleaned_n = (resp.get("data") or {}).get("cleaned") if isinstance(resp.get("data"), dict) else None
+                if cleaned_n is None:
+                    recycle_cleaned_accounts += 1
+                    purged_total += 1
+                else:
+                    cleaned_int = max(0, int(cleaned_n))
+                    purged_total += cleaned_int
+                    if cleaned_int > 0:
+                        recycle_cleaned_accounts += 1
             else:
                 cutoff_ts = now_ts - keep_days * 86400
                 expired_rids: list[str] = []
@@ -1401,14 +1412,14 @@ def purge_expired_soft_delete_items(
                 if expired_rids:
                     resp = adapter.recycle_clean(record_ids=expired_rids, password=recycle_pwd)
                     if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str((resp or {}).get("message") or "清理 115 到期回收站条目失败"))
+                        raise RuntimeError(str((resp or {}).get("message") or f"清理 {dt_label} 到期回收站条目失败"))
                     purged_total += len(expired_rids)
                     recycle_cleaned_accounts += 1
         except Exception as exc:
             failed_total += 1
-            err_msg = f"115 回收站({acc.name}): {humanize_adapter_error(exc)}"
+            err_msg = f"{dt_label} 回收站({acc.name}): {humanize_adapter_error(exc)}"
             errors.append(err_msg)
-            logger.warning("115 回收站自动清空失败 %s", err_msg)
+            logger.warning("%s 回收站自动清空失败 %s", dt_label, err_msg)
 
     status = "success" if failed_total == 0 else ("partial" if purged_total > 0 else "failed")
     summary = f"回收站/软删除过期清理完成：清理 {purged_total} 项 / 失败 {failed_total} 项（涉及 {len(touched_account_ids)} 个账号"

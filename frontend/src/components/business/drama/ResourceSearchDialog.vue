@@ -314,8 +314,9 @@ async function verifyItems(runId: number, items: TaskSuggestionItem[]) {
       markLargestAndSort(items)
     } catch {
       if (runId !== search.runId) return
-      for (const it of items) {
-        if (shareurls.includes(it.shareurl)) it.verify = false
+      // 校验接口网络异常或临时 5xx 时，保留链接为待确认态（可点击选择），不误标全部链接为失效不可选
+      if (!search.message) {
+        search.message = '部分链接实时校验暂时不可用，仍可直接点击条目选用或预览'
       }
     }
     await sleep(120 + Math.floor(Math.random() * 180))
@@ -419,7 +420,7 @@ watch(
   <Teleport to="body">
     <div v-if="visible" class="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6">
       <!-- Overlay -->
-      <div class="absolute inset-0 bg-black/60" @click="close" />
+      <div class="absolute inset-0 bg-black/60" @mousedown.self="close" />
 
       <!-- Panel -->
       <div class="modal-surface relative z-10 flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden">

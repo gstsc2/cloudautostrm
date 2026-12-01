@@ -1,14 +1,18 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.37.9 Telegram/订阅中心排版统一 + 用户手册全面更新版（零新迁移）**（Alembic Schema Head：`20260911_ai_agent`，OpenAPI 390 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.37.10 Alpine 线程栈 SIGSEGV 修复 + 追剧表单防误关 + 天翼原生回收站定时清空版（零新迁移）**（Alembic Schema Head：`20260911_ai_agent`，OpenAPI 390 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
 
+- **v2.37.10 Alpine 线程栈 SIGSEGV 修复 + 追剧表单防误关 + 天翼原生回收站定时清空版（零新迁移，OpenAPI 390 路由，零新依赖）**：
+  - `app/main.py` 提升新线程栈至 `2 MiB` 并开启 `faulthandler`，`share_preview_batch.py` 加单账号适配器调用锁，根治 `POST /api/tasks/suggestions/verify` 在 Alpine musl 下并发触发 `SIGSEGV → 502`；
+  - `CreateTaskSheet.vue` 遮罩防穿透与未保存表单防误关，`ResourceSearchDialog.vue` 校验失败不再误标全量不可选，`JuyingProvider` 区分 `401` Key 无效与 `403` 防爬盾/风控；
+  - 新增天翼云盘官方原生回收站定时自动清空（`listRecycleBinFiles.action` + `CLEAR_RECYCLE`，零迁移开关 `recycle_auto_clean_enabled` + `recycle_keep_days`，复用每日 `03:15` 清理任务）。
 - **v2.37.9 Telegram/订阅中心排版统一 + 用户手册全面更新版（零新迁移，OpenAPI 390 路由，零新依赖）**：
   - 修复 `TelegramPage.vue` `PageHeader` 缺图标/副标题、页签样式不统一以及主体铺满全屏无左右边距的问题，并同步为 `SubscriptionsHubPage.vue` 补齐 `mx-auto max-w-7xl` 居中容器；
   - 用户手册（`DocsPage.vue`）全面同步至 `v2.37.9`：新增追剧与 115 离线（含 HTTP 直链/广告过滤/磁力订阅）、Telegram Bot/MTProto 监控、监控整理与媒体库健康分档巡检 3 大章节，并清除旧 Go `dl302 :9000` 口径、补全纯 Python `/dl2/` & CAS、STRM 全量防护、115 回收站定时清空与聚影/Re0/CloudSaver 说明；

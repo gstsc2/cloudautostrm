@@ -67,7 +67,7 @@ export async function verifyTaskSuggestions(shareurls: string[], account_name?: 
   const { data } = await http.post<TaskSuggestionVerifyResponse>(
     '/tasks/suggestions/verify',
     { shareurls: urls, account_name: account_name ?? null },
-    { timeout: 120000, headers: { 'X-Retryable': '1' } },
+    { timeout: 120000, headers: { 'X-Retryable': '1', 'X-Silent-Toast': '1' } },
   )
   return data
 }

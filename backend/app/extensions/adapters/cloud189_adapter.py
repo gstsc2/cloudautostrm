@@ -3490,3 +3490,199 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": save_as_top_fids}}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {"save_as": {"save_as_top_fids": []}}}
+
+    # ── v2.37.10: 天翼云盘官方原生回收站列表与定期清空（CLEAR_RECYCLE 批量任务） ──
+    supports_recycle_clean: bool = True
+
+    @staticmethod
+    def _parse_cloud189_recycle_ts(raw_time: Any) -> int:
+        """将天翼回收站时间字符串（如 '2026-11-29 01:36:54'，东八区）解析为 UTC Unix 时间戳。"""
+        txt = str(raw_time or "").strip()
+        if not txt:
+            return 0
+        if txt.isdigit():
+            try:
+                val = int(txt)
+                return val // 1000 if val > 10_000_000_000 else val
+            except ValueError as exc:
+                logger.debug("cloud189 parse digit ts failed (%r): %s", txt, exc)
+                return 0
+        try:
+            from datetime import datetime, timezone, timedelta
+
+            dt = datetime.strptime(txt[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
+            return int(dt.timestamp())
+        except Exception as exc:
+            logger.debug("cloud189 parse recycle time failed (%r): %s", txt, exc)
+            return 0
+
+    def recycle_list(self, page: int = 1, size: int = 50) -> List[Dict[str, Any]]:
+        """列出天翼云盘官方原生回收站文件与目录（/api/open/file/listRecycleBinFiles.action）。"""
+        self._ensure_login()
+        p = max(1, int(page or 1))
+        ps = max(1, min(int(size or 50), 100))
+        url = f"{self.HOST_URL}/api/open/file/listRecycleBinFiles.action"
+        resp = self._request(
+            "GET",
+            url,
+            params={"pageNum": p, "pageSize": ps, "iconOption": 1, "family": "false"},
+            timeout=15,
+            raise_status=False,
+        )
+        resp.raise_for_status()
+        payload = resp.json() if resp.text else {}
+        if not isinstance(payload, dict) or self._has_api_error(payload):
+            msg = str((payload or {}).get("res_message") or (payload or {}).get("msg") or "获取天翼回收站列表失败")
+            raise RuntimeError(msg)
+
+        meta_cache: Dict[str, Dict[str, Any]] = getattr(self, "_recycle_item_meta", None) or {}
+        out: List[Dict[str, Any]] = []
+        for is_dir, key in ((True, "folderList"), (False, "fileList")):
+            raw_items = payload.get(key) or []
+            if not isinstance(raw_items, list):
+                continue
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                rid = str(it.get("id") or it.get("fileId") or "").strip()
+                if not rid:
+                    continue
+                name = str(it.get("name") or it.get("fileName") or "").strip()
+                size_val = 0 if is_dir else int(it.get("size") or 0)
+                dtime = self._parse_cloud189_recycle_ts(it.get("lastOpTime") or it.get("createDate"))
+                meta_cache[rid] = {"fileId": rid, "fileName": name, "isFolder": 1 if is_dir else 0}
+                out.append(
+                    {
+                        "record_id": rid,
+                        "id": rid,
+                        "fid": rid,
+                        "file_name": name,
+                        "size": size_val,
+                        "is_dir": is_dir,
+                        "dtime": dtime,
+                        "last_op_time": str(it.get("lastOpTime") or it.get("createDate") or ""),
+                        "path_str": str(it.get("pathStr") or ""),
+                    }
+                )
+        self._recycle_item_meta = meta_cache
+        return out
+
+    def _run_clear_recycle_batch(self, task_infos: List[Dict[str, Any]]) -> int:
+        """提交天翼原生回收站彻底删除批量任务（type=CLEAR_RECYCLE）并轮询完成。"""
+        if not task_infos:
+            return 0
+        task_id = self._open_batch_create_task("CLEAR_RECYCLE", task_infos, "")
+        max_tries = max(60, len(task_infos) * 2)
+        for _ in range(max_tries):
+            chk = self._open_batch_check_task("CLEAR_RECYCLE", task_id)
+            status = chk.get("taskStatus")
+            if status in (4, "4", 2, "2"):
+                succeeded = chk.get("successedCount")
+                try:
+                    return int(succeeded) if succeeded is not None else len(task_infos)
+                except (TypeError, ValueError) as exc:
+                    logger.debug("cloud189 parse clear recycle count failed (%r): %s", succeeded, exc)
+                    return len(task_infos)
+            if status in (5, "5", -1, "-1"):
+                msg = str(chk.get("taskErrorMsg") or chk.get("res_message") or chk.get("msg") or "清空天翼回收站失败")
+                raise RuntimeError(msg)
+            time.sleep(0.5)
+        raise RuntimeError(f"清空天翼回收站批量任务超时（taskId={task_id}）")
+
+    def recycle_clean(
+        self,
+        record_ids: Optional[List[str]] = None,
+        *,
+        password: str = "",
+    ) -> Dict[str, Any]:
+        """彻底清理天翼云盘官方原生回收站（record_ids=None 时全量清空，否则仅彻底清理指定 ID）。"""
+        del password  # 天翼原生回收站清空复用当前登录态，无需额外安全密码
+        self._ensure_login()
+        meta_cache: Dict[str, Dict[str, Any]] = dict(getattr(self, "_recycle_item_meta", None) or {})
+        targets: List[Dict[str, Any]] = []
+
+        if record_ids is None:
+            # 全量清空：分页拉取原生回收站全部条目后按 50 条/批执行 CLEAR_RECYCLE
+            seen_ids: set[str] = set()
+            for page_no in range(1, 51):
+                batch_items = self.recycle_list(page=page_no, size=100)
+                if not batch_items:
+                    break
+                for it in batch_items:
+                    rid = str(it.get("record_id") or "").strip()
+                    if not rid or rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    targets.append(
+                        {
+                            "fileId": rid,
+                            "fileName": str(it.get("file_name") or ""),
+                            "isFolder": 1 if it.get("is_dir") else 0,
+                        }
+                    )
+                if len(batch_items) < 100:
+                    break
+        else:
+            clean_ids = [str(x).strip() for x in record_ids if str(x).strip()]
+            missing = [rid for rid in clean_ids if rid not in meta_cache]
+            if missing:
+                # 若调用方未先调 recycle_list，补拉前几页补齐 fileName/isFolder 元数据
+                for page_no in range(1, 11):
+                    page_items = self.recycle_list(page=page_no, size=100)
+                    if not page_items:
+                        break
+                    meta_cache.update(getattr(self, "_recycle_item_meta", None) or {})
+                    if all(rid in meta_cache for rid in clean_ids):
+                        break
+                    if len(page_items) < 100:
+                        break
+            for rid in clean_ids:
+                meta = meta_cache.get(rid)
+                targets.append(
+                    dict(meta)
+                    if meta is not None
+                    else {"fileId": rid, "fileName": "", "isFolder": 0}
+                )
+
+        if not targets:
+            return {"code": 0, "message": "天翼原生回收站已为空", "data": {"cleaned": 0}}
+
+        cleaned_total = 0
+        for i in range(0, len(targets), 50):
+            cleaned_total += self._run_clear_recycle_batch(targets[i : i + 50])
+        return {
+            "code": 0,
+            "message": f"已彻底清理天翼原生回收站 {cleaned_total} 项",
+            "data": {"cleaned": cleaned_total},
+        }
+
+
+# v2.37.10: 追加天翼原生回收站定期清空配置项（零数据库迁移，复用账号 config_json）
+Cloud189Adapter.default_config.update(
+    {
+        "recycle_auto_clean_enabled": False,
+        "recycle_keep_days": "30",
+    }
+)
+Cloud189Adapter.config_fields.extend(
+    [
+        {
+            "key": "recycle_auto_clean_enabled",
+            "label": "定时自动清空原生回收站",
+            "description": "默认关闭。开启后，每日定时清理任务（03:15）及手动「清理到期回收站」会在清理 /_回收 隔离区后，自动彻底删除天翼官方回收站中超过保留天数的文件（释放网盘配额）。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
+            "placeholder": "",
+        },
+        {
+            "key": "recycle_keep_days",
+            "label": "原生回收站保留天数",
+            "description": "仅永久清理删除超过该天数的天翼官方回收站条目（默认 30 天）；填 0 表示每次定时任务直接清空全部天翼原生回收站。",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "30",
+        },
+    ]
+)

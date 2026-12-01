@@ -398,6 +398,15 @@ def preview_share_batch(
 
     adapter_cache: dict[str, object] = {}
     adapter_cache_lock = threading.Lock()
+    adapter_call_locks: dict[str, threading.Lock] = {}
+
+    def _get_adapter_call_lock(account_name: str) -> threading.Lock:
+        with adapter_cache_lock:
+            lk = adapter_call_locks.get(account_name)
+            if lk is None:
+                lk = threading.Lock()
+                adapter_call_locks[account_name] = lk
+            return lk
 
     def _get_ready_adapter(account: DriveAccount):
         name = str(getattr(account, "name", "") or "").strip()
@@ -444,8 +453,11 @@ def preview_share_batch(
                 if not pwd_id:
                     last_error = "无法解析分享链接"
                     break
+                acc_key = str(getattr(account, "name", "") or "").strip() or str(id(adapter))
+                acc_lock = _get_adapter_call_lock(acc_key)
                 try:
-                    token_response = adapter.get_stoken(pwd_id, passcode or "")
+                    with acc_lock:
+                        token_response = adapter.get_stoken(pwd_id, passcode or "")
                 except Exception as e:
                     last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {_safe_error(e)}"
                     continue
@@ -455,9 +467,10 @@ def preview_share_batch(
                     last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {str(message)}"
                     continue
                 try:
-                    resolved_pdir_fid, latest_video, video_stats = _auto_resolve_latest_video(
-                        adapter, pwd_id, stoken, extracted_pdir_fid or ""
-                    )
+                    with acc_lock:
+                        resolved_pdir_fid, latest_video, video_stats = _auto_resolve_latest_video(
+                            adapter, pwd_id, stoken, extracted_pdir_fid or ""
+                        )
                 except Exception as e:
                     last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {_safe_error(e)}"
                     continue

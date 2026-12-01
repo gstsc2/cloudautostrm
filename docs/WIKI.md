@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能百科（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.9`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.10`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -266,7 +266,7 @@ TMDB（The Movie Database）驱动海报墙、影视发现与智能改名。在�
 80% 的播放 404 或同步错目录都源于没分清「缓存路径」与「STRM 扫描路径」。此外本节还详解各大网盘扫码/短信认证方式以及防误删回收站机制。
 
 - 手机号短信 + 二维码扫码全打通：夸克支持「网页扫码登录」直接拿到不过期的完整 Cookie；115 支持 8 端型二维码；天翼、中国移动 139（自动换取 Authorization）、123、光鸭均支持直接在「添加/编辑网盘账号」抽屉内发短信登录；天翼账密登录触发二次风控时自动弹短信/图形码窗口。
-- 删除语义分级保护：夸克、UC、阿里云盘、115 删除默认进入各自原生回收站（支持页面还原；v2.37.6 起 115 原生对接 /rb / /rb/revert / /rb/secret_del 支持每日 03:15 按保留天数及可选 6 位安全密钥定时清空）；天翼开放接口原为直接永久删除，cloudautostrm 自动启用 /_回收/YYYY-MM-DD/ 30 天软删隔离区防手抖。
+- 删除语义分级保护：夸克、UC、阿里云盘、115 删除默认进入各自原生回收站（支持页面还原；v2.37.6 起 115 原生对接 /rb / /rb/revert / /rb/secret_del 支持每日 03:15 按保留天数及可选 6 位安全密钥定时清空）；v2.37.10 起天翼云盘同步支持官方原生回收站定时清空（listRecycleBinFiles + CLEAR_RECYCLE，可配 recycle_auto_clean_enabled 与 recycle_keep_days），并保留 /_回收/YYYY-MM-DD/ 30 天软删隔离区双保险防手抖。
 
 ### 账号编辑页三个容易混淆的路径配置对比
 

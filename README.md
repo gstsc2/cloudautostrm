@@ -6,7 +6,7 @@
 
 **10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
 
-[![Version](https://img.shields.io/badge/Version-v2.37.9-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.37.10-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -23,7 +23,7 @@
 >
 > 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
 >
-> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.37.9`**）：
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.37.10`**）：
 > - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302 与 8 MiB 有界窗口流式反代引擎、纯 Python CAS 秒传与 115 原生上传、天翼流式分片直传全面替代；
 > - **云盘 / 本地监控整理 + 后处理链**：规则 / TMDB / AI 三阶识别、`dry_run` 预演强校验、洗版/冗余清理、`.strm → NFO → 刷库 → 通知` 四步闭环；
 > - **效率与运维闭环**：AI 智能体助手（`/agent`，24 工具 + 三档审批）、Telegram Bot & MTProto 监控（`/telegram`）、115 磁力订阅与广告过滤、工作流编排、库内重整（`/tools/library-repair`）、三方差集对账、全站 Fernet 加密与 11 项系统一键自检。
@@ -84,7 +84,7 @@
 | **百度网盘 (`baidu`)** | ✅ | Cookie | 转存 / 签到 | ❌ | ❌ |
 | **迅雷网盘 (`xunlei`)** | ❌ | Token / Cookie | 转存 | ❌ | ❌ |
 
-> \* 注：夸克与 UC 的云端目录整理与 `.strm` 生成依赖有效**网页 Cookie**（夸克支持一键网页扫码自动获取）；天翼永久删除接口内置 **30 天 `/_回收/` 软删除隔离区**，115 支持原生回收站查看/还原/定时清空。
+> \* 注：夸克与 UC 的云端目录整理与 `.strm` 生成依赖有效**网页 Cookie**（夸克支持一键网页扫码自动获取）；天翼除内置 **30 天 `/_回收/` 软删除隔离区**外，自 `v2.37.10` 起与 115 均支持官方原生回收站定时清空。
 
 ### 2. 核心业务与自动化矩阵
 
@@ -110,7 +110,7 @@ cd cloudautostrm
 # 1. 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
 docker build -t cloudautostrm:latest .
 # 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.37.9
+# sh deploy/build-image.sh --tag v2.37.10
 
 # 2. 创建持久化目录并启动（SQLite 默认轻量模式）
 cd deploy
@@ -194,7 +194,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、声明、功能首页图与使用入口
 ├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.37.9 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.37.10 全版本详细变更日志
 ├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
 ├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

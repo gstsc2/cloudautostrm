@@ -1,9 +1,23 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import faulthandler
 import logging
 import os
 from pathlib import Path
+import threading
+
+# v2.37.10: Alpine (musl) 默认线程栈仅 128 KB，在 ThreadPoolExecutor 内执行 TLS/SQLAlchemy/regex 易触发栈溢出 SIGSEGV；
+# 统一提升新建线程栈至 2 MiB 并开启 faulthandler 以便原生异常可追溯。
+try:
+    faulthandler.enable()
+except Exception as _fh_exc:
+    logging.getLogger(__name__).debug("faulthandler.enable skipped: %s", _fh_exc)
+try:
+    if threading.stack_size() < 2 * 1024 * 1024:
+        threading.stack_size(2 * 1024 * 1024)
+except (ValueError, RuntimeError) as _ss_exc:
+    logging.getLogger(__name__).debug("threading.stack_size skipped: %s", _ss_exc)
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError

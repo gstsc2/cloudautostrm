@@ -997,7 +997,7 @@ const cronExamples = [
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）均支持在「添加/编辑网盘账号」抽屉内直接发短信登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115 回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；其中 <strong>115 网盘</strong>支持在账号编辑抽屉开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空，并填 115 6 位回收站安全密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动执行）；天翼云盘等永久删除网盘默认走软删除隔离区，先移入 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 保留 30 天并支持一键原路还原。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115/天翼回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；<strong>115 网盘</strong>与<strong>天翼云盘</strong>均支持在账号编辑抽屉开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空；115 按需填 6 位安全密码，天翼复用登录态无需密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动清理释放空间）；天翼云盘删除文件同时保留 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 软删除隔离区 30 天防误删。</li>
             </ul>
           </div>
         </section>

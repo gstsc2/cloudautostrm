@@ -1754,6 +1754,98 @@ def test_v2378_d39_offline_115_direct_links_and_scheme_isolation(db_session, mon
     assert q1["state"] == "done" and q1["percent"] == 100.0
 
 
+def test_v23710_cloud189_recycle_list_clean_and_scheduled_purge(db_session, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from app.extensions.adapters.cloud189_adapter import Cloud189Adapter
+    from app.models.drive_account import DriveAccount
+    from app.services import drive_trash
+
+    adapter = Cloud189Adapter(cookie="", no_login=True)
+    monkeypatch.setattr(adapter, "_ensure_login", lambda: None)
+
+    now_cst = datetime.now(timezone(timedelta(hours=8)))
+    old_str = (now_cst - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
+    new_str = (now_cst - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+
+    def fake_request(method, url, **kwargs):
+        assert "listRecycleBinFiles.action" in url
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "res_code": 0,
+                "res_message": "成功",
+                "count": 2,
+                "folderList": [
+                    {"id": 1001, "name": "old_folder", "lastOpTime": old_str, "pathStr": "个人文件/媒体库"},
+                ],
+                "fileList": [
+                    {"id": 2002, "name": "new_movie.mkv", "size": 1024, "lastOpTime": new_str, "pathStr": "个人文件/媒体库"},
+                ],
+            },
+        )
+
+    batch_calls: list[tuple[str, list[dict]]] = []
+
+    def fake_create(task_type, task_infos, target_folder_id=""):
+        batch_calls.append((task_type, list(task_infos)))
+        return "tid-189-1"
+
+    def fake_check(task_type, task_id):
+        return {"res_code": 0, "taskStatus": 4, "successedCount": len(batch_calls[-1][1])}
+
+    monkeypatch.setattr(adapter, "_request", fake_request)
+    monkeypatch.setattr(adapter, "_open_batch_create_task", fake_create)
+    monkeypatch.setattr(adapter, "_open_batch_check_task", fake_check)
+
+    # 1) recycle_list 同时解析 folderList 与 fileList
+    rows = adapter.recycle_list(page=1, size=50)
+    assert len(rows) == 2
+    assert {r["record_id"]: r["is_dir"] for r in rows} == {"1001": True, "2002": False}
+
+    # 2) 默认关闭时不清理天翼原生回收站，并写入 skipped_accounts
+    acc_189 = DriveAccount(
+        name="天翼测试",
+        drive_type="cloud189",
+        cookie="",
+        config_json=json.dumps({"recycle_auto_clean_enabled": False, "recycle_keep_days": "30"}),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add(acc_189)
+    db_session.commit()
+
+    res_off = drive_trash.purge_expired_soft_delete_items(
+        db_session, account_id=acc_189.id, trigger="scheduler", adapter_override=adapter
+    )
+    assert res_off["ok"] is True and res_off["purged"] == 0
+    assert batch_calls == []
+    assert res_off["skipped_accounts"][0]["reason"] == "recycle_auto_clean_disabled"
+
+    # 3) 开启 keep_days=30：仅清理超过 30 天的 old_folder (1001)，保留 2 天前的 new_movie.mkv (2002)
+    acc_189.config_json = json.dumps({"recycle_auto_clean_enabled": True, "recycle_keep_days": "30"})
+    db_session.commit()
+    res_30 = drive_trash.purge_expired_soft_delete_items(
+        db_session, account_id=acc_189.id, trigger="scheduler", adapter_override=adapter
+    )
+    assert res_30["ok"] is True and res_30["purged"] == 1 and res_30["recycle_cleaned_accounts"] == 1
+    assert batch_calls == [("CLEAR_RECYCLE", [{"fileId": "1001", "fileName": "old_folder", "isFolder": 1}])]
+
+    # 4) 开启 keep_days=0：全量清空天翼原生回收站（2 项全部 CLEAR_RECYCLE）
+    batch_calls.clear()
+    acc_189.config_json = json.dumps({"recycle_auto_clean_enabled": True, "recycle_keep_days": "0"})
+    db_session.commit()
+    res_all = drive_trash.purge_expired_soft_delete_items(
+        db_session, account_id=acc_189.id, trigger="scheduler", adapter_override=adapter
+    )
+    assert res_all["ok"] is True and res_all["purged"] == 2 and res_all["recycle_cleaned_accounts"] == 1
+    assert len(batch_calls) == 1 and batch_calls[0][0] == "CLEAR_RECYCLE"
+    assert {x["fileId"] for x in batch_calls[0][1]} == {"1001", "2002"}
+
+
+
 
 
 

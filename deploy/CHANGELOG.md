@@ -5,6 +5,24 @@
 
 ---
 
+## [v2.37.10] - 2026-12-01（修复 Alpine 线程栈 SIGSEGV 导致 /suggestions/verify 502 + 新建追剧表单防误关 + 天翼云盘原生回收站定时清空，零新迁移）
+
+> **交付范围**：
+> 1. **根治 `POST /api/tasks/suggestions/verify` 触发 `uvicorn SIGSEGV → HTTP 502` 故障**：
+>    - [app/main.py](./backend/app/main.py) 启动时开启 `faulthandler.enable()` 并将新线程栈由 Alpine (musl) 默认 `128 KB` 提升至 `2 MiB`（`threading.stack_size(2 * 1024 * 1024)`），根治 `ThreadPoolExecutor` 内执行 OpenSSL/TLS + SQLAlchemy + `guessit` 正则的栈溢出崩溃；
+>    - [share_preview_batch.py](./backend/app/services/share_preview_batch.py) 新增单账号适配器调用锁（`adapter_call_locks`），杜绝并发线程同时操作同一非线程安全 `requests.Session` 引发竞态或 C 扩展崩溃。
+> 2. **修复「一键追剧 → 开启自动搜源 → 搜索资源」误触退出丢表单与校验异常误标不可选**：
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 遮罩层改用 `@mousedown.self="handleOverlayClick"`：子弹窗开启中、刚关闭的 350ms 保护期内、以及新建表单存在未保存输入（任务名/分享链接/自动搜源）时禁止点击空白处直接丢弃关闭，并给出明确引导提示；
+>    - [ResourceSearchDialog.vue](./frontend/src/components/business/drama/ResourceSearchDialog.vue) 与 [api/resourceSearch.ts](./frontend/src/api/resourceSearch.ts) 遮罩改 `@mousedown.self`，校验接口加 `X-Silent-Toast: 1` 且网络/5xx 异常时不再把全部结果误标为失效不可选，改为保留可选并展示内联温和提示；
+>    - [resource_search_providers.py](./backend/app/services/resource_search_providers.py) 聚影搜索区分 `401`（Key 无效）与 `403`（WAF/防爬盾/风控拦截），不再把风控 403 误报为 Key 失效。
+> 3. **新增天翼云盘官方原生回收站定时自动清空（零迁移，复用每日 `03:15` 清理任务）**：
+>    - [cloud189_adapter.py](./backend/app/extensions/adapters/cloud189_adapter.py) 实现实测验证通过的 `recycle_list()`（`/api/open/file/listRecycleBinFiles.action`）与 `recycle_clean()`（`/api/open/batch/createBatchTask.action` `type=CLEAR_RECYCLE` 分批彻底清理），零迁移新增账号配置 `recycle_auto_clean_enabled`（默认关闭）与 `recycle_keep_days`（默认 `30` 天，`0`=全量清空），同时完全保留 `/_回收/` 软删除隔离区防误删；
+>    - [drive_trash.py](./backend/app/services/drive_trash.py) `purge_expired_soft_delete_items()` 统一支持 `115` 与 `cloud189` 原生回收站按天/全量定时清理；[DocsPage.vue](./frontend/src/pages/DocsPage.vue) 同步更新说明。
+> 4. **验证与基线**：
+>    - `test_v2370_d37_to_d44.py`（含 `test_v23710_cloud189_recycle_list_clean_and_scheduled_purge`）30/30 passed，四道静态门禁全绿，前端 `pnpm build` 0 错通过；单一 Alembic head `20260911_ai_agent`，OpenAPI 390 路由。
+
+---
+
 ## [v2.37.9] - 2026-12-01（修复 Telegram 监控页与订阅中心宽屏排版比例 + 用户手册全面同步至 v2.37.9，零新迁移）
 
 > **交付范围**：
