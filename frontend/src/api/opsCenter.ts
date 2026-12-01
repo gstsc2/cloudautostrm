@@ -1676,11 +1676,18 @@ export async function fetchLibraryHealthJob(jobId: string) {
 
 export interface LibraryMediainfoSyncResult {
   ok: boolean
+  dry_run?: boolean
   strm_root: string
   total_strm: number
   matched_emby: number
   written: number
+  created?: number
+  merged?: number
   skipped_existing: number
+  incomplete_existing?: number
+  would_create?: number
+  would_merge?: number
+  would_overwrite?: number
   unprobed_in_emby: number
   probed_count: number
   probed_success: number
@@ -1696,6 +1703,12 @@ export interface LibraryMediainfoSyncResult {
     message: string
   }>
   unprobed_samples: string[]
+  planned_samples?: Array<{
+    path: string
+    action: string
+    filled_fields: string[]
+    has_emby_bitrate: boolean
+  }>
   message: string
 }
 
@@ -1705,6 +1718,7 @@ export async function syncLibraryMediainfo(payload?: {
   probe_missing?: boolean
   max_probe?: number
   rescan_health?: boolean
+  dry_run?: boolean
 }) {
   const { data } = await http.post<LibraryMediainfoSyncResult>(
     '/library-health/sync-mediainfo',

@@ -303,6 +303,67 @@ def _match_emby_path_to_local_strm(
     return None
 
 
+def _inspect_existing_sidecar(sidecar_path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """D-52: 复用 library_health._parse_mediainfo_file 同口径检查现有侧车是否具备有效 bit_rate。"""
+    if not sidecar_path.exists():
+        return None, False
+    try:
+        raw = json.loads(sidecar_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception as exc:
+        logger.debug("inspect existing mediainfo json failed path=%s err=%s", sidecar_path, exc)
+        return None, False
+    existing_dict = raw if isinstance(raw, dict) else None
+    from app.services.library_health import _parse_mediainfo_file
+
+    parsed = _parse_mediainfo_file(sidecar_path)
+    has_bitrate = bool(parsed and (parsed.get("bit_rate") or 0) > 0)
+    return existing_dict, has_bitrate
+
+
+def _merge_mediainfo_fields(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """D-52: 对已存在但字段缺失的侧车按字段补全，保留原有自定义字段不粗暴覆盖。"""
+    if not isinstance(existing, dict):
+        filled = [k for k in ("bit_rate", "duration", "width", "height", "video_streams", "audio_streams", "subtitle_streams", "MediaSources") if incoming.get(k)]
+        return dict(incoming), filled
+
+    merged = dict(existing)
+    filled: list[str] = []
+
+    for num_key in ("bit_rate", "duration", "width", "height"):
+        cur_val = _try_float_pos(merged.get(num_key))
+        new_val = _try_float_pos(incoming.get(num_key))
+        if cur_val is None and new_val is not None:
+            merged[num_key] = incoming[num_key]
+            filled.append(num_key)
+
+    for list_key in ("video_streams", "audio_streams", "subtitle_streams"):
+        cur_list = merged.get(list_key)
+        new_list = incoming.get(list_key)
+        if (not isinstance(cur_list, list) or not cur_list) and isinstance(new_list, list) and new_list:
+            merged[list_key] = new_list
+            filled.append(list_key)
+
+    cur_ms = merged.get("MediaSources")
+    new_ms = incoming.get("MediaSources")
+    if isinstance(new_ms, list) and new_ms:
+        cur_ms0 = cur_ms[0] if (isinstance(cur_ms, list) and cur_ms and isinstance(cur_ms[0], dict)) else None
+        cur_ms_br = _try_float_pos((cur_ms0 or {}).get("Bitrate"))
+        new_ms_br = _try_float_pos((new_ms[0] or {}).get("Bitrate")) if isinstance(new_ms[0], dict) else None
+        if cur_ms0 is None or (cur_ms_br is None and new_ms_br is not None):
+            merged["MediaSources"] = new_ms
+            filled.append("MediaSources")
+
+    if filled:
+        merged["source"] = existing.get("source") or incoming.get("source") or "emby_sync"
+        if incoming.get("target_name"):
+            merged["target_name"] = incoming["target_name"]
+        if incoming.get("item_id"):
+            merged["item_id"] = incoming["item_id"]
+        if incoming.get("synced_at"):
+            merged["synced_at"] = incoming["synced_at"]
+    return merged, filled
+
+
 def _atomic_write_json(target_path: Path, payload: dict[str, Any], *, strm_root_resolved: Path) -> None:
     resolved_target = target_path.resolve()
     if not resolved_target.is_relative_to(strm_root_resolved):
@@ -321,6 +382,7 @@ def sync_mediainfo_from_emby(
     probe_missing: bool = False,
     max_probe: int = 15,
     rescan_health: bool = True,
+    dry_run: bool = False,
     timeout: int = 15,
     trigger: str = "manual",
     strm_root_override: str | None = None,
@@ -365,11 +427,18 @@ def sync_mediainfo_from_emby(
     if not targets_snap:
         return {
             "ok": False,
+            "dry_run": bool(dry_run),
             "strm_root": str(strm_root),
             "total_strm": len(local_set),
             "matched_emby": 0,
             "written": 0,
+            "created": 0,
+            "merged": 0,
             "skipped_existing": 0,
+            "incomplete_existing": 0,
+            "would_create": 0,
+            "would_merge": 0,
+            "would_overwrite": 0,
             "unprobed_in_emby": 0,
             "probed_count": 0,
             "probed_success": 0,
@@ -377,17 +446,25 @@ def sync_mediainfo_from_emby(
             "rescanned": False,
             "targets": [],
             "unprobed_samples": [],
+            "planned_samples": [],
             "message": "未找到启用中的 Emby 媒体库目标，请先在「媒体库目标」中配置并启用 Emby 后再试",
         }
 
     if not local_set:
         return {
             "ok": True,
+            "dry_run": bool(dry_run),
             "strm_root": str(strm_root),
             "total_strm": 0,
             "matched_emby": 0,
             "written": 0,
+            "created": 0,
+            "merged": 0,
             "skipped_existing": 0,
+            "incomplete_existing": 0,
+            "would_create": 0,
+            "would_merge": 0,
+            "would_overwrite": 0,
             "unprobed_in_emby": 0,
             "probed_count": 0,
             "probed_success": 0,
@@ -395,6 +472,7 @@ def sync_mediainfo_from_emby(
             "rescanned": False,
             "targets": [],
             "unprobed_samples": [],
+            "planned_samples": [],
             "message": f"本地 STRM 目录（{strm_root}）暂无 .strm 文件",
         }
 
@@ -405,11 +483,18 @@ def sync_mediainfo_from_emby(
         logger.debug("sync_mediainfo_from_emby pre-net rollback: %s", exc)
         db.rollback()
 
-    probe_budget = max(1, min(int(max_probe or 15), 30)) if probe_missing else 0
+    probe_budget = max(1, min(int(max_probe or 15), 30)) if (probe_missing and not dry_run) else 0
     probed_count = 0
     probed_success = 0
     written = 0
+    created = 0
+    merged_count = 0
     skipped_existing = 0
+    incomplete_existing = 0
+    would_create = 0
+    would_merge = 0
+    would_overwrite = 0
+    planned_samples: list[dict[str, Any]] = []
     unprobed_rels: list[str] = []
     handled_rels: set[str] = set()
     target_reports: list[dict[str, Any]] = []
@@ -471,12 +556,22 @@ def sync_mediainfo_from_emby(
 
                 strm_file = strm_root / rel
                 sidecar_path = strm_file.with_name(f"{strm_file.stem}-mediainfo.json")
-                if sidecar_path.exists() and not overwrite:
-                    skipped_existing += 1
-                    continue
+                sidecar_exists = sidecar_path.exists()
+                existing_dict: dict[str, Any] | None = None
+                existing_has_bitrate = False
+                if sidecar_exists:
+                    existing_dict, existing_has_bitrate = _inspect_existing_sidecar(sidecar_path)
+                    if not overwrite and existing_has_bitrate:
+                        skipped_existing += 1
+                        continue
+                    if not existing_has_bitrate:
+                        incomplete_existing += 1
 
                 mi = _extract_emby_mediainfo(item)
-                if mi is None and probe_missing and probed_count < probe_budget:
+                # D-52 ③: probe_missing 与 overwrite 解耦；无论新建还是已存在但缺 bit_rate，
+                # 只要 Emby 缓存仍缺有效码率，即可在 probe_budget 内低频触发 Emby PlaybackInfo 探测。
+                needs_probe = mi is None or not (_try_float_pos(mi.get("bit_rate")) or 0)
+                if needs_probe and probe_missing and not dry_run and probed_count < probe_budget:
                     item_id = _text(item.get("Id"))
                     if item_id:
                         if not admin_uid_loaded:
@@ -492,8 +587,9 @@ def sync_mediainfo_from_emby(
                             probed_count += 1
                             try:
                                 probed_sources = _emby_probe_item_media_sources(url, token, admin_uid, item_id, timeout)
-                                mi = _extract_emby_mediainfo(item, media_sources_override=probed_sources)
-                                if mi is not None:
+                                probed_mi = _extract_emby_mediainfo(item, media_sources_override=probed_sources)
+                                if probed_mi is not None and (mi is None or _try_float_pos(probed_mi.get("bit_rate"))):
+                                    mi = probed_mi
                                     probed_success += 1
                             except Exception as exc:
                                 logger.debug("emby playbackinfo probe failed item=%s err=%s", item_id, exc)
@@ -506,9 +602,49 @@ def sync_mediainfo_from_emby(
                 mi["target_name"] = tgt["name"]
                 mi["item_id"] = _text(item.get("Id")) or None
                 mi["synced_at"] = synced_at
+
+                if sidecar_exists and not overwrite:
+                    # D-52 ①: 已存在但缺码率 → 按字段补全而非覆盖跳过
+                    final_payload, filled_fields = _merge_mediainfo_fields(existing_dict, mi)
+                    if not filled_fields:
+                        t_entry["unprobed"] += 1
+                        unprobed_rels.append(rel)
+                        continue
+                    action_kind = "merge"
+                elif sidecar_exists and overwrite:
+                    final_payload = mi
+                    filled_fields = ["overwrite"]
+                    action_kind = "overwrite"
+                else:
+                    final_payload = mi
+                    filled_fields = [k for k in ("bit_rate", "duration", "width", "height") if mi.get(k)]
+                    action_kind = "create"
+
+                if dry_run:
+                    if action_kind == "create":
+                        would_create += 1
+                    elif action_kind == "merge":
+                        would_merge += 1
+                    else:
+                        would_overwrite += 1
+                    if len(planned_samples) < 15:
+                        planned_samples.append(
+                            {
+                                "path": rel,
+                                "action": action_kind,
+                                "filled_fields": filled_fields,
+                                "has_emby_bitrate": bool(_try_float_pos(mi.get("bit_rate"))),
+                            }
+                        )
+                    continue
+
                 try:
-                    _atomic_write_json(sidecar_path, mi, strm_root_resolved=strm_root_resolved)
+                    _atomic_write_json(sidecar_path, final_payload, strm_root_resolved=strm_root_resolved)
                     written += 1
+                    if action_kind == "merge":
+                        merged_count += 1
+                    elif action_kind == "create":
+                        created += 1
                     t_entry["written"] += 1
                 except Exception as exc:
                     logger.warning("写入 mediainfo 侧车失败 path=%s err=%s", sidecar_path, exc)
@@ -519,7 +655,7 @@ def sync_mediainfo_from_emby(
     any_target_ok = any(bool(t.get("ok")) for t in target_reports)
     unmatched_strm = max(0, len(local_set) - len(handled_rels))
     rescanned = False
-    if rescan_health and written > 0:
+    if rescan_health and written > 0 and not dry_run:
         try:
             from app.services import library_health as health_service
 
@@ -562,14 +698,34 @@ def sync_mediainfo_from_emby(
     if not any_target_ok:
         first_err = next((str(t.get("message") or "") for t in target_reports if not t.get("ok")), "无法连接 Emby")
         msg = f"同步 MediaInfo 失败：{first_err}"
-    else:
-        parts_msg.append(f"新写入 {written} 项")
+    elif dry_run:
+        parts_msg.append(f"预计新建 {would_create} 项")
+        if would_merge:
+            parts_msg.append(f"字段补全 {would_merge} 项")
+        if would_overwrite:
+            parts_msg.append(f"覆盖 {would_overwrite} 项")
         if skipped_existing:
-            parts_msg.append(f"已有跳过 {skipped_existing} 项")
+            parts_msg.append(f"完整跳过 {skipped_existing} 项")
+        if incomplete_existing:
+            parts_msg.append(f"发现不完整侧车 {incomplete_existing} 项")
+        if unprobed_rels:
+            parts_msg.append(f"Emby 仍缺码率/未探测 {len(unprobed_rels)} 项")
+        if unmatched_strm:
+            parts_msg.append(f"Emby 未入库/未匹配 {unmatched_strm} 项")
+        msg = "MediaInfo 预演（dry_run，未写入磁盘）：" + "，".join(parts_msg)
+    else:
+        if merged_count:
+            parts_msg.append(f"写入 {written} 项（新建 {created} / 字段补全 {merged_count}）")
+        else:
+            parts_msg.append(f"新写入 {written} 项")
+        if skipped_existing:
+            parts_msg.append(f"已有完整跳过 {skipped_existing} 项")
+        if incomplete_existing and merged_count < incomplete_existing:
+            parts_msg.append(f"另有 {incomplete_existing - merged_count} 项不完整侧车待 Emby 探测")
         if probed_count:
             parts_msg.append(f"低频触发 Emby 探测 {probed_success}/{probed_count} 项成功")
         if unprobed_rels:
-            parts_msg.append(f"Emby 尚未探测 {len(unprobed_rels)} 项")
+            parts_msg.append(f"Emby 尚未探测/缺码率 {len(unprobed_rels)} 项")
         if unmatched_strm:
             parts_msg.append(f"Emby 未入库/未匹配 {unmatched_strm} 项")
         if rescanned:
@@ -577,43 +733,54 @@ def sync_mediainfo_from_emby(
         msg = "MediaInfo 同步完成：" + "，".join(parts_msg)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    try:
-        # 写入 strm_scrape 模块日志，避免污染 library_health 报告历史序列
-        operation_logs.write_operation_log(
-            db,
-            module="strm_scrape",
-            action="sync_mediainfo",
-            status="success" if any_target_ok else "failed",
-            trigger=trigger,
-            target_type="library_health",
-            target_id=str(root),
-            target_name=f"MediaInfo 同步 ({root})",
-            summary=msg,
-            detail={
-                "total_strm": len(local_set),
-                "matched_emby": len(handled_rels),
-                "written": written,
-                "skipped_existing": skipped_existing,
-                "unprobed_in_emby": len(unprobed_rels),
-                "probed_count": probed_count,
-                "probed_success": probed_success,
-                "unmatched_strm": unmatched_strm,
-                "rescanned": rescanned,
-            },
-            duration_ms=duration_ms,
-        )
-        db.commit()
-    except Exception as exc:
-        logger.debug("sync_mediainfo_from_emby write op_log failed: %s", exc)
-        db.rollback()
+    if not dry_run:
+        try:
+            # 写入 strm_scrape 模块日志，避免污染 library_health 报告历史序列
+            operation_logs.write_operation_log(
+                db,
+                module="strm_scrape",
+                action="sync_mediainfo",
+                status="success" if any_target_ok else "failed",
+                trigger=trigger,
+                target_type="library_health",
+                target_id=str(root),
+                target_name=f"MediaInfo 同步 ({root})",
+                summary=msg,
+                detail={
+                    "total_strm": len(local_set),
+                    "matched_emby": len(handled_rels),
+                    "written": written,
+                    "created": created,
+                    "merged": merged_count,
+                    "skipped_existing": skipped_existing,
+                    "incomplete_existing": incomplete_existing,
+                    "unprobed_in_emby": len(unprobed_rels),
+                    "probed_count": probed_count,
+                    "probed_success": probed_success,
+                    "unmatched_strm": unmatched_strm,
+                    "rescanned": rescanned,
+                },
+                duration_ms=duration_ms,
+            )
+            db.commit()
+        except Exception as exc:
+            logger.debug("sync_mediainfo_from_emby write op_log failed: %s", exc)
+            db.rollback()
 
     return {
         "ok": any_target_ok,
+        "dry_run": bool(dry_run),
         "strm_root": str(strm_root),
         "total_strm": len(local_set),
         "matched_emby": len(handled_rels),
         "written": written,
+        "created": created,
+        "merged": merged_count,
         "skipped_existing": skipped_existing,
+        "incomplete_existing": incomplete_existing,
+        "would_create": would_create,
+        "would_merge": would_merge,
+        "would_overwrite": would_overwrite,
         "unprobed_in_emby": len(unprobed_rels),
         "probed_count": probed_count,
         "probed_success": probed_success,
@@ -621,5 +788,6 @@ def sync_mediainfo_from_emby(
         "rescanned": rescanned,
         "targets": target_reports,
         "unprobed_samples": unprobed_rels[:10],
+        "planned_samples": planned_samples,
         "message": msg,
     }

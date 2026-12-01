@@ -2,7 +2,7 @@
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
 > 💬 **官方 Telegram 交流群**：[https://t.me/cloudautostrm](https://t.me/cloudautostrm)  
-> 📌 **适用版本**：`v2.37.15`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.16`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -401,7 +401,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 | --- | --- | --- |
 | 一键全量自检 | 运行日志与运维 → 系统自检 (11 项) | 涵盖静态门禁 / API 冒烟 / 账号 STRM 三方对账 / 数据库完整性与密钥体检 |
 | .strm 批量迁移 | 302 代理 → STRM 前缀迁移向导 | 换 NAS IP 或端口先预览再替换，自动先打包 ZIP 备份且不重扫网盘 |
-| 媒体库健康与 MediaInfo | LIBRARY_HEALTH_* & 一键补齐 | v2.37.13 新增从 Emby MediaSources 零流量一键补齐 *-mediainfo.json 与低频探测缺失项；支持 .healthignore 区分「需处理」与「仅提示」 |
+| 媒体库健康与 MediaInfo | LIBRARY_HEALTH_* & 一键补齐 | v2.37.13~v2.37.16（D-52）支持从 Emby 零流量补齐 *-mediainfo.json、缺码率侧车按字段合并补全、dry_run 只读预演及低频探测；支持 .healthignore 分级 |
 | 出站代理作用域 | 设置 → 出站代理（HTTP/SOCKS5） | 支持按 TMDB / TG / 聚影 / RE0 独立勾选走代理，内网 IP 自动直连 |
 
 ---

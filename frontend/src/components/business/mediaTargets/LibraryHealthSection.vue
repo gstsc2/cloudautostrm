@@ -232,14 +232,14 @@ onMounted(() => {
       <div class="space-y-0.5">
         <div class="font-medium">{{ lastMediainfoSync.message }}</div>
         <div
-          v-if="lastMediainfoSync.ok && lastMediainfoSync.unprobed_in_emby > 0"
+          v-if="lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
           class="text-[11px] text-[hsl(var(--muted-foreground))]"
         >
-          有 {{ lastMediainfoSync.unprobed_in_emby }} 项尚未在 Emby 中提取媒体流信息；可点击右侧按 1.5s 间隔让 Emby 低频探测缺失项（每次最多 15 项，避免触发网盘限流）。
+          有 {{ lastMediainfoSync.unprobed_in_emby }} 项尚未在 Emby 中提取码率/媒体流信息；可点击右侧按 1.5s 间隔让 Emby 低频探测缺失项并自动按字段补全（每次最多 15 项，避免触发网盘限流）。
         </div>
       </div>
       <Button
-        v-if="canWrite && lastMediainfoSync.ok && lastMediainfoSync.unprobed_in_emby > 0"
+        v-if="canWrite && lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
         size="sm"
         variant="outline"
         class="h-7 shrink-0 text-xs"

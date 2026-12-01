@@ -34,6 +34,7 @@ class LibraryMediainfoSyncIn(BaseModel):
     probe_missing: bool = False
     max_probe: int = Field(default=15, ge=1, le=30)
     rescan_health: bool = True
+    dry_run: bool = False
 
 
 @router.get("/latest", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -126,18 +127,20 @@ def post_library_health_sync_mediainfo(
         probe_missing=bool(body.probe_missing),
         max_probe=int(body.max_probe),
         rescan_health=bool(body.rescan_health),
+        dry_run=bool(body.dry_run),
         trigger="manual",
     )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="library_health.sync_mediainfo",
-        target_type="library_health",
-        target_id=str(body.root),
-        ip=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=str(res.get("message") or "")[:200],
-    )
-    db.commit()
+    if not body.dry_run:
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="library_health.sync_mediainfo",
+            target_type="library_health",
+            target_id=str(body.root),
+            ip=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            success=bool(res.get("ok")),
+            detail=str(res.get("message") or "")[:200],
+        )
+        db.commit()
     return res

@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.16',
+    tag: 'D-52 MediaInfo 按字段补全 & 预演',
+    title: 'D-52 收口：MediaInfo 同步缺码率侧车按字段补全 + dry_run 只读预演 + probe_missing 解耦（零新迁移）',
+    highlights: [
+      'mediainfo_sync.py 对已存在但缺有效 bit_rate 的 *-mediainfo.json 走按字段合并补全（merged）并保留自定义字段，完整侧车仍跳过',
+      'POST /api/library-health/sync-mediainfo 新增 dry_run 只读预演模式（零落盘/零探测/零重扫），返回 would_create / would_merge / planned_samples',
+      'probe_missing 与 overwrite 彻底解耦，无需覆写即可低频触发 Emby 探测补齐；OpenAPI 保持 397 路由',
+    ],
+  },
+  {
     version: 'v2.37.15',
     tag: 'TG Bot 自然对话与直连 AI',
     title: 'Telegram 机器人自然上下文聊天回复修复 + 空闲自然语言直连 AI 智能体（零新迁移）',
@@ -190,7 +200,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.15）
+                更新记录（最新 v2.37.16）
               </h2>
             </div>
             <button

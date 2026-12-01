@@ -2736,6 +2736,102 @@ def test_v23715_telegram_commands_and_chat_reply_as_new_messages(db_session, mon
     assert len(edited_calls) == 0
 
 
+def test_d52_mediainfo_field_merge_dry_run_and_probe_decouple(db_session, tmp_path, monkeypatch):
+    """D-52: 1) 已存在但缺 bit_rate 的 sidecar 按字段补全（保留自定义字段）；2) dry_run 严格只读不落盘；3) probe_missing 与 overwrite 解耦。"""
+    from app.models.media_post import ExternalMediaTarget
+    from app.services import mediainfo_sync
+
+    strm_root = tmp_path / "strm"
+    movie_dir = strm_root / "电影" / "D52测试 (2025)"
+    movie_dir.mkdir(parents=True, exist_ok=True)
+    s1 = movie_dir / "D52测试.strm"
+    s2 = movie_dir / "D52完整.strm"
+    s1.write_text("http://127.0.0.1:5116/dl2/189/a.mkv", encoding="utf-8")
+    s2.write_text("http://127.0.0.1:5116/dl2/189/b.mkv", encoding="utf-8")
+
+    # s1 已有不完整侧车（缺 bit_rate，仅含自定义字段和 duration）；s2 已有完整侧车（含有效 bit_rate）
+    sc1 = movie_dir / "D52测试-mediainfo.json"
+    sc2 = movie_dir / "D52完整-mediainfo.json"
+    sc1.write_text(json.dumps({"duration": 7200.0, "custom_tag": "keep_me"}), encoding="utf-8")
+    sc2.write_text(json.dumps({"bit_rate": 12000000, "width": 1920, "height": 1080}), encoding="utf-8")
+
+    tgt = ExternalMediaTarget(name="Emby-D52", kind="emby", url="http://127.0.0.1:8096", token="tok_d52", enabled=True)
+    db_session.add(tgt)
+    db_session.commit()
+
+    monkeypatch.setattr(mediainfo_sync, "validate_outbound_url", lambda _u: None)
+    monkeypatch.setattr(mediainfo_sync, "_emby_libraries", lambda *_a: [{"id": "lib1", "name": "电影", "locations": ["/media"]}])
+    # Emby 缓存中 s1 尚未探测出码率（仅含时长），需 probe_missing 触发 PlaybackInfo 才能拿到 bit_rate
+    monkeypatch.setattr(
+        mediainfo_sync,
+        "_emby_items_with_media_sources",
+        lambda *_a: [
+            {"Id": "item_1", "Path": "/media/电影/D52测试 (2025)/D52测试.strm", "MediaSources": [{"RunTimeTicks": 72000000000}]},
+            {"Id": "item_2", "Path": "/media/电影/D52测试 (2025)/D52完整.strm", "MediaSources": [{"Bitrate": 15000000}]},
+        ],
+    )
+    monkeypatch.setattr(mediainfo_sync, "_emby_pick_admin_user_id", lambda *_a: "admin_1")
+    probe_calls = []
+
+    def _fake_probe(_url, _tok, _uid, item_id, _timeout):
+        probe_calls.append(item_id)
+        return [
+            {
+                "Bitrate": 9800000,
+                "RunTimeTicks": 72000000000,
+                "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080, "Codec": "hevc", "BitRate": 9500000}],
+            }
+        ]
+
+    monkeypatch.setattr(mediainfo_sync, "_emby_probe_item_media_sources", _fake_probe)
+
+    # 1) dry_run=True：严格只读不落盘、不发 PlaybackInfo 探测、不改 s1
+    res_dry = mediainfo_sync.sync_mediainfo_from_emby(
+        db_session,
+        overwrite=False,
+        probe_missing=True,
+        dry_run=True,
+        rescan_health=False,
+        strm_root_override=str(strm_root),
+    )
+    assert res_dry["ok"] is True
+    assert res_dry["dry_run"] is True
+    assert res_dry["written"] == 0
+    assert res_dry["skipped_existing"] == 1
+    assert res_dry["incomplete_existing"] == 1
+    assert len(probe_calls) == 0
+    assert "bit_rate" not in json.loads(sc1.read_text(encoding="utf-8"))
+
+    # 2) overwrite=False + probe_missing=True（解耦验证）：
+    #    s2 完整跳过；s1 已存在但缺 bit_rate -> 触发探测并按字段补全，且保留 custom_tag！
+    res_real = mediainfo_sync.sync_mediainfo_from_emby(
+        db_session,
+        overwrite=False,
+        probe_missing=True,
+        dry_run=False,
+        rescan_health=False,
+        strm_root_override=str(strm_root),
+    )
+    assert res_real["ok"] is True
+    assert res_real["dry_run"] is False
+    assert res_real["skipped_existing"] == 1
+    assert res_real["incomplete_existing"] == 1
+    assert res_real["probed_count"] == 1
+    assert res_real["probed_success"] == 1
+    assert res_real["written"] == 1
+    assert res_real["merged"] == 1
+    assert probe_calls == ["item_1"]
+
+    merged_sc1 = json.loads(sc1.read_text(encoding="utf-8"))
+    assert merged_sc1["bit_rate"] == 9800000
+    assert merged_sc1["width"] == 1920
+    assert merged_sc1["height"] == 1080
+    assert merged_sc1["custom_tag"] == "keep_me"
+    # s2 未被覆盖
+    assert json.loads(sc2.read_text(encoding="utf-8"))["bit_rate"] == 12000000
+
+
+
 
 
 

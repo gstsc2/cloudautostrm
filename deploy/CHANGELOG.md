@@ -5,6 +5,18 @@
 
 ---
 
+## [v2.37.16] - 2026-12-02（D-52 收口：MediaInfo 同步不完整侧车按字段补全 + `dry_run` 只读预演 + `probe_missing` 与 `overwrite` 解耦，零新迁移）
+
+> **交付范围**：
+> 1. **D-52（P3）彻底收口**：[mediainfo_sync.py](./backend/app/services/mediainfo_sync.py) 与 [routes/library_health.py](./backend/app/api/routes/library_health.py)：
+>    - **① 已存在但解析不出有效 `bit_rate` 的侧车走「按字段补全」**：复用 `library_health._parse_mediainfo_file()` 同口径校验现有 `*-mediainfo.json`；已有完整 `bit_rate > 0` 仍跳过（`skipped_existing`），缺失 `bit_rate` 时记入 `incomplete_existing` 并按字段合并补全（`merged`），同时完整保留原文件自定义字段，根治首次不完整后 `written=0` / `quality_unknown` 永远补不上的问题；
+>    - **② 新增 `dry_run` 只读预演模式**：`POST /api/library-health/sync-mediainfo` 新增 `dry_run: bool = False`，预演时零落盘、零 `PlaybackInfo` 探测、零重扫，返回 `would_create` / `would_merge` / `would_overwrite` / `incomplete_existing` / `planned_samples`；
+>    - **③ `probe_missing` 与 `overwrite` 彻底解耦**：即使 `overwrite=False`，只要目标无侧车或现有侧车缺 `bit_rate`、且 Emby 缓存仍缺码率，均可按低频配额触发 Emby `PlaybackInfo` 探测并按字段补全；同步更新前端 [opsCenter.ts](./frontend/src/api/opsCenter.ts) 与 [LibraryHealthSection.vue](./frontend/src/components/business/mediaTargets/LibraryHealthSection.vue)。
+> 2. **验证与基线**：
+>    - 新增 `test_d52_mediainfo_field_merge_dry_run_and_probe_decouple`（[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)），回归测试、四道静态门禁与前端 `pnpm build` 全绿；单一 Alembic head `20260911_ai_agent`，OpenAPI **397** 路由。
+
+---
+
 ## [v2.37.15] - 2026-12-02（Telegram 机器人自然上下文聊天回复修复 + 空闲自然语言直连 AI 智能体，零新迁移）
 
 > **交付范围**：
