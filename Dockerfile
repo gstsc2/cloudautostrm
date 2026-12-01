@@ -41,6 +41,26 @@ CMD ["python", "-m", "pytest", "-q"]
 FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ENV TZ=Asia/Shanghai \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+RUN ( \
+      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
+    ) || ( \
+      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
+    ) || ( \
+      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
+    ) \
+    && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
+    && chmod 700 /app/backend/data /app/backend/data/backups
+
 ARG BUILD_SHA=local
 ARG BUILD_TAG=v2.38.0
 LABEL org.opencontainers.image.title="cloudautostrm" \
@@ -48,18 +68,7 @@ LABEL org.opencontainers.image.title="cloudautostrm" \
       org.opencontainers.image.revision="$BUILD_SHA" \
       org.opencontainers.image.version="$BUILD_TAG"
 ENV BUILD_SHA=$BUILD_SHA \
-    BUILD_TAG=$BUILD_TAG \
-    TZ=Asia/Shanghai \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-
-WORKDIR /app
-
-RUN sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
-    && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
-    && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
-    && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
-    && chmod 700 /app/backend/data /app/backend/data/backups
+    BUILD_TAG=$BUILD_TAG
 
 COPY --from=backend-builder /usr/local /usr/local
 COPY --from=backend-builder /app/backend /app/backend
