@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue'
-import { Menu, X, ArrowUpRight, Sun, Moon, Volume2, VolumeX } from 'lucide-vue-next'
+import { Menu, X, ArrowUpRight, Sun, Moon, Volume2, VolumeX, Send } from 'lucide-vue-next'
 import { useSiteExperience } from '../composables/useSiteExperience'
 
 const { theme, isAutoTheme, soundEnabled, toggleTheme, toggleSound, playTick } = useSiteExperience()
@@ -71,8 +71,21 @@ onBeforeUnmount(() => {
         </a>
       </nav>
 
-      <!-- Right Actions: Theme Circular Dial + Audio Toggle + Deploy CTA -->
+      <!-- Right Actions: Community Group + Theme Circular Dial + Audio Toggle + Deploy CTA -->
       <div class="flex items-center gap-1.5 sm:gap-2">
+        <a
+          href="https://t.me/cloudautostrm"
+          target="_blank"
+          rel="noopener noreferrer"
+          data-cursor="TELEGRAM"
+          title="加入官方 Telegram 交流群 (t.me/cloudautostrm)"
+          class="t-border t-subbox-alt t-ink hidden h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition hover:border-sky-500/45 sm:inline-flex"
+          @click="playTick(620)"
+        >
+          <Send class="h-3.5 w-3.5 text-sky-500" />
+          <span class="hidden xl:inline">交流群</span>
+        </a>
+
         <button
           type="button"
           data-cursor="AUDIO FX"
@@ -162,6 +175,16 @@ onBeforeUnmount(() => {
             <VolumeX v-else class="h-4 w-4" />
             {{ soundEnabled ? '音效开' : '静音' }}
           </button>
+          <a
+            href="https://t.me/cloudautostrm"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="t-subbox t-ink inline-flex items-center justify-center gap-1.5 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold"
+            @click="closeMobile"
+          >
+            <Send class="h-4 w-4 text-sky-500" />
+            交流群
+          </a>
           <a
             href="#deploy"
             class="cinema-gold-btn flex flex-1 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-sm font-semibold"

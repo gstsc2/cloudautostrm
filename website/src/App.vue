@@ -17,6 +17,7 @@ import {
   Coins,
   Gem,
   MousePointerClick,
+  Send,
 } from 'lucide-vue-next'
 import Navbar from './components/Navbar.vue'
 import type { VisualMode } from './components/HeroParticleCanvas.vue'
@@ -228,6 +229,16 @@ onBeforeUnmount(() => {
             >
               <Layers class="h-4 w-4 text-amber-600 dark:text-[#e6bf73]" />
               堆叠精读 · 10 盘
+            </a>
+            <a
+              href="https://t.me/cloudautostrm"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-cursor="TG GROUP"
+              class="t-subbox t-ink t-border inline-flex items-center gap-2 rounded-full border px-5 py-3 text-sm font-medium backdrop-blur-md transition hover:border-sky-500/45"
+            >
+              <Send class="h-4 w-4 text-sky-500" />
+              Telegram 交流群
             </a>
           </div>
 
@@ -484,6 +495,25 @@ onBeforeUnmount(() => {
             <p class="t-muted mt-4 max-w-md text-xs leading-relaxed">
               基于 FastAPI + Vue 3 开发的开源个人媒体库工具，衍生自 OzoO0/cloud-auto-save-x（AGPL-3.0 归档前公开基线）并持续自研重构。仅供个人学习与家庭影音整理使用，请遵守各网盘服务条款。
             </p>
+            <div class="mt-4 flex flex-wrap items-center gap-2.5 text-xs">
+              <a
+                href="https://t.me/cloudautostrm"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="t-subbox-alt t-border t-ink inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 font-medium transition hover:border-sky-500/45"
+              >
+                <Send class="h-3.5 w-3.5 text-sky-500" />
+                官方交流群：t.me/cloudautostrm
+              </a>
+              <a
+                href="https://github.com/hufangchao123/cloudautostrm"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="t-subbox-alt t-border t-body inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 font-medium transition hover:t-ink"
+              >
+                GitHub 源码仓 ↗
+              </a>
+            </div>
           </div>
 
           <div class="grid grid-cols-2 gap-8 sm:grid-cols-3 md:col-span-7">
@@ -506,6 +536,16 @@ onBeforeUnmount(() => {
                 <li><a href="#tutorials" class="transition hover:t-accent-text">新手五步上手</a></li>
                 <li><a href="#wiki" class="transition hover:t-accent-text">详细功能指南 Wiki</a></li>
                 <li><a href="#tutorials" class="transition hover:t-accent-text">避坑 FAQ &amp; 排查</a></li>
+                <li>
+                  <a
+                    href="https://t.me/cloudautostrm"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="transition hover:text-sky-500"
+                  >
+                    Telegram 官方交流群 ↗
+                  </a>
+                </li>
               </ul>
             </div>
 

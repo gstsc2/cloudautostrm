@@ -10,8 +10,9 @@
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
+[![Telegram Group](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4%20%40cloudautostrm-229ED9?style=flat-square&logo=telegram&logoColor=white)](https://t.me/cloudautostrm)
 
-🌐 **官方主页与交互式详细功能指南（Wiki）**：**[https://www.hfchfc.top/](https://www.hfchfc.top/)**（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
+🌐 **官方主页与交互式详细功能指南（Wiki）**：**[https://www.hfchfc.top/](https://www.hfchfc.top/)**（备用入口：[https://hfchfc.top/](https://hfchfc.top/)） ｜ 💬 **官方交流群**：**[https://t.me/cloudautostrm](https://t.me/cloudautostrm)**  
 📖 **仓库内完整功能手册**：**[docs/WIKI.md](docs/WIKI.md)** ｜ 📋 **版本迭代日志**：**[CHANGELOG.md](CHANGELOG.md)** ｜ 📜 **上游源码说明**：**[ORIGIN.md](ORIGIN.md)**
 
 </div>
@@ -183,7 +184,7 @@ npm run build   # 构建静态站点至 website/dist/
 - **场景 D · 乱库一键挽救**：访问「库内重整（`/tools/library-repair`）」扫描历史杂乱目录，核对分栏计划执行重整，不满意可从历史批次记录一键整批回滚。
 
 > 📚 需要深入配置**魔法正则变量、工作流编排、自定义 Python 插件开发或排障排查**？  
-> 👉 请访问官方在线指南 **[https://www.hfchfc.top/](https://www.hfchfc.top/)** 或查阅仓库完整手册 **[docs/WIKI.md](./docs/WIKI.md)** 与部署文档 **[deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md)**。
+> 👉 请访问官方在线指南 **[https://www.hfchfc.top/](https://www.hfchfc.top/)**、加入官方交流群 **[https://t.me/cloudautostrm](https://t.me/cloudautostrm)**，或查阅仓库完整手册 **[docs/WIKI.md](./docs/WIKI.md)** 与部署文档 **[deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md)**。
 
 ---
 
