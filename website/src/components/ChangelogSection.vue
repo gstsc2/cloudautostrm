@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.19',
+    tag: '1600px 高清剧照背景 & 卡片精修',
+    title: '登录页豆瓣背景升级 1600px 高清横版剧照 + 默认 0 模糊清晰直出 + 移除登录卡顶部多余细线（零新迁移）',
+    highlights: [
+      'login_background.py 优先并发拉取豆瓣相册 1600px 级横版高清剧照（view/photo/l，接近 16:9），无横版时自动升级高清 l_ratio_poster，告别宽屏拉伸发糊',
+      '默认模糊度 blur_px 从 4 降为 0、遮罩从 0.42 调整为 0.32，呈现清晰通透的高清剧照质感（仍可在「设置 → 登录页外观」自由调节）',
+      'LoginPage.vue 去除卡片顶部多余装饰细线；单测、四道静态门禁（SWALLOW new=0 / CROSS_MODULE issues=0）与前端构建全绿，OpenAPI 保持 400 路由',
+    ],
+  },
+  {
     version: 'v2.37.18',
     tag: '登录页豆瓣海报背景 & D-52 面板',
     title: '登录页全局自定义背景（默认豆瓣热门影视海报）+ D-52 强制覆盖/dry_run 预演入口 + 脆性测试根治（零新迁移）',
@@ -220,7 +230,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.18）
+                更新记录（最新 v2.37.19）
               </h2>
             </div>
             <button

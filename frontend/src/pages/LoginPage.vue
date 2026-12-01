@@ -51,20 +51,20 @@ const activeBgItem = computed(() => {
 const hasBackdropImage = computed(() => Boolean(activeBgItem.value && imageLoaded.value))
 
 const backdropImageStyle = computed(() => {
-  const blur = bgConfig.value?.blur_px ?? 4
+  const blur = bgConfig.value?.blur_px ?? 0
   return {
     filter: blur > 0 ? `blur(${blur}px)` : undefined,
-    transform: blur > 0 ? 'scale(1.06)' : 'scale(1.01)',
+    transform: blur > 0 ? 'scale(1.06)' : undefined,
   }
 })
 
 const backdropOverlayStyle = computed(() => {
-  const op = bgConfig.value?.overlay_opacity ?? 0.42
+  const op = bgConfig.value?.overlay_opacity ?? 0.32
   return {
     background:
       theme.value === 'dark'
-        ? `linear-gradient(180deg, rgba(10,12,18,${Math.min(0.92, op + 0.16)}) 0%, rgba(10,12,18,${Math.min(0.95, op + 0.25)}) 100%)`
-        : `linear-gradient(180deg, rgba(15,18,26,${Math.max(0.18, op - 0.06)}) 0%, rgba(15,18,26,${Math.min(0.85, op + 0.14)}) 100%)`,
+        ? `linear-gradient(180deg, rgba(10,12,18,${Math.min(0.9, op + 0.14)}) 0%, rgba(10,12,18,${Math.min(0.92, op + 0.22)}) 100%)`
+        : `linear-gradient(180deg, rgba(15,18,26,${Math.max(0.12, op - 0.08)}) 0%, rgba(15,18,26,${Math.min(0.8, op + 0.12)}) 100%)`,
   }
 })
 
@@ -250,9 +250,6 @@ async function handleLogin() {
         class="glass-panel overflow-hidden transition-all"
         :class="hasBackdropImage ? 'bg-[hsl(var(--card)/0.88)] backdrop-blur-xl shadow-2xl' : ''"
       >
-        <!-- Refined champagne-ink accent hairline -->
-        <div class="h-1 w-full bg-gradient-to-r from-[hsl(var(--primary))] via-[hsl(var(--cinema-gold))] to-[hsl(var(--primary-end))]" />
-
         <div class="p-7">
           <div class="mb-6 text-center">
             <h2 class="text-lg font-semibold tracking-tight text-[hsl(var(--foreground))]">

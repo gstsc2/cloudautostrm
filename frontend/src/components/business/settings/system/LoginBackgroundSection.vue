@@ -42,8 +42,8 @@ const form = reactive<{
   mode: 'douban',
   douban_category: 'movie_hot',
   customUrlsText: '',
-  blur_px: 4,
-  overlay_opacity: 0.42,
+  blur_px: 0,
+  overlay_opacity: 0.32,
   rotate_seconds: 12,
 })
 
@@ -138,8 +138,8 @@ function resetDefaults() {
   form.mode = 'douban'
   form.douban_category = 'movie_hot'
   form.customUrlsText = ''
-  form.blur_px = 4
-  form.overlay_opacity = 0.42
+  form.blur_px = 0
+  form.overlay_opacity = 0.32
   form.rotate_seconds = 12
 }
 

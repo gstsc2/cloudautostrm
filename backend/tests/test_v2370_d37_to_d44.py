@@ -2890,13 +2890,20 @@ def test_v23718_login_background_douban_default_and_custom_validation(db_session
         },
     }
     monkeypatch.setattr(bg_svc._douban_client, "get_list_data", lambda *a, **kw: fake_douban)
+    monkeypatch.setattr(
+        bg_svc,
+        "_fetch_douban_hd_still",
+        lambda _mt, sid: f"https://img3.doubanio.com/view/photo/l/public/still_{sid}.jpg" if sid else None,
+    )
 
-    # 1) 默认模式为 douban/movie_hot，海报 URL 自动包装为站内 /api/media/proxy-image
+    # 1) 默认模式为 douban/movie_hot，默认 blur_px=0，无 id 时海报自动升级为 l_ratio_poster 并走站内代理
     pub = bg_svc.get_public_login_background(db_session)
     assert pub["mode"] == "douban"
     assert pub["douban_category"] == "movie_hot"
+    assert pub["blur_px"] == 0
     assert len(pub["items"]) == 2
     assert pub["items"][0]["url"].startswith("/api/media/proxy-image?url=")
+    assert "l_ratio_poster" in pub["items"][0]["url"]
     assert pub["items"][0]["title"] == "哪吒之魔童闹海"
     assert pub["items"][0]["rating"] == 8.5
 

@@ -23,8 +23,8 @@ class LoginBackgroundConfigOut(BaseModel):
     mode: str = "douban"
     douban_category: str = "movie_hot"
     custom_urls: list[str] = Field(default_factory=list)
-    blur_px: int = 4
-    overlay_opacity: float = 0.42
+    blur_px: int = 0
+    overlay_opacity: float = 0.32
     rotate_seconds: int = 12
 
 
@@ -40,8 +40,8 @@ class LoginBackgroundUpdateIn(BaseModel):
 class LoginBackgroundPublicOut(BaseModel):
     mode: str = "douban"
     douban_category: str = "movie_hot"
-    blur_px: int = 4
-    overlay_opacity: float = 0.42
+    blur_px: int = 0
+    overlay_opacity: float = 0.32
     rotate_seconds: int = 12
     items: list[LoginBackgroundItemOut] = Field(default_factory=list)
     notice: str | None = None

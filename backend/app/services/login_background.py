@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import threading
@@ -30,8 +31,8 @@ DEFAULT_LOGIN_BACKGROUND_CONFIG: dict[str, Any] = {
     "mode": "douban",
     "douban_category": "movie_hot",
     "custom_urls": [],
-    "blur_px": 4,
-    "overlay_opacity": 0.42,
+    "blur_px": 0,
+    "overlay_opacity": 0.32,
     "rotate_seconds": 12,
 }
 
@@ -179,9 +180,63 @@ def clear_douban_background_cache() -> None:
         _DOUBAN_CACHE.clear()
 
 
+def _upgrade_douban_poster_url(url: str) -> str:
+    """将豆瓣低清缩略图（s_ratio_poster / m_ratio_poster）升级为高清 l_ratio_poster。"""
+    text = str(url or "").strip()
+    if not text or not _is_douban_host(text):
+        return text
+    return (
+        text.replace("/s_ratio_poster/", "/l_ratio_poster/")
+        .replace("/m_ratio_poster/", "/l_ratio_poster/")
+    )
+
+
+def _fetch_douban_hd_still(media_type: str, subject_id: str) -> str | None:
+    """尝试从豆瓣条目相册接口获取 1600px 级横版高清剧照（适配桌面宽屏背景，避免拉伸糊图）。"""
+    sid = str(subject_id or "").strip()
+    if not sid or not sid.isdigit():
+        return None
+    mt = "tv" if media_type == "tv" else "movie"
+    try:
+        resp = _douban_client.session.get(
+            f"{_douban_client.base_url}/{mt}/{sid}/photos",
+            params={"start": 0, "count": 6},
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            return None
+        photos = (resp.json() or {}).get("photos") or []
+    except Exception as exc:
+        logger.debug("拉取豆瓣高清剧照失败（%s/%s）：%s", mt, sid, exc)
+        return None
+
+    best_url: str | None = None
+    best_score = -1.0
+    for photo in photos:
+        if not isinstance(photo, dict):
+            continue
+        img = photo.get("image") if isinstance(photo.get("image"), dict) else {}
+        large = img.get("large") if isinstance(img.get("large"), dict) else {}
+        url = str(large.get("url") or "").strip()
+        if not url:
+            continue
+        w = int(large.get("width") or 0)
+        h = int(large.get("height") or 0)
+        if w < 1000 or h <= 0 or w <= h:
+            continue
+        ratio = w / float(h)
+        # 优先接近 16:9 (1.78) 且分辨率高的横版剧照
+        score = float(w) - abs(ratio - 1.78) * 350.0
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
 def _fetch_douban_posters(category: str, *, force_refresh: bool = False) -> tuple[list[dict[str, Any]], str | None]:
     cat = category if category in VALID_DOUBAN_CATEGORIES else "movie_hot"
     label, sub_cat = VALID_DOUBAN_CATEGORIES[cat]
+    media_type = "tv" if cat.startswith("tv_") else "movie"
     now = time.monotonic()
 
     if not force_refresh:
@@ -203,14 +258,28 @@ def _fetch_douban_posters(category: str, *, force_refresh: bool = False) -> tupl
         return [], "豆瓣海报暂不可达，已自动回退纯色光晕背景"
 
     data = raw.get("data") if isinstance(raw, dict) else {}
-    raw_items = (data or {}).get("items") or []
+    raw_items = [row for row in ((data or {}).get("items") or []) if isinstance(row, dict)][:10]
+
+    # 并发拉取各条目高清横版剧照（仅在 6h 缓存未命中时触发一次，~0.4s）
+    still_map: dict[str, str | None] = {}
+    sids = [str(row.get("id") or "").strip() for row in raw_items if str(row.get("id") or "").strip().isdigit()]
+    if sids:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {sid: pool.submit(_fetch_douban_hd_still, media_type, sid) for sid in sids}
+            for sid, fut in futs.items():
+                try:
+                    still_map[sid] = fut.result(timeout=6)
+                except Exception as exc:
+                    logger.debug("等待豆瓣高清剧照任务失败（%s）：%s", sid, exc)
+                    still_map[sid] = None
+
     posters: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in raw_items:
-        if not isinstance(row, dict):
-            continue
+        sid = str(row.get("id") or "").strip()
         pic = row.get("pic") if isinstance(row.get("pic"), dict) else {}
-        raw_url = str((pic or {}).get("large") or (pic or {}).get("normal") or "").strip()
+        fallback_poster = _upgrade_douban_poster_url(str((pic or {}).get("large") or (pic or {}).get("normal") or ""))
+        raw_url = still_map.get(sid) or fallback_poster
         if not raw_url:
             continue
         proxied = _wrap_douban_proxy(raw_url)

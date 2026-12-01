@@ -53,7 +53,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2">
           <span class="t-ink text-base font-bold tracking-tight">cloudautostrm</span>
           <span class="t-badge-accent hidden rounded-full border px-2 py-0.5 text-[11px] font-semibold sm:inline-flex">
-            v2.37.18
+            v2.37.19
           </span>
         </div>
       </a>
