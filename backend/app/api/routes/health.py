@@ -4,20 +4,22 @@ from datetime import datetime, timezone
 import hashlib
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
+import requests
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.crypto import verify_encrypted_secret
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import mask_secrets
-from app.core.outbound import load_outbound_proxy_config
+from app.core.outbound import build_proxies, load_outbound_proxy_config
 from app.core.permissions import TASK_READ
-from app.core.version import APP_BRAND, APP_VERSION
+from app.core.version import APP_BRAND, APP_VERSION, get_github_repo, get_github_url
 from app.db.session import get_db, healthcheck_sql
 from app.models.drive_account import DriveAccount
 from app.models.media_post import ExternalMediaTarget
@@ -52,7 +54,8 @@ def health(db: Session = Depends(get_db)):
     try:
         db.execute(text(healthcheck_sql()))
         db_connected = True
-    except Exception:
+    except Exception as exc:
+        logger.debug("health db ping failed: %s", exc)
         db_connected = False
 
     build_sha = (os.getenv("BUILD_SHA") or "").strip() or None
@@ -67,6 +70,8 @@ def health(db: Session = Depends(get_db)):
         "version": APP_VERSION,
         "build_sha": build_sha,
         "build_tag": build_tag,
+        "github_repo": get_github_repo(),
+        "github_url": get_github_url(),
     }
 
 
@@ -226,3 +231,174 @@ def health_probes(
         "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "probes": probes,
     }
+
+
+_VERSION_CHECK_CACHE_LOCK = threading.Lock()
+_VERSION_CHECK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_VERSION_CHECK_TTL_SECONDS = 600.0
+_SEMVER_RE = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def clear_version_check_cache() -> None:
+    with _VERSION_CHECK_CACHE_LOCK:
+        _VERSION_CHECK_CACHE.clear()
+
+
+def _parse_semver(raw: str | None) -> tuple[int, int, int] | None:
+    m = _SEMVER_RE.search(str(raw or "").strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+@router.get("/health/version-check")
+def check_github_version(
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.37.11: 检查 GitHub 最新 Release / Tag 并与当前版本比对（10 分钟缓存，支持手动刷新与出站代理）。"""
+    del current
+    repo = get_github_repo()
+    github_url = get_github_url()
+    env_tag = (os.getenv("BUILD_TAG") or "").strip()
+    current_version = env_tag if env_tag and env_tag.lower() not in ("latest", "dev") else APP_VERSION
+
+    now_mono = time.monotonic()
+    if not refresh:
+        with _VERSION_CHECK_CACHE_LOCK:
+            hit = _VERSION_CHECK_CACHE.get(repo)
+            if hit is not None and (now_mono - hit[0]) < _VERSION_CHECK_TTL_SECONDS:
+                cached_payload = dict(hit[1])
+                cached_payload["current_version"] = current_version
+                cached_payload["cached"] = True
+                return cached_payload
+
+    checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{APP_BRAND}/{APP_VERSION}",
+    }
+    release_api = f"https://api.github.com/repos/{repo}/releases/latest"
+    tags_api = f"https://api.github.com/repos/{repo}/tags"
+    proxies = build_proxies("", target_url=release_api, db=db)
+
+    latest_version: str | None = None
+    release_url: str = f"{github_url}/releases"
+    release_name: str | None = None
+    release_notes: str | None = None
+    published_at: str | None = None
+
+    try:
+        resp = requests.get(release_api, headers=headers, proxies=proxies, timeout=(5, 8))
+        if resp.status_code == 200:
+            data = resp.json() if resp.text else {}
+            if isinstance(data, dict):
+                latest_version = str(data.get("tag_name") or data.get("name") or "").strip() or None
+                release_url = str(data.get("html_url") or release_url).strip() or release_url
+                release_name = str(data.get("name") or "").strip() or latest_version
+                body_txt = str(data.get("body") or "").strip()
+                release_notes = body_txt[:600] if body_txt else None
+                published_at = str(data.get("published_at") or "").strip() or None
+        elif resp.status_code == 404:
+            # 仓库尚未创建正式 Release 时自动回退读取 Git Tags
+            r_tags = requests.get(tags_api, params={"per_page": 10}, headers=headers, proxies=proxies, timeout=(5, 8))
+            if r_tags.status_code == 200:
+                tags = r_tags.json() if r_tags.text else []
+                if isinstance(tags, list) and tags:
+                    parsed_tags: list[tuple[tuple[int, int, int], str]] = []
+                    for t in tags:
+                        if not isinstance(t, dict):
+                            continue
+                        tname = str(t.get("name") or "").strip()
+                        sv = _parse_semver(tname)
+                        if sv is not None:
+                            parsed_tags.append((sv, tname))
+                    if parsed_tags:
+                        parsed_tags.sort(key=lambda x: x[0], reverse=True)
+                        latest_version = parsed_tags[0][1]
+                    else:
+                        first_name = str((tags[0] or {}).get("name") or "").strip()
+                        latest_version = first_name or None
+                    if latest_version:
+                        release_url = f"{github_url}/releases/tag/{latest_version}"
+                        release_name = latest_version
+            elif r_tags.status_code != 404:
+                raise RuntimeError(f"GitHub Tags 接口返回 HTTP {r_tags.status_code}")
+        else:
+            err_msg = ""
+            try:
+                err_msg = str((resp.json() or {}).get("message") or "").strip()
+            except Exception as exc:
+                logger.debug("parse github error body failed: %s", exc)
+            raise RuntimeError(f"GitHub API 返回 HTTP {resp.status_code}{f'（{err_msg[:80]}）' if err_msg else ''}")
+    except Exception as exc:
+        safe_err = mask_secrets(str(exc))[:160]
+        return {
+            "ok": False,
+            "status": "error",
+            "current_version": current_version,
+            "latest_version": None,
+            "has_update": False,
+            "github_repo": repo,
+            "github_url": github_url,
+            "release_url": release_url,
+            "release_name": None,
+            "release_notes": None,
+            "published_at": None,
+            "checked_at": checked_at,
+            "cached": False,
+            "error": safe_err,
+            "message": f"检查 GitHub 更新失败：{safe_err}",
+        }
+
+    if not latest_version:
+        result = {
+            "ok": True,
+            "status": "no_release",
+            "current_version": current_version,
+            "latest_version": None,
+            "has_update": False,
+            "github_repo": repo,
+            "github_url": github_url,
+            "release_url": f"{github_url}/releases",
+            "release_name": None,
+            "release_notes": None,
+            "published_at": None,
+            "checked_at": checked_at,
+            "cached": False,
+            "error": None,
+            "message": f"GitHub 仓库暂未发布 Release/Tag（当前版本 {current_version}）",
+        }
+    else:
+        cur_sv = _parse_semver(current_version)
+        lat_sv = _parse_semver(latest_version)
+        if cur_sv is not None and lat_sv is not None:
+            has_update = lat_sv > cur_sv
+        else:
+            has_update = latest_version.lstrip("vV") != current_version.lstrip("vV")
+        result = {
+            "ok": True,
+            "status": "update_available" if has_update else "up_to_date",
+            "current_version": current_version,
+            "latest_version": latest_version,
+            "has_update": has_update,
+            "github_repo": repo,
+            "github_url": github_url,
+            "release_url": release_url,
+            "release_name": release_name,
+            "release_notes": release_notes,
+            "published_at": published_at,
+            "checked_at": checked_at,
+            "cached": False,
+            "error": None,
+            "message": (
+                f"发现新版本 {latest_version}（当前 {current_version}）"
+                if has_update
+                else f"当前已是最新版本 {current_version}"
+            ),
+        }
+
+    with _VERSION_CHECK_CACHE_LOCK:
+        _VERSION_CHECK_CACHE[repo] = (now_mono, dict(result))
+    return result

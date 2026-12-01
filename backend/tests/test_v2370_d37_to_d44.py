@@ -1845,6 +1845,111 @@ def test_v23710_cloud189_recycle_list_clean_and_scheduled_purge(db_session, monk
     assert {x["fileId"] for x in batch_calls[0][1]} == {"1001", "2002"}
 
 
+def test_v23711_juying_personal_key_fanout_and_rate_limits(monkeypatch):
+    from types import SimpleNamespace
+    from app.services import resource_search_providers as rsp
+
+    rsp.reset_authenticated_site_rate_state()
+    monkeypatch.delenv("JUYING_PERSONAL_DETAIL_LIMIT", raising=False)
+    monkeypatch.delenv("JUYING_PERSONAL_DEEP_DETAIL_LIMIT", raising=False)
+
+    assert rsp._AUTHENTICATED_SITE_LIMITS["juying"] == (2.5, 4.0, 40)
+    assert rsp._juying_personal_detail_limit(0) == 1
+    assert rsp._juying_personal_detail_limit(1) == 2
+
+    detail_urls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        if "/api/read/v1/movies/" in url:
+            return SimpleNamespace(
+                status_code=200,
+                text="{}",
+                raise_for_status=lambda: None,
+                json=lambda: {"results": [{"id": 101, "title": "A"}, {"id": 102, "title": "B"}, {"id": 103, "title": "C"}]},
+            )
+        detail_urls.append(url)
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            raise_for_status=lambda: None,
+            json=lambda: {"resources": [{"share_link": f"https://115cdn.com/s/sw{len(detail_urls)}", "title": "115资源"}]},
+        )
+
+    monkeypatch.setattr(rsp.requests, "get", fake_get)
+    prov = rsp.JuyingProvider()
+    res_norm = prov.search("沙丘", 0, drive_type="115", config={"server": "https://www.jying.top", "token": "k"})
+    assert res_norm.error is None
+    assert len(detail_urls) == 1
+
+    detail_urls.clear()
+    res_deep = prov.search("沙丘", 1, drive_type="115", config={"server": "https://www.jying.top", "token": "k"})
+    assert res_deep.error is None
+    assert len(detail_urls) == 2
+
+
+def test_v23711_health_github_url_and_version_check(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from app.api.routes import health as health_route
+    from app.core.version import APP_VERSION
+
+    health_route.clear_version_check_cache()
+    monkeypatch.delenv("APP_GITHUB_REPO", raising=False)
+    monkeypatch.delenv("BUILD_TAG", raising=False)
+
+    h = health_route.health(db=db_session)
+    assert h["github_repo"] == "hufangchao123/cloudautostrm"
+    assert h["github_url"] == "https://github.com/hufangchao123/cloudautostrm"
+
+    fake_cur = SimpleNamespace(user=SimpleNamespace(id=1, username="admin"))
+
+    # 1) GitHub Release 有更新版本 -> update_available
+    monkeypatch.setattr(
+        health_route.requests,
+        "get",
+        lambda url, **kw: SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: {
+                "tag_name": "v9.99.0",
+                "name": "v9.99.0",
+                "html_url": "https://github.com/hufangchao123/cloudautostrm/releases/tag/v9.99.0",
+                "body": "new features",
+                "published_at": "2026-12-01T12:00:00Z",
+            },
+        ),
+    )
+    out_up = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert out_up["ok"] is True
+    assert out_up["status"] == "update_available"
+    assert out_up["has_update"] is True
+    assert out_up["latest_version"] == "v9.99.0"
+
+    # 2) Release 404 时自动回退读取 Tags（同版本 -> up_to_date）
+    def fake_tags_get(url, **kw):
+        if "/releases/latest" in url:
+            return SimpleNamespace(status_code=404, text="{}", json=lambda: {})
+        return SimpleNamespace(status_code=200, text="[]", json=lambda: [{"name": APP_VERSION}])
+
+    monkeypatch.setattr(health_route.requests, "get", fake_tags_get)
+    out_same = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert out_same["ok"] is True
+    assert out_same["status"] == "up_to_date"
+    assert out_same["has_update"] is False
+
+    # 3) 网络异常时绝不伪绿 -> ok=False, status=error
+    monkeypatch.setattr(
+        health_route.requests,
+        "get",
+        lambda url, **kw: (_ for _ in ()).throw(RuntimeError("connect timeout")),
+    )
+    out_err = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert out_err["ok"] is False
+    assert out_err["status"] == "error"
+    assert out_err["has_update"] is False
+
+
+
+
 
 
 

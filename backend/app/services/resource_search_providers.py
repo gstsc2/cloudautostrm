@@ -19,12 +19,27 @@ import requests
 EXTERNAL_TIMEOUT = (15, 200)
 logger = logging.getLogger(__name__)
 
-# v2.37.1: 带登录态/API Key 第三方资源站点级限流与小时软配额，防掉 Cookie / Cloudflare 拦截 / 封号
+# v2.37.1 / v2.37.11: 带登录态/API Key 第三方资源站点级限流与小时软配额，防掉 Cookie / Cloudflare 拦截 / 封号
 # (min_interval_s, max_interval_s, max_requests_per_hour)
 _AUTHENTICATED_SITE_LIMITS: dict[str, tuple[float, float, int]] = {
-    "juying": (1.2, 2.2, 120),
+    "juying": (2.5, 4.0, 40),
     "re0": (1.5, 2.6, 80),
 }
+_JUYING_PERSONAL_KEY_LOCK = threading.Lock()
+_JUYING_PERSONAL_DETAIL_LIMIT_DEFAULT = 1
+_JUYING_PERSONAL_DEEP_DETAIL_LIMIT_DEFAULT = 2
+
+
+def _juying_personal_detail_limit(deep: int) -> int:
+    env_name = "JUYING_PERSONAL_DEEP_DETAIL_LIMIT" if deep else "JUYING_PERSONAL_DETAIL_LIMIT"
+    default_val = _JUYING_PERSONAL_DEEP_DETAIL_LIMIT_DEFAULT if deep else _JUYING_PERSONAL_DETAIL_LIMIT_DEFAULT
+    raw = str(os.getenv(env_name) or "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), 5))
+        except ValueError as exc:
+            logger.debug("invalid %s=%r: %s", env_name, raw, exc)
+    return default_val
 _SITE_RATE_LOCK = threading.Lock()
 _SITE_LAST_REQUEST_AT: dict[str, float] = {}
 _SITE_HOURLY_HITS: dict[str, deque[float]] = {}
@@ -1271,62 +1286,64 @@ class JuyingProvider(SearchProvider):
                             for res in (rr.json() or {}).get("resources") or []:
                                 _append_res(res, movie_title=str(mv.get("title") or ""))
             else:
-                # 个人 API Key 模式：/api/read/v1/movies/ + 逐片拉取 /api/read/v1/movie/{id}/resources/
+                # v2.37.11: 个人 API Key 模式全局单并发串行 + 严格收紧详情扇出（默认仅查最匹配 1 部 / 深度 2 部），防触发聚影风控
+                detail_limit = _juying_personal_detail_limit(deep)
                 headers = {**base_headers, "X-API-Key": api_key}
-                r = requests.get(
-                    f"{server}/api/read/v1/movies/",
-                    params={"q": keyword, "page_size": 10 if deep else 6},
-                    headers=headers,
-                    proxies=proxies,
-                    timeout=EXTERNAL_TIMEOUT,
-                )
-                if r.status_code == 429:
-                    return ProviderResult(
-                        error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索",
-                        error_class="RateLimited",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
-                if r.status_code == 401:
-                    return ProviderResult(
-                        error="聚影个人 API Key 无效或已撤销，请前往 jying.top 个人中心重新获取",
-                        error_class="AuthFailed",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
-                if r.status_code == 403:
-                    body_preview = (r.text or "").strip().lower()
-                    is_waf = "<html" in body_preview or "cloudflare" in body_preview or "just a moment" in body_preview
-                    return ProviderResult(
-                        error=(
-                            "聚影触发站点防爬盾/IP 风控拦截（HTTP 403），请在「设置 → 出站代理」配置代理或过盾服务后重试"
-                            if is_waf
-                            else "聚影个人 API Key 已被风控或无权限（HTTP 403），请前往 jying.top 检查 Key 状态"
-                        ),
-                        error_class="RateLimited" if is_waf else "AuthFailed",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
-                r.raise_for_status()
-                body = r.json() if r.text.strip().startswith("{") else {}
-                movies = body.get("results") or body.get("movies") or []
-                for mv in movies[: (5 if deep else 3)]:
-                    if not isinstance(mv, dict) or not mv.get("id"):
-                        continue
-                    ok_sub, _ = _throttle_authenticated_site("juying")
-                    if not ok_sub:
-                        break
-                    mid = mv["id"]
-                    mtitle = str(mv.get("title") or "").strip()
-                    rr = requests.get(
-                        f"{server}/api/read/v1/movie/{mid}/resources/",
+                with _JUYING_PERSONAL_KEY_LOCK:
+                    r = requests.get(
+                        f"{server}/api/read/v1/movies/",
+                        params={"q": keyword, "page_size": max(detail_limit + 1, 4 if deep else 2)},
                         headers=headers,
                         proxies=proxies,
-                        timeout=(8, 12),
+                        timeout=EXTERNAL_TIMEOUT,
                     )
-                    if rr.status_code in (401, 403, 429):
-                        logger.warning("juying read detail hit status=%s, aborting fan-out", rr.status_code)
-                        break
-                    if rr.status_code == 200 and rr.text.strip().startswith("{"):
-                        for res in (rr.json() or {}).get("resources") or []:
-                            _append_res(res, movie_title=mtitle)
+                    if r.status_code == 429:
+                        return ProviderResult(
+                            error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索",
+                            error_class="RateLimited",
+                            elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        )
+                    if r.status_code == 401:
+                        return ProviderResult(
+                            error="聚影个人 API Key 无效或已撤销，请前往 jying.top 个人中心重新获取",
+                            error_class="AuthFailed",
+                            elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        )
+                    if r.status_code == 403:
+                        body_preview = (r.text or "").strip().lower()
+                        is_waf = "<html" in body_preview or "cloudflare" in body_preview or "just a moment" in body_preview
+                        return ProviderResult(
+                            error=(
+                                "聚影触发站点防爬盾/IP 风控拦截（HTTP 403），请在「设置 → 出站代理」配置代理或过盾服务后重试"
+                                if is_waf
+                                else "聚影个人 API Key 已被风控或无权限（HTTP 403），请前往 jying.top 检查 Key 状态"
+                            ),
+                            error_class="RateLimited" if is_waf else "AuthFailed",
+                            elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        )
+                    r.raise_for_status()
+                    body = r.json() if r.text.strip().startswith("{") else {}
+                    movies = body.get("results") or body.get("movies") or []
+                    for mv in movies[:detail_limit]:
+                        if not isinstance(mv, dict) or not mv.get("id"):
+                            continue
+                        ok_sub, _ = _throttle_authenticated_site("juying")
+                        if not ok_sub:
+                            break
+                        mid = mv["id"]
+                        mtitle = str(mv.get("title") or "").strip()
+                        rr = requests.get(
+                            f"{server}/api/read/v1/movie/{mid}/resources/",
+                            headers=headers,
+                            proxies=proxies,
+                            timeout=(8, 12),
+                        )
+                        if rr.status_code in (401, 403, 429):
+                            logger.warning("juying read detail hit status=%s, aborting fan-out", rr.status_code)
+                            break
+                        if rr.status_code == 200 and rr.text.strip().startswith("{"):
+                            for res in (rr.json() or {}).get("resources") or []:
+                                _append_res(res, movie_title=mtitle)
             elapsed = int((_t.monotonic() - started) * 1000)
             return ProviderResult(items=items, elapsed_ms=elapsed)
         except Exception as exc:

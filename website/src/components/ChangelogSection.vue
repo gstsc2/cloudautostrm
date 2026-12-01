@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.11',
+    tag: '聚影防风控 & GitHub 更新检查',
+    title: '收紧聚影个人 API Key 单并发串行/低频抗风控 + 顶栏 GitHub 入口与在线版本检查（零新迁移）',
+    highlights: [
+      '聚影个人 API Key 新增进程级单并发串行锁（并发=1），详情扇出降为 1（普通）/ 2（深度），请求间隔拉大至 2.5–4.0s、每小时配额 40 次',
+      '顶栏右侧新增 GitHub 图标直达 hufangchao123/cloudautostrm（有新版亮绿色提示圆点），新增 GET /api/health/version-check（10 分钟缓存 + 出站代理）',
+      '用户菜单新增「检查版本更新」与「查看新版本」；回归 51/51 + 四道静态门禁全绿，OpenAPI 扩展至 391 路由',
+    ],
+  },
+  {
     version: 'v2.37.10',
     tag: 'SIGSEGV 根治 & 天翼回收站',
     title: '修复 Alpine 线程栈 SIGSEGV 导致 /suggestions/verify 502 + 追剧表单防误关 + 天翼原生回收站定时清空（零新迁移）',
@@ -140,7 +150,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.10）
+                更新记录（最新 v2.37.11）
               </h2>
             </div>
             <button

@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能百科（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.10`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.11`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -336,7 +336,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 
 - TMDB 缓存页三大子标签：①「缓存列表」按类型/状态筛选强制刷新、调单条 TTL 或删除；②「工具」支持刷新任务关联缓存、清理冷数据、按 tmdb_id 快速排障定位；③「定时刷新」按 crontab（默认 0 */6 * * *）运行并限制单次最多刷新条数、默认勾选「仅刷新任务关联条目」减少无效请求。
 - 转存设置关键选项：「跳过已转存历史」勾选后自动略过历史成功记录避免重复转存；CAS 复制下载模式可选流式（0，不占本地盘边下边传）或下载（1，先落盘再上传，适合弱网稳传）。
-- 资源搜索source 对接：内置聚合网络搜索（net，开启即用）、自建 CloudSaver（填地址+账密，v2.37.7 支持 25s 长读）、盘搜（pansou）、聚影（juying，支持 X-API-Key 或 AppKey 脱敏存储）、RE0（re0.me）。
+- 资源搜索 source 对接：内置聚合网络搜索（net，开启即用）、自建 CloudSaver（填地址+账密，v2.37.7 支持 25s 长读）、盘搜（pansou）、聚影（juying，个人 Key v2.37.11 启用单并发串行、2.5–4.0s 间隔、40 次/小时与 1/2 详情低频保护）、RE0（re0.me）。
 - OpenList（原 AList）对接：填写服务地址（如 http://localhost:5245）及后台「用户」页签获取的 Token 后，同步任务即可将媒体文件直接双向同步到 OpenList 挂载的任意网盘存储。
 
 ### 「设置 → 缓存管理」三类本地缓存详情

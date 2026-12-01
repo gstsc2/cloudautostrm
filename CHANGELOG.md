@@ -5,6 +5,22 @@
 
 ---
 
+## [v2.37.11] - 2026-12-01（聚影个人 API Key 低频抗风控加固 + 顶栏 GitHub 图标直达与在线版本检查，零新迁移）
+
+> **交付范围**：
+> 1. **聚影（`jying.top`）个人 API Key 低频抗风控加固**：
+>    - [resource_search_providers.py](./backend/app/services/resource_search_providers.py) 为个人 API Key 模式新增进程级单并发串行锁（`_JUYING_PERSONAL_KEY_LOCK`，并发恒为 `1`）；
+>    - 详情扇出上限由默认 `3`（普通）/ `5`（深度）压低至 **`1`（普通）/ `2`（深度）**（支持 `JUYING_PERSONAL_DETAIL_LIMIT` / `JUYING_PERSONAL_DEEP_DETAIL_LIMIT` 环境变量微调，上限 `5`）；
+>    - 聚影站点最小请求间隔由 `1.2–2.2s` 拉大至 **`2.5–4.0s`**，默认每小时安全配额由 `120` 次降至 **`40` 次/小时**（可由 `RESOURCE_SEARCH_JUYING_HOURLY_LIMIT` 覆盖）。
+> 2. **顶栏 GitHub 项目直达图标与在线版本号检查（`https://github.com/hufangchao123/cloudautostrm`）**：
+>    - [version.py](./backend/app/core/version.py) 新增 `APP_GITHUB_REPO`（默认 `hufangchao123/cloudautostrm`，支持 `APP_GITHUB_REPO` 环境变量覆盖）与 `get_github_repo()` / `get_github_url()`；
+>    - [health.py](./backend/app/api/routes/health.py) 在 `GET /api/health` 输出 `github_repo` / `github_url`，并新增 **`GET /api/health/version-check`**（支持 `?refresh=true`、10 分钟 TTL 缓存、自动走全局出站代理；优先读 GitHub `/releases/latest`，404 时平滑回退 `/tags`，清晰区分 `up_to_date` / `update_available` / `no_release` / `error`，失败不伪绿）；
+>    - [Header.vue](./frontend/src/components/layout/Header.vue) 与 [api/health.ts](./frontend/src/api/health.ts) 在顶栏右侧新增 GitHub Octocat 图标直达仓库主页（发现新版本时亮绿色更新提示圆点），并在用户菜单内提供 **「检查版本更新」**（带「最新 / 新 vX.Y.Z」角标）、**「查看新版本」**（有更新时直达 Release）与 **「GitHub 项目主页」** 入口。
+> 3. **验证与基线**：
+>    - `test_v2370_d37_to_d44.py`（含 `test_v23711_juying_personal_key_fanout_and_rate_limits`、`test_v23711_health_github_url_and_version_check`）与 `test_v2360_magnet_telegram_and_d14.py` 共 51/51 passed；四道静态门禁全绿（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW current=232, new=0`）；前端 `pnpm build` 0 错通过；单一 Alembic head `20260911_ai_agent`，OpenAPI **391** 路由。
+
+---
+
 ## [v2.37.10] - 2026-12-01（修复 Alpine 线程栈 SIGSEGV 导致 /suggestions/verify 502 + 新建追剧表单防误关 + 天翼云盘原生回收站定时清空，零新迁移）
 
 > **交付范围**：
