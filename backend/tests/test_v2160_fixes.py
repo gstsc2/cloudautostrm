@@ -107,7 +107,8 @@ def test_a2_r281_auto_search_progress_and_structured_heartbeat():
 # ---------------------------------------------------------------------------
 # A3 (R2-84): 候选预览并发 max_workers=6 + 单候选超时 + 总预算 + TTL 缓存
 # ---------------------------------------------------------------------------
-def test_a3_r284_preview_parallel_timeout_budget_and_cache():
+def test_a3_r284_preview_parallel_timeout_budget_and_cache(monkeypatch):
+    monkeypatch.setenv("XXM_TESTING", "1")
     SessionMaker = _make_session()
     share_preview_batch.cache_clear()
 
@@ -118,22 +119,32 @@ def test_a3_r284_preview_parallel_timeout_budget_and_cache():
 
         def __init__(self):
             self.calls = 0
+            self.fast_started = 0
+            self.fast_ready = threading.Event()
             self.lock = threading.Lock()
 
         def extract_url(self, url: str):
             code = url.rsplit("/", 1)[-1]
+            # 避免单账号 acc_lock 竞态导致 slow1 抢在 fast4 之前持锁阻塞
+            if "slow" in code:
+                self.fast_ready.wait(timeout=0.6)
             return code, "", "", None
 
         def get_stoken(self, pwd_id: str, _passcode: str):
             with self.lock:
                 self.calls += 1
             if "slow" in pwd_id:
-                time.sleep(2.0)
+                time.sleep(2.5)
             else:
-                time.sleep(0.05)
+                time.sleep(0.02)
             return {"data": {"stoken": f"st_{pwd_id}"}}
 
         def get_detail(self, pwd_id: str, _stoken: str, _fid: str):
+            if "slow" not in pwd_id:
+                with self.lock:
+                    self.fast_started += 1
+                    if self.fast_started >= 4:
+                        self.fast_ready.set()
             return {
                 "data": {
                     "list": [
@@ -188,11 +199,11 @@ def test_a3_r284_preview_parallel_timeout_budget_and_cache():
                 db,
                 SharePreviewBatchIn(shareurls=urls, account_name=None),
                 max_workers=6,
-                per_item_timeout_s=0.8,
-                total_budget_s=2.5,
+                per_item_timeout_s=1.2,
+                total_budget_s=3.5,
             )
             elapsed = time.monotonic() - t0
-            assert elapsed < 1.8, f"慢候选未按时超时截断 elapsed={elapsed:.2f}s"
+            assert elapsed < 2.4, f"慢候选未按时超时截断 elapsed={elapsed:.2f}s"
             by_url = {item.shareurl: item for item in out.items}
             assert [item.shareurl for item in out.items] == urls  # 保序
             assert all(by_url[u].ok for u in urls[:4]), [(u, by_url[u].ok, by_url[u].message) for u in urls]

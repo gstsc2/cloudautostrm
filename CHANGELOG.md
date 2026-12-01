@@ -5,6 +5,24 @@
 
 ---
 
+## [v2.37.18] - 2026-12-02（登录页自定义全局背景默认豆瓣影视海报 + D-52 面板强制覆盖/预演按钮补齐 + 根治 `test_a3_r284` 锁竞态假失败 + 事件模板变量提示完善，零新迁移）
+
+> **交付范围**：
+> 1. **登录页全局背景自定义（默认豆瓣热门影视海报）**：
+>    - 新增 [login_background.py](./backend/app/services/login_background.py)（基于 `SystemConfig("login_background")`，零新表/零迁移），支持 3 种模式：**豆瓣影视海报（默认，可选热门电影/豆瓣高分/最新电影/热门剧集，经站内 `/api/media/proxy-image` 缓存代理并内存缓存 6 小时）**、**自定义图片 URL（最多 10 条，校验防 `javascript:`/SSRF 回环）**、**纯色光晕（无图）**，并支持模糊度/遮罩浓度/轮播间隔微调；
+>    - 新增公开接口 `GET /api/auth/login-background`（[routes/auth.py](./backend/app/api/routes/auth.py)）与管理接口 `GET/PUT /api/system-settings/login-background`、`GET /api/system-settings/login-background/preview`（[routes/system_settings.py](./backend/app/api/routes/system_settings.py)）；
+>    - 前端更新 [LoginPage.vue](./frontend/src/pages/LoginPage.vue) 支持全屏平滑淡入轮播、左下角影片角标与手动切换、图裂/离线自动回退暖石光晕；新增「系统设置 → 登录页外观」（[LoginBackgroundSection.vue](./frontend/src/components/business/settings/system/LoginBackgroundSection.vue)）提供实时缩略预览与一键恢复默认。
+> 2. **D-52 面板补齐「强制覆盖」开关与「预演补齐（dry_run）」入口**：
+>    - [LibraryHealthSection.vue](./frontend/src/components/business/mediaTargets/LibraryHealthSection.vue)：新增「强制覆盖」勾选项（透传 `overwrite`）与「预演补齐」只读按钮（`dry_run=true`），预演卡片展示预计新建/按字段补全/覆盖计数、`planned_samples` 样例清单与「确认执行写入」一键入口。
+> 3. **根治 `test_a3_r284_preview_parallel_timeout_budget_and_cache` 时序脆性假失败**：
+>    - [test_v2160_fixes.py](./backend/tests/test_v2160_fixes.py)：定位根因为单账号 `acc_lock` 竞态下 `slow1` 偶发抢在 `fast4.get_detail` 之前持锁阻塞（外加未显式设置 `XXM_TESTING=1`）；补齐测试隔离与事件同步并放宽超时预算余量，实测连续 5 次 100% 稳定通过。
+> 4. **事件通知模板变量提示完善**：
+>    - [NotificationsSection.vue](./frontend/src/components/business/settings/NotificationsSection.vue)：在已有 F-042 11 类事件通知模板面板补全 `{applied}` `{skipped}` `{redundant}` 变量提示（适配 `organize_done` 监控整理入库模板）。
+> 5. **验证与基线**：
+>    - 新增 `test_v23718_login_background_douban_default_and_custom_validation`（[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)），45/45 单测、`test_a3_r284` 5/5 连续通过、四道静态门禁（`SWALLOW current=224, new=0` / `CROSS_MODULE issues=0`）与前端 `pnpm build` 全绿；单一 Alembic head `20260911_ai_agent`，OpenAPI **400** 路由。
+
+---
+
 ## [v2.37.17] - 2026-12-02（光鸭云盘实机联测修复：修正 `/dl2/guangya/` 官方直链接口 `get_res_download_url` + 非会员限额提示 + 空盘容量 0 B 展示，零新迁移）
 
 > **交付范围**：

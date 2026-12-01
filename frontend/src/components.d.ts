@@ -55,6 +55,7 @@ declare module 'vue' {
     ItemTemplatesSection: typeof import('./components/business/monitor/ItemTemplatesSection.vue')['default']
     LibraryHealthSection: typeof import('./components/business/mediaTargets/LibraryHealthSection.vue')['default']
     LibraryRepairSection: typeof import('./components/business/tools/LibraryRepairSection.vue')['default']
+    LoginBackgroundSection: typeof import('./components/business/settings/system/LoginBackgroundSection.vue')['default']
     LongJobProgressBar: typeof import('./components/common/LongJobProgressBar.vue')['default']
     MagicRegexSection: typeof import('./components/business/settings/system/MagicRegexSection.vue')['default']
     MagnetSubscriptionsTab: typeof import('./components/business/subscriptions/MagnetSubscriptionsTab.vue')['default']

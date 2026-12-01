@@ -1,10 +1,22 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { LogIn, Eye, EyeOff, Sun, Moon, Sparkles, Lock, User } from 'lucide-vue-next'
+import {
+  LogIn,
+  Eye,
+  EyeOff,
+  Sun,
+  Moon,
+  Sparkles,
+  Lock,
+  User,
+  Film,
+  ChevronRight,
+} from 'lucide-vue-next'
 
 import { useAuthStore } from '@/stores/auth'
 import { useTheme } from '@/composables/useTheme'
+import { fetchPublicLoginBackground, type LoginBackgroundPublic } from '@/api/systemSettings'
 import Button from '@/components/ui/button/Button.vue'
 import Input from '@/components/ui/input/Input.vue'
 
@@ -17,6 +29,99 @@ const password = ref('')
 const showPassword = ref(false)
 const loading = ref(false)
 const error = ref('')
+
+const bgConfig = ref<LoginBackgroundPublic | null>(null)
+const activeIndex = ref(0)
+const failedUrls = ref<Set<string>>(new Set())
+const imageLoaded = ref(false)
+let rotateTimer: ReturnType<typeof setInterval> | null = null
+
+const validItems = computed(() => {
+  const cfg = bgConfig.value
+  if (!cfg || cfg.mode === 'solid') return []
+  return (cfg.items || []).filter((it) => it.url && !failedUrls.value.has(it.url))
+})
+
+const activeBgItem = computed(() => {
+  const list = validItems.value
+  if (!list.length) return null
+  return list[activeIndex.value % list.length] || null
+})
+
+const hasBackdropImage = computed(() => Boolean(activeBgItem.value && imageLoaded.value))
+
+const backdropImageStyle = computed(() => {
+  const blur = bgConfig.value?.blur_px ?? 4
+  return {
+    filter: blur > 0 ? `blur(${blur}px)` : undefined,
+    transform: blur > 0 ? 'scale(1.06)' : 'scale(1.01)',
+  }
+})
+
+const backdropOverlayStyle = computed(() => {
+  const op = bgConfig.value?.overlay_opacity ?? 0.42
+  return {
+    background:
+      theme.value === 'dark'
+        ? `linear-gradient(180deg, rgba(10,12,18,${Math.min(0.92, op + 0.16)}) 0%, rgba(10,12,18,${Math.min(0.95, op + 0.25)}) 100%)`
+        : `linear-gradient(180deg, rgba(15,18,26,${Math.max(0.18, op - 0.06)}) 0%, rgba(15,18,26,${Math.min(0.85, op + 0.14)}) 100%)`,
+  }
+})
+
+function stopRotate() {
+  if (rotateTimer) {
+    clearInterval(rotateTimer)
+    rotateTimer = null
+  }
+}
+
+function startRotate() {
+  stopRotate()
+  const sec = bgConfig.value?.rotate_seconds ?? 12
+  if (sec > 0 && validItems.value.length > 1) {
+    rotateTimer = setInterval(() => {
+      if (validItems.value.length > 1) {
+        activeIndex.value = (activeIndex.value + 1) % validItems.value.length
+      }
+    }, sec * 1000)
+  }
+}
+
+function nextPoster() {
+  if (validItems.value.length <= 1) return
+  activeIndex.value = (activeIndex.value + 1) % validItems.value.length
+  startRotate()
+}
+
+function handleBgError(url: string) {
+  const next = new Set(failedUrls.value)
+  next.add(url)
+  failedUrls.value = next
+  imageLoaded.value = false
+  if (validItems.value.length > 0) {
+    activeIndex.value = activeIndex.value % validItems.value.length
+  }
+}
+
+async function loadLoginBackground() {
+  try {
+    const res = await fetchPublicLoginBackground()
+    bgConfig.value = res
+    activeIndex.value = 0
+    failedUrls.value = new Set()
+    startRotate()
+  } catch {
+    bgConfig.value = null
+  }
+}
+
+onMounted(() => {
+  void loadLoginBackground()
+})
+
+onBeforeUnmount(() => {
+  stopRotate()
+})
 
 async function handleLogin() {
   error.value = ''
@@ -43,20 +148,44 @@ async function handleLogin() {
 
 <template>
   <div class="mp-app-bg relative flex min-h-screen items-center justify-center overflow-hidden p-4">
-    <!-- Subtle warm studio spotlight -->
-    <div
-      class="pointer-events-none absolute -top-28 -left-24 h-[400px] w-[400px] rounded-full bg-[hsl(var(--cinema-gold)/0.13)] blur-[120px]"
-      style="animation: mp-float-slow 14s ease-in-out infinite"
-    />
-    <div
-      class="pointer-events-none absolute -right-24 -bottom-28 h-[380px] w-[380px] rounded-full bg-[hsl(var(--cinema-gold)/0.09)] blur-[120px]"
-      style="animation: mp-float-reverse 16s ease-in-out infinite"
-    />
+    <!-- Dynamic Douban / Custom cinematic backdrop -->
+    <div v-if="activeBgItem" class="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+      <transition name="bg-fade" mode="out-in">
+        <img
+          :key="activeBgItem.url"
+          :src="activeBgItem.url"
+          :alt="activeBgItem.title || '登录页背景'"
+          class="h-full w-full object-cover transition-opacity duration-700"
+          :class="imageLoaded ? 'opacity-100' : 'opacity-0'"
+          :style="backdropImageStyle"
+          referrerpolicy="no-referrer"
+          @load="imageLoaded = true"
+          @error="handleBgError(activeBgItem.url)"
+        />
+      </transition>
+      <div
+        class="absolute inset-0 transition-opacity duration-500"
+        :class="imageLoaded ? 'opacity-100' : 'opacity-0'"
+        :style="backdropOverlayStyle"
+      />
+    </div>
+
+    <!-- Subtle warm studio spotlight (fallback or solid mode) -->
+    <template v-if="!hasBackdropImage">
+      <div
+        class="pointer-events-none absolute -top-28 -left-24 h-[400px] w-[400px] rounded-full bg-[hsl(var(--cinema-gold)/0.13)] blur-[120px]"
+        style="animation: mp-float-slow 14s ease-in-out infinite"
+      />
+      <div
+        class="pointer-events-none absolute -right-24 -bottom-28 h-[380px] w-[380px] rounded-full bg-[hsl(var(--cinema-gold)/0.09)] blur-[120px]"
+        style="animation: mp-float-reverse 16s ease-in-out infinite"
+      />
+    </template>
 
     <!-- Top-right theme switcher -->
     <button
       type="button"
-      class="fixed right-5 top-5 z-20 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.9)] text-[hsl(var(--muted-foreground))] backdrop-blur-xl transition hover:border-[hsl(var(--cinema-gold)/0.5)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+      class="fixed right-5 top-5 z-20 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.88)] text-[hsl(var(--muted-foreground))] backdrop-blur-xl transition hover:border-[hsl(var(--cinema-gold)/0.5)] hover:text-[hsl(var(--foreground))] cursor-pointer"
       :title="theme === 'dark' ? '切换瑞士暖石浅色模式' : '切换影院暗房深色模式'"
       @click="toggleTheme"
     >
@@ -64,11 +193,36 @@ async function handleLogin() {
       <Moon v-else :size="16" />
     </button>
 
+    <!-- Bottom-left poster badge & manual switcher -->
+    <div
+      v-if="hasBackdropImage && activeBgItem"
+      class="fixed bottom-4 left-4 z-20 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border border-white/15 bg-black/45 px-3 py-1.5 text-[11px] text-white/90 backdrop-blur-md"
+    >
+      <Film class="h-3.5 w-3.5 shrink-0 text-amber-300" />
+      <span class="truncate">
+        <template v-if="activeBgItem.title">
+          {{ activeBgItem.source ? `${activeBgItem.source} · ` : '' }}《{{ activeBgItem.title }}》<template v-if="activeBgItem.year"> ({{ activeBgItem.year }})</template><template v-if="activeBgItem.rating"> ★ {{ activeBgItem.rating.toFixed(1) }}</template>
+        </template>
+        <template v-else>
+          {{ activeBgItem.source || '自定义背景' }}
+        </template>
+      </span>
+      <button
+        v-if="validItems.length > 1"
+        type="button"
+        class="ml-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 cursor-pointer"
+        title="切换下一张背景"
+        @click="nextPoster"
+      >
+        <ChevronRight class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
     <div class="relative z-10 w-full max-w-[404px]">
       <!-- Brand emblem -->
       <div class="mb-7 text-center">
         <div
-          class="mx-auto mb-4 flex h-18 w-18 items-center justify-center rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-[var(--mp-card-shadow)]"
+          class="mx-auto mb-4 flex h-18 w-18 items-center justify-center rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.94)] p-2 shadow-[var(--mp-card-shadow)] backdrop-blur-md"
         >
           <img
             src="/icon-512x512.png"
@@ -76,17 +230,26 @@ async function handleLogin() {
             class="h-full w-full rounded-xl object-cover"
           />
         </div>
-        <h1 class="text-2xl font-bold tracking-tight text-[hsl(var(--foreground))]">
+        <h1
+          class="text-2xl font-bold tracking-tight transition-colors"
+          :class="hasBackdropImage ? 'text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.55)]' : 'text-[hsl(var(--foreground))]'"
+        >
           cloudautostrm
         </h1>
-        <p class="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--muted-foreground))]">
+        <p
+          class="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
+          :class="hasBackdropImage ? 'rounded-full bg-black/30 px-3 py-1 text-white/90 backdrop-blur-sm' : 'text-[hsl(var(--muted-foreground))]'"
+        >
           <Sparkles :size="13" class="text-[hsl(var(--cinema-gold))]" />
           网盘自动转存与 STRM 私人影院中枢
         </p>
       </div>
 
       <!-- Studio login card -->
-      <div class="glass-panel overflow-hidden">
+      <div
+        class="glass-panel overflow-hidden transition-all"
+        :class="hasBackdropImage ? 'bg-[hsl(var(--card)/0.88)] backdrop-blur-xl shadow-2xl' : ''"
+      >
         <!-- Refined champagne-ink accent hairline -->
         <div class="h-1 w-full bg-gradient-to-r from-[hsl(var(--primary))] via-[hsl(var(--cinema-gold))] to-[hsl(var(--primary-end))]" />
 
@@ -194,3 +357,14 @@ async function handleLogin() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.bg-fade-enter-active,
+.bg-fade-leave-active {
+  transition: opacity 0.65s ease;
+}
+.bg-fade-enter-from,
+.bg-fade-leave-to {
+  opacity: 0;
+}
+</style>

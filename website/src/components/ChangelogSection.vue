@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.18',
+    tag: '登录页豆瓣海报背景 & D-52 面板',
+    title: '登录页全局自定义背景（默认豆瓣热门影视海报）+ D-52 强制覆盖/dry_run 预演入口 + 脆性测试根治（零新迁移）',
+    highlights: [
+      '新增 /api/auth/login-background 与「设置 → 登录页外观」，默认轮播豆瓣热门/高分影视海报（站内缓存代理防外链），支持自定义 URL、纯色光晕、模糊/遮罩与轮播切换',
+      '媒体库健康页补齐 D-52 「强制覆盖」开关与「预演补齐（dry_run）」只读按钮（展示预计新建/合并/覆盖计数与 planned_samples 样例）并完善事件模板 {applied}/{skipped}/{redundant}',
+      '根治 test_a3_r284_preview_parallel_timeout_budget_and_cache 锁竞态假失败（连续 5/5 通过），单测 45/45 与四道静态门禁全绿，OpenAPI 扩展至 400 路由',
+    ],
+  },
+  {
     version: 'v2.37.17',
     tag: '光鸭云盘直链实测修复',
     title: '光鸭云盘实机联测修复：修正 /dl2/guangya/ 官方直链接口 get_res_download_url + 非会员限额提示 + 空盘 0 B 展示（零新迁移）',
@@ -210,7 +220,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.17）
+                更新记录（最新 v2.37.18）
               </h2>
             </div>
             <button

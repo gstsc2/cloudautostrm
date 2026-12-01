@@ -4,6 +4,7 @@ import {
   Activity,
   CheckCircle2,
   Download,
+  Eye,
   FileVideo,
   Loader2,
   RefreshCw,
@@ -36,7 +37,9 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const loading = ref(false)
 const scanning = ref(false)
 const syncingMediainfo = ref(false)
+const previewingMediainfo = ref(false)
 const probingMediainfo = ref(false)
+const overwriteMediainfo = ref(false)
 const exporting = ref(false)
 const data = ref<LibraryHealthLatestResult | null>(null)
 const lastMediainfoSync = ref<LibraryMediainfoSyncResult | null>(null)
@@ -109,22 +112,28 @@ async function handleScanNow() {
   }
 }
 
-async function handleSyncMediainfo(probeMissing = false) {
-  if (syncingMediainfo.value || probingMediainfo.value) return
-  if (probeMissing) probingMediainfo.value = true
+async function handleSyncMediainfo(probeMissing = false, dryRun = false) {
+  if (syncingMediainfo.value || previewingMediainfo.value || probingMediainfo.value) return
+  if (dryRun) previewingMediainfo.value = true
+  else if (probeMissing) probingMediainfo.value = true
   else syncingMediainfo.value = true
   try {
     const res = await syncLibraryMediainfo({
       root: data.value?.latest?.root || '/媒体库',
-      overwrite: false,
-      probe_missing: probeMissing,
+      overwrite: overwriteMediainfo.value,
+      probe_missing: dryRun ? false : probeMissing,
       max_probe: 15,
-      rescan_health: true,
+      rescan_health: !dryRun,
+      dry_run: dryRun,
     })
     lastMediainfoSync.value = res
     if (res.ok) {
-      toast.success(res.message)
-      await loadLatest()
+      if (dryRun) {
+        toast.info(res.message)
+      } else {
+        toast.success(res.message)
+        await loadLatest()
+      }
     } else {
       toast.error(res.message || '同步 MediaInfo 失败')
     }
@@ -132,8 +141,16 @@ async function handleSyncMediainfo(probeMissing = false) {
     toast.error(e?.response?.data?.message || e?.message || '同步 MediaInfo 失败')
   } finally {
     syncingMediainfo.value = false
+    previewingMediainfo.value = false
     probingMediainfo.value = false
   }
+}
+
+function formatPlannedAction(action: string): string {
+  if (action === 'create') return '新建'
+  if (action === 'merge') return '按字段补全'
+  if (action === 'overwrite') return '强制覆盖'
+  return action
 }
 
 async function handleExportCsv() {
@@ -197,18 +214,42 @@ onMounted(() => {
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
           刷新
         </Button>
+        <label
+          v-if="canWrite"
+          class="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 px-2.5 py-1.5 text-xs text-[hsl(var(--foreground))]"
+          title="默认关闭：完整侧车直接跳过，缺码率侧车按字段合并补全；开启后强制用 Emby 最新数据覆写全部已匹配侧车"
+        >
+          <input
+            v-model="overwriteMediainfo"
+            type="checkbox"
+            class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))]"
+            :disabled="syncingMediainfo || previewingMediainfo || probingMediainfo || scanning"
+          />
+          <span>强制覆盖</span>
+        </label>
         <Button
           variant="outline"
           size="sm"
-          :disabled="!canWrite || syncingMediainfo || probingMediainfo || scanning"
-          title="从已启用的 Emby 媒体库同步分辨率、码率与内嵌字幕信息并写入 *-mediainfo.json（默认零网盘请求）"
-          @click="handleSyncMediainfo(false)"
+          :disabled="!canWrite || syncingMediainfo || previewingMediainfo || probingMediainfo || scanning"
+          title="只读预演（dry_run）：统计预计新建、按字段补全与覆盖数量，不落盘、不触发 Emby 探测"
+          @click="handleSyncMediainfo(false, true)"
+        >
+          <Loader2 v-if="previewingMediainfo" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+          <Eye v-else class="mr-1.5 h-3.5 w-3.5" />
+          {{ previewingMediainfo ? '预演中...' : '预演补齐' }}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          :disabled="!canWrite || syncingMediainfo || previewingMediainfo || probingMediainfo || scanning"
+          title="从已启用的 Emby 媒体库同步分辨率、码率与内嵌字幕信息并写入 *-mediainfo.json（默认零网盘请求，已有不完整侧车自动按字段补全）"
+          @click="handleSyncMediainfo(false, false)"
         >
           <Loader2 v-if="syncingMediainfo" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
           <FileVideo v-else class="mr-1.5 h-3.5 w-3.5" />
           {{ syncingMediainfo ? '同步中...' : '补齐 MediaInfo' }}
         </Button>
-        <Button size="sm" :disabled="!canWrite || scanning || syncingMediainfo || probingMediainfo" @click="handleScanNow">
+        <Button size="sm" :disabled="!canWrite || scanning || syncingMediainfo || previewingMediainfo || probingMediainfo" @click="handleScanNow">
           <ScanSearch class="mr-1.5 h-3.5 w-3.5" :class="scanning ? 'animate-pulse' : ''" />
           {{ scanning ? '后台扫描中...' : '立即扫描' }}
         </Button>
@@ -222,34 +263,102 @@ onMounted(() => {
     <!-- MediaInfo 同步结果与按需低频探测引导 -->
     <div
       v-if="lastMediainfoSync"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
+      class="space-y-2 rounded-xl border px-4 py-2.5 text-xs"
       :class="
-        lastMediainfoSync.ok
-          ? 'border-emerald-500/30 bg-emerald-500/5 text-[hsl(var(--foreground))]'
-          : 'border-rose-500/35 bg-rose-500/5 text-rose-700 dark:text-rose-300'
+        !lastMediainfoSync.ok
+          ? 'border-rose-500/35 bg-rose-500/5 text-rose-700 dark:text-rose-300'
+          : lastMediainfoSync.dry_run
+            ? 'border-sky-500/35 bg-sky-500/5 text-[hsl(var(--foreground))]'
+            : 'border-emerald-500/30 bg-emerald-500/5 text-[hsl(var(--foreground))]'
       "
     >
-      <div class="space-y-0.5">
-        <div class="font-medium">{{ lastMediainfoSync.message }}</div>
-        <div
-          v-if="lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
-          class="text-[11px] text-[hsl(var(--muted-foreground))]"
-        >
-          有 {{ lastMediainfoSync.unprobed_in_emby }} 项尚未在 Emby 中提取码率/媒体流信息；可点击右侧按 1.5s 间隔让 Emby 低频探测缺失项并自动按字段补全（每次最多 15 项，避免触发网盘限流）。
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="space-y-0.5">
+          <div class="flex flex-wrap items-center gap-2 font-medium">
+            <span
+              v-if="lastMediainfoSync.dry_run"
+              class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300"
+            >
+              预演模式 · 未落盘
+            </span>
+            <span>{{ lastMediainfoSync.message }}</span>
+          </div>
+          <div
+            v-if="lastMediainfoSync.ok && lastMediainfoSync.dry_run"
+            class="flex flex-wrap items-center gap-3 text-[11px] text-[hsl(var(--muted-foreground))]"
+          >
+            <span>预计新建：{{ lastMediainfoSync.would_create ?? 0 }}</span>
+            <span>预计按字段补全：{{ lastMediainfoSync.would_merge ?? 0 }}</span>
+            <span>预计覆盖：{{ lastMediainfoSync.would_overwrite ?? 0 }}</span>
+            <span>跳过完整侧车：{{ lastMediainfoSync.skipped_existing }}</span>
+            <span>不完整侧车：{{ lastMediainfoSync.incomplete_existing ?? 0 }}</span>
+          </div>
+          <div
+            v-if="lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
+            class="text-[11px] text-[hsl(var(--muted-foreground))]"
+          >
+            有 {{ lastMediainfoSync.unprobed_in_emby }} 项尚未在 Emby 中提取码率/媒体流信息；可点击右侧按 1.5s 间隔让 Emby 低频探测缺失项并自动按字段补全（每次最多 15 项，避免触发网盘限流）。
+          </div>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <Button
+            v-if="canWrite && lastMediainfoSync.ok && lastMediainfoSync.dry_run && ((lastMediainfoSync.would_create ?? 0) + (lastMediainfoSync.would_merge ?? 0) + (lastMediainfoSync.would_overwrite ?? 0)) > 0"
+            size="sm"
+            class="h-7 text-xs"
+            :disabled="syncingMediainfo || previewingMediainfo || probingMediainfo"
+            @click="handleSyncMediainfo(false, false)"
+          >
+            <Loader2 v-if="syncingMediainfo" class="mr-1.5 h-3 w-3 animate-spin" />
+            <FileVideo v-else class="mr-1.5 h-3 w-3" />
+            确认执行写入
+          </Button>
+          <Button
+            v-if="canWrite && lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
+            size="sm"
+            variant="outline"
+            class="h-7 text-xs"
+            :disabled="probingMediainfo || syncingMediainfo || previewingMediainfo"
+            @click="handleSyncMediainfo(true, false)"
+          >
+            <Loader2 v-if="probingMediainfo" class="mr-1.5 h-3 w-3 animate-spin" />
+            <Sparkles v-else class="mr-1.5 h-3 w-3" />
+            {{ probingMediainfo ? '低频探测中...' : '让 Emby 低频探测缺失项（限 15 项）' }}
+          </Button>
         </div>
       </div>
-      <Button
-        v-if="canWrite && lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"
-        size="sm"
-        variant="outline"
-        class="h-7 shrink-0 text-xs"
-        :disabled="probingMediainfo || syncingMediainfo"
-        @click="handleSyncMediainfo(true)"
+
+      <div
+        v-if="lastMediainfoSync.ok && lastMediainfoSync.planned_samples && lastMediainfoSync.planned_samples.length > 0"
+        class="rounded-lg border border-[hsl(var(--border))]/70 bg-[hsl(var(--card))]/70 p-2.5"
       >
-        <Loader2 v-if="probingMediainfo" class="mr-1.5 h-3 w-3 animate-spin" />
-        <Sparkles v-else class="mr-1.5 h-3 w-3" />
-        {{ probingMediainfo ? '低频探测中...' : '让 Emby 低频探测缺失项（限 15 项）' }}
-      </Button>
+        <div class="mb-1.5 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+          {{ lastMediainfoSync.dry_run ? '预演拟变更样例' : '本次变更样例' }}（最多展示前 {{ lastMediainfoSync.planned_samples.length }} 条）
+        </div>
+        <div class="max-h-40 space-y-1 overflow-y-auto font-mono text-[11px]">
+          <div
+            v-for="(item, idx) in lastMediainfoSync.planned_samples"
+            :key="`${item.path}-${idx}`"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <span
+              class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-sans font-medium"
+              :class="
+                item.action === 'overwrite'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : item.action === 'merge'
+                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              "
+            >
+              {{ formatPlannedAction(item.action) }}
+            </span>
+            <span class="min-w-0 flex-1 truncate text-[hsl(var(--foreground))]">{{ item.path }}</span>
+            <span v-if="item.filled_fields?.length" class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">
+              补全: {{ item.filled_fields.join(', ') }}
+            </span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div v-if="loading && !data" class="grid grid-cols-2 gap-3 lg:grid-cols-5">

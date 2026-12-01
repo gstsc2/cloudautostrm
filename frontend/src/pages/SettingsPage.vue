@@ -16,6 +16,7 @@ import {
   Settings,
   ShieldCheck,
   Inbox,
+  Image as ImageIcon,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PluginsSection from '@/components/business/settings/PluginsSection.vue'
@@ -31,6 +32,7 @@ import TransferSection from '@/components/business/settings/system/TransferSecti
 import ResourceSearchSection from '@/components/business/settings/system/ResourceSearchSection.vue'
 import OpenListSection from '@/components/business/settings/system/OpenListSection.vue'
 import OutboundProxySection from '@/components/business/settings/system/OutboundProxySection.vue'
+import LoginBackgroundSection from '@/components/business/settings/system/LoginBackgroundSection.vue'
 
 type SettingsCategory = {
   key: string
@@ -50,6 +52,7 @@ const categories: SettingsCategory[] = [
   { key: 'resource_search', label: '资源搜索', icon: markRaw(Search), component: markRaw(ResourceSearchSection) },
   { key: 'openlist', label: 'OpenList', icon: markRaw(FolderTree), component: markRaw(OpenListSection) },
   { key: 'outbound_proxy', label: '出站代理', icon: markRaw(Network), component: markRaw(OutboundProxySection) },
+  { key: 'login_background', label: '登录页外观', icon: markRaw(ImageIcon), component: markRaw(LoginBackgroundSection) },
   { key: 'cache', label: '缓存管理', icon: markRaw(Database), component: markRaw(CacheSection) },
   { key: 'security', label: '安全与凭据', icon: markRaw(ShieldCheck), component: markRaw(SecuritySection) },
   { key: 'audit', label: '审计日志', icon: markRaw(ScrollText), component: markRaw(AuditLogSection) },

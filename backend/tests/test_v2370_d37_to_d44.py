@@ -2864,6 +2864,95 @@ def test_v23717_guangya_official_download_url_and_code254_message():
             ad.get_download_info_by_fid("fid_big")
 
 
+def test_v23718_login_background_douban_default_and_custom_validation(db_session, monkeypatch):
+    """v2.37.18: 登录页全局背景默认豆瓣热门影视海报（经站内代理 + 缓存），支持自定义 URL 校验与纯色回退。"""
+    from app.services import login_background as bg_svc
+
+    bg_svc.clear_douban_background_cache()
+
+    fake_douban = {
+        "success": True,
+        "data": {
+            "items": [
+                {
+                    "title": "哪吒之魔童闹海",
+                    "year": "2025",
+                    "pic": {"normal": "https://img1.doubanio.com/view/photo/m_ratio_poster/public/p2916323291.jpg"},
+                    "rating": {"value": 8.5},
+                },
+                {
+                    "title": "星际穿越",
+                    "year": "2014",
+                    "pic": {"normal": "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2614988097.jpg"},
+                    "rating": {"value": 9.4},
+                },
+            ]
+        },
+    }
+    monkeypatch.setattr(bg_svc._douban_client, "get_list_data", lambda *a, **kw: fake_douban)
+
+    # 1) 默认模式为 douban/movie_hot，海报 URL 自动包装为站内 /api/media/proxy-image
+    pub = bg_svc.get_public_login_background(db_session)
+    assert pub["mode"] == "douban"
+    assert pub["douban_category"] == "movie_hot"
+    assert len(pub["items"]) == 2
+    assert pub["items"][0]["url"].startswith("/api/media/proxy-image?url=")
+    assert pub["items"][0]["title"] == "哪吒之魔童闹海"
+    assert pub["items"][0]["rating"] == 8.5
+
+    # 2) 非法自定义 URL（javascript: / loopback / 空列表）必须拦截
+    with pytest.raises(ValueError):
+        bg_svc.update_login_background_config(
+            db_session,
+            payload={"mode": "custom_url", "custom_urls": ["javascript:alert(1)"]},
+        )
+    with pytest.raises(ValueError):
+        bg_svc.update_login_background_config(
+            db_session,
+            payload={"mode": "custom_url", "custom_urls": ["http://127.0.0.1/secret.jpg"]},
+        )
+    with pytest.raises(ValueError):
+        bg_svc.update_login_background_config(
+            db_session,
+            payload={"mode": "custom_url", "custom_urls": []},
+        )
+
+    # 3) 合法自定义 URL（含外链与站内相对路径）保存生效
+    saved = bg_svc.update_login_background_config(
+        db_session,
+        payload={
+            "mode": "custom_url",
+            "custom_urls": [
+                "https://cdn.example.com/bg1.jpg",
+                "/icon-512x512.png",
+            ],
+            "blur_px": 10,
+            "overlay_opacity": 0.55,
+            "rotate_seconds": 20,
+        },
+    )
+    db_session.commit()
+    assert saved["mode"] == "custom_url"
+    assert len(saved["custom_urls"]) == 2
+    assert saved["blur_px"] == 10
+    assert saved["overlay_opacity"] == 0.55
+
+    pub_custom = bg_svc.get_public_login_background(db_session)
+    assert pub_custom["mode"] == "custom_url"
+    assert [x["url"] for x in pub_custom["items"]] == [
+        "https://cdn.example.com/bg1.jpg",
+        "/icon-512x512.png",
+    ]
+
+    # 4) solid 模式返回空海报列表
+    bg_svc.update_login_background_config(db_session, payload={"mode": "solid"})
+    db_session.commit()
+    pub_solid = bg_svc.get_public_login_background(db_session)
+    assert pub_solid["mode"] == "solid"
+    assert pub_solid["items"] == []
+
+
+
 
 
 

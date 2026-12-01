@@ -1,13 +1,25 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.errors import bad_request
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.schemas.system_settings import SaveRuleConfigOut, SaveRuleConfigUpdateIn
+from app.schemas.system_settings import (
+    LoginBackgroundConfigOut,
+    LoginBackgroundPublicOut,
+    LoginBackgroundUpdateIn,
+    SaveRuleConfigOut,
+    SaveRuleConfigUpdateIn,
+)
 from app.services import audit
+from app.services.login_background import (
+    get_login_background_config,
+    get_public_login_background,
+    update_login_background_config,
+)
 from app.services.system_settings import get_or_create_system_config, load_save_rule_config, update_save_rule_config
 
 
@@ -43,3 +55,58 @@ def patch_save_rule_config(
     db.refresh(item)
     data = load_save_rule_config(item)
     return SaveRuleConfigOut(**data)
+
+
+@router.get(
+    "/login-background",
+    response_model=LoginBackgroundConfigOut,
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_login_background_settings(db: Session = Depends(get_db)) -> LoginBackgroundConfigOut:
+    data = get_login_background_config(db)
+    db.commit()
+    return LoginBackgroundConfigOut(**data)
+
+
+@router.put(
+    "/login-background",
+    response_model=LoginBackgroundConfigOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def put_login_background_settings(
+    request: Request,
+    payload: LoginBackgroundUpdateIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> LoginBackgroundConfigOut:
+    try:
+        data = update_login_background_config(db, payload=payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise bad_request("VALIDATION_ERROR", str(exc)) from exc
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="system_settings.login_background.update",
+        target_type="system_config",
+        target_id="login_background",
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+        detail=f"mode={data['mode']} category={data['douban_category']} urls={len(data['custom_urls'])}",
+    )
+    db.commit()
+    return LoginBackgroundConfigOut(**data)
+
+
+@router.get(
+    "/login-background/preview",
+    response_model=LoginBackgroundPublicOut,
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def preview_login_background_settings(
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> LoginBackgroundPublicOut:
+    data = get_public_login_background(db, force_refresh=refresh)
+    db.commit()
+    return LoginBackgroundPublicOut(**data)

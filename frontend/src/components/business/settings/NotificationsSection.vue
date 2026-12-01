@@ -653,7 +653,7 @@ const summary = computed(() => {
             <Input v-model="ev.body" class="h-8 text-xs" placeholder="内容模板" />
           </div>
           <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
-            可用变量：<code>{task_name}</code> <code>{episode}</code> <code>{count}</code> <code>{status}</code> <code>{reason}</code> <code>{time}</code> <code>{account}</code>
+            可用变量：<code>{task_name}</code> <code>{episode}</code> <code>{count}</code> <code>{applied}</code> <code>{skipped}</code> <code>{redundant}</code> <code>{status}</code> <code>{reason}</code> <code>{time}</code> <code>{account}</code>
           </div>
         </div>
       </div>

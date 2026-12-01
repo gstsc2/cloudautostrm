@@ -19,7 +19,9 @@ from app.core.settings import settings
 from app.db.session import get_db
 from app.models.refresh_token import RefreshToken
 from app.schemas.auth import LoginOut, MeOut, TokenOut
+from app.schemas.system_settings import LoginBackgroundPublicOut
 from app.services import audit
+from app.services.login_background import get_public_login_background
 from app.services.auth import (
     authenticate_user,
     clear_refresh_cookie,
@@ -65,6 +67,14 @@ def _record_login_failure(key: str) -> None:
 def _clear_login_failures(key: str) -> None:
     with _LOGIN_RATE_LOCK:
         _LOGIN_FAILURES.pop(key, None)
+
+
+@router.get("/login-background", response_model=LoginBackgroundPublicOut)
+def get_login_background(db: Session = Depends(get_db)) -> LoginBackgroundPublicOut:
+    """登录页公开背景接口（免鉴权，默认返回缓存的豆瓣热门影视海报代理列表）。"""
+    data = get_public_login_background(db)
+    db.commit()
+    return LoginBackgroundPublicOut(**data)
 
 
 @router.post("/login", response_model=LoginOut)

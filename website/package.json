@@ -1,7 +1,7 @@
 {
   "name": "cloudautostrm-website",
   "private": true,
-  "version": "2.37.17",
+  "version": "2.37.18",
   "type": "module",
   "scripts": {
     "dev": "vite",
