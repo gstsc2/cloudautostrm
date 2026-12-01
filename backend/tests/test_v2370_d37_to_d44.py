@@ -2668,6 +2668,75 @@ def test_v23714_quark_get_download_url_no_nameerror_and_proxy_head_fallback():
     assert auth_called["n"] == 0
 
 
+def test_v23715_telegram_commands_and_chat_reply_as_new_messages(db_session, monkeypatch):
+    """v2.37.15: Telegram Bot 收到新 /命令 或文字时一律发送新消息回复（不静默修改旧顶部控制台），且空闲发自然语言直连 AI 智能体。"""
+    from types import SimpleNamespace
+    from app.services.telegram_bot import handlers as tg_handlers
+    from app.services.telegram_bot.config import TelegramBotConfig
+    from app.services.telegram_bot.session_store import save_session_data
+
+    # 预先写入一条旧的历史控制台 last_message_id=101
+    save_session_data(db_session, chat_id=99999, user_id=99999, scene="home", step="idle", context={}, last_message_id=101)
+    db_session.commit()
+
+    sent_calls = []
+    edited_calls = []
+    next_mid = {"v": 200}
+
+    class _FakeClient:
+        def send_message(self, *, chat_id, text, reply_markup=None):
+            next_mid["v"] += 1
+            sent_calls.append({"chat_id": chat_id, "text": text, "mid": next_mid["v"]})
+            return {"message_id": next_mid["v"]}
+
+        def edit_message_text(self, *, chat_id, message_id, text, reply_markup=None):
+            edited_calls.append({"chat_id": chat_id, "message_id": message_id, "text": text})
+            return {"message_id": message_id}
+
+    cfg = TelegramBotConfig(
+        token="123:abc",
+        user_id=99999,
+        api_host="https://api.telegram.org",
+        channel_enabled=True,
+        proxy_scheme="",
+        proxy_host="",
+        proxy_port="",
+        proxy_auth="",
+    )
+    handler = tg_handlers.TelegramBotHandler(config=cfg, client=_FakeClient())
+
+    class _SessionCtx:
+        def __enter__(self):
+            return db_session
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(tg_handlers, "SessionLocal", lambda: _SessionCtx())
+
+    # 1) 用户发 /menu 和 /ai 时，必须发新消息（不能编辑旧的 101）
+    handler._handle_message({"chat": {"id": 99999}, "from": {"id": 99999}, "text": "/menu", "message_id": 500})
+    handler._handle_message({"chat": {"id": 99999}, "from": {"id": 99999}, "text": "/ai", "message_id": 501})
+    assert len(edited_calls) == 0
+    assert len(sent_calls) == 2
+    assert "控制台已就绪" in sent_calls[0]["text"]
+    assert "AI 智能体对话模式" in sent_calls[1]["text"]
+
+    # 2) 回到 idle 状态后，直接发自然语言（已配置 AI 时）直接触发 AI 对话并发送新消息，不再静默改旧控制台
+    save_session_data(db_session, chat_id=99999, user_id=99999, scene="home", step="idle", context={}, last_message_id=202)
+    db_session.commit()
+    ai_called = []
+    monkeypatch.setattr(
+        "app.services.ai_agent.config.load_agent_config",
+        lambda _db: SimpleNamespace(enabled=True, available=True, effective_model="glm-test"),
+    )
+    monkeypatch.setattr(handler, "_run_ai_chat_async", lambda _db, cid, txt, reset=False: ai_called.append((cid, txt, reset)))
+    handler._handle_message({"chat": {"id": 99999}, "from": {"id": 99999}, "text": "帮我看下今天任务状态", "message_id": 502})
+    assert ai_called == [(99999, "帮我看下今天任务状态", False)]
+    assert len(edited_calls) == 0
+
+
+
 
 
 

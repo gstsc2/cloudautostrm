@@ -2013,8 +2013,11 @@ class TelegramBotHandler:
         text = str(message.get("text") or message.get("caption") or "").strip()
         with SessionLocal() as db:
             session = load_session_data(db, chat_id=chat_id, user_id=user_id)
+            # v2.37.15: 用户新发文字或 /命令 时一律在聊天底部发送新消息回复（不再静默修改顶部历史控制台消息）；
+            # 仅点击卡片内联按钮（_handle_callback）时原地编辑当前卡片，保持正常的上下文聊天体验。
+            session.last_message_id = None
             if text.startswith("/"):
-                self._handle_command(db, chat_id, text, session.last_message_id)
+                self._handle_command(db, chat_id, text, None)
                 return
             if session.step == "idle" and text:
                 # v2.36.0: 管理员空闲态直接向 Bot 发送磁力或网盘链接，秒级自动提交 115 离线或网盘转存
@@ -2105,10 +2108,10 @@ class TelegramBotHandler:
                 self._handle_auth_code_input(db, chat_id, text, session)
                 return
             if session.step == "await_task_tmdb_keyword":
-                self._edit_or_send(
+                loading_mid = self._edit_or_send(
                     chat_id,
                     tmdb_loading_message(text, replace_mode=False),
-                    message_id=session.last_message_id,
+                    message_id=None,
                     reply_markup=keyboard([[button("✖️ 取消", "cancel"), button("🏠 首页", "home")]]),
                 )
                 result = self._actions(db).search_tmdb_media(text)
@@ -2118,14 +2121,22 @@ class TelegramBotHandler:
                     keyword=text,
                     items=list(result.get("items") or []),
                     page=1,
-                    message_id=session.last_message_id,
+                    message_id=loading_mid,
                     message=str(result.get("message") or "").strip() or None,
                     bind_mode=True,
                 )
                 return
             if self._handle_share_text(db, chat_id, text, session):
                 return
-            self._show_home(db, chat_id, message_id=session.last_message_id)
+            if text:
+                from app.services.ai_agent.config import load_agent_config
+
+                ai_cfg = load_agent_config(db)
+                if ai_cfg.enabled and ai_cfg.available:
+                    self._enter_ai_mode(db, chat_id, message_id=None, reset=False, silent=True)
+                    self._run_ai_chat_async(db, chat_id, text, reset=False)
+                    return
+            self._show_home(db, chat_id, message_id=None)
 
     def _handle_command(self, db: Session, chat_id: int, text: str, message_id: int | None) -> None:
         parts = text.split(None, 1)
@@ -3800,17 +3811,17 @@ class TelegramBotHandler:
             except Exception as exc:
                 logger.warning("reset telegram ai session failed: %s", exc)
 
-        save_session_data(
-            db,
-            chat_id=chat_id,
-            user_id=self.config.user_id,
-            scene="ai_chat",
-            step="await_ai_chat",
-            context={},
-            last_message_id=message_id,
-        )
-        db.commit()
         if silent:
+            save_session_data(
+                db,
+                chat_id=chat_id,
+                user_id=self.config.user_id,
+                scene="ai_chat",
+                step="await_ai_chat",
+                context={},
+                last_message_id=message_id,
+            )
+            db.commit()
             return
         status_note = (
             f"模型已就绪（{cfg.effective_model or '默认模型'}）"
@@ -3828,7 +3839,17 @@ class TelegramBotHandler:
             "• 触发一次增量 STRM 同步\n\n"
             "涉及写操作会自动弹出「批准/拒绝」确认按钮；发送 /cancel 或点下方按钮返回主菜单。"
         )
-        self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=self._ai_reply_keyboard())
+        mid = self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=self._ai_reply_keyboard())
+        save_session_data(
+            db,
+            chat_id=chat_id,
+            user_id=self.config.user_id,
+            scene="ai_chat",
+            step="await_ai_chat",
+            context={},
+            last_message_id=mid,
+        )
+        db.commit()
 
     def _run_ai_chat_async(self, db: Session, chat_id: int, text: str, *, reset: bool = False) -> None:
         del db
@@ -3915,7 +3936,9 @@ class TelegramBotHandler:
             [button("⚡ 增量生成 STRM", "quick", "strm_run")],
             [button("🔄 刷新", "quick", "strm"), button("🏠 首页", "home")],
         ]
-        self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=keyboard(rows))
+        mid = self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=keyboard(rows))
+        save_session_data(db, chat_id=chat_id, user_id=self.config.user_id, scene="quick_strm", step="idle", context={}, last_message_id=mid)
+        db.commit()
 
     def _show_quick_health(self, db: Session, chat_id: int, *, message_id: int | None) -> None:
         from app.services.library_health import get_latest_library_health_report
@@ -3937,7 +3960,9 @@ class TelegramBotHandler:
             [button("🔄 立即扫描", "quick", "health_scan"), button("🎬 补齐 MediaInfo", "quick", "mediainfo_sync")],
             [button("🏠 首页", "home")],
         ]
-        self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=keyboard(rows))
+        mid = self._edit_or_send(chat_id, msg, message_id=message_id, reply_markup=keyboard(rows))
+        save_session_data(db, chat_id=chat_id, user_id=self.config.user_id, scene="quick_health", step="idle", context={}, last_message_id=mid)
+        db.commit()
 
     def _show_quick_offline(self, db: Session, chat_id: int, *, message_id: int | None) -> None:
         from app.services.offline_downloads import list_offline_tasks_view
@@ -3957,7 +3982,9 @@ class TelegramBotHandler:
         lines.append("")
         lines.append("💡 提示：直接向机器人发送 magnet:? / http(s):// / ed2k:// 链接即可自动提交 115 离线下载。")
         rows = [[button("🔄 刷新", "quick", "offline"), button("🏠 首页", "home")]]
-        self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard(rows))
+        mid = self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard(rows))
+        save_session_data(db, chat_id=chat_id, user_id=self.config.user_id, scene="quick_offline", step="idle", context={}, last_message_id=mid)
+        db.commit()
 
     def _dispatch_quick(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
         action = parts[0] if parts else ""

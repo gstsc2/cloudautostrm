@@ -5,6 +5,18 @@
 
 ---
 
+## [v2.37.15] - 2026-12-02（Telegram 机器人自然上下文聊天回复修复 + 空闲自然语言直连 AI 智能体，零新迁移）
+
+> **交付范围**：
+> 1. **修复 Telegram 机器人发 `/命令` 或文字时只静默修改顶部历史控制台、不在底部新消息回复的交互缺陷**：
+>    - [telegram_bot/handlers.py](./backend/app/services/telegram_bot/handlers.py)：`_handle_message()` 收到任意新 `/命令` 或用户文字输入时，清空当前会话旧 `last_message_id` 并一律在聊天底部发送**新消息气泡**回复（仅点击消息内联按钮 `_handle_callback()` 时原地刷新当前卡片，保持正常的聊天上下文体验）；同步修复 `_enter_ai_mode` / `_show_quick_strm` / `_show_quick_health` / `_show_quick_offline` 持久化新消息 `last_message_id`。
+> 2. **空闲态直接发送自然语言直连 AI 智能体对话**：
+>    - 当用户在 Telegram 私聊中直接发送普通文字（非 `/` 命令、非磁力/网盘链接）且系统已启用配置 AI 智能体时，无需先输 `/ai`，直接自动进入多轮 AI 智能体上下文对话并在底部回复（未配置 AI 时发送新的主菜单卡片）；同步更新 [telegram_bot/formatters.py](./backend/app/services/telegram_bot/formatters.py) 欢迎文案。
+> 3. **验证与基线**：
+>    - 新增 `test_v23715_telegram_commands_and_chat_reply_as_new_messages`（[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)），回归测试与四道静态门禁全绿；单一 Alembic head `20260911_ai_agent`，OpenAPI **397** 路由。
+
+---
+
 ## [v2.37.14] - 2026-12-02（8 盘实机联测修复：夸克 `/dl2/quark/` 补齐 `import re` + UC/反代通道 `HEAD` 免 502 直出与 1B Range 回退，零新迁移）
 
 > **交付范围**：

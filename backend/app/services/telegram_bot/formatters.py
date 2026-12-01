@@ -119,9 +119,9 @@ def _sync_stats_line(stats: dict[str, Any]) -> str | None:
 def home_message() -> str:
     return (
         "🤖 cloudautostrm TG 控制台已就绪\n\n"
-        "• 点击「🤖 AI 智能体」或发送 /ai <问题>：用自然语言查询状态、搜片追剧、触发 STRM/巡检并支持内联审批；\n"
+        "• 直接发送自然语言文字（或 /ai <问题>）：直接与 AI 智能体多轮对话，查状态、搜片追剧、触发 STRM/巡检并支持内联审批；\n"
         "• 直接发送磁力（magnet:?）或 115/夸克/天翼分享链接：秒级自动提交离线下载或网盘转存；\n"
-        "• 点击下方快捷菜单可管理任务、同步、STRM、媒体库健康、115 离线与系统设置（随时 /cancel 返回）。"
+        "• 点击下方快捷菜单或发送 /tasks /accounts /settings /strm /health 可管理对应功能（随时 /cancel 返回）。"
     )
 
 

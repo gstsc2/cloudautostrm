@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.15',
+    tag: 'TG Bot 自然对话与直连 AI',
+    title: 'Telegram 机器人自然上下文聊天回复修复 + 空闲自然语言直连 AI 智能体（零新迁移）',
+    highlights: [
+      'telegram_bot/handlers.py 收到 /命令或用户输入时一律清空旧 last_message_id 并在聊天底部发送新消息气泡回复（仅点内联按钮时原地刷新卡片），根治原地改顶部历史消息的卡顿体验',
+      '空闲态私聊发送普通自然语言文字（且系统已启用 AI 智能体）时无需先输 /ai，直接自动进入多轮 AI 智能体对话并支持 inline 按钮审批',
+      '新增回归测试 test_v23715_telegram_commands_and_chat_reply_as_new_messages 与四道静态门禁全绿，OpenAPI 保持 397 路由',
+    ],
+  },
+  {
     version: 'v2.37.14',
     tag: '8 盘播放实测修复（夸克 / UC）',
     title: '夸克 /dl2/quark/ 补齐 import re + UC 等流式反代通道 HEAD 0ms 直出与 1B Range 回退（零新迁移）',
@@ -180,7 +190,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.14）
+                更新记录（最新 v2.37.15）
               </h2>
             </div>
             <button

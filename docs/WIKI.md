@@ -2,7 +2,7 @@
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
 > 💬 **官方 Telegram 交流群**：[https://t.me/cloudautostrm](https://t.me/cloudautostrm)  
-> 📌 **适用版本**：`v2.37.14`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.15`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -292,7 +292,7 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 - v2.37.8 ~ v2.37.9（D-39）分盘离线协议矩阵：115 账号（Cloud115Adapter）声明支持 magnet / http / https / ed2k / ftp 5 类协议，query_offline 兼容 info_hash 与 URL 回退匹配；validate_offline_url() 自动拦截空主机、含空白字符以及 localhost / 回环 / 链路本地 / 私有内网段 (10/8, 172.16/12, 192.168/16) / *.local SSRF 地址（400 OFFLINE_URL_INVALID）；仅支持磁力的盘维持 OFFLINE_MAGNET_REQUIRED。
 - Torznab & Magnet RSS 订阅：对接 Prowlarr / Jackett 或 DMHY / Nyaa / AcgnX RSS，支持正则标题、体积上下限过滤与 info_hash 历史去重，每 30 分钟自动提交 115 离线。
 - 115 离线智能广告过滤：离线完成进入整理前，自动清理推广扩展名（.apk/.exe/.url/.torrent/.html）、推广关键词、小体积广告片头、小型宣传 .txt 与空广告目录；白名单严格保护 .srt / .ass / .ssa / .vtt / .nfo 绝不误删，支持 dry_run 预览。
-- Telegram 机器人 + MTProto 个人号（/telegram）：v2.37.13 起 Bot 自动回退系统全局出站代理、提供 getMe + sendMessage 双步诊断与 Tab 4「运行与诊断日志」，主菜单升级为 10 键 5 行控制台（支持 /ai 多轮智能体对话与 inline 一键审批 ✅/❌）；MTProto 个人号基于 Telethon 完整保留 session_string，支持私密群组与频道实时监控。
+- Telegram 机器人 + MTProto 个人号（/telegram）：v2.37.13~v2.37.15 起 Bot 自动回退系统全局出站代理、提供双步诊断与 Tab 4 诊断日志，升级 10 键控制台（命令与文字均在底部发新气泡，空闲私聊文字直连 AI 多轮对话与 inline 审批 ✅/❌）；MTProto 个人号基于 Telethon 完整保留 session_string，支持私密群组与频道实时监控。
 
 ### 离线下载协议支持与校验规则（v2.37.8）
 
