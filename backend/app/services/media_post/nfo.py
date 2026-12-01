@@ -1,0 +1,676 @@
+"""整理后处理链：给 STRM 输出目录补写 NFO（Emby / Jellyfin 兼容）。
+
+设计约束：
+- **只写本地 STRM 输出目录**（dl302 设置的 `StrmRootDir`，默认 `/strm`）。网盘适配器没有
+  「上传文本文件」原语，所以这里不尝试往网盘写任何东西。
+- 位置按整理计划项推导：电影 → `<相对目录>/movie.nfo`；剧集 → `<相对目录>/tvshow.nfo`
+  以及每集 `<文件名去扩展名>.nfo`。
+- 元数据一律走 `get_tmdb_detail_cached`；取不到就跳过该条目并记日志，不猜。
+- 幂等：文件内容与目标内容逐字节相同就不重写；目录不存在就 mkdir -p。
+- 任何 IO 异常只记日志不抛，返回的统计里计入 `failed`。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Iterable
+from xml.sax.saxutils import escape
+
+import requests
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.monitor_organize_run import MonitorOrganizePlanItem
+from app.services.media_post.strm import DEFAULT_STRM_ROOT_DIR, load_strm_config_snapshot
+from app.services.tmdb_cache import get_tmdb_detail_cached
+
+logger = logging.getLogger(__name__)
+
+# 这些状态/动作的计划项还没真正落盘，不写 NFO
+_SKIP_STATUSES = {"failed", "skipped", "needs_confirm"}
+_SKIP_ACTIONS = {"skip", "none"}
+
+_XML_HEADER = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n'
+_GENRE_LIMIT = 6
+_ACTOR_LIMIT = 15
+_TMDB_IMG_BASE = "https://image.tmdb.org/t/p"
+
+
+# ---------------------------------------------------------------- 小工具
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _pick_year(*values: Any) -> int | None:
+    for value in values:
+        text = str(value or "").strip()
+        if len(text) >= 4 and text[:4].isdigit():
+            return int(text[:4])
+        number = _as_int(text)
+        if number and 1900 <= number <= 2200:
+            return number
+    return None
+
+
+def _xml_text(value: Any) -> str:
+    return escape(str(value), {'"': "&quot;"})
+
+
+def _line(tag: str, value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    return f"  <{tag}>{_xml_text(text)}</{tag}>"
+
+
+def _document(root_tag: str, lines: Iterable[str | None]) -> bytes:
+    body = [line for line in lines if line]
+    return (_XML_HEADER + f"<{root_tag}>\n" + "\n".join(body) + f"\n</{root_tag}>\n").encode("utf-8")
+
+
+def _genres(details: dict[str, Any]) -> list[str]:
+    raw = details.get("genres") if isinstance(details.get("genres"), list) else []
+    names: list[str] = []
+    for item in raw:
+        name = str(item.get("name") if isinstance(item, dict) else item or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names[:_GENRE_LIMIT]
+
+
+def _episode_details(details: dict[str, Any], season: int | None, episode: int | None) -> dict[str, Any] | None:
+    seasons = details.get("seasons_full") if isinstance(details.get("seasons_full"), list) else []
+    for season_row in seasons:
+        if not isinstance(season_row, dict):
+            continue
+        if season is not None and _as_int(season_row.get("season_number")) != season:
+            continue
+        episodes = season_row.get("episodes") if isinstance(season_row.get("episodes"), list) else []
+        for episode_row in episodes:
+            if not isinstance(episode_row, dict):
+                continue
+            if episode is not None and _as_int(episode_row.get("episode_number")) != episode:
+                continue
+            return episode_row
+    return None
+
+
+def _tmdb_image_url(path: Any, size: str = "w500") -> str | None:
+    text = str(path or "").strip()
+    if not text:
+        return None
+    if text.startswith("http://") or text.startswith("https://"):
+        return text
+    return f"{_TMDB_IMG_BASE}/{size}/{text.lstrip('/')}"
+
+
+def _actor_blocks(cast: Any, *, limit: int = _ACTOR_LIMIT) -> list[str]:
+    if not isinstance(cast, list):
+        return []
+    blocks: list[str] = []
+    for row in cast[:limit]:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or row.get("original_name") or "").strip()
+        if not name:
+            continue
+        role = str(row.get("character") or row.get("role") or "").strip()
+        thumb = _tmdb_image_url(row.get("profile_path"), size="w185")
+        inner = [f"    <name>{_xml_text(name)}</name>"]
+        if role:
+            inner.append(f"    <role>{_xml_text(role)}</role>")
+        if thumb:
+            inner.append(f"    <thumb>{_xml_text(thumb)}</thumb>")
+        blocks.append("  <actor>\n" + "\n".join(inner) + "\n  </actor>")
+    return blocks
+
+
+def _directors(details: dict[str, Any]) -> list[str]:
+    credits = details.get("credits") if isinstance(details.get("credits"), dict) else {}
+    crew = credits.get("crew") if isinstance(credits.get("crew"), list) else []
+    names: list[str] = []
+    for row in crew:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("job") or "").strip().lower() == "director":
+            name = str(row.get("name") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    return names[:5]
+
+
+def _studios(details: dict[str, Any]) -> list[str]:
+    raw = details.get("production_companies") or details.get("networks") or []
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    for row in raw[:4]:
+        if isinstance(row, dict):
+            name = str(row.get("name") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _artwork_lines(details: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    poster = _tmdb_image_url(details.get("poster_path"), size="w500")
+    backdrop = _tmdb_image_url(details.get("backdrop_path"), size="w780")
+    if poster:
+        lines.append(f'  <thumb aspect="poster">{_xml_text(poster)}</thumb>')
+    if backdrop:
+        lines.append(f"  <fanart>\n    <thumb>{_xml_text(backdrop)}</thumb>\n  </fanart>")
+    return lines
+
+
+def _cast_of(details: dict[str, Any]) -> list[Any]:
+    credits = details.get("credits") if isinstance(details.get("credits"), dict) else {}
+    cast = credits.get("cast")
+    return cast if isinstance(cast, list) else []
+
+
+# ---------------------------------------------------------------- NFO 内容
+
+
+def render_movie_nfo(item: Any, details: dict[str, Any]) -> bytes:
+    title = details.get("title") or getattr(item, "title", None)
+    year = _pick_year(details.get("release_date"), getattr(item, "year", None))
+    genres = _genres(details)
+    lines: list[str | None] = [
+        _line("title", title),
+        _line("originaltitle", details.get("original_title")),
+        _line("year", year),
+        _line("premiered", details.get("release_date")),
+        _line("tagline", details.get("tagline")),
+        _line("plot", details.get("overview")),
+        *[_line("genre", name) for name in genres],
+        *[_line("studio", name) for name in _studios(details)],
+        *[_line("director", name) for name in _directors(details)],
+        _line("tmdbid", getattr(item, "tmdb_id", None) or details.get("id")),
+        _line("rating", _as_float(details.get("vote_average"))),
+        _line("runtime", _as_int(details.get("runtime"))),
+        *_artwork_lines(details),
+        *_actor_blocks(_cast_of(details)),
+    ]
+    # uniqueid 需要带属性，单独覆盖一次（_line 只产出裸标签）
+    tmdb_value = getattr(item, "tmdb_id", None) or details.get("id")
+    lines = [line for line in lines if line]
+    lines = _replace_uniqueid(lines, tmdb_value)
+    return _document("movie", lines)
+
+
+def _replace_uniqueid(lines: list[str], tmdb_value: Any) -> list[str]:
+    text = str(tmdb_value).strip() if tmdb_value is not None else ""
+    if not text:
+        return lines
+    result = [line for line in lines if not line.lstrip().startswith("<uniqueid")]
+    # 插到 year 之后（如果有），否则放最前面
+    insert_at = 0
+    for index, line in enumerate(result):
+        if line.lstrip().startswith("<year"):
+            insert_at = index + 1
+            break
+    result.insert(insert_at, f'  <uniqueid type="tmdb" default="true">{_xml_text(text)}</uniqueid>')
+    return result
+
+
+def render_tvshow_nfo(item: Any, details: dict[str, Any]) -> bytes:
+    title = details.get("name") or getattr(item, "title", None)
+    year = _pick_year(details.get("first_air_date"), getattr(item, "year", None))
+    lines: list[str | None] = [
+        _line("title", title),
+        _line("originaltitle", details.get("original_name")),
+        _line("year", year),
+        _line("premiered", details.get("first_air_date")),
+        _line("status", details.get("status")),
+        _line("tagline", details.get("tagline")),
+        _line("plot", details.get("overview")),
+        *[_line("genre", name) for name in _genres(details)],
+        *[_line("studio", name) for name in _studios(details)],
+        _line("rating", _as_float(details.get("vote_average"))),
+        *_artwork_lines(details),
+        *_actor_blocks(_cast_of(details)),
+    ]
+    cleaned = _replace_uniqueid([line for line in lines if line], getattr(item, "tmdb_id", None) or details.get("id"))
+    cleaned.append(_line("tmdbid", getattr(item, "tmdb_id", None) or details.get("id")) or "")
+    return _document("tvshow", [line for line in cleaned if line])
+
+
+def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
+    season = _as_int(getattr(item, "season", None))
+    episode = _as_int(getattr(item, "episode", None))
+    ep = _episode_details(details, season, episode)
+    episode_runtime = details.get("episode_run_time") if isinstance(details.get("episode_run_time"), list) else []
+    show_runtime = _as_int(episode_runtime[0]) if episode_runtime else None
+    ep_thumb = _tmdb_image_url((ep or {}).get("still_path"), size="w500")
+    ep_guests = (ep or {}).get("guest_stars") if isinstance((ep or {}).get("guest_stars"), list) else []
+    lines: list[str | None] = [
+        _line("title", (ep or {}).get("name") or getattr(item, "title", None)),
+        _line("originaltitle", details.get("original_name")),
+        _line("year", _pick_year((ep or {}).get("air_date"), details.get("first_air_date"), getattr(item, "year", None))),
+        _line("plot", (ep or {}).get("overview") or details.get("overview")),
+        *[_line("genre", name) for name in _genres(details)],
+        _line("season", season),
+        _line("episode", episode),
+        _line("aired", (ep or {}).get("air_date")),
+        _line("rating", _as_float((ep or {}).get("vote_average")) or _as_float(details.get("vote_average"))),
+        _line("runtime", _as_int((ep or {}).get("runtime")) or show_runtime),
+        _line("thumb", ep_thumb),
+        *_actor_blocks(ep_guests or _cast_of(details), limit=8),
+    ]
+    cleaned = _replace_uniqueid([line for line in lines if line], getattr(item, "tmdb_id", None) or details.get("id"))
+    cleaned.append(_line("tmdbid", getattr(item, "tmdb_id", None) or details.get("id")) or "")
+    return _document("episodedetails", [line for line in cleaned if line])
+
+
+def _download_image(url: str, dest: Path, *, overwrite: bool = False, timeout: int = 12) -> str:
+    """下载单张海报/背景图/分集缩略图（自动挂载 tmdb 出站代理）；返回 downloaded / unchanged / failed。"""
+    if dest.exists() and not overwrite:
+        return "unchanged"
+    try:
+        from app.core.outbound import build_proxies
+
+        proxies = build_proxies("tmdb", target_url=url)
+        resp = requests.get(url, timeout=timeout, proxies=proxies or None)
+        resp.raise_for_status()
+        if not resp.content:
+            return "failed"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(resp.content)
+        return "downloaded"
+    except Exception as exc:
+        logger.debug("下载图片失败 url=%s dest=%s: %s", url, dest, exc)
+        return "failed"
+
+
+def download_artwork_for_dir(
+    dest_dir: Path,
+    details: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    download_episode_thumb: bool = False,
+    season: int | None = None,
+    episode: int | None = None,
+    episode_stem: str | None = None,
+) -> dict[str, int]:
+    """在本地目录补齐 poster.jpg / fanart.jpg（及可选的分集 <stem>-thumb.jpg）。"""
+    stats = {"downloaded": 0, "unchanged": 0, "failed": 0}
+    poster_url = _tmdb_image_url(details.get("poster_path"), size="w500")
+    if poster_url:
+        stats[_download_image(poster_url, dest_dir / "poster.jpg", overwrite=overwrite)] += 1
+    backdrop_url = _tmdb_image_url(details.get("backdrop_path"), size="w780")
+    if backdrop_url:
+        stats[_download_image(backdrop_url, dest_dir / "fanart.jpg", overwrite=overwrite)] += 1
+    if download_episode_thumb and episode_stem:
+        ep = _episode_details(details, season, episode)
+        still_url = _tmdb_image_url((ep or {}).get("still_path"), size="w500")
+        if still_url:
+            stats[_download_image(still_url, dest_dir / f"{episode_stem}-thumb.jpg", overwrite=overwrite)] += 1
+    return stats
+
+
+def resolve_strm_rel_dir(root: Path, target_dir: Any, target_root: Any) -> str | None:
+    """推导 NFO 相对目录；若直推路径不存在而 StrmRootDir 下一层账号子目录存在对应目录，自动对齐。"""
+    rel = relative_dir_of(target_dir, target_root)
+    if rel is None:
+        return None
+    if not rel:
+        return ""
+    direct = root / rel
+    if direct.exists():
+        return rel
+    # 兼容 dl302 把 STRM 放在 /strm/<账号名>/<相对目录> 的布局
+    try:
+        if root.is_dir():
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and (child / rel).is_dir():
+                    return f"{child.name}/{rel}"
+    except OSError:
+        pass
+    return rel
+
+
+# ---------------------------------------------------------------- 落盘
+
+
+def _normalize_rel(text: Any) -> str:
+    return str(text or "").strip().replace("\\", "/")
+
+
+def relative_dir_of(target_dir: Any, target_root: Any) -> str | None:
+    """把网盘绝对路径转成 STRM 根下的相对目录；不安全（含 `..`）就返回 None。"""
+    rel = _normalize_rel(target_dir).lstrip("/")
+    root = _normalize_rel(target_root).strip("/")
+    if not rel and not root:
+        return ""
+    if root:
+        if rel == root:
+            rel = ""
+        elif rel.startswith(root + "/"):
+            rel = rel[len(root) + 1 :]
+    if not rel:
+        return ""
+    if any(segment == ".." for segment in rel.split("/")):
+        return None
+    return rel
+
+
+def _stem(name: Any) -> str:
+    return os.path.splitext(str(name or "").strip())[0]
+
+
+def _safe_path(root: Path, rel_dir: str, file_name: str) -> Path | None:
+    if not file_name or any(segment == ".." for segment in str(file_name).split("/")):
+        return None
+    try:
+        root_resolved = root.resolve()
+        candidate = (root / rel_dir / file_name).resolve()
+    except OSError:
+        return None
+    if candidate != root_resolved and root_resolved not in candidate.parents:
+        return None
+    return candidate
+
+
+def _write_if_changed(path: Path, payload: bytes) -> str:
+    """返回 written / unchanged / failed。"""
+    try:
+        if path.exists():
+            try:
+                if path.read_bytes() == payload:
+                    return "unchanged"
+            except OSError:
+                pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return "written"
+    except OSError as exc:
+        logger.warning("写 NFO 失败 path=%s: %s", path, exc)
+        return "failed"
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def _resolve_items(db: Session, items: Any, *, run: Any) -> list[Any]:
+    if items:
+        return list(items)
+    run_id = getattr(run, "id", None) if run is not None else None
+    if run_id is None:
+        return []
+    return list(
+        db.execute(
+            select(MonitorOrganizePlanItem)
+            .where(MonitorOrganizePlanItem.run_id == int(run_id))
+            .order_by(MonitorOrganizePlanItem.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _media_type_of(item: Any) -> str | None:
+    media_type = str(getattr(item, "media_type", None) or "").strip().lower()
+    if media_type in ("movie", "tv"):
+        return media_type
+    if _as_int(getattr(item, "season", None)) is not None or _as_int(getattr(item, "episode", None)) is not None:
+        return "tv"
+    return None
+
+
+def write_nfo_for_items(
+    db: Session,
+    items: Any,
+    *,
+    log: list[str],
+    run: Any = None,
+    target_root: Any = None,
+    download_images: bool = True,
+) -> dict[str, Any]:
+    """给整理计划项写 NFO（可选一并下载 poster.jpg / fanart.jpg）。
+
+    - `items` 为空/None 时按 `run.id` 从数据库补查计划明细；
+    - `target_root` 是整理任务的目标根目录（网盘内），用来把绝对路径裁成相对目录；
+    - 返回 `{ok, written, skipped, unchanged, failed, images_downloaded}`。
+    """
+    stats = {"written": 0, "skipped": 0, "unchanged": 0, "failed": 0, "images_downloaded": 0}
+    try:
+        config = load_strm_config_snapshot(db)
+        root_text = str(config.get("strm_root_dir") or DEFAULT_STRM_ROOT_DIR).strip() or DEFAULT_STRM_ROOT_DIR
+    except Exception:  # 配置读失败也不能让 run 挂
+        logger.warning("读取 STRM 输出目录失败，回退默认值", exc_info=True)
+        root_text = DEFAULT_STRM_ROOT_DIR
+    root = Path(root_text)
+
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.append(f"NFO 跳过：STRM 输出目录不可用（{root_text}）：{exc}")
+        return {"ok": False, **stats, "message": f"STRM 输出目录不可用：{exc}"}
+
+    try:
+        rows = _resolve_items(db, items, run=run)
+    except Exception as exc:
+        logger.warning("NFO 补查计划项失败：%s", exc, exc_info=True)
+        log.append(f"NFO 失败：补查计划项异常 {exc}")
+        return {"ok": False, **stats, "message": str(exc)}
+
+    if not rows:
+        log.append("NFO 跳过：没有可写的计划项")
+        return {"ok": True, **stats, "message": "没有可写的计划项"}
+
+    detail_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
+    written_tvshow: set[tuple[str, int]] = set()
+
+    for item in rows:
+        status = str(getattr(item, "status", None) or "").strip().lower()
+        action = str(getattr(item, "action", None) or "").strip().lower()
+        if status in _SKIP_STATUSES or action in _SKIP_ACTIONS:
+            continue
+
+        media_type = _media_type_of(item)
+        tmdb_id = _as_int(getattr(item, "tmdb_id", None))
+        target_dir = getattr(item, "target_dir", None)
+        target_name = getattr(item, "target_name", None)
+        if media_type is None or tmdb_id is None or not _normalize_rel(target_dir):
+            stats["skipped"] += 1
+            log.append(f"NFO 跳过：缺少类型/TMDB/目标目录（{getattr(item, 'origin_name', '') or target_name or '?'}）")
+            continue
+
+        rel_dir = resolve_strm_rel_dir(root, target_dir, target_root)
+        if rel_dir is None:
+            stats["skipped"] += 1
+            log.append(f"NFO 跳过：目标目录不安全（{target_dir}）")
+            continue
+
+        cache_key = (media_type, tmdb_id)
+        if cache_key not in detail_cache:
+            try:
+                configured, details, _uw, _ew, _row = get_tmdb_detail_cached(
+                    db, media_type=media_type, tmdb_id=tmdb_id  # type: ignore[arg-type]
+                )
+            except Exception as exc:
+                logger.warning("NFO 取 TMDB 详情失败 tmdb=%s: %s", tmdb_id, exc, exc_info=True)
+                configured, details = False, None
+            detail_cache[cache_key] = details if (configured and isinstance(details, dict)) else None
+        details = detail_cache[cache_key]
+        if not details:
+            stats["skipped"] += 1
+            log.append(f"NFO 跳过：TMDB 无数据或未配置（{media_type} #{tmdb_id}）")
+            continue
+
+        try:
+            if media_type == "movie":
+                path = _safe_path(root, rel_dir, "movie.nfo")
+                if path is None:
+                    stats["skipped"] += 1
+                    log.append(f"NFO 跳过：路径越界（{rel_dir}）")
+                    continue
+                result = _write_if_changed(path, render_movie_nfo(item, details))
+                stats[result] += 1
+                if download_images:
+                    img_stats = download_artwork_for_dir(path.parent, details)
+                    stats["images_downloaded"] += img_stats["downloaded"]
+                continue
+
+            # 剧集：tvshow.nfo 与封面图放在剧集根目录（若当前目录是 Season XX 则上移一级），每个「目录 + TMDB」只写一次
+            rel_parts = [p for p in rel_dir.split("/") if p]
+            show_rel_dir = (
+                "/".join(rel_parts[:-1])
+                if len(rel_parts) >= 2 and rel_parts[-1].lower().startswith("season")
+                else rel_dir
+            )
+            show_key = (show_rel_dir, tmdb_id)
+            if show_key not in written_tvshow:
+                written_tvshow.add(show_key)
+                path = _safe_path(root, show_rel_dir, "tvshow.nfo")
+                if path is None:
+                    stats["skipped"] += 1
+                    log.append(f"NFO 跳过：路径越界（{show_rel_dir}）")
+                else:
+                    result = _write_if_changed(path, render_tvshow_nfo(item, details))
+                    stats[result] += 1
+                    if download_images:
+                        img_stats = download_artwork_for_dir(path.parent, details)
+                        stats["images_downloaded"] += img_stats["downloaded"]
+
+            episode_name = _stem(target_name)
+            if not episode_name:
+                stats["skipped"] += 1
+                log.append(f"NFO 跳过：剧集缺少目标文件名（{rel_dir}）")
+                continue
+            path = _safe_path(root, rel_dir, f"{episode_name}.nfo")
+            if path is None:
+                stats["skipped"] += 1
+                log.append(f"NFO 跳过：路径越界（{rel_dir}/{episode_name}）")
+                continue
+            result = _write_if_changed(path, render_episode_nfo(item, details))
+            stats[result] += 1
+        except Exception as exc:  # 单条目异常不影响其它条目
+            stats["failed"] += 1
+            logger.warning("NFO 写入异常 item=%s: %s", getattr(item, "id", None), exc, exc_info=True)
+            log.append(f"NFO 写入失败：{exc}")
+
+    log.append(
+        f"NFO 完成：写入 {stats['written']} / 未变 {stats['unchanged']} / "
+        f"封面 {stats['images_downloaded']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}"
+    )
+    return {"ok": stats["failed"] == 0, **stats}
+
+
+_BACKFILL_LOCK = None
+_BACKFILL_RUNNING = False
+
+
+def _get_backfill_lock():
+    global _BACKFILL_LOCK
+    if _BACKFILL_LOCK is None:
+        import threading
+
+        _BACKFILL_LOCK = threading.Lock()
+    return _BACKFILL_LOCK
+
+
+def backfill_strm_nfo_and_artwork(
+    db: Session,
+    *,
+    dir_prefix: str | None = None,
+    mode: str = "missing_only",
+    download_images: bool = True,
+    download_episode_thumbs: bool = False,
+    strm_root: str | None = None,
+) -> dict[str, Any]:
+    """R2-90: 扫描本地 STRM 库，为缺少 NFO 或 poster.jpg/fanart.jpg 的作品目录自动补齐元数据与封面。"""
+    from app.services.strm_scrape import scraper
+
+    idx_res = scraper.refresh_index(db, strm_root=strm_root)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+    scrape_res = scraper.scrape_items(
+        db,
+        dir_prefix=dir_prefix,
+        mode=mode,
+        download_images=download_images,
+        download_episode_thumbs=download_episode_thumbs,
+        strm_root=strm_root,
+    )
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+    return {
+        "ok": bool(scrape_res.get("ok", True)),
+        "index": idx_res,
+        "scrape": scrape_res,
+        "message": (
+            f"STRM 元数据补齐完成：索引 {idx_res.get('total', 0)} 条，"
+            f"刮削 {scrape_res.get('scraped', 0)} / 跳过 {scrape_res.get('skipped', 0)} / 失败 {scrape_res.get('failed', 0)}"
+        ),
+    }
+
+
+def trigger_async_strm_nfo_backfill(*, trigger: str = "strm_rebuild") -> bool:
+    """R2-90: STRM 重建后异步补齐缺失的 NFO 与海报封面（防重入、零阻塞写锁、测试环境跳过）。"""
+    global _BACKFILL_RUNNING
+    import threading
+    from app.core.settings import settings
+
+    if settings.environment == "test" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    lock = _get_backfill_lock()
+    with lock:
+        if _BACKFILL_RUNNING:
+            return False
+        _BACKFILL_RUNNING = True
+
+    def _worker() -> None:
+        global _BACKFILL_RUNNING
+        from app.db.session import SessionLocal
+        from app.services import tmdb_settings as tmdb_settings_service
+
+        try:
+            with SessionLocal() as wdb:
+                cfg = tmdb_settings_service.get_tmdb_runtime_config(wdb)
+                if not str(cfg.get("api_key") or "").strip():
+                    return
+                backfill_strm_nfo_and_artwork(wdb, mode="missing_only", download_images=True)
+        except Exception as exc:
+            logger.warning("STRM 自动补齐 NFO/封面失败 trigger=%s: %s", trigger, exc)
+        finally:
+            with lock:
+                _BACKFILL_RUNNING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+__all__ = [
+    "backfill_strm_nfo_and_artwork",
+    "download_artwork_for_dir",
+    "relative_dir_of",
+    "render_episode_nfo",
+    "render_movie_nfo",
+    "render_tvshow_nfo",
+    "resolve_strm_rel_dir",
+    "trigger_async_strm_nfo_backfill",
+    "write_nfo_for_items",
+]

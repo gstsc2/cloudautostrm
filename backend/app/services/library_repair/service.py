@@ -1,0 +1,1742 @@
+"""F-062 库内重整服务（预览 / 执行 / 批次历史 / 回滚 / 状态锁）。
+
+安全红线：
+1. 仅在指定 root 子树内操作，越界直接拒绝；
+2. 绝不覆盖、绝不删除云盘媒体文件（目标冲突一律标记 conflict 跳过）；
+3. needs_confirm / conflict 默认跳过，必须用户显式勾选才执行；
+4. 单次上限默认 200 文件，超限需显式 force=True；
+5. 同 root 运行互斥锁；
+6. 每条文件操作完成后独立提交，收尾可选全量重建 STRM（prune_orphans=True）与刷新媒体库。
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import logging
+import os
+import posixpath
+import random
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.models.drive_account import DriveAccount
+from app.models.operation_log import OperationLog
+from app.services import operation_logs
+from app.services.monitor_organize import applier, classify, identify, naming, scanner
+
+logger = logging.getLogger(__name__)
+
+_REPAIR_LOCK = threading.Lock()
+_ACTIVE_ROOTS: dict[str, dict[str, Any]] = {}
+# 有界后台线程池：避免大批量库内重整长期阻塞 FastAPI 请求线程或无限并发打爆网盘
+_REPAIR_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="library-repair")
+_REPAIR_JOBS: dict[str, dict[str, Any]] = {}
+_REPAIR_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_MAX_RETAINED_JOBS = 40
+_CONSECUTIVE_FAILURE_CIRCUIT_LIMIT = 10
+
+# 按网盘驱动配置逐文件写操作节流抖动（秒），防大批量重整触发上游 429/风控
+_DRIVE_WRITE_PACING: dict[str, tuple[float, float]] = {
+    "115": (0.35, 0.60),
+    "quark": (0.20, 0.35),
+    "uc": (0.20, 0.35),
+    "cloud189": (0.12, 0.25),
+    "aliyun": (0.12, 0.25),
+}
+_DEFAULT_WRITE_PACING = (0.12, 0.25)
+
+
+class _LibraryRepairCancelled(Exception):
+    """内部控制异常：用户手动请求安全停止当前库内重整任务。"""
+
+
+def _is_rate_limit_error(exc: Exception | str) -> bool:
+    txt = str(exc or "").lower()
+    return any(k in txt for k in ("429", "too many request", "rate limit", "throttl", "频繁", "限流", "请求过快"))
+
+
+def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None) -> bool:
+    """可中断睡眠；若期间收到取消信号返回 True。"""
+    if seconds <= 0:
+        return bool(cancel_event is not None and cancel_event.is_set())
+    if cancel_event is None:
+        time.sleep(seconds)
+        return False
+    return bool(cancel_event.wait(seconds))
+
+
+def _call_drive_write_with_backoff(
+    fn: Callable[..., Any],
+    *args: Any,
+    cancel_event: threading.Event | None = None,
+    max_retries: int = 2,
+    **kwargs: Any,
+) -> Any:
+    """对网盘 rename / move 等写操作提供 429/限流短指数退避重试。"""
+    delays = (1.5, 3.5)
+    for attempt in range(max_retries + 1):
+        try:
+            resp = fn(*args, **kwargs)
+            if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
+                msg = str(resp.get("message") or resp.get("msg") or "")
+                if attempt < max_retries and _is_rate_limit_error(msg):
+                    wait_s = delays[min(attempt, len(delays) - 1)]
+                    logger.warning("library_repair 上游限流重试 attempt=%d wait=%.1fs msg=%s", attempt + 1, wait_s, msg[:120])
+                    if _sleep_cancelable(wait_s, cancel_event):
+                        raise _LibraryRepairCancelled("用户已取消")
+                    continue
+            return resp
+        except _LibraryRepairCancelled:
+            raise
+        except Exception as exc:
+            if attempt < max_retries and _is_rate_limit_error(exc):
+                wait_s = delays[min(attempt, len(delays) - 1)]
+                logger.warning("library_repair 上游异常限流重试 attempt=%d wait=%.1fs err=%s", attempt + 1, wait_s, exc)
+                if _sleep_cancelable(wait_s, cancel_event):
+                    raise _LibraryRepairCancelled("用户已取消")
+                continue
+            raise
+
+
+def _prune_old_jobs_locked() -> None:
+    if len(_REPAIR_JOBS) <= _MAX_RETAINED_JOBS:
+        return
+    finished_keys = [
+        (jid, float(job.get("updated_mono") or 0.0))
+        for jid, job in _REPAIR_JOBS.items()
+        if job.get("finished")
+    ]
+    finished_keys.sort(key=lambda pair: pair[1])
+    overflow = len(_REPAIR_JOBS) - _MAX_RETAINED_JOBS
+    for jid, _ in finished_keys[:overflow]:
+        _REPAIR_JOBS.pop(jid, None)
+        _REPAIR_CANCEL_EVENTS.pop(jid, None)
+
+
+def _update_repair_job(job_id: str | None, **fields: Any) -> None:
+    if not job_id:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    now_mono = time.monotonic()
+    with _REPAIR_LOCK:
+        job = _REPAIR_JOBS.get(job_id)
+        if job is None:
+            return
+        job.update(fields)
+        job["updated_at"] = now_iso
+        job["updated_mono"] = now_mono
+        _prune_old_jobs_locked()
+
+
+def _serialize_repair_job(job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "job_id": job["job_id"],
+        "action": job["action"],
+        "root": job["root"],
+        "status": job["status"],
+        "finished": bool(job.get("finished")),
+        "stage": str(job.get("stage") or ""),
+        "done": int(job.get("done") or 0),
+        "total": int(job.get("total") or 0),
+        "current_file": str(job.get("current_file") or ""),
+        "message": str(job.get("message") or ""),
+        "moved": int(job.get("moved") or 0),
+        "renamed": int(job.get("renamed") or 0),
+        "failed": int(job.get("failed") or 0),
+        "cancelled": bool(job.get("cancelled")),
+        "cancel_requested": bool(job.get("cancel_requested")),
+        "circuit_broken": bool(job.get("circuit_broken")),
+        "error": job.get("error"),
+        "error_code": job.get("error_code"),
+        "started_at": job.get("started_at"),
+        "updated_at": job.get("updated_at"),
+        "finished_at": job.get("finished_at"),
+    }
+    if include_result:
+        out["result"] = job.get("result")
+    return out
+
+
+def get_library_repair_job(job_id: str) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    clean_id = str(job_id or "").strip()
+    with _REPAIR_LOCK:
+        job = _REPAIR_JOBS.get(clean_id)
+        if job is None:
+            raise not_found("LIBRARY_REPAIR_JOB_NOT_FOUND", f"库内重整后台任务不存在或已过期：{clean_id}")
+        return _serialize_repair_job(job, include_result=True)
+
+
+def cancel_library_repair_job(job_id: str) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    clean_id = str(job_id or "").strip()
+    with _REPAIR_LOCK:
+        job = _REPAIR_JOBS.get(clean_id)
+        if job is None:
+            raise not_found("LIBRARY_REPAIR_JOB_NOT_FOUND", f"库内重整后台任务不存在或已过期：{clean_id}")
+        ev = _REPAIR_CANCEL_EVENTS.get(clean_id)
+        if ev is not None:
+            ev.set()
+        if not job.get("finished"):
+            job["cancel_requested"] = True
+            job["message"] = "正在安全停止（当前文件处理完毕后中止并保留台账）..."
+            job["updated_at"] = datetime.now(timezone.utc).isoformat()
+            job["updated_mono"] = time.monotonic()
+        return _serialize_repair_job(job, include_result=False)
+
+
+def _norm_root(path: str | None) -> str:
+    cleaned = str(path or "/媒体库").strip().replace("\\", "/")
+    if not cleaned:
+        return "/媒体库"
+    return "/" + cleaned.strip("/") if cleaned != "/" else "/"
+
+
+def _is_within_root(path: str, root: str) -> bool:
+    p = _norm_root(path)
+    r = _norm_root(root)
+    if r == "/":
+        return p.startswith("/")
+    return p == r or p.startswith(r + "/")
+
+
+def _pick_account_and_adapter(db: Session, account_id: int | None = None, account_name: str | None = None) -> tuple[DriveAccount, Any]:
+    from app.core.errors import bad_request, not_found
+    from app.extensions.adapters.adapter_factory import AdapterFactory
+    from app.extensions.runtime.adapter_registry import AdapterRegistry
+
+    account: DriveAccount | None = None
+    if account_id:
+        account = db.get(DriveAccount, int(account_id))
+    elif account_name:
+        account = db.scalars(select(DriveAccount).where(DriveAccount.name == str(account_name).strip())).first()
+    else:
+        account = db.scalars(
+            select(DriveAccount)
+            .where(DriveAccount.enabled.is_(True))
+            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
+        ).first()
+    if account is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "未找到可用的网盘账号")
+
+    cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+    cookie = AdapterRegistry.serialize_config(account.drive_type, cfg)
+    adapter = AdapterFactory.create_adapter(account.drive_type, cookie, config=cfg, account_name=account.name)
+    if adapter is None:
+        raise bad_request("ADAPTER_UNAVAILABLE", f"账号「{account.name}」驱动实例创建失败")
+    if not getattr(adapter, "is_active", False):
+        if not adapter.init():
+            err = str(getattr(adapter, "last_init_error", "") or "驱动初始化失败")
+            raise bad_request("ADAPTER_INIT_FAILED", f"账号「{account.name}」初始化失败：{err}")
+    return account, adapter
+
+
+def _scan_remote_video_files(
+    adapter: Any,
+    scan_root: str,
+    *,
+    max_items: int = 200,
+    exts: tuple[str, ...] = scanner.DEFAULT_VIDEO_EXTS,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[dict[str, Any]]:
+    """逐层 ls_dir 扫描库内视频文件（不依赖 path_to_fid 解析新路径）。"""
+    root_norm = _norm_root(scan_root)
+    root_fid = applier.resolve_fid_with_fallback(adapter, root_norm)
+    if not root_fid:
+        return []
+
+    found: list[dict[str, Any]] = []
+    queue: list[tuple[str, str]] = [(root_fid, root_norm)]
+    visited_fids: set[str] = set()
+    scanned_dirs = 0
+    while queue and len(found) < max_items:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _LibraryRepairCancelled("扫描阶段已取消")
+        cur_fid, cur_path = queue.pop(0)
+        if cur_fid in visited_fids:
+            continue
+        visited_fids.add(cur_fid)
+        scanned_dirs += 1
+        if callable(progress_cb):
+            progress_cb(scanned_dirs, len(found), cur_path)
+        for entry in applier._list_entries(adapter, cur_fid):
+            name = applier._entry_name(entry)
+            fid = str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id") or "").strip()
+            if not name or not fid:
+                continue
+            full_path = applier.norm_join(cur_path, name)
+            if applier._entry_is_dir(entry):
+                queue.append((fid, full_path))
+                continue
+            # R2-40: scanner.is_video_name 需要显式传入 exts 扩展名集合
+            if not scanner.is_video_name(name, exts):
+                continue
+            rel_path = full_path[len(root_norm) :].lstrip("/") if full_path.startswith(root_norm) else name
+            parent_rel = posixpath.dirname(rel_path) if "/" in rel_path else ""
+            found.append(
+                {
+                    "fid": fid,
+                    "name": name,
+                    "full_path": full_path,
+                    "parent_path": cur_path,
+                    "parent_fid": cur_fid,
+                    "rel_path": rel_path,
+                    "parent_rel": parent_rel,
+                    "size": applier._entry_size(entry),
+                }
+            )
+            if len(found) >= max_items:
+                break
+    return found
+
+
+def _refresh_cache_and_rebuild_strm(
+    db: Session,
+    *,
+    account_id: int | None,
+    root_norm: str,
+    trigger: str,
+    adapter_override: Any = None,
+) -> dict[str, Any]:
+    """R2-60: 重整/回滚提交事务后，先刷新目标网盘 lsdir 缓存再调用 rebuild_dl302_strm（自动清理孤儿）。"""
+    from app.services.dl302_strm import rebuild_dl302_strm
+
+    db.commit()
+    cache_refreshed = False
+    cache_refresh_error: str | None = None
+    if adapter_override is None and account_id and int(account_id) > 0:
+        try:
+            from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+
+            refresh_drive_account_lsdir_paths(
+                int(account_id),
+                savepath=root_norm,
+                relative_dir_paths=None,
+                source=trigger,
+                recursive_savepath=True,
+                allow_static_path_rescan=True,
+                include_static_base=False,
+                wait_if_busy=True,
+                max_wait_seconds=60.0,
+                trigger_strm=False,
+            )
+            cache_refreshed = True
+            db.expire_all()
+        except Exception as exc:
+            cache_refresh_error = str(exc)
+            logger.warning("library_repair(%s) lsdir cache refresh failed: %s", trigger, exc)
+
+    strm_res = rebuild_dl302_strm(db, trigger=trigger)
+    if isinstance(strm_res, dict):
+        added = int(strm_res.get("added_files") or 0)
+        updated = int(strm_res.get("updated_files") or 0)
+        removed = int(strm_res.get("removed_files") or 0)
+        unchanged = int(strm_res.get("unchanged_files") or 0)
+        strm_res.setdefault("total_files", int(strm_res.get("generated_files") or 0))
+        strm_res.setdefault("added", added)
+        strm_res.setdefault("updated", updated)
+        strm_res.setdefault("removed", removed)
+        strm_res.setdefault("unchanged", unchanged)
+        strm_res.setdefault("generated", added + updated)
+        strm_res["cache_refreshed"] = cache_refreshed
+        if cache_refresh_error:
+            strm_res["cache_refresh_error"] = cache_refresh_error
+    return strm_res
+
+
+def get_repair_state() -> dict[str, Any]:
+    with _REPAIR_LOCK:
+        running = list(_ACTIVE_ROOTS.values())
+        jobs_sorted = sorted(
+            _REPAIR_JOBS.values(),
+            key=lambda j: float(j.get("updated_mono") or 0.0),
+            reverse=True,
+        )
+        active_jobs = [_serialize_repair_job(j, include_result=False) for j in jobs_sorted if not j.get("finished")]
+        recent_jobs = [_serialize_repair_job(j, include_result=False) for j in jobs_sorted[:5]]
+    return {
+        "running": bool(running) or bool(active_jobs),
+        "active_batches": running,
+        "active_jobs": active_jobs,
+        "recent_jobs": recent_jobs,
+    }
+
+
+def _is_variety_item(*, is_variety_flag: bool, category_dir: str, full_path: str) -> bool:
+    """R2-64: 识别综艺文件（规则阶 is_variety 标志、分类目录或路径段命中「综艺」）。"""
+    if is_variety_flag:
+        return True
+    cat = str(category_dir or "")
+    if "综艺" in cat:
+        return True
+    norm_p = "/" + str(full_path or "").replace("\\", "/").strip("/") + "/"
+    return "/综艺/" in norm_p
+
+
+def _resolve_preview_scope(root_norm: str, scope: str | None) -> tuple[str, str]:
+    """R2-75: 统一归一化 scope（兼容 /媒体库/电视剧/综艺、媒体库/电视剧/综艺、电视剧/综艺 三种写法），保留越界检测。"""
+    raw = str(scope or "").strip().replace("\\", "/")
+    if not raw or raw == "/":
+        return root_norm, ""
+    root_stripped = root_norm.strip("/")
+    if raw.startswith("/"):
+        cand = _norm_root(raw)
+        if _is_within_root(cand, root_norm):
+            rel = cand[len(root_norm) :].lstrip("/") if root_norm != "/" else cand.lstrip("/")
+            return cand, rel
+        return cand, raw.strip("/")
+    trimmed = raw.strip("/")
+    if root_stripped and (trimmed == root_stripped or trimmed.startswith(root_stripped + "/")):
+        rel = trimmed[len(root_stripped) :].lstrip("/")
+    else:
+        rel = trimmed
+    scan_root = applier.norm_join(root_norm, rel) if rel else root_norm
+    return scan_root, rel
+
+
+def preview_library_repair(
+    db: Session,
+    *,
+    root: str = "/媒体库",
+    scope: str | None = None,
+    media_type: str = "auto",
+    account_id: int | None = None,
+    account_name: str | None = None,
+    max_items: int = 200,
+    use_tmdb: bool = True,
+    ai_enabled: bool = True,
+    include_variety: bool = False,
+    ignore_path_prior: bool = False,
+    adapter_override: Any = None,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """F-062 预览：只读扫描库内文件 → 识别 + R2-27 组级归一 + R2-64 综艺保护与重名冲突防护 → 输出差异清单并落台账 plan_id。"""
+    root_norm = _norm_root(root)
+    scan_root, scope_clean = _resolve_preview_scope(root_norm, scope)
+    if not _is_within_root(scan_root, root_norm):
+        from app.core.errors import bad_request
+
+        raise bad_request("LIBRARY_REPAIR_OUTSIDE_ROOT", f"范围 {scan_root} 越界，必须位于 {root_norm} 内")
+
+    capped_max = max(1, min(int(max_items or 200), 1000))
+    # R2-102: preview 与 apply 共享 _ACTIVE_ROOTS 互斥锁，并发第二次请求返回 409 LIBRARY_REPAIR_BUSY
+    with _REPAIR_LOCK:
+        active_info = _ACTIVE_ROOTS.get(root_norm)
+        if active_info is not None:
+            from app.core.errors import conflict
+
+            raise conflict(
+                "LIBRARY_REPAIR_BUSY",
+                f"目录 {root_norm} 已有库内重整任务正在执行（{active_info.get('action') or 'running'}），请稍后重试",
+                detail=json.dumps(active_info, ensure_ascii=False),
+            )
+        _ACTIVE_ROOTS[root_norm] = {
+            "root": root_norm,
+            "scope": scope_clean,
+            "action": "preview",
+            "job_id": job_id,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    try:
+        return _preview_library_repair_impl(
+            db,
+            root_norm=root_norm,
+            scan_root=scan_root,
+            scope_clean=scope_clean,
+            media_type=media_type,
+            account_id=account_id,
+            account_name=account_name,
+            capped_max=capped_max,
+            use_tmdb=use_tmdb,
+            ai_enabled=ai_enabled,
+            include_variety=include_variety,
+            ignore_path_prior=ignore_path_prior,
+            adapter_override=adapter_override,
+            job_id=job_id,
+            cancel_event=cancel_event,
+        )
+    finally:
+        with _REPAIR_LOCK:
+            _ACTIVE_ROOTS.pop(root_norm, None)
+
+
+def _preview_library_repair_impl(
+    db: Session,
+    *,
+    root_norm: str,
+    scan_root: str,
+    scope_clean: str,
+    media_type: str,
+    account_id: int | None,
+    account_name: str | None,
+    capped_max: int,
+    use_tmdb: bool,
+    ai_enabled: bool,
+    include_variety: bool,
+    ignore_path_prior: bool = False,
+    adapter_override: Any,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    if adapter_override is not None:
+        account_id_val = int(account_id or 0)
+        account_name_val = str(account_name or "override")
+        adapter = adapter_override
+    else:
+        account, adapter = _pick_account_and_adapter(db, account_id=account_id, account_name=account_name)
+        account_id_val = int(account.id)
+        account_name_val = str(account.name)
+
+    from app.services import task_heartbeat
+
+    with task_heartbeat.start_task(
+        f"library_repair:preview:{scan_root}",
+        kind="library_repair",
+        module="library_repair",
+        action="preview",
+        name=f"库内重整预览（{scan_root}）",
+        stage="scan",
+        progress="正在扫描目录...",
+        timeout_seconds=600.0,
+    ) as hb:
+        def _on_scan_progress(dirs_cnt: int, files_cnt: int, cur_dir: str) -> None:
+            msg = f"正在扫描目录（已扫 {dirs_cnt} 个目录，发现 {files_cnt} 个视频文件）"
+            hb.beat("scan", progress=msg, done=files_cnt, total=0)
+            _update_repair_job(job_id, stage="scan", done=files_cnt, total=0, current_file=cur_dir, message=msg)
+
+        import inspect as _inspect
+
+        scan_sig = _inspect.signature(_scan_remote_video_files)
+        if "progress_cb" in scan_sig.parameters:
+            files = _scan_remote_video_files(
+                adapter,
+                scan_root,
+                max_items=capped_max,
+                progress_cb=_on_scan_progress,
+                cancel_event=cancel_event,
+            )
+        else:
+            files = _scan_remote_video_files(adapter, scan_root, max_items=capped_max)
+        classify.upgrade_legacy_defaults(db)
+        # R2-65: 立即提交初始规则检查，避免在逐文件 TMDB/AI 网络识别期间长期持有 SQLite 写锁
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+        rules_by_type = classify.load_rules(db)
+        templates = naming.resolve_templates(db)
+
+        # 1. 逐文件识别
+        analyzed: list[dict[str, Any]] = []
+        total_files = len(files)
+        _update_repair_job(
+            job_id,
+            stage="identify",
+            done=0,
+            total=total_files,
+            message=f"扫描完成，共 {total_files} 个视频文件，开始识别...",
+        )
+        for idx_f, f in enumerate(files, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _LibraryRepairCancelled("预览识别已取消")
+            msg_id = f"正在识别 {idx_f}/{total_files}：{f['name']}"
+            hb.beat("identify", progress=msg_id, done=idx_f, total=total_files)
+            _update_repair_job(
+                job_id,
+                stage="identify",
+                done=idx_f,
+                total=total_files,
+                current_file=str(f["name"]),
+                message=msg_id,
+            )
+            full_rel_from_root = f["full_path"][len(root_norm) :].lstrip("/") if f["full_path"].startswith(root_norm) else f["rel_path"]
+            parent_rel_from_root = posixpath.dirname(full_rel_from_root) if "/" in full_rel_from_root else ""
+            parent_work = identify.work_title_from_parent(parent_rel_from_root)
+            res = identify.identify_file(
+                db,
+                file_name=f["name"],
+                parent_dir=parent_rel_from_root,
+                directory_title=parent_work,
+                path_hint=f["full_path"],
+                media_type_hint=media_type if media_type in ("movie", "tv") else "auto",
+                use_tmdb=use_tmdb,
+                ai_enabled=ai_enabled,
+            )
+            # R2-65 / T2: 每条识别若写入了 TMDB 缓存通过 write_gate 立即提交释放写锁，不跨网络请求持锁
+            if db.new or db.dirty or db.deleted:
+                from app.services.write_gate import run_in_write_gate
+
+                try:
+                    run_in_write_gate(
+                        db,
+                        db.commit,
+                        task=f"library_repair:preview:{scan_root}",
+                        module="library_repair",
+                        action="preview_cache_commit",
+                        budget_s=5.0,
+                        register_heartbeat=False,
+                    )
+                except Exception as exc:
+                    logger.debug("library_repair preview cache commit failed: %s", exc)
+                    db.rollback()
+            mt = res.media_type or identify.media_type_from_path(f["full_path"]) or ("tv" if res.season is not None or res.episode is not None else "movie")
+            rules = rules_by_type.get(mt, [])
+            rule = None
+            if not ignore_path_prior:
+                segments = classify.path_segments(root_norm, parent_rel_from_root)
+                rule = classify.match_rule_by_path(rules, segments)
+            if rule is None:
+                rule, _ = classify.match_rule(rules, res.details)
+            category_dir = (rule.target or "").strip("/") if rule else ("电视剧/未分类" if mt == "tv" else "电影/未分类")
+            is_variety = _is_variety_item(is_variety_flag=bool(res.is_variety), category_dir=category_dir, full_path=f["full_path"])
+            analyzed.append(
+                {
+                    "file": f,
+                    "parent_rel_from_root": parent_rel_from_root,
+                    "parent_work": parent_work,
+                    "media_type": mt,
+                    "title": str(res.title or "").strip(),
+                    "year": res.year,
+                    "season": res.season if res.season is not None else (1 if mt == "tv" and res.episode is not None else None),
+                    "episode": res.episode,
+                    "tmdb_id": res.tmdb_id,
+                    "stage": res.stage,
+                    "confidence": float(res.confidence or 0.0),
+                    "needs_confirm": bool(res.needs_confirm),
+                    "category_dir": category_dir,
+                    "reason": res.reason or "",
+                    "is_variety": is_variety,
+                    "suffix_tags": identify.suffix_tags(res),
+                }
+            )
+
+    # 2. 组级归一（R2-27 / R2-28 两遍聚类：先聚正常作品组，再把残渣目录如 `5 1` 归并到同级唯一非残渣剧集组，消除扫描顺序依赖）
+    group_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    residue_rows: list[dict[str, Any]] = []
+    for row in analyzed:
+        if identify._is_residue_title(row["title"]):
+            residue_rows.append(row)
+            continue
+        mt = row["media_type"]
+        norm_t = identify._normalize_for_compare(row["title"])
+        row_tmdb = str(row.get("tmdb_id") or "").strip()
+        # 归并同 tmdb_id 或含括号双语标题（如 `夜曲 (Nocturne)` 与 `Nocturne`）
+        placed = False
+        for (gmt, gkey), members in group_buckets.items():
+            if gmt != mt:
+                continue
+            same_tmdb = bool(row_tmdb and any(str(m.get("tmdb_id") or "").strip() == row_tmdb for m in members))
+            if same_tmdb or (norm_t and gkey and (norm_t == gkey or (len(min(norm_t, gkey, key=len)) >= 4 and (norm_t in gkey or gkey in norm_t)))):
+                members.append(row)
+                placed = True
+                break
+        if not placed:
+            key = norm_t or f"raw:{row['file']['fid']}"
+            group_buckets.setdefault((mt, key), []).append(row)
+
+    for row in residue_rows:
+        mt = row["media_type"]
+        placed = False
+        if row["episode"] is not None:
+            same_mt_groups = [
+                m
+                for (gmt, _), m in group_buckets.items()
+                if gmt == mt and m and not identify._is_residue_title(m[0]["title"])
+            ]
+            same_cat_groups = [m for m in same_mt_groups if any(x.get("category_dir") == row.get("category_dir") for x in m)]
+            candidates = same_cat_groups if same_cat_groups else same_mt_groups
+            if len(candidates) == 1:
+                target_group = candidates[0]
+                row_se = (row.get("season"), row.get("episode"))
+                existing_se = {(x.get("season"), x.get("episode")) for x in target_group if x.get("episode") is not None}
+                if row_se not in existing_se:
+                    target_group.append(row)
+                    row["reason"] = (row["reason"] + "；" if row["reason"] else "") + "已按同级唯一剧集组归并"
+                    placed = True
+        if not placed:
+            norm_t = identify._normalize_for_compare(row["title"])
+            key = norm_t or f"raw:{row['file']['fid']}"
+            group_buckets.setdefault((mt, key), []).append(row)
+
+    summary = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "conflict": 0, "needs_confirm": 0}
+    skipped_variety = 0
+    batches: list[dict[str, Any]] = []
+    flat_items: list[dict[str, Any]] = []
+    item_batch_map: dict[int, dict[str, int]] = {}
+    existing_paths: dict[str, tuple[str, int]] = {f["full_path"]: (f["fid"], int(f["size"] or 0)) for f in files}
+
+    for (mt, gkey), members in group_buckets.items():
+        def _rank(r: dict[str, Any]) -> tuple:
+            valid = 1 if (r["title"] and not identify._is_residue_title(r["title"])) else 0
+            has_tmdb = 1 if r["tmdb_id"] else 0
+            st_rank = 3 if r["stage"] == "tmdb" else (2 if r["stage"] == "ai" else 1)
+            cjk = 1 if any("\u4e00" <= c <= "\u9fff" for c in r["title"]) else 0
+            return (valid, has_tmdb, st_rank, round(r["confidence"], 3), cjk, 1 if r["year"] else 0, len(r["title"]))
+
+        anchor = max(members, key=_rank)
+        a_title = anchor["title"]
+        a_year = anchor["year"]
+        a_tmdb_id = anchor["tmdb_id"]
+        a_cat = anchor["category_dir"]
+        source_dirs: set[str] = set()
+        batch_files: list[dict[str, Any]] = []
+        batch_stats = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "conflict": 0, "needs_confirm": 0}
+        target_dir_sample = ""
+
+        # 判断是否多源目录合并
+        distinct_work_dirs = {posixpath.dirname(m["file"]["full_path"]) for m in members}
+        is_multi_dir = len(distinct_work_dirs) > 1
+
+        for m in members:
+            f = m["file"]
+            src_path = f["full_path"]
+            src_dir = posixpath.dirname(src_path)
+            source_dirs.add(src_dir)
+            ext = os.path.splitext(f["name"])[1] or ".mkv"
+            effective_title = a_title or m["title"]
+            effective_year = a_year or m["year"]
+            item_reason = m["reason"]
+            is_variety_row = bool(m.get("is_variety"))
+
+            # R2-64: 默认排除综艺分类，仅在显式 include_variety=True 时纳入重整计划
+            if is_variety_row and not include_variety:
+                skipped_variety += 1
+                action = "same"
+                dst_path = src_path
+                item_reason = (item_reason + "；" if item_reason else "") + "综艺分类默认跳过（如需整理请显式开启 include_variety=true）"
+            else:
+                plan = None
+                if effective_title and not identify._is_residue_title(effective_title):
+                    plan = naming.build_name_plan(
+                        media_type=mt,
+                        title=effective_title,
+                        year=effective_year,
+                        season=m["season"],
+                        episode=m["episode"],
+                        ext=ext,
+                        category=a_cat,
+                        tmdb_id=a_tmdb_id,
+                        templates=templates,
+                        suffix_tags=m.get("suffix_tags") or (),
+                    )
+
+                if plan is None or (m["needs_confirm"] and anchor["needs_confirm"]) or (m["stage"] == "rule" and anchor["stage"] == "rule" and anchor["confidence"] < 0.75) or identify._is_residue_title(effective_title):
+                    action = "needs_confirm"
+                    dst_path = src_path
+                else:
+                    rel_dir = "/".join(
+                        naming.derive_dir_parts(
+                            layout="auto",
+                            category=a_cat,
+                            folder_name=plan.folder_name,
+                            season_folder=plan.season_folder,
+                            source_parent_rel=m["parent_rel_from_root"],
+                        )
+                    )
+                    dst_dir = applier.norm_join(root_norm, rel_dir)
+                    target_dir_sample = dst_dir
+                    # R2-64: 显式纳入综艺时，仅整理目录、保留原文件名（完整保留沉浸版/加更版/抢鲜版/上下期语义，杜绝撞名）
+                    planned_file_name = f["name"] if is_variety_row else plan.file_name
+                    dst_path = applier.norm_join(dst_dir, planned_file_name)
+                    if not _is_within_root(dst_path, root_norm):
+                        action = "needs_confirm"
+                    elif dst_path == src_path:
+                        action = "same"
+                    elif dst_path in existing_paths and existing_paths[dst_path][0] != f["fid"]:
+                        action = "conflict"
+                    elif dst_dir == src_dir:
+                        action = "rename_only"
+                    elif is_multi_dir:
+                        action = "merge"
+                    else:
+                        action = "move"
+
+            summary[action] += 1
+            batch_stats[action] += 1
+            item_entry = {
+                "src_fid": f["fid"],
+                "src_path": src_path,
+                "dst_path": dst_path,
+                "old_name": f["name"],
+                "new_name": posixpath.basename(dst_path),
+                "action": action,
+                "media_type": mt,
+                "title": effective_title,
+                "year": effective_year,
+                "tmdb_id": a_tmdb_id,
+                "stage": m["stage"],
+                "confidence": round(m["confidence"], 3),
+                "reason": item_reason,
+                "size": f["size"],
+                "selected": action in ("rename_only", "move", "merge"),
+            }
+            batch_files.append(item_entry)
+            flat_items.append(item_entry)
+            item_batch_map[id(item_entry)] = batch_stats
+
+        batches.append(
+            {
+                "group_key": f"{mt}:{gkey}",
+                "media_type": mt,
+                "title": a_title or "(未识别)",
+                "year": a_year,
+                "tmdb_id": a_tmdb_id,
+                "sources": sorted(source_dirs),
+                "target_dir": target_dir_sample,
+                "is_merge": is_multi_dir and len(source_dirs) > 1,
+                "files": batch_files,
+                "stats": batch_stats,
+            }
+        )
+
+    # R2-64 预览端重名冲突防护：同一 dst_path 被 >=2 个源文件占用时，全部可执行项降级为 conflict 并取消勾选
+    dst_occupants: dict[str, list[dict[str, Any]]] = {}
+    for entry in flat_items:
+        if entry["action"] in ("same", "rename_only", "move", "merge"):
+            norm_dst = _norm_root(entry.get("dst_path") or "")
+            if norm_dst:
+                dst_occupants.setdefault(norm_dst, []).append(entry)
+    for norm_dst, occupants in dst_occupants.items():
+        if len(occupants) < 2:
+            continue
+        conflict_note = f"目标名冲突：{len(occupants)} 个源文件指向同一目标"
+        for entry in occupants:
+            old_act = entry["action"]
+            if old_act in ("rename_only", "move", "merge"):
+                summary[old_act] -= 1
+                summary["conflict"] += 1
+                bstats = item_batch_map.get(id(entry))
+                if bstats is not None:
+                    bstats[old_act] -= 1
+                    bstats["conflict"] += 1
+                entry["action"] = "conflict"
+                entry["selected"] = False
+                entry["reason"] = (entry["reason"] + "；" if entry["reason"] else "") + conflict_note
+
+    returned_items = flat_items[: max(200, capped_max)]
+    plan_log = operation_logs.write_operation_log(
+        db,
+        module="library_repair",
+        action="preview",
+        status="success",
+        trigger="manual",
+        target_type="library",
+        target_id=str(account_id_val),
+        target_name=scan_root,
+        summary=f"库内重整预览：{scan_root} 共 {len(flat_items)} 文件（移动 {summary['move'] + summary['merge']} / 改名 {summary['rename_only']} / 冲突 {summary['conflict']} / 待确认 {summary['needs_confirm']}）",
+        detail={
+            "root": root_norm,
+            "scope": scope_clean,
+            "scan_root": scan_root,
+            "account_id": account_id_val,
+            "account_name": account_name_val,
+            "include_variety": bool(include_variety),
+            "skipped_variety": skipped_variety,
+            "summary": summary,
+            "item_total": len(flat_items),
+            "items": returned_items,
+        },
+    )
+    db.flush()
+    plan_id_val = int(plan_log) if isinstance(plan_log, int) else (int(plan_log.id) if getattr(plan_log, "id", None) is not None else 0)
+    return {
+        "ok": True,
+        "plan_id": plan_id_val,
+        "root": root_norm,
+        "scope": scope_clean,
+        "account_id": account_id_val,
+        "account_name": account_name_val,
+        "include_variety": bool(include_variety),
+        "skipped_variety": skipped_variety,
+        "total_scanned": len(files),
+        "item_total": len(flat_items),
+        "batches": batches,
+        "items": returned_items,
+        "summary": summary,
+    }
+
+
+def _validate_apply_items_within_root(actionable: list[dict[str, Any]], root_norm: str) -> None:
+    """D-48: 执行/提交前整体校验所有待操作项的 src_path 与 dst_path 必须位于 root 内，越界直接 400 不落 job 失败计数。"""
+    from app.core.errors import bad_request
+
+    for it in actionable:
+        raw_src = str(it.get("src_path") or "").strip()
+        raw_dst = str(it.get("dst_path") or "").strip()
+        if raw_src:
+            src_norm = _norm_root(raw_src)
+            if not _is_within_root(src_norm, root_norm):
+                raise bad_request(
+                    "LIBRARY_REPAIR_PATH_OUT_OF_ROOT",
+                    f"路径越界已拒绝：源路径 {src_norm} 不在根目录 {root_norm} 内",
+                )
+        if raw_dst:
+            dst_norm = _norm_root(raw_dst)
+            if not _is_within_root(dst_norm, root_norm):
+                raise bad_request(
+                    "LIBRARY_REPAIR_PATH_OUT_OF_ROOT",
+                    f"路径越界已拒绝：目标路径 {dst_norm} 不在根目录 {root_norm} 内",
+                )
+
+
+def apply_library_repair(
+    db: Session,
+    *,
+    plan_id: int | None = None,
+    items: list[dict[str, Any]] | None = None,
+    root: str = "/媒体库",
+    account_id: int | None = None,
+    account_name: str | None = None,
+    dry_run: bool = False,
+    cleanup_empty_dirs: bool = False,
+    refresh_strm: bool = True,
+    refresh_emby: bool = False,
+    force: bool = False,
+    adapter_override: Any = None,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    max_consecutive_failures: int = _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT,
+) -> dict[str, Any]:
+    """F-062 执行库内重整：串行 rename/move + 每条提交 + 驱动节流/429退避/连续失败熔断/目录查重缓存 + 写台账 + 重建 STRM。"""
+    from app.core.errors import bad_request
+
+    started = time.monotonic()
+    root_norm = _norm_root(root)
+    plan_items: list[dict[str, Any]] = []
+    if plan_id:
+        plan_row = db.get(OperationLog, int(plan_id))
+        if plan_row is None or plan_row.module != "library_repair":
+            raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
+        pdetail = json.loads(plan_row.detail_json or "{}")
+        root_norm = _norm_root(pdetail.get("root") or root_norm)
+        account_id = account_id or pdetail.get("account_id")
+        account_name = account_name or pdetail.get("account_name")
+        plan_items = list(pdetail.get("items") or [])
+    if items is not None:
+        plan_items = list(items)
+
+    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge")]
+    if len(actionable) > 200 and not force:
+        raise bad_request("LIBRARY_REPAIR_LIMIT_EXCEEDED", f"单次重整超过 200 个文件（当前 {len(actionable)}），请分批或显式传 force=true")
+    _validate_apply_items_within_root(actionable, root_norm)
+
+    with _REPAIR_LOCK:
+        active_info = _ACTIVE_ROOTS.get(root_norm)
+        if active_info is not None:
+            from app.core.errors import conflict
+
+            raise conflict(
+                "LIBRARY_REPAIR_BUSY",
+                f"目录 {root_norm} 已有重整任务正在执行（{active_info.get('action') or 'running'}）",
+                detail=json.dumps(active_info, ensure_ascii=False),
+            )
+        _ACTIVE_ROOTS[root_norm] = {
+            "root": root_norm,
+            "action": "apply",
+            "job_id": job_id,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "total": len(actionable),
+        }
+
+    moved = 0
+    renamed = 0
+    planned = 0
+    unchanged = 0
+    skipped = 0
+    failed = 0
+    conflicts = 0
+    consecutive_failures = 0
+    cancelled_early = False
+    circuit_broken = False
+    executed_records: list[dict[str, Any]] = []
+    moved_src_dirs: list[str] = []
+    errors: list[str] = []
+    dir_cache: dict[str, str] = {}
+    # 同批次目标目录已有文件名缓存：避免同季 40 集重复调 40 次 list_dir_names
+    dir_existing_names_cache: dict[str, set[str]] = {}
+    circuit_limit = max(1, int(max_consecutive_failures or _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT))
+
+    from app.services import task_heartbeat
+
+    try:
+      with task_heartbeat.start_task(
+          f"library_repair:apply:{root_norm}",
+          kind="library_repair",
+          module="library_repair",
+          action="apply",
+          name=f"库内重整执行（{root_norm}）",
+          stage="apply",
+          progress=f"准备执行（共 {len(actionable)} 项）",
+          timeout_seconds=600.0,
+      ) as hb_apply:
+        if adapter_override is not None:
+            adapter = adapter_override
+            acc_id = int(account_id or 0)
+            acc_name = str(account_name or "override")
+            drive_type = str(getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
+        else:
+            account, adapter = _pick_account_and_adapter(db, account_id=account_id, account_name=account_name)
+            acc_id = int(account.id)
+            acc_name = str(account.name)
+            drive_type = str(getattr(account, "drive_type", "") or "").strip().lower()
+
+        pacing_min, pacing_max = _DRIVE_WRITE_PACING.get(drive_type, _DEFAULT_WRITE_PACING)
+        enable_pacing = (adapter_override is None) and (not dry_run)
+
+        # 按 rename_only → move → merge 顺序串行执行
+        order = {"rename_only": 1, "move": 2, "merge": 3}
+        ordered = sorted(plan_items, key=lambda x: order.get(str(x.get("action") or ""), 9))
+
+        # R2-64 执行端重名冲突二次校验：同一 dst_path 在批次中出现 >=2 次时全部拦截跳过，绝不允许覆盖丢数据
+        batch_dst_counts: dict[str, int] = {}
+        for it in ordered:
+            act_chk = str(it.get("action") or "")
+            if act_chk not in ("rename_only", "move", "merge"):
+                continue
+            sp_chk = _norm_root(it.get("src_path") or "")
+            dp_chk = _norm_root(it.get("dst_path") or "")
+            if sp_chk and dp_chk and sp_chk != dp_chk:
+                batch_dst_counts[dp_chk] = batch_dst_counts.get(dp_chk, 0) + 1
+        claimed_dst_paths: set[str] = set()
+
+        total_actionable = max(1, len(actionable))
+        done_actionable = 0
+        _update_repair_job(
+            job_id,
+            stage="apply",
+            done=0,
+            total=len(actionable),
+            message=f"开始执行库内重整（共 {len(actionable)} 个文件）...",
+        )
+        for it in ordered:
+            act = str(it.get("action") or "")
+            src_fid = str(it.get("src_fid") or "").strip()
+            src_path = _norm_root(it.get("src_path") or "")
+            dst_path = _norm_root(it.get("dst_path") or "")
+            if act == "same":
+                unchanged += 1
+                continue
+            if act not in ("rename_only", "move", "merge"):
+                skipped += 1
+                continue
+
+            # 优雅取消检查：安全停在当前文件之前，已执行部分完整入账
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled_early = True
+                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                break
+
+            done_actionable += 1
+            cur_basename = posixpath.basename(src_path) if src_path else src_fid
+            msg_step = f"正在整理 {done_actionable}/{total_actionable}：{cur_basename}"
+            hb_apply.beat("apply", progress=msg_step, done=done_actionable, total=total_actionable)
+            _update_repair_job(
+                job_id,
+                stage="apply",
+                done=done_actionable,
+                total=total_actionable,
+                current_file=cur_basename,
+                moved=moved,
+                renamed=renamed,
+                failed=failed,
+                message=msg_step,
+            )
+
+            if not src_fid or not src_path or not dst_path or src_path == dst_path:
+                skipped += 1
+                continue
+            if not _is_within_root(src_path, root_norm) or not _is_within_root(dst_path, root_norm):
+                if dry_run:
+                    skipped += 1
+                else:
+                    failed += 1
+                errors.append(f"路径越界已拒绝：{src_path} → {dst_path}")
+                continue
+            if batch_dst_counts.get(dst_path, 0) >= 2 or dst_path in claimed_dst_paths:
+                if dry_run:
+                    skipped += 1
+                else:
+                    failed += 1
+                conflicts += 1
+                errors.append(f"目标名冲突（安全跳过，共 {max(2, batch_dst_counts.get(dst_path, 0))} 个源文件指向同一目标）：{src_path} → {dst_path}")
+                continue
+            if dry_run:
+                planned += 1
+                executed_records.append(
+                    {
+                        "src_fid": src_fid,
+                        "src_path": src_path,
+                        "dst_path": dst_path,
+                        "action": act,
+                        "status": "planned",
+                    }
+                )
+                continue
+
+            src_dir = posixpath.dirname(src_path)
+            dst_dir = posixpath.dirname(dst_path)
+            old_name = posixpath.basename(src_path)
+            new_name = posixpath.basename(dst_path)
+            try:
+                target_dir_fid = applier.ensure_dir_path(adapter, dst_dir, dir_cache, create=True)
+                if not target_dir_fid:
+                    raise RuntimeError(f"无法确保目标目录存在：{dst_dir}")
+                if target_dir_fid not in dir_existing_names_cache:
+                    dir_existing_names_cache[target_dir_fid] = set(
+                        applier.list_dir_names(adapter, target_dir_fid, only_files=True) or ()
+                    )
+                existing_names = dir_existing_names_cache[target_dir_fid]
+                if new_name in existing_names and not (dst_dir == src_dir and new_name == old_name):
+                    skipped += 1
+                    conflicts += 1
+                    errors.append(f"目标已存在同名文件（安全不覆盖）：{dst_path}")
+                    continue
+
+                # D-43: 移动前先校验 supports_move，防止先改名成功但后续不支持移动导致原地残留
+                if dst_dir != src_dir and getattr(adapter, "supports_move", True) is False:
+                    raise RuntimeError("该网盘不支持移动，请改用转存直落")
+
+                cur_fid = src_fid
+                if new_name != old_name:
+                    r_ren = _call_drive_write_with_backoff(
+                        adapter.rename, cur_fid, new_name, cancel_event=cancel_event
+                    )
+                    if isinstance(r_ren, dict) and r_ren.get("code") not in (None, 0, "0"):
+                        raise RuntimeError(f"rename code={r_ren.get('code')} {r_ren.get('message') or ''}".strip())
+                    rdata = r_ren.get("data") if isinstance(r_ren, dict) else None
+                    if isinstance(rdata, dict) and rdata.get("fid"):
+                        cur_fid = str(rdata["fid"])
+
+                if dst_dir != src_dir:
+                    r_mv = _call_drive_write_with_backoff(
+                        adapter.move_files, [cur_fid], target_dir_fid, cancel_event=cancel_event
+                    )
+                    if isinstance(r_mv, dict) and r_mv.get("code") not in (None, 0, "0"):
+                        raise RuntimeError(f"move_files code={r_mv.get('code')} {r_mv.get('message') or ''}".strip())
+                    verified, verify_err = applier.verify_move_landed(
+                        adapter,
+                        target_dir_fid,
+                        moved_fid=cur_fid,
+                        expected_name=new_name,
+                    )
+                    if not verified:
+                        raise RuntimeError(verify_err)
+                    moved += 1
+                    moved_src_dirs.append(src_dir)
+                else:
+                    renamed += 1
+                    existing_names.discard(old_name)
+
+                existing_names.add(new_name)
+                consecutive_failures = 0
+                claimed_dst_paths.add(dst_path)
+                executed_records.append(
+                    {
+                        "src_fid": src_fid,
+                        "dst_fid": cur_fid,
+                        "src_path": src_path,
+                        "dst_path": dst_path,
+                        "old_name": old_name,
+                        "new_name": new_name,
+                        "action": act,
+                        "status": "applied",
+                    }
+                )
+                db.commit()
+                if enable_pacing and done_actionable < total_actionable:
+                    if _sleep_cancelable(random.uniform(pacing_min, pacing_max), cancel_event):
+                        cancelled_early = True
+                        errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                        break
+            except _LibraryRepairCancelled:
+                cancelled_early = True
+                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                break
+            except Exception as exc:
+                failed += 1
+                consecutive_failures += 1
+                errors.append(f"{src_path} → {dst_path}: {exc}")
+                if consecutive_failures >= circuit_limit:
+                    circuit_broken = True
+                    errors.append(
+                        f"已触发连续失败熔断（连续失败 {consecutive_failures} 次），提前终止剩余任务以防风控；已完成 {moved + renamed} 项已落台账可回滚"
+                    )
+                    logger.warning(
+                        "library_repair apply circuit breaker triggered root=%s consecutive_failures=%d done=%d/%d",
+                        root_norm,
+                        consecutive_failures,
+                        done_actionable,
+                        total_actionable,
+                    )
+                    break
+
+        cleaned_dirs: list[str] = []
+        if cleanup_empty_dirs and moved_src_dirs and not dry_run:
+            hb_apply.beat("cleanup_dirs", progress="正在清理空源目录...", done=done_actionable, total=total_actionable)
+            _update_repair_job(
+                job_id,
+                stage="cleanup_dirs",
+                done=done_actionable,
+                total=total_actionable,
+                moved=moved,
+                renamed=renamed,
+                failed=failed,
+                message="正在清理移动后产生的空源目录...",
+            )
+            cleaned_dirs = applier.clean_empty_dirs(
+                adapter,
+                source_root=root_norm,
+                dir_paths=moved_src_dirs,
+                local=False,
+                clean_sidecar_only=True,
+            )
+
+        strm_result: dict[str, Any] = {}
+        if refresh_strm and (moved + renamed) > 0 and not dry_run:
+            hb_apply.beat("refresh_strm", progress="正在刷新网盘缓存并重建 STRM...", done=done_actionable, total=total_actionable)
+            _update_repair_job(
+                job_id,
+                stage="refresh_strm",
+                done=done_actionable,
+                total=total_actionable,
+                moved=moved,
+                renamed=renamed,
+                failed=failed,
+                message="文件整理完成，正在刷新网盘缓存并重建 STRM...",
+            )
+            try:
+                strm_result = _refresh_cache_and_rebuild_strm(
+                    db,
+                    account_id=acc_id,
+                    root_norm=root_norm,
+                    trigger="library_repair",
+                    adapter_override=adapter_override,
+                )
+            except Exception as exc:
+                strm_result = {"ok": False, "error": str(exc)}
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        suffix_tag = ""
+        if cancelled_early:
+            suffix_tag = "（已安全停止）"
+        elif circuit_broken:
+            suffix_tag = "（已触发连续失败熔断）"
+        summary_text = (
+            f"库内重整预演完成：计划执行 {planned} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
+            if dry_run
+            else f"库内重整完成{suffix_tag}：移动 {moved} / 改名 {renamed} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
+        )
+        batch_log = operation_logs.write_operation_log(
+            db,
+            module="library_repair",
+            action="apply",
+            status=(
+                "aborted"
+                if cancelled_early
+                else ("success" if (failed == 0 and not circuit_broken) else ("partial" if (moved + renamed + planned) > 0 else "failed"))
+            ),
+            trigger="manual",
+            target_type="library",
+            target_id=str(acc_id),
+            target_name=root_norm,
+            duration_ms=elapsed_ms,
+            summary=summary_text,
+            detail={
+                "root": root_norm,
+                "account_id": acc_id,
+                "account_name": acc_name,
+                "plan_id": plan_id,
+                "dry_run": bool(dry_run),
+                "planned": planned,
+                "unchanged": unchanged,
+                "moved": moved,
+                "renamed": renamed,
+                "skipped": skipped,
+                "failed": failed,
+                "conflicts": conflicts,
+                "cancelled": cancelled_early,
+                "circuit_broken": circuit_broken,
+                "cleaned_empty_dirs": cleaned_dirs,
+                "records": executed_records,
+                "strm": strm_result,
+                "errors": errors[:30],
+            },
+        )
+        db.commit()
+        batch_id_val = int(batch_log) if isinstance(batch_log, int) else (int(batch_log.id) if getattr(batch_log, "id", None) is not None else 0)
+        return {
+            "ok": failed == 0 and not cancelled_early and not circuit_broken,
+            "dry_run": bool(dry_run),
+            "batch_id": batch_id_val,
+            "planned": planned,
+            "unchanged": unchanged,
+            "moved": moved,
+            "renamed": renamed,
+            "skipped": skipped,
+            "failed": failed,
+            "conflicts": conflicts,
+            "cancelled": cancelled_early,
+            "circuit_broken": circuit_broken,
+            "cleaned_empty_dirs": cleaned_dirs,
+            "strm": strm_result,
+            "errors": errors[:30],
+            "elapsed_ms": elapsed_ms,
+        }
+    finally:
+        with _REPAIR_LOCK:
+            _ACTIVE_ROOTS.pop(root_norm, None)
+
+
+def submit_library_repair_preview_job(
+    *,
+    root: str = "/媒体库",
+    scope: str | None = None,
+    media_type: str = "auto",
+    account_id: int | None = None,
+    account_name: str | None = None,
+    max_items: int = 200,
+    use_tmdb: bool = True,
+    ai_enabled: bool = True,
+    include_variety: bool = False,
+    ignore_path_prior: bool = False,
+    adapter_override: Any = None,
+) -> dict[str, Any]:
+    """提交异步后台预览任务到有界线程池，立即返回 job_id（避免同步长请求断联与假卡死）。"""
+    from app.core.errors import bad_request, conflict
+    from app.db.session import SessionLocal
+
+    root_norm = _norm_root(root)
+    scan_root, _ = _resolve_preview_scope(root_norm, scope)
+    if not _is_within_root(scan_root, root_norm):
+        raise bad_request("LIBRARY_REPAIR_OUTSIDE_ROOT", f"范围 {scan_root} 越界，必须位于 {root_norm} 内")
+
+    with _REPAIR_LOCK:
+        active_info = _ACTIVE_ROOTS.get(root_norm)
+        if active_info is None:
+            for j in _REPAIR_JOBS.values():
+                if j.get("root") == root_norm and not j.get("finished"):
+                    active_info = {"root": root_norm, "action": j.get("action"), "job_id": j.get("job_id")}
+                    break
+        if active_info is not None:
+            raise conflict(
+                "LIBRARY_REPAIR_BUSY",
+                f"目录 {root_norm} 已有库内重整任务正在执行（{active_info.get('action') or 'running'}），请稍后重试",
+                detail=json.dumps(active_info, ensure_ascii=False),
+            )
+        job_id = uuid.uuid4().hex[:12]
+        cancel_ev = threading.Event()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _REPAIR_CANCEL_EVENTS[job_id] = cancel_ev
+        _REPAIR_JOBS[job_id] = {
+            "job_id": job_id,
+            "action": "preview",
+            "root": root_norm,
+            "status": "running",
+            "finished": False,
+            "stage": "scan",
+            "done": 0,
+            "total": 0,
+            "current_file": "",
+            "message": "任务已提交，正在初始化扫描...",
+            "moved": 0,
+            "renamed": 0,
+            "failed": 0,
+            "cancelled": False,
+            "cancel_requested": False,
+            "circuit_broken": False,
+            "result": None,
+            "error": None,
+            "error_code": None,
+            "started_at": now_iso,
+            "updated_at": now_iso,
+            "updated_mono": time.monotonic(),
+            "finished_at": None,
+        }
+        _prune_old_jobs_locked()
+
+    def _worker() -> None:
+        with SessionLocal() as bg_db:
+            try:
+                res = preview_library_repair(
+                    bg_db,
+                    root=root,
+                    scope=scope,
+                    media_type=media_type,
+                    account_id=account_id,
+                    account_name=account_name,
+                    max_items=max_items,
+                    use_tmdb=use_tmdb,
+                    ai_enabled=ai_enabled,
+                    include_variety=include_variety,
+                    ignore_path_prior=ignore_path_prior,
+                    adapter_override=adapter_override,
+                    job_id=job_id,
+                    cancel_event=cancel_ev,
+                )
+                bg_db.commit()
+                _update_repair_job(
+                    job_id,
+                    status="success",
+                    finished=True,
+                    stage="done",
+                    done=int(res.get("total_scanned") or 0),
+                    total=int(res.get("total_scanned") or 0),
+                    message=f"预览完成（计划 #{res.get('plan_id')}）：共扫描 {res.get('total_scanned', 0)} 个文件",
+                    result=res,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except _LibraryRepairCancelled:
+                bg_db.rollback()
+                _update_repair_job(
+                    job_id,
+                    status="cancelled",
+                    finished=True,
+                    stage="cancelled",
+                    cancelled=True,
+                    message="预览任务已取消",
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:
+                bg_db.rollback()
+                err_code = getattr(exc, "code", None)
+                err_msg = str(getattr(exc, "message", None) or exc)
+                logger.warning("library_repair async preview failed job=%s err=%s", job_id, err_msg)
+                _update_repair_job(
+                    job_id,
+                    status="failed",
+                    finished=True,
+                    stage="failed",
+                    error=err_msg,
+                    error_code=str(err_code) if err_code else None,
+                    message=err_msg,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+    _REPAIR_EXECUTOR.submit(_worker)
+    return {
+        "ok": True,
+        "accepted": True,
+        **get_library_repair_job(job_id),
+    }
+
+
+def submit_library_repair_apply_job(
+    db: Session,
+    *,
+    plan_id: int | None = None,
+    items: list[dict[str, Any]] | None = None,
+    root: str = "/媒体库",
+    account_id: int | None = None,
+    account_name: str | None = None,
+    dry_run: bool = False,
+    cleanup_empty_dirs: bool = False,
+    refresh_strm: bool = True,
+    refresh_emby: bool = False,
+    force: bool = False,
+    adapter_override: Any = None,
+    max_consecutive_failures: int = _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT,
+) -> dict[str, Any]:
+    """提交异步后台执行任务到有界线程池，立即返回 job_id（提交前同步校验上限与互斥锁）。"""
+    from app.core.errors import bad_request, conflict
+    from app.db.session import SessionLocal
+
+    root_norm = _norm_root(root)
+    plan_items: list[dict[str, Any]] = []
+    if plan_id:
+        plan_row = db.get(OperationLog, int(plan_id))
+        if plan_row is None or plan_row.module != "library_repair":
+            raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
+        pdetail = json.loads(plan_row.detail_json or "{}")
+        root_norm = _norm_root(pdetail.get("root") or root_norm)
+        account_id = account_id or pdetail.get("account_id")
+        account_name = account_name or pdetail.get("account_name")
+        plan_items = list(pdetail.get("items") or [])
+    if items is not None:
+        plan_items = list(items)
+
+    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge")]
+    if len(actionable) > 200 and not force:
+        raise bad_request("LIBRARY_REPAIR_LIMIT_EXCEEDED", f"单次重整超过 200 个文件（当前 {len(actionable)}），请分批或显式传 force=true")
+    _validate_apply_items_within_root(actionable, root_norm)
+
+    with _REPAIR_LOCK:
+        active_info = _ACTIVE_ROOTS.get(root_norm)
+        if active_info is None:
+            for j in _REPAIR_JOBS.values():
+                if j.get("root") == root_norm and not j.get("finished"):
+                    active_info = {"root": root_norm, "action": j.get("action"), "job_id": j.get("job_id")}
+                    break
+        if active_info is not None:
+            raise conflict(
+                "LIBRARY_REPAIR_BUSY",
+                f"目录 {root_norm} 已有重整任务正在执行（{active_info.get('action') or 'running'}）",
+                detail=json.dumps(active_info, ensure_ascii=False),
+            )
+        job_id = uuid.uuid4().hex[:12]
+        cancel_ev = threading.Event()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _REPAIR_CANCEL_EVENTS[job_id] = cancel_ev
+        _REPAIR_JOBS[job_id] = {
+            "job_id": job_id,
+            "action": "apply",
+            "root": root_norm,
+            "status": "running",
+            "finished": False,
+            "stage": "apply",
+            "done": 0,
+            "total": len(actionable),
+            "current_file": "",
+            "message": f"任务已提交（共 {len(actionable)} 个文件待处理）...",
+            "moved": 0,
+            "renamed": 0,
+            "failed": 0,
+            "cancelled": False,
+            "cancel_requested": False,
+            "circuit_broken": False,
+            "result": None,
+            "error": None,
+            "error_code": None,
+            "started_at": now_iso,
+            "updated_at": now_iso,
+            "updated_mono": time.monotonic(),
+            "finished_at": None,
+        }
+        _prune_old_jobs_locked()
+
+    items_copy = list(plan_items)
+
+    def _worker() -> None:
+        with SessionLocal() as bg_db:
+            try:
+                res = apply_library_repair(
+                    bg_db,
+                    plan_id=plan_id,
+                    items=items_copy,
+                    root=root_norm,
+                    account_id=account_id,
+                    account_name=account_name,
+                    dry_run=dry_run,
+                    cleanup_empty_dirs=cleanup_empty_dirs,
+                    refresh_strm=refresh_strm,
+                    refresh_emby=refresh_emby,
+                    force=force,
+                    adapter_override=adapter_override,
+                    job_id=job_id,
+                    cancel_event=cancel_ev,
+                    max_consecutive_failures=max_consecutive_failures,
+                )
+                is_cancelled = bool(res.get("cancelled"))
+                is_cb = bool(res.get("circuit_broken"))
+                final_status = "cancelled" if is_cancelled else ("success" if res.get("ok") else "partial")
+                msg_done = (
+                    f"已安全停止（批次 #{res.get('batch_id')}）：移动 {res.get('moved', 0)} / 改名 {res.get('renamed', 0)} / 失败 {res.get('failed', 0)}"
+                    if is_cancelled
+                    else (
+                        f"已触发连续失败熔断（批次 #{res.get('batch_id')}）：移动 {res.get('moved', 0)} / 改名 {res.get('renamed', 0)} / 失败 {res.get('failed', 0)}"
+                        if is_cb
+                        else f"重整完成（批次 #{res.get('batch_id')}）：移动 {res.get('moved', 0)} / 改名 {res.get('renamed', 0)} / 失败 {res.get('failed', 0)}"
+                    )
+                )
+                _update_repair_job(
+                    job_id,
+                    status=final_status,
+                    finished=True,
+                    stage="done",
+                    moved=int(res.get("moved") or 0),
+                    renamed=int(res.get("renamed") or 0),
+                    failed=int(res.get("failed") or 0),
+                    cancelled=is_cancelled,
+                    circuit_broken=is_cb,
+                    message=msg_done,
+                    result=res,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:
+                bg_db.rollback()
+                err_code = getattr(exc, "code", None)
+                err_msg = str(getattr(exc, "message", None) or exc)
+                logger.warning("library_repair async apply failed job=%s err=%s", job_id, err_msg)
+                _update_repair_job(
+                    job_id,
+                    status="failed",
+                    finished=True,
+                    stage="failed",
+                    error=err_msg,
+                    error_code=str(err_code) if err_code else None,
+                    message=err_msg,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+    _REPAIR_EXECUTOR.submit(_worker)
+    return {
+        "ok": True,
+        "accepted": True,
+        **get_library_repair_job(job_id),
+    }
+
+
+def list_repair_runs(db: Session, *, limit: int = 30) -> list[dict[str, Any]]:
+    rows = list(
+        db.scalars(
+            select(OperationLog)
+            .where(OperationLog.module == "library_repair", OperationLog.action.in_(("apply", "rollback")))
+            .order_by(desc(OperationLog.id))
+            .limit(max(1, min(int(limit or 30), 200)))
+        ).all()
+    )
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+        out.append(
+            {
+                "batch_id": int(row.id),
+                "action": row.action,
+                "status": row.status,
+                "root": detail.get("root") or row.target_name or "/媒体库",
+                "account_name": detail.get("account_name") or "",
+                "moved": int(detail.get("moved") or 0),
+                "renamed": int(detail.get("renamed") or 0),
+                "skipped": int(detail.get("skipped") or 0),
+                "failed": int(detail.get("failed") or 0),
+                "summary": row.summary or "",
+                "rolled_back": bool(detail.get("rolled_back", False)),
+                "created_at": row.started_at.isoformat() if row.started_at else None,
+            }
+        )
+    return out
+
+
+def get_repair_run_detail(db: Session, batch_id: int) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    row = db.get(OperationLog, int(batch_id))
+    if row is None or row.module != "library_repair":
+        raise not_found("LIBRARY_REPAIR_RUN_NOT_FOUND", "重整批次不存在")
+    detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+    return {
+        "batch_id": int(row.id),
+        "action": row.action,
+        "status": row.status,
+        "summary": row.summary or "",
+        "created_at": row.started_at.isoformat() if row.started_at else None,
+        **detail,
+    }
+
+
+def rollback_library_repair(db: Session, batch_id: int, *, refresh_strm: bool = True, adapter_override: Any = None) -> dict[str, Any]:
+    """F-062 回滚：按批次记录逆序将文件还原回原路径。"""
+    from app.core.errors import bad_request, not_found
+
+    row = db.get(OperationLog, int(batch_id))
+    if row is None or row.module != "library_repair" or row.action != "apply":
+        raise not_found("LIBRARY_REPAIR_RUN_NOT_FOUND", "重整执行批次不存在")
+    detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+    if detail.get("rolled_back"):
+        raise bad_request("LIBRARY_REPAIR_ALREADY_ROLLED_BACK", "该重整批次此前已回滚")
+    records = list(detail.get("records") or [])
+    if not records:
+        return {"ok": True, "batch_id": batch_id, "restored": 0, "failed": 0, "errors": []}
+
+    if adapter_override is not None:
+        adapter = adapter_override
+    else:
+        _, adapter = _pick_account_and_adapter(db, account_id=detail.get("account_id"), account_name=detail.get("account_name"))
+
+    restored = 0
+    failed = 0
+    errors: list[str] = []
+    dir_cache: dict[str, str] = {}
+    drive_type = str(detail.get("drive_type") or getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
+    pace_range = _DRIVE_WRITE_PACING.get(drive_type, _DEFAULT_WRITE_PACING)
+    consecutive_failures = 0
+    circuit_broken = False
+    ops_done = 0
+
+    for rec in reversed(records):
+        if consecutive_failures >= _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT:
+            circuit_broken = True
+            errors.append(
+                f"连续回滚失败达 {_CONSECUTIVE_FAILURE_CIRCUIT_LIMIT} 次，已触发风控熔断中止剩余项"
+            )
+            break
+        if ops_done > 0 and os.getenv("XXM_TESTING") != "1":
+            time.sleep(random.uniform(*pace_range))
+        src_path = _norm_root(rec.get("src_path") or "")
+        dst_path = _norm_root(rec.get("dst_path") or "")
+        fid = str(rec.get("dst_fid") or rec.get("src_fid") or "").strip() or applier.resolve_fid_with_fallback(adapter, dst_path)
+        if not fid:
+            failed += 1
+            consecutive_failures += 1
+            errors.append(f"找不到待回滚文件：{dst_path}")
+            continue
+        orig_dir = posixpath.dirname(src_path)
+        orig_name = posixpath.basename(src_path)
+        cur_dir = posixpath.dirname(dst_path)
+        cur_name = posixpath.basename(dst_path)
+        try:
+            orig_dir_fid = applier.ensure_dir_path(adapter, orig_dir, dir_cache, create=True)
+            if not orig_dir_fid:
+                raise RuntimeError(f"无法恢复原目录：{orig_dir}")
+            cur_fid = fid
+            if cur_name != orig_name:
+                r_ren = _call_drive_write_with_backoff(adapter.rename, cur_fid, orig_name)
+                rdata = r_ren.get("data") if isinstance(r_ren, dict) else None
+                if isinstance(rdata, dict) and rdata.get("fid"):
+                    cur_fid = str(rdata["fid"])
+            if cur_dir != orig_dir:
+                r_mv = _call_drive_write_with_backoff(adapter.move_files, [cur_fid], orig_dir_fid)
+                if isinstance(r_mv, dict) and r_mv.get("code") not in (None, 0, "0"):
+                    raise RuntimeError(f"move_files code={r_mv.get('code')}")
+            restored += 1
+            ops_done += 1
+            consecutive_failures = 0
+            db.commit()
+        except Exception as exc:
+            failed += 1
+            ops_done += 1
+            consecutive_failures += 1
+            errors.append(f"{dst_path} → {src_path}: {exc}")
+
+    detail["rolled_back"] = (failed == 0) and (not circuit_broken)
+    detail["rolled_back_at"] = datetime.now(timezone.utc).isoformat()
+    row.detail_json = json.dumps(detail, ensure_ascii=False)
+
+    strm_result: dict[str, Any] = {}
+    if refresh_strm and restored > 0:
+        try:
+            strm_result = _refresh_cache_and_rebuild_strm(
+                db,
+                account_id=detail.get("account_id"),
+                root_norm=_norm_root(detail.get("root") or "/媒体库"),
+                trigger="library_repair_rollback",
+                adapter_override=adapter_override,
+            )
+        except Exception as exc:
+            strm_result = {"ok": False, "error": str(exc)}
+
+    operation_logs.write_operation_log(
+        db,
+        module="library_repair",
+        action="rollback",
+        status="success" if failed == 0 else "partial",
+        trigger="manual",
+        target_type="library",
+        target_id=str(batch_id),
+        target_name=str(detail.get("root") or "/媒体库"),
+        summary=f"库内重整回滚 #{batch_id}：还原 {restored} / 失败 {failed}",
+        detail={"source_batch_id": batch_id, "restored": restored, "failed": failed, "errors": errors[:20], "strm": strm_result},
+    )
+    db.commit()
+    return {"ok": failed == 0, "batch_id": batch_id, "restored": restored, "failed": failed, "errors": errors[:20], "strm": strm_result}

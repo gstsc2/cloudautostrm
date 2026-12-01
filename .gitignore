@@ -1,0 +1,39 @@
+# Runtime & secrets (NEVER commit)
+backend/data/*
+!backend/data/.gitkeep
+data/
+deploy/data/
+deploy/strm/
+deploy/mysql-data/
+*.db
+*.db-*
+secrets.json
+.env
+.env.*
+!.env.example
+*.log
+
+# Python
+**/__pycache__/
+*.py[cod]
+.venv/
+venv*/
+.pytest_cache/
+Users/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+website/node_modules/
+website/dist/
+node_modules/
+dist/
+
+# Archives & local scratch
+*.tar
+*.tar.gz
+*.zip
+.vscode/
+.idea/
+debug.txt
+issues.md

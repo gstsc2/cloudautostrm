@@ -1,0 +1,143 @@
+log_format dl302_json escape=json '{"ts":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":$status,"request_time":$request_time,"upstream_header_time":"$upstream_header_time","upstream_response_time":"$upstream_response_time","upstream_connect_time":"$upstream_connect_time","remote_addr":"$remote_addr","user_agent":"$http_user_agent","range":"$http_range","location":"$sent_http_location","cache_status":"$upstream_cache_status","bytes":$body_bytes_sent}';
+
+# v2.33.0: 纯 Python FastAPI 上游长连接池（替代已移除的 Go dl302_backend:9000）
+upstream python_backend {
+    server 127.0.0.1:8000;
+    keepalive 32;
+    keepalive_requests 1000;
+    keepalive_timeout 60s;
+}
+
+limit_req_zone $binary_remote_addr zone=login_limit:10m rate=10r/m;
+
+server {
+    listen 5115;
+    server_name _;
+
+    client_max_body_size 50m;
+    more_clear_headers Server;
+    more_clear_headers X-Powered-By;
+    more_clear_headers X-AspNet-Version;
+    more_clear_headers X-AspNetMvc-Version;
+    more_clear_headers X-Runtime;
+    more_clear_headers X-Version;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location = /manifest.webmanifest {
+        default_type application/manifest+json;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri =404;
+    }
+
+    location = /sw.js {
+        default_type application/javascript;
+        add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+        add_header Service-Worker-Allowed "/" always;
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 登录入口速率限制（防暴力破解）
+    location = /api/auth/login {
+        limit_req zone=login_limit burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+
+        proxy_hide_header Server;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-AspNet-Version;
+        proxy_hide_header X-AspNetMvc-Version;
+        proxy_hide_header X-Runtime;
+        proxy_hide_header X-Version;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # /api 精确路径直接返回 JSON 404，不回落到前端 SPA HTML（BUG-R2-15）
+    location = /api {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    # 后端（API / 8000，含 /api/openapi.json）
+    location ^~ /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+
+        proxy_hide_header Server;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-AspNet-Version;
+        proxy_hide_header X-AspNetMvc-Version;
+        proxy_hide_header X-Runtime;
+        proxy_hide_header X-Version;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
+    }
+
+    # v2.33.0: 自研纯 Python 8 盘 302 / 流式反代通道（/dl2/ 主通道 + /dl/ 完全兼容旧 .strm 零中断）
+    location ^~ /dl2/ {
+        access_log /app/backend/data/dl302_access.log dl302_json;
+        proxy_pass http://python_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
+    }
+
+    location ^~ /dl/ {
+        access_log /app/backend/data/dl302_access.log dl302_json;
+        proxy_pass http://python_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+        sendfile on;
+        tcp_nopush on;
+        tcp_nodelay on;
+
+        proxy_hide_header Server;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-AspNet-Version;
+        proxy_hide_header X-AspNetMvc-Version;
+        proxy_hide_header X-Runtime;
+        proxy_hide_header X-Version;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
+    }
+}

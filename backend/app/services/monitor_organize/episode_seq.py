@@ -1,0 +1,194 @@
+"""稳定集号（episode_seq）分配：一次分配、永久沿用，绝不重算。
+
+为什么需要它
+------------
+综艺的文件名往往只有日期和期号（`2026.10.22_第3期（上）_4K.mp4`、`11.26上.mp4`），
+没有可以直接用的集号；如果每次运行都按「第N期」或日期反推，新文件进来就会让老文件
+的集号漂移，已经入库的文件名跟着变。
+
+规则（与侧车口径一致）
+--------------------
+1. 同一「期」的多个版本（原版/沉浸版/加更版/抢鲜版、上/下分段）共用**同一个**集号；
+   —— F-149：该行为对应 `variety_episode_mode="per_period"`（默认、历史行为）；
+   若配置为 `"per_file"`，则「期 + 上/下 + 版本词」各自成键、各占一个集号（每文件一集），
+   原因是 Emby 把「同 SxxEyy」视为同一集的多个版本，会合并显示（见附录 CZ）；
+2. 首次分配：把该作品组内的「期」按「日期 → 期号 → 上/下 → 版本词」排序后从 1 递增；
+3. 集号写进 `monitor_file_records.identified_json` 的 `episode_seq` 字段（同时记一份
+   `episode_key`，用来判断「新文件属于已有某期」还是「全新的一期」），之后永不重算；
+4. 新文件是全新一期时取该组当前最大集号 + 1（不重排已有文件）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+EPISODE_SEQ_FIELD = "episode_seq"
+EPISODE_KEY_FIELD = "episode_key"
+
+# F-149: 综艺/多版本资源的集号分配策略
+VARIETY_EPISODE_MODE_PER_PERIOD = "per_period"
+VARIETY_EPISODE_MODE_PER_FILE = "per_file"
+VARIETY_EPISODE_MODES = (VARIETY_EPISODE_MODE_PER_PERIOD, VARIETY_EPISODE_MODE_PER_FILE)
+DEFAULT_VARIETY_EPISODE_MODE = VARIETY_EPISODE_MODE_PER_PERIOD
+
+# 排序用：上/中/下 依次，无分段排最后（同一期先出「上」再出「下」）
+PART_RANK = {"上": 0, "中": 1, "下": 2}
+VERSION_RANK = {"": 0, "抢鲜版": 1, "加更版": 2, "沉浸版": 3, "未删减": 4, "加长版": 5}
+
+
+def _to_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return None
+
+
+def normalize_variety_mode(value: Any) -> str:
+    """把外部配置归一成受支持的策略值，非法值一律回落默认（不猜测）。"""
+    text = str(value or "").strip().lower()
+    return text if text in VARIETY_EPISODE_MODES else DEFAULT_VARIETY_EPISODE_MODE
+
+
+def build_episode_key(state: dict[str, Any], *, mode: str = DEFAULT_VARIETY_EPISODE_MODE) -> str:
+    """给「一期」起个稳定标识：期号 > 日期 > 常规集号 > 文件名。
+
+    `mode="per_file"` 时，期号键里额外带上「上/下」与「版本词」，
+    让同一期的 上/下/沉浸/抢鲜/加更 各自成键 → 各占一个集号（每文件一集）。
+    """
+    period_no = _to_int(state.get("period_no"))
+    if period_no is not None:
+        if normalize_variety_mode(mode) == VARIETY_EPISODE_MODE_PER_FILE:
+            part = str(state.get("part") or "").strip() or "-"
+            version = str(state.get("version_tag") or "").strip() or "-"
+            return f"p{period_no}:{part}:{version}"
+        return f"p{period_no}"
+    date_period = _to_int(state.get("date_period"))
+    if date_period is not None:
+        return f"d{date_period}"
+    episode = _to_int(state.get("episode"))
+    if episode is not None:
+        return f"e{episode}"
+    return f"f{state.get('cleaned_name') or state.get('title') or ''}"
+
+
+def build_sort_key(state: dict[str, Any], *, file_name: str = "") -> tuple:
+    """排序键：日期 → 期号 → 上/下 → 版本词 → 文件名（保证首次分配稳定）。"""
+    date_period = _to_int(state.get("date_period")) or 0
+    period_no = _to_int(state.get("period_no")) or 0
+    part = str(state.get("part") or "")
+    version = str(state.get("version_tag") or "")
+    return (
+        date_period,
+        period_no,
+        PART_RANK.get(part, 9 if part else 8),
+        VERSION_RANK.get(version, 9 if version else 8),
+        str(file_name or ""),
+    )
+
+
+def read_persisted(identified_json: str | None) -> tuple[int | None, str]:
+    """从已落库的 identified_json 里读回 (episode_seq, episode_key)。"""
+    if not identified_json:
+        return None, ""
+    try:
+        payload = json.loads(identified_json)
+    except (TypeError, ValueError):
+        return None, ""
+    if not isinstance(payload, dict):
+        return None, ""
+    return _to_int(payload.get(EPISODE_SEQ_FIELD)), str(payload.get(EPISODE_KEY_FIELD) or "")
+
+
+def merge_persisted(identified_json: str | None, *, seq: int, key: str) -> str:
+    """把 episode_seq / episode_key 合并进 identified_json，**不动其它字段**。"""
+    payload: dict[str, Any] = {}
+    if identified_json:
+        try:
+            loaded = json.loads(identified_json)
+            if isinstance(loaded, dict):
+                payload = loaded
+        except (TypeError, ValueError):
+            payload = {}
+    payload[EPISODE_SEQ_FIELD] = int(seq)
+    payload[EPISODE_KEY_FIELD] = str(key)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def assign_sequences(entries: list[dict[str, Any]]) -> dict[int, tuple[int, str]]:
+    """给一批文件分配稳定集号。
+
+    参数 `entries` 每项形如::
+
+        {"file_record_id": 12, "work_key": "tv|后会友期", "episode_key": "p5",
+         "sort": (20261022, 5, 2, 2, "xxx.mp4"), "seq": None, "key": ""}
+
+    `seq`/`key` 是库里已持久化的值（没有就是 None/""）。
+    返回 `{file_record_id: (episode_seq, episode_key)}`。
+    """
+    result: dict[int, tuple[int, str]] = {}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        groups.setdefault(str(entry.get("work_key") or ""), []).append(entry)
+
+    for work_key, group in groups.items():
+        # 1) 已经持久化过的期 → 直接沿用（并记住该期号对应的集号）
+        known: dict[str, int] = {}
+        for entry in group:
+            seq = _to_int(entry.get("seq"))
+            key = str(entry.get("key") or "")
+            if seq is None or not key:
+                continue
+            if key not in known or seq < known[key]:
+                known[key] = seq
+
+        # 2) 未分配过的期：按排序键依次接在后面（不重排已有文件）
+        pending: dict[str, tuple] = {}
+        for entry in group:
+            key = str(entry.get("episode_key") or "")
+            seq = _to_int(entry.get("seq"))
+            if not key or (seq is not None and key in known):
+                continue
+            if key in known:
+                continue
+            sort_key = entry.get("sort") or ()
+            if key not in pending or sort_key < pending[key]:
+                pending[key] = sort_key
+
+        next_seq = (max(known.values()) if known else 0) + 1
+        for key in sorted(pending, key=lambda item: pending[item]):
+            known[key] = next_seq
+            next_seq += 1
+
+        for entry in group:
+            key = str(entry.get("episode_key") or "")
+            seq = known.get(key)
+            if seq is None:
+                continue
+            result[int(entry["file_record_id"])] = (seq, key)
+
+    return result
+
+
+__all__ = [
+    "DEFAULT_VARIETY_EPISODE_MODE",
+    "EPISODE_KEY_FIELD",
+    "EPISODE_SEQ_FIELD",
+    "VARIETY_EPISODE_MODES",
+    "VARIETY_EPISODE_MODE_PER_FILE",
+    "VARIETY_EPISODE_MODE_PER_PERIOD",
+    "assign_sequences",
+    "build_episode_key",
+    "build_sort_key",
+    "merge_persisted",
+    "normalize_variety_mode",
+    "read_persisted",
+]

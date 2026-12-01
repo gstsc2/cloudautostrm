@@ -1,0 +1,788 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+
+import { createItemTemplate } from '@/api/opsCenter'
+
+import {
+  applyOrganizeTask,
+  cloneOrganizeTask,
+  createOrganizeTask,
+  deleteOrganizeTask,
+  fetchMonitorSources,
+  fetchOrganizeTasks,
+  planOrganizeTask,
+  updateOrganizeTask,
+} from '@/api/monitorOrganize'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Skeleton } from '@/components/ui/skeleton'
+import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { useConfirm } from '@/composables/useConfirm'
+import { useToast } from '@/composables/useToast'
+import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { extractErrorMessage } from '@/lib/driveAuth'
+import {
+  POST_ACTION_OPTIONS,
+  actionTypeText,
+  formatTime,
+  mediaTypeText,
+  modeText,
+  normalizeDirLayout,
+  normalizePostActions,
+} from '@/lib/monitorOrganize'
+import { useAuthStore } from '@/stores/auth'
+import type {
+  MonitorDirLayout,
+  MonitorDedupePolicy,
+  MonitorPostAction,
+  MonitorSourceItem,
+  OrganizeTaskItem,
+  OrganizeTaskPayload,
+} from '@/types/monitorOrganize'
+
+import ConfirmDialog from './ConfirmDialog.vue'
+import MonitorModal from './MonitorModal.vue'
+import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
+
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
+const canRun = computed(() => auth.permissions.includes(TASK_RUN))
+const { toast } = useToast()
+const confirm = useConfirm()
+
+const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
+  { value: 'move', label: '移动到目标库' },
+  { value: 'rename', label: '原地重命名' },
+]
+
+const selectClass =
+  'h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]'
+
+const tasks = ref<OrganizeTaskItem[]>([])
+const sources = ref<MonitorSourceItem[]>([])
+const tasksLoading = ref(false)
+const taskKeyword = ref('')
+const taskModeFilter = ref<'all' | 'dry_run' | 'apply'>('all')
+
+const taskDialog = reactive({
+  visible: false,
+  submitting: false,
+  isEdit: false,
+  id: 0,
+  form: {
+    name: '',
+    source_id: null as number | null,
+    target_root: '',
+    mode: 'dry_run' as 'dry_run' | 'apply',
+    conflict_policy: 'skip' as 'skip' | 'replace' | 'coexist' | 'redundant',
+    redundant_root: '/冗余',
+    redundant_layout: 'month' as 'month' | 'task' | 'flat',
+    redundant_keep_days: 0,
+    redundant_on_dedupe: false,
+    action_type: 'move' as 'move' | 'rename',
+    media_type: 'auto' as 'auto' | 'movie' | 'tv',
+    dir_layout: 'auto' as MonitorDirLayout,
+    clean_empty_dirs: false,
+    dedupe_policy: 'off' as MonitorDedupePolicy,
+    move_sidecars: false,
+    sidecar_exts: '',
+    post_actions: [] as MonitorPostAction[],
+    no_new_dirs: false,
+    use_tmdb: true,
+    max_works_per_run: 0,
+    movie_dir_template: '',
+    tv_dir_template: '',
+    season_folder_template: '',
+    movie_rename_template: '',
+    tv_rename_template: '',
+    ai_enabled: true,
+    period_tag: true,
+    words_replace: '',
+    enabled: true,
+  },
+})
+
+/** 原地重命名不改目录：目标库 / 目录布局 / 目录模板 / 清理空目录 全部置灰 */
+const isRename = computed(() => taskDialog.form.action_type === 'rename')
+
+const runDrawer = reactive({
+  visible: false,
+  taskId: 0,
+  taskName: '',
+  selectedRunId: null as number | null,
+})
+
+function sourceName(sourceId: number) {
+  return sources.value.find((item) => item.id === sourceId)?.name || `#${sourceId}`
+}
+
+const filteredTasks = computed(() => {
+  const keyword = taskKeyword.value.trim().toLowerCase()
+  return tasks.value.filter((row) => {
+    if (taskModeFilter.value !== 'all' && row.mode !== taskModeFilter.value) return false
+    if (!keyword) return true
+    return [row.name, row.target_root, sourceName(row.source_id)].some((item) =>
+      String(item || '').toLowerCase().includes(keyword),
+    )
+  })
+})
+
+async function loadSources() {
+  try {
+    sources.value = await fetchMonitorSources()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '加载监控源失败'))
+  }
+}
+
+async function loadTasks() {
+  tasksLoading.value = true
+  try {
+    tasks.value = await fetchOrganizeTasks()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '加载整理任务失败'))
+  } finally {
+    tasksLoading.value = false
+  }
+}
+
+function openTaskDialog(row?: OrganizeTaskItem) {
+  taskDialog.isEdit = Boolean(row)
+  taskDialog.id = row?.id || 0
+  taskDialog.form.name = row?.name || ''
+  taskDialog.form.source_id = row?.source_id ?? (sources.value[0]?.id ?? null)
+  taskDialog.form.target_root = row?.target_root || ''
+  taskDialog.form.mode = row?.mode === 'apply' ? 'apply' : 'dry_run'
+  taskDialog.form.conflict_policy = (row?.conflict_policy as 'skip' | 'replace' | 'coexist' | 'redundant') || 'skip'
+  const rc = row?.redundant_config || {}
+  taskDialog.form.redundant_root = String(rc.root || '/冗余')
+  taskDialog.form.redundant_layout = (rc.layout as 'month' | 'task' | 'flat') || 'month'
+  taskDialog.form.redundant_keep_days = Number(rc.keep_days || 0)
+  taskDialog.form.redundant_on_dedupe = Boolean(rc.redundant_on_dedupe)
+  taskDialog.form.action_type = row?.action_type === 'rename' ? 'rename' : 'move'
+  taskDialog.form.media_type = (row?.media_type as 'auto' | 'movie' | 'tv') || 'auto'
+  taskDialog.form.dir_layout = normalizeDirLayout(row?.dir_layout)
+  taskDialog.form.clean_empty_dirs = Boolean(row?.clean_empty_dirs)
+  taskDialog.form.dedupe_policy = (row?.dedupe_policy as MonitorDedupePolicy) || 'off'
+  taskDialog.form.move_sidecars = Boolean(row?.move_sidecars)
+  taskDialog.form.sidecar_exts = row?.sidecar_exts || ''
+  taskDialog.form.post_actions = normalizePostActions(row?.post_actions)
+  taskDialog.form.no_new_dirs = Boolean(row?.no_new_dirs)
+  taskDialog.form.use_tmdb = row ? Boolean(row.use_tmdb) : true
+  taskDialog.form.max_works_per_run = row ? Number(row.max_works_per_run) : 0
+  taskDialog.form.movie_dir_template = row?.movie_dir_template || ''
+  taskDialog.form.tv_dir_template = row?.tv_dir_template || ''
+  taskDialog.form.season_folder_template = row?.season_folder_template || ''
+  taskDialog.form.movie_rename_template = row?.movie_rename_template || ''
+  taskDialog.form.tv_rename_template = row?.tv_rename_template || ''
+  taskDialog.form.ai_enabled = row ? Boolean(row.ai_enabled) : true
+  taskDialog.form.period_tag = row ? Boolean(row.period_tag) : true
+  taskDialog.form.words_replace = row?.words_replace || ''
+  taskDialog.form.enabled = row ? Boolean(row.enabled) : true
+  taskDialog.visible = true
+}
+
+async function submitTask() {
+  const form = taskDialog.form
+  if (!form.name.trim()) {
+    toast.error('请填写任务名称')
+    return
+  }
+  if (!form.source_id) {
+    toast.error('请选择监控源（先去「监控源」页新建一个）')
+    return
+  }
+
+  // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
+  const payload: OrganizeTaskPayload = {
+    name: form.name.trim(),
+    source_id: Number(form.source_id),
+    target_root: form.target_root.trim(),
+    mode: form.mode,
+    conflict_policy: form.conflict_policy,
+    redundant_config:
+      form.conflict_policy === 'redundant'
+        ? {
+            root: form.redundant_root.trim() || '/冗余',
+            layout: form.redundant_layout,
+            keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
+            dedupe_by: ['target_name', 'size'],
+            redundant_on_dedupe: Boolean(form.redundant_on_dedupe),
+          }
+        : null,
+    action_type: form.action_type,
+    media_type: form.media_type,
+    dir_layout: form.dir_layout,
+    clean_empty_dirs: Boolean(form.clean_empty_dirs),
+    dedupe_policy: form.dedupe_policy,
+    move_sidecars: Boolean(form.move_sidecars),
+    sidecar_exts: form.sidecar_exts.trim() || null,
+    post_actions: [...form.post_actions],
+    no_new_dirs: Boolean(form.no_new_dirs),
+    use_tmdb: Boolean(form.use_tmdb),
+    max_works_per_run: Number(form.max_works_per_run) || 0,
+    movie_dir_template: form.movie_dir_template.trim() || null,
+    tv_dir_template: form.tv_dir_template.trim() || null,
+    season_folder_template: form.season_folder_template.trim() || null,
+    movie_rename_template: form.movie_rename_template.trim() || null,
+    tv_rename_template: form.tv_rename_template.trim() || null,
+    ai_enabled: Boolean(form.ai_enabled),
+    period_tag: Boolean(form.period_tag),
+    words_replace: form.words_replace.trim() || null,
+    enabled: Boolean(form.enabled),
+  }
+
+  taskDialog.submitting = true
+  try {
+    if (taskDialog.isEdit) {
+      await updateOrganizeTask(taskDialog.id, payload)
+      toast.success('整理任务已更新')
+    } else {
+      await createOrganizeTask(payload)
+      toast.success('整理任务已创建')
+    }
+    taskDialog.visible = false
+    await loadTasks()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '保存整理任务失败'))
+  } finally {
+    taskDialog.submitting = false
+  }
+}
+
+async function toggleTask(row: OrganizeTaskItem, enabled: boolean) {
+  try {
+    await updateOrganizeTask(row.id, { enabled })
+    row.enabled = enabled
+    toast.success(enabled ? '已启用' : '已禁用')
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '切换启用状态失败'))
+    await loadTasks()
+  }
+}
+
+async function handleCloneTask(row: OrganizeTaskItem) {
+  try {
+    const cloned = await cloneOrganizeTask(row.id)
+    toast.success(`已克隆整理任务「${cloned.name}」（默认已停用）`)
+    await loadTasks()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '克隆整理任务失败'))
+  }
+}
+
+async function handleSaveOrganizeTemplate(row: OrganizeTaskItem) {
+  try {
+    const tpl = await createItemTemplate({ from_organize_task_id: row.id })
+    toast.success(`已另存为套装模板「${tpl.name}」`, { description: '可在「任务模板」页签一键新建 N 份' })
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '另存为模板失败'))
+  }
+}
+
+function handleDeleteTask(row: OrganizeTaskItem) {
+  confirm.ask({
+    title: '删除整理任务',
+    description: `确认删除整理任务「${row.name}」？该任务的历史运行记录会一并删除。`,
+    confirmText: '删除',
+    tone: 'danger',
+    onConfirm: async () => {
+      try {
+        await deleteOrganizeTask(row.id)
+        toast.success('整理任务已删除')
+        await loadTasks()
+      } catch (error) {
+        toast.error(extractErrorMessage(error, '删除整理任务失败'))
+      }
+    },
+  })
+}
+
+function openRunDrawer(row: OrganizeTaskItem, selectRunId?: number | null) {
+  runDrawer.taskId = row.id
+  runDrawer.taskName = row.name
+  runDrawer.selectedRunId = selectRunId ?? null
+  runDrawer.visible = true
+}
+
+function closeRunDrawer() {
+  runDrawer.visible = false
+  runDrawer.selectedRunId = null
+}
+
+function handlePlan(row: OrganizeTaskItem) {
+  confirm.ask({
+    title: '生成计划',
+    description: `对「${row.name}」生成整理计划？计划模式（dry-run）只扫描网盘并出计划表，不会移动或重命名任何文件。`,
+    confirmText: '开始',
+    onConfirm: async () => {
+      try {
+        const run = await planOrganizeTask(row.id)
+        toast.success(`已创建计划运行 #${run.id}，正在后台执行，可在运行记录里看进度`)
+        openRunDrawer(row, run.id)
+      } catch (error) {
+        toast.error(extractErrorMessage(error, '生成计划失败'))
+      }
+    },
+  })
+}
+
+function handleApply(row: OrganizeTaskItem) {
+  if (row.mode !== 'apply') {
+    toast.error('该任务当前是「试运行」模式，请先编辑任务把模式改成「直接执行」')
+    return
+  }
+  confirm.ask({
+    title: '真实执行',
+    description: `确认对「${row.name}」真实执行？会按计划移动/重命名网盘上的文件，操作不可撤销（需已有一次成功的计划）。`,
+    confirmText: '执行',
+    tone: 'danger',
+    onConfirm: async () => {
+      try {
+        const run = await applyOrganizeTask(row.id)
+        toast.success(`已创建执行运行 #${run.id}，正在后台执行`)
+        openRunDrawer(row, run.id)
+      } catch (error) {
+        toast.error(extractErrorMessage(error, '执行失败'))
+      }
+    },
+  })
+}
+
+onMounted(async () => {
+  await Promise.all([loadSources(), loadTasks()])
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+        <div class="relative w-full sm:w-72">
+          <Search
+            class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
+          />
+          <Input v-model="taskKeyword" class="pl-9" placeholder="搜索名称 / 目标目录 / 监控源" />
+        </div>
+        <select v-model="taskModeFilter" class="h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm sm:w-36">
+          <option value="all">全部模式</option>
+          <option value="dry_run">试运行</option>
+          <option value="apply">直接执行</option>
+        </select>
+      </div>
+      <div class="flex items-center gap-2">
+        <Button variant="outline" size="sm" :disabled="tasksLoading" @click="loadTasks">
+          <RefreshCw class="mr-1 h-4 w-4" :class="tasksLoading ? 'animate-spin' : ''" />
+          刷新
+        </Button>
+        <Button size="sm" :disabled="!canWrite" @click="openTaskDialog()">
+          <Plus class="mr-1 h-4 w-4" />
+          新建整理任务
+        </Button>
+      </div>
+    </div>
+
+    <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+      <div v-if="tasksLoading && !tasks.length" class="space-y-2 p-4">
+        <Skeleton v-for="index in 4" :key="index" class="h-9 w-full" />
+      </div>
+      <div v-else-if="!filteredTasks.length" class="px-4 py-14 text-center">
+        <ListChecks class="mx-auto h-8 w-8 text-[hsl(var(--muted-foreground))]" />
+        <p class="mt-3 text-sm text-[hsl(var(--muted-foreground))]">
+          {{ tasks.length ? '没有匹配的整理任务' : '还没有整理任务，点「新建整理任务」开始' }}
+        </p>
+      </div>
+      <div v-else class="overflow-x-auto">
+        <table class="mp-table-lg w-full text-sm">
+          <thead class="bg-[hsl(var(--muted))]/60 text-xs uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+            <tr>
+              <th class="px-3 py-2.5 text-left font-medium">ID</th>
+              <th class="px-3 py-2.5 text-left font-medium">名称</th>
+              <th class="px-3 py-2.5 text-left font-medium">监控源</th>
+              <th class="px-3 py-2.5 text-left font-medium">目标根目录</th>
+              <th class="px-3 py-2.5 text-left font-medium">模式</th>
+              <th class="px-3 py-2.5 text-left font-medium">动作</th>
+              <th class="px-3 py-2.5 text-left font-medium">媒体类型</th>
+              <th class="px-3 py-2.5 text-left font-medium">季/期标签</th>
+              <th class="px-3 py-2.5 text-left font-medium">启用</th>
+              <th class="px-3 py-2.5 text-left font-medium">最近运行</th>
+              <th class="px-3 py-2.5 text-right font-medium">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="row in filteredTasks"
+              :key="row.id"
+              class="border-t border-[hsl(var(--border))] transition-colors hover:bg-[hsl(var(--muted))]/30"
+            >
+              <td class="px-3 py-2.5 text-[hsl(var(--muted-foreground))]">{{ row.id }}</td>
+              <td class="max-w-[200px] truncate px-3 py-2.5 font-medium" :title="row.name">{{ row.name }}</td>
+              <td class="max-w-[160px] truncate px-3 py-2.5" :title="sourceName(row.source_id)">
+                {{ sourceName(row.source_id) }}
+              </td>
+              <td class="max-w-[260px] truncate px-3 py-2.5 font-mono text-xs" :title="row.target_root">
+                <span v-if="row.action_type === 'rename'" class="font-sans text-[hsl(var(--muted-foreground))]">
+                  原地重命名（不改目录）
+                </span>
+                <template v-else>{{ row.target_root || '—' }}</template>
+              </td>
+              <td class="px-3 py-2.5">
+                <span class="pill" :class="row.mode === 'apply' ? 'pill--warning' : 'pill--info'">
+                  {{ modeText(row.mode) }}
+                </span>
+              </td>
+              <td class="px-3 py-2.5">
+                <span class="pill" :class="row.action_type === 'rename' ? 'pill--accent' : 'pill--muted'">
+                  {{ actionTypeText(row.action_type) }}
+                </span>
+              </td>
+              <td class="px-3 py-2.5">{{ mediaTypeText(row.media_type) }}</td>
+              <td class="px-3 py-2.5">{{ row.period_tag ? '开' : '关' }}</td>
+              <td class="px-3 py-2.5">
+                <ToggleSwitch
+                  :model-value="row.enabled"
+                  :disabled="!canWrite"
+                  @update:model-value="(value: boolean) => toggleTask(row, value)"
+                />
+              </td>
+              <td class="px-3 py-2.5">
+                <div class="text-xs">{{ formatTime(row.last_run_at) }}</div>
+                <span v-if="row.last_error" class="pill pill--danger mt-1" :title="row.last_error">
+                  <TriangleAlert class="h-3 w-3" />
+                  上次失败
+                </span>
+              </td>
+              <td class="px-3 py-2.5">
+                <div class="flex items-center justify-end gap-1">
+                  <Button variant="ghost" size="sm" :disabled="!canWrite" @click="openTaskDialog(row)">
+                    <Pencil class="mr-1 h-3.5 w-3.5" />
+                    编辑
+                  </Button>
+                  <Button variant="ghost" size="sm" :disabled="!canRun" @click="handlePlan(row)">
+                    <Play class="mr-1 h-3.5 w-3.5" />
+                    生成计划
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    class="text-[hsl(35_92%_45%)]"
+                    :disabled="!canRun || row.mode !== 'apply'"
+                    :title="row.mode !== 'apply' ? '需要先把任务模式改成「直接执行」' : ''"
+                    @click="handleApply(row)"
+                  >
+                    <Zap class="mr-1 h-3.5 w-3.5" />
+                    执行
+                  </Button>
+                  <Button variant="ghost" size="sm" @click="openRunDrawer(row)">
+                    <History class="mr-1 h-3.5 w-3.5" />
+                    运行记录
+                  </Button>
+                  <Button variant="ghost" size="sm" :disabled="!canWrite" title="克隆整理任务" @click="handleCloneTask(row)">
+                    <Copy class="mr-1 h-3.5 w-3.5" />
+                    克隆
+                  </Button>
+                  <Button variant="ghost" size="sm" :disabled="!canWrite" title="另存为套装模板" @click="handleSaveOrganizeTemplate(row)">
+                    <BookmarkPlus class="mr-1 h-3.5 w-3.5" />
+                    另存为模板
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    class="text-[hsl(var(--destructive))]"
+                    :disabled="!canWrite"
+                    @click="handleDeleteTask(row)"
+                  >
+                    <Trash2 class="mr-1 h-3.5 w-3.5" />
+                    删除
+                  </Button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
+      <div>「生成计划」是 dry-run：只扫描网盘并出计划表，不动文件。</div>
+      <div>「执行」要求任务模式为「直接执行」，且该任务已有一次成功的计划记录（后端安全阀）。</div>
+    </div>
+
+    <!-- 新建 / 编辑整理任务 -->
+    <MonitorModal
+      :open="taskDialog.visible"
+      :title="taskDialog.isEdit ? '编辑整理任务' : '新建整理任务'"
+      width="max-w-4xl"
+      @close="taskDialog.visible = false"
+    >
+      <div class="space-y-4">
+        <div class="grid gap-4 sm:grid-cols-3">
+          <label class="block">
+            <span class="field-label">任务名称</span>
+            <Input v-model="taskDialog.form.name" placeholder="例如：115 待整理 → 媒体库" />
+          </label>
+          <label class="block">
+            <span class="field-label">监控源</span>
+            <select v-model="taskDialog.form.source_id" :class="selectClass">
+              <option :value="null" disabled>选择监控源</option>
+              <option v-for="item in sources" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+          </label>
+          <div>
+            <span class="field-label">启用</span>
+            <ToggleSwitch v-model="taskDialog.form.enabled" />
+          </div>
+        </div>
+
+        <div>
+          <span class="field-label">动作</span>
+          <div class="inline-flex flex-wrap gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 p-1">
+            <button
+              v-for="option in ACTION_TYPE_OPTIONS"
+              :key="option.value"
+              type="button"
+              class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+              :class="
+                taskDialog.form.action_type === option.value
+                  ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-sm'
+                  : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+              "
+              @click="taskDialog.form.action_type = option.value"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <p v-if="isRename" class="mt-1.5 text-xs text-[hsl(35_92%_45%)]">
+            原地重命名只改文件名、不改目录：目标根目录、目录布局、目录模板、清理空目录已置灰，本次保存不生效。
+          </p>
+        </div>
+
+        <label class="block">
+          <span class="field-label">目标根目录（留空 = 用监控源目录）</span>
+          <Input v-model="taskDialog.form.target_root" :disabled="isRename" placeholder="例如：/媒体库" />
+        </label>
+
+        <div class="grid gap-4 sm:grid-cols-4">
+          <label class="block">
+            <span class="field-label">模式</span>
+            <select v-model="taskDialog.form.mode" :class="selectClass">
+              <option value="dry_run">试运行（只出计划）</option>
+              <option value="apply">直接执行</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="field-label">媒体类型</span>
+            <select v-model="taskDialog.form.media_type" :class="selectClass">
+              <option value="auto">自动判断</option>
+              <option value="movie">电影</option>
+              <option value="tv">剧集</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="field-label">冲突策略</span>
+            <select v-model="taskDialog.form.conflict_policy" :class="selectClass">
+              <option value="skip">跳过</option>
+              <option value="redundant">移入冗余区（推荐）</option>
+              <option value="replace">覆盖</option>
+              <option value="coexist">共存</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="field-label">洗版去重</span>
+            <select v-model="taskDialog.form.dedupe_policy" :class="selectClass">
+              <option value="off">不处理</option>
+              <option value="keep_best">洗版只留最优版本</option>
+            </select>
+          </label>
+        </div>
+
+        <div
+          v-if="taskDialog.form.conflict_policy === 'redundant'"
+          class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--primary)/0.06)] p-3.5 space-y-3"
+        >
+          <div class="text-xs font-semibold text-[hsl(var(--foreground))]">
+            冗余区设置（F-059：与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）
+          </div>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="block">
+              <span class="field-label">冗余区根路径（默认 /冗余）</span>
+              <Input v-model="taskDialog.form.redundant_root" placeholder="/冗余" />
+            </label>
+            <label class="block">
+              <span class="field-label">子目录组织方式</span>
+              <select v-model="taskDialog.form.redundant_layout" :class="selectClass">
+                <option value="month">按年月（/冗余/YYYY-MM/...）</option>
+                <option value="task">按任务名</option>
+                <option value="flat">平铺原目录结构</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="field-label">建议保留天数（0=永久）</span>
+              <Input v-model.number="taskDialog.form.redundant_keep_days" type="number" min="0" max="3650" />
+            </label>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input v-model="taskDialog.form.redundant_on_dedupe" type="checkbox" class="rounded" />
+            洗版择优淘汰的低清晰度副本也同步移入冗余区
+          </label>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-3">
+          <label class="block">
+            <span class="field-label">目录布局</span>
+            <select v-model="taskDialog.form.dir_layout" :class="selectClass" :disabled="isRename">
+              <option value="auto">自动（分类/作品/季）</option>
+              <option value="flat">平铺（作品直接放目标库）</option>
+              <option value="source">沿用源目录结构</option>
+              <option value="keep_category">保留源分类一层</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="field-label">单次最多作品数（0 = 不限）</span>
+            <input
+              v-model.number="taskDialog.form.max_works_per_run"
+              type="number"
+              min="0"
+              max="10000"
+              class="field-input"
+            />
+          </label>
+          <div>
+            <span class="field-label">不新建目录（目标不存在就跳过）</span>
+            <ToggleSwitch v-model="taskDialog.form.no_new_dirs" :disabled="isRename" />
+          </div>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-4">
+          <div>
+            <span class="field-label">使用 TMDB 识别</span>
+            <ToggleSwitch v-model="taskDialog.form.use_tmdb" />
+          </div>
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="field-label">AI 兜底识别</span>
+              <router-link
+                to="/settings?section=ai"
+                class="mb-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+              >
+                配置 AI
+              </router-link>
+            </div>
+            <ToggleSwitch v-model="taskDialog.form.ai_enabled" />
+          </div>
+          <div>
+            <span class="field-label">文件名输出「第N期」</span>
+            <ToggleSwitch v-model="taskDialog.form.period_tag" />
+          </div>
+          <div>
+            <span class="field-label">清理被搬空的源目录</span>
+            <ToggleSwitch v-model="taskDialog.form.clean_empty_dirs" :disabled="isRename" />
+          </div>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-3">
+          <div>
+            <span class="field-label">联动搬移/改名伴随字幕</span>
+            <ToggleSwitch v-model="taskDialog.form.move_sidecars" />
+          </div>
+          <label class="block sm:col-span-2">
+            <span class="field-label">伴随字幕扩展名（留空 = 默认 .srt,.ass,.ssa,.sub,.vtt,.sup,.idx）</span>
+            <Input
+              v-model="taskDialog.form.sidecar_exts"
+              :disabled="!taskDialog.form.move_sidecars"
+              placeholder=".srt,.ass,.ssa,.sub,.vtt,.sup,.idx"
+            />
+          </label>
+        </div>
+
+        <div>
+          <span class="field-label">执行后动作</span>
+          <div class="flex flex-wrap gap-x-6 gap-y-2">
+            <label
+              v-for="option in POST_ACTION_OPTIONS"
+              :key="option.value"
+              class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))]"
+            >
+              <input
+                v-model="taskDialog.form.post_actions"
+                type="checkbox"
+                :value="option.value"
+                class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+              />
+              {{ option.label }}
+            </label>
+          </div>
+        </div>
+
+        <div class="border-t border-[hsl(var(--border))] pt-3">
+          <p class="mb-3 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+            命名模板（留空 = 继承全局 / 站点默认）
+          </p>
+          <div class="grid gap-4 sm:grid-cols-3">
+            <label class="block">
+              <span class="field-label">电影目录模板</span>
+              <Input v-model="taskDialog.form.movie_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+            </label>
+            <label class="block">
+              <span class="field-label">剧集目录模板</span>
+              <Input v-model="taskDialog.form.tv_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+            </label>
+            <label class="block">
+              <span class="field-label">季目录模板</span>
+              <Input
+                v-model="taskDialog.form.season_folder_template"
+                :disabled="isRename"
+                placeholder="Season {season:02d}"
+              />
+            </label>
+          </div>
+          <div class="mt-4 grid gap-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="field-label">电影文件名模板</span>
+              <Input
+                v-model="taskDialog.form.movie_rename_template"
+                placeholder="留空 = 用站点 TMDB 设置里的 guessit 模板"
+              />
+            </label>
+            <label class="block">
+              <span class="field-label">剧集文件名模板</span>
+              <Input
+                v-model="taskDialog.form.tv_rename_template"
+                placeholder="留空 = 用站点 TMDB 设置里的 guessit 模板"
+              />
+            </label>
+          </div>
+        </div>
+
+        <label class="block">
+          <span class="field-label">自定义识别词（words_replace，JSON 数组，留空 = 不用）</span>
+          <textarea
+            v-model="taskDialog.form.words_replace"
+            rows="3"
+            class="field-input h-auto py-2 font-mono text-xs"
+            placeholder='例如：[{"rule_type":"replace","source":"WEB-DL","target":""}]'
+          />
+        </label>
+      </div>
+      <template #footer>
+        <Button variant="outline" size="sm" @click="taskDialog.visible = false">取消</Button>
+        <Button size="sm" :disabled="!canWrite || taskDialog.submitting" @click="submitTask">
+          <Loader2 v-if="taskDialog.submitting" class="mr-1 h-4 w-4 animate-spin" />
+          保存
+        </Button>
+      </template>
+    </MonitorModal>
+
+    <OrganizeRunDrawer
+      :open="runDrawer.visible"
+      :task-id="runDrawer.taskId"
+      :task-name="runDrawer.taskName"
+      :selected-run-id="runDrawer.selectedRunId"
+      @close="closeRunDrawer"
+      @changed="loadTasks"
+    />
+
+    <ConfirmDialog :state="confirm.state" @accept="confirm.accept" @cancel="confirm.cancel" />
+  </div>
+</template>

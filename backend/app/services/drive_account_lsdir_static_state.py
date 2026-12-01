@@ -1,0 +1,445 @@
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any
+
+from app.core.settings import settings
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _resolve_drive_account_lsdir_state_base_dir() -> str:
+    database_url = str(getattr(settings, "database_url", "") or "").strip()
+    if database_url.startswith("sqlite") and "///" in database_url:
+        path = database_url.split("///", 1)[1]
+        directory = os.path.dirname(path) or settings.resolved_app_data_dir
+        return os.path.join(directory, "cache")
+    return os.path.join(settings.resolved_app_data_dir, "cache")
+
+
+def resolve_drive_account_lsdir_static_state_dir() -> str:
+    return os.path.join(_resolve_drive_account_lsdir_state_base_dir(), "drive_account_lsdir_static")
+
+
+def resolve_drive_account_lsdir_scan_state_dir() -> str:
+    return os.path.join(_resolve_drive_account_lsdir_state_base_dir(), "drive_account_lsdir_scan")
+
+
+def resolve_drive_account_lsdir_refresh_state_dir() -> str:
+    """刷新状态（含手动刷新/定向刷新/CAS 输出目录刷新）的落盘目录。"""
+    return os.path.join(_resolve_drive_account_lsdir_state_base_dir(), "drive_account_lsdir_refresh")
+
+
+def ensure_drive_account_lsdir_static_state_dir() -> str:
+    path = resolve_drive_account_lsdir_static_state_dir()
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def ensure_drive_account_lsdir_scan_state_dir() -> str:
+    path = resolve_drive_account_lsdir_scan_state_dir()
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def build_drive_account_lsdir_static_state_path(account_id: int, drive_type: str) -> str:
+    safe_drive_type = str(drive_type or "").strip().lower() or "unknown"
+    filename = f"account_{int(account_id)}_{safe_drive_type}.json"
+    return os.path.join(ensure_drive_account_lsdir_static_state_dir(), filename)
+
+
+def build_drive_account_lsdir_scan_state_path(account_id: int, drive_type: str) -> str:
+    safe_drive_type = str(drive_type or "").strip().lower() or "unknown"
+    filename = f"account_{int(account_id)}_{safe_drive_type}.json"
+    return os.path.join(ensure_drive_account_lsdir_scan_state_dir(), filename)
+
+
+def _load_state(path: str) -> dict[str, Any] | None:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def load_static_scan_state(account_id: int, drive_type: str) -> dict[str, Any] | None:
+    return _load_state(build_drive_account_lsdir_static_state_path(account_id, drive_type))
+
+
+def load_lsdir_scan_state(account_id: int, drive_type: str) -> dict[str, Any] | None:
+    return _load_state(build_drive_account_lsdir_scan_state_path(account_id, drive_type))
+
+
+def _write_state(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+    return payload
+
+
+def _write_static_scan_state(account_id: int, drive_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _write_state(build_drive_account_lsdir_static_state_path(account_id, drive_type), payload)
+
+
+def _write_lsdir_scan_state(account_id: int, drive_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _write_state(build_drive_account_lsdir_scan_state_path(account_id, drive_type), payload)
+
+
+def mark_static_scan_running(account_id: int, drive_type: str, *, static_path: str, signature: str | None) -> dict[str, Any]:
+    existing = load_static_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "static_path": str(static_path or ""),
+        "signature": signature,
+        "status": "running",
+        "started_at": now,
+        "completed_at": existing.get("completed_at"),
+        "last_error": None,
+    }
+    return _write_static_scan_state(account_id, drive_type, payload)
+
+
+def mark_static_scan_completed(account_id: int, drive_type: str, *, static_path: str, signature: str | None) -> dict[str, Any]:
+    existing = load_static_scan_state(account_id, drive_type) or {}
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "static_path": str(static_path or ""),
+        "signature": signature,
+        "status": "completed",
+        "started_at": existing.get("started_at"),
+        "completed_at": _now().isoformat(),
+        "last_error": None,
+    }
+    return _write_static_scan_state(account_id, drive_type, payload)
+
+
+def mark_static_scan_failed(
+    account_id: int,
+    drive_type: str,
+    *,
+    static_path: str,
+    signature: str | None,
+    error: str,
+) -> dict[str, Any]:
+    existing = load_static_scan_state(account_id, drive_type) or {}
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "static_path": str(static_path or ""),
+        "signature": signature,
+        "status": "failed",
+        "started_at": existing.get("started_at") or _now().isoformat(),
+        "completed_at": None,
+        "last_error": str(error or "").strip() or None,
+    }
+    return _write_static_scan_state(account_id, drive_type, payload)
+
+
+def clear_static_scan_state(account_id: int, drive_type: str) -> bool:
+    path = build_drive_account_lsdir_static_state_path(account_id, drive_type)
+    if not os.path.exists(path):
+        return False
+    try:
+        os.remove(path)
+        return True
+    except OSError as exc:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug("clear lsdir scan state failed path=%s err=%s", path, exc)
+        return False
+
+
+def should_rescan_static_path(
+    account_id: int,
+    drive_type: str,
+    *,
+    static_path: str | None,
+    signature: str | None,
+) -> bool:
+    target_path = str(static_path or "").strip()
+    if not target_path:
+        return False
+    state = load_static_scan_state(account_id, drive_type)
+    if not state:
+        return True
+    if str(state.get("static_path") or "").strip() != target_path:
+        return True
+    if str(state.get("signature") or "").strip() != str(signature or "").strip():
+        return True
+    return str(state.get("status") or "").strip().lower() != "completed"
+
+
+def mark_lsdir_scan_running(account_id: int, drive_type: str, *, base_path: str, signature: str | None) -> dict[str, Any]:
+    existing = load_lsdir_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    # 仅当目标路径与签名一致时保留既有 checkpoint，支持中断后断点续扫
+    keep_checkpoint = (
+        str(existing.get("base_path") or "").strip() == str(base_path or "").strip()
+        and str(existing.get("signature") or "").strip() == str(signature or "").strip()
+        and isinstance(existing.get("checkpoint"), dict)
+    )
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "base_path": str(base_path or ""),
+        "signature": signature,
+        "status": "running",
+        "started_at": existing.get("started_at") if keep_checkpoint else now,
+        "updated_at": now,
+        "completed_at": existing.get("completed_at"),
+        "last_error": None,
+        "checkpoint": existing.get("checkpoint") if keep_checkpoint else None,
+    }
+    return _write_lsdir_scan_state(account_id, drive_type, payload)
+
+
+def _build_visited_shard_prefix(account_id: int, drive_type: str) -> str:
+    safe_drive_type = str(drive_type or "").strip().lower() or "unknown"
+    return f"account_{int(account_id)}_{safe_drive_type}_visited_"
+
+
+def _cleanup_visited_shards(account_id: int, drive_type: str, *, keep_names: set[str] | None = None) -> None:
+    state_dir = resolve_drive_account_lsdir_scan_state_dir()
+    if not os.path.isdir(state_dir):
+        return
+    prefix = _build_visited_shard_prefix(account_id, drive_type)
+    keep = keep_names or set()
+    try:
+        for fname in os.listdir(state_dir):
+            if fname.startswith(prefix) and fname.endswith(".json") and fname not in keep:
+                fpath = os.path.join(state_dir, fname)
+                try:
+                    os.remove(fpath)
+                except OSError as exc:
+                    import logging as _logging
+
+                    _logging.getLogger(__name__).debug("remove old visited shard failed path=%s err=%s", fpath, exc)
+    except OSError as exc:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug("list scan state dir failed dir=%s err=%s", state_dir, exc)
+
+
+def mark_lsdir_scan_completed(account_id: int, drive_type: str, *, base_path: str, signature: str | None) -> dict[str, Any]:
+    existing = load_lsdir_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    _cleanup_visited_shards(account_id, drive_type)
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "base_path": str(base_path or ""),
+        "signature": signature,
+        "status": "completed",
+        "started_at": existing.get("started_at"),
+        "updated_at": now,
+        "completed_at": now,
+        "last_error": None,
+        "checkpoint": None,
+    }
+    return _write_lsdir_scan_state(account_id, drive_type, payload)
+
+
+def mark_lsdir_scan_failed(
+    account_id: int,
+    drive_type: str,
+    *,
+    base_path: str,
+    signature: str | None,
+    error: str,
+    checkpoint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    existing = load_lsdir_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    preserved_cp = checkpoint if isinstance(checkpoint, dict) else existing.get("checkpoint")
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "base_path": str(base_path or ""),
+        "signature": signature,
+        "status": "failed",
+        "started_at": existing.get("started_at") or now,
+        "updated_at": now,
+        "completed_at": None,
+        "last_error": str(error or "").strip() or None,
+        "checkpoint": preserved_cp if isinstance(preserved_cp, dict) else None,
+    }
+    return _write_lsdir_scan_state(account_id, drive_type, payload)
+
+
+_CHECKPOINT_VISITED_SHARD_SIZE = 10000
+_MAX_CHECKPOINT_VISITED_SHARDS = 50
+_MAX_CHECKPOINT_QUEUE = 10000
+
+
+def save_lsdir_scan_checkpoint(
+    account_id: int,
+    drive_type: str,
+    *,
+    base_path: str,
+    signature: str | None,
+    pending_queue: list[dict[str, Any]],
+    visited_keys: list[list[Any]],
+    scanned_dirs: int,
+    cached_items: int,
+    failed_dirs: int = 0,
+) -> dict[str, Any]:
+    """D-26: 原子落盘扫盘断点；超过 10,000 条 visited_keys 自动分片存储并记录 visited_total 与 truncated 标记。"""
+    existing = load_lsdir_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    visited_total = len(visited_keys)
+    max_total = _CHECKPOINT_VISITED_SHARD_SIZE * _MAX_CHECKPOINT_VISITED_SHARDS
+    truncated = visited_total > max_total
+    effective_visited = visited_keys[-max_total:] if truncated else visited_keys
+
+    shard_names: list[str] = []
+    inline_visited: list[list[Any]] = []
+    if len(effective_visited) <= _CHECKPOINT_VISITED_SHARD_SIZE:
+        inline_visited = list(effective_visited)
+        _cleanup_visited_shards(account_id, drive_type)
+    else:
+        state_dir = ensure_drive_account_lsdir_scan_state_dir()
+        prefix = _build_visited_shard_prefix(account_id, drive_type)
+        for idx in range(0, len(effective_visited), _CHECKPOINT_VISITED_SHARD_SIZE):
+            shard_idx = idx // _CHECKPOINT_VISITED_SHARD_SIZE
+            fname = f"{prefix}{shard_idx}.json"
+            shard_path = os.path.join(state_dir, fname)
+            chunk = list(effective_visited[idx : idx + _CHECKPOINT_VISITED_SHARD_SIZE])
+            tmp_shard = f"{shard_path}.tmp"
+            with open(tmp_shard, "w", encoding="utf-8") as sfh:
+                json.dump(chunk, sfh, ensure_ascii=False)
+            os.replace(tmp_shard, shard_path)
+            shard_names.append(fname)
+        _cleanup_visited_shards(account_id, drive_type, keep_names=set(shard_names))
+
+    checkpoint = {
+        "saved_at": now,
+        "scanned_dirs": int(scanned_dirs or 0),
+        "cached_items": int(cached_items or 0),
+        "failed_dirs": int(failed_dirs or 0),
+        "visited_total": visited_total,
+        "truncated": bool(truncated),
+        "visited_shards": shard_names,
+        "pending_queue": list(pending_queue[:_MAX_CHECKPOINT_QUEUE]),
+        "visited_keys": inline_visited,
+    }
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "base_path": str(base_path or ""),
+        "signature": signature,
+        "status": str(existing.get("status") or "running"),
+        "started_at": existing.get("started_at") or now,
+        "updated_at": now,
+        "completed_at": None,
+        "last_error": existing.get("last_error"),
+        "checkpoint": checkpoint,
+    }
+    return _write_lsdir_scan_state(account_id, drive_type, payload)
+
+
+def load_lsdir_scan_checkpoint(
+    account_id: int,
+    drive_type: str,
+    *,
+    base_path: str | None,
+    signature: str | None,
+) -> dict[str, Any] | None:
+    """加载可续扫的断点（自动合并全部 visited 分片并校验完整性，绝不静默吞掉截断）。"""
+    target_path = str(base_path or "").strip()
+    if not target_path:
+        return None
+    state = load_lsdir_scan_state(account_id, drive_type)
+    if not state:
+        return None
+    if str(state.get("status") or "").strip().lower() == "completed":
+        return None
+    if str(state.get("base_path") or "").strip() != target_path:
+        return None
+    if str(state.get("signature") or "").strip() != str(signature or "").strip():
+        return None
+    cp_raw = state.get("checkpoint")
+    if not isinstance(cp_raw, dict):
+        return None
+    pending = cp_raw.get("pending_queue")
+    if not isinstance(pending, list) or not pending:
+        return None
+
+    cp = dict(cp_raw)
+    shards = cp.get("visited_shards")
+    merged_visited: list[Any] = list(cp.get("visited_keys") or [])
+    shard_missing = False
+    if isinstance(shards, list) and shards:
+        state_dir = resolve_drive_account_lsdir_scan_state_dir()
+        for fname in shards:
+            safe_name = os.path.basename(str(fname or "").strip())
+            if not safe_name:
+                continue
+            spath = os.path.join(state_dir, safe_name)
+            try:
+                with open(spath, "r", encoding="utf-8") as sfh:
+                    chunk = json.load(sfh)
+                if isinstance(chunk, list):
+                    merged_visited.extend(chunk)
+                else:
+                    shard_missing = True
+            except (OSError, json.JSONDecodeError) as exc:
+                import logging as _logging
+
+                _logging.getLogger(__name__).warning("load visited shard failed path=%s err=%s", spath, exc)
+                shard_missing = True
+    cp["visited_keys"] = merged_visited
+    visited_total = int(cp.get("visited_total") or len(merged_visited))
+    cp["visited_total"] = visited_total
+    if shard_missing or len(merged_visited) < visited_total:
+        cp["truncated"] = True
+        cp["missing_visited_count"] = max(0, visited_total - len(merged_visited))
+    else:
+        cp["truncated"] = bool(cp.get("truncated", False))
+        cp["missing_visited_count"] = 0
+    return cp
+
+
+def clear_lsdir_scan_state(account_id: int, drive_type: str) -> bool:
+    _cleanup_visited_shards(account_id, drive_type)
+    path = build_drive_account_lsdir_scan_state_path(account_id, drive_type)
+    if not os.path.exists(path):
+        return False
+    try:
+        os.remove(path)
+        return True
+    except OSError as exc:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug("clear lsdir scan state failed path=%s err=%s", path, exc)
+        return False
+
+
+def should_rescan_lsdir_path(
+    account_id: int,
+    drive_type: str,
+    *,
+    base_path: str | None,
+    signature: str | None,
+) -> bool:
+    target_path = str(base_path or "").strip()
+    if not target_path:
+        return False
+    state = load_lsdir_scan_state(account_id, drive_type)
+    if not state:
+        return True
+    if str(state.get("base_path") or "").strip() != target_path:
+        return True
+    if str(state.get("signature") or "").strip() != str(signature or "").strip():
+        return True
+    return str(state.get("status") or "").strip().lower() != "completed"

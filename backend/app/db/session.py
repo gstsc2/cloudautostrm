@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Generator
+import logging
+import time
+from typing import TypeVar
+
+from sqlalchemy.exc import OperationalError, PendingRollbackError
+from sqlalchemy.orm import Session
+
+from app.db.runtime import SessionLocal, driver, engine, session_scope
+from app.db.uow import UnitOfWork, unit_of_work
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def is_lock_error(exc: Exception) -> bool:
+    if driver.is_lock_error(exc):
+        return True
+    orig = getattr(exc, "orig", None)
+    if isinstance(orig, Exception) and driver.is_lock_error(orig):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, Exception) and driver.is_lock_error(cause):
+        return True
+    ctx = getattr(exc, "__context__", None)
+    if isinstance(ctx, Exception) and driver.is_lock_error(ctx):
+        return True
+    msg = str(exc or "").lower()
+    return (
+        "database is locked" in msg
+        or "database table is locked" in msg
+        or "lock wait timeout" in msg
+        or "deadlock found" in msg
+    )
+
+
+def is_sqlite_locked_error(exc: Exception) -> bool:
+    return is_lock_error(exc)
+
+
+def with_db_retry(
+    db: Session,
+    fn: Callable[[], _T],
+    *,
+    attempts: int = 3,
+    base_delay: float = 0.35,
+    module: str = "db",
+    action: str = "write",
+    rid: str | None = None,
+) -> _T:
+    """R2-74 / R2-76: 统一写锁重试封装 —— 撞锁立刻 rollback 退避重试，并登记 writer_holder 便于溯源。"""
+    from app.services import task_heartbeat
+
+    max_tries = max(1, int(attempts))
+    last_exc: Exception | None = None
+    with task_heartbeat.track_db_writer(module, action, rid=rid):
+        for attempt in range(max_tries):
+            try:
+                return fn()
+            except (OperationalError, PendingRollbackError, Exception) as exc:
+                if not is_lock_error(exc):
+                    raise
+                last_exc = exc
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                if attempt + 1 >= max_tries:
+                    logger.warning(
+                        "DB write lock exhausted module=%s action=%s rid=%s attempts=%s err=%s",
+                        module,
+                        action,
+                        rid or "-",
+                        max_tries,
+                        exc,
+                    )
+                    raise
+                delay = max(0.05, float(base_delay)) * (attempt + 1)
+                logger.warning(
+                    "DB write locked, rolling back and retrying module=%s action=%s rid=%s attempt=%s/%s delay=%.2fs",
+                    module,
+                    action,
+                    rid or "-",
+                    attempt + 1,
+                    max_tries,
+                    delay,
+                )
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def healthcheck_sql() -> str:
+    return driver.healthcheck_sql()
+
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
+    try:
+        yield db
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def get_uow() -> Generator[UnitOfWork, None, None]:
+    with unit_of_work() as uow:
+        yield uow
+
+
+__all__ = [
+    "SessionLocal",
+    "UnitOfWork",
+    "driver",
+    "engine",
+    "get_db",
+    "get_uow",
+    "healthcheck_sql",
+    "is_lock_error",
+    "is_sqlite_locked_error",
+    "session_scope",
+    "unit_of_work",
+    "with_db_retry",
+]

@@ -1,0 +1,207 @@
+<div align="center">
+
+<img src="docs/images/logo.png" alt="cloudautostrm logo" width="92" />
+
+# cloudautostrm
+
+**10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
+
+[![Version](https://img.shields.io/badge/Version-v2.37.6-15803d?style=flat-square)](./CHANGELOG.md)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
+[![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
+[![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
+
+🌐 **官方主页与交互式详细功能指南（Wiki）**：**[https://www.hfchfc.top/](https://www.hfchfc.top/)**（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
+📖 **仓库内完整功能手册**：**[docs/WIKI.md](docs/WIKI.md)** ｜ 📋 **版本迭代日志**：**[CHANGELOG.md](CHANGELOG.md)** ｜ 📜 **上游源码说明**：**[ORIGIN.md](ORIGIN.md)**
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> ## 上游源码改编说明（Attribution）
+>
+> 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
+>
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.37.6`**）：
+> - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302 与 8 MiB 有界窗口流式反代引擎、纯 Python CAS 秒传与 115 原生上传、天翼流式分片直传全面替代；
+> - **云盘 / 本地监控整理 + 后处理链**：规则 / TMDB / AI 三阶识别、`dry_run` 预演强校验、洗版/冗余清理、`.strm → NFO → 刷库 → 通知` 四步闭环；
+> - **效率与运维闭环**：AI 智能体助手（`/agent`，24 工具 + 三档审批）、Telegram Bot & MTProto 监控（`/telegram`）、115 磁力订阅与广告过滤、工作流编排、库内重整（`/tools/library-repair`）、三方差集对账、全站 Fernet 加密与 11 项系统一键自检。
+
+> [!CAUTION]
+> ## 免责声明（Disclaimer）
+>
+> 1. **开源与用途限定**：本项目基于个人技术学习与家庭个人媒体库自动化整理研究目的开发并依据 **AGPL-3.0** 开源发布，仅对各网盘及媒体服务器公开接口进行合规封装与协议调用，**不包含任何破解、脱壳、绕过收费限制或非法盗链行为**。
+> 2. **内容与合规责任**：本项目本身不提供、不存储、不传播任何影视资源或分享链接，所有文件及数据均来自用户个人网盘账号或合法授权来源；用户使用本程序前须确保遵守当地法律法规及第三方网盘服务条款，**严禁用于商业盈利、侵权传播或任何违法用途**。
+> 3. **账号风控与数据安全**：频繁或高并发调用网盘 API 可能触发第三方平台限流或账号风控，请严格控制定时扫描与自动追更频率；重要数据库（`data/app.db`）及加密主密钥（`data/secrets.json`）请务必自行做好定期异地备份。
+> 4. **无担保声明**：本软件按「现状（AS-IS）」提供，不附带任何明示或暗示的适用性或无故障保证。**任何因使用、误配置、第三方 API 变更、账号受限或数据操作引发的直接或间接后果，均由使用者自行承担**，原作者与贡献者不承担任何责任。
+
+---
+
+## 一、功能首页图与界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/official-home-daylight.png" alt="官方主页 - 晨曦浅色模式" />
+      <sub><b>官网首页 · 晨曦模式</b>（<a href="https://www.hfchfc.top/">hfchfc.top</a>，随系统深浅色与昼夜 06:00–19:00 自动切换）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/official-home-cinema.png" alt="官方主页 - 影院黑金模式" />
+      <sub><b>官网首页 · 影院黑金模式</b>（夜间 19:00–06:00 或系统深色模式自动切换）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/official-showcase.png" alt="控制台仪表盘与七日追剧周历" />
+      <sub><b>控制台总览 & 七日横排追剧周历</b>（实时追更进度、302 播放次数与多盘容量分布）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/official-drives.png" alt="10 大网盘能力矩阵" />
+      <sub><b>10 大网盘全原生适配矩阵</b>（真 302 直连 / 8M 窗口流式反代 / 扫码与短信登录）</sub>
+    </td>
+  </tr>
+</table>
+
+> 💡 **查看交互式 302/STRM 原理对照、多网盘拓扑沙盒与完整新手教程**，请访问官方网站：👉 **[https://www.hfchfc.top/](https://www.hfchfc.top/)**
+
+---
+
+## 二、核心功能介绍
+
+### 1. 10 大网盘支持与扫码 / 短信一站式登录
+
+| 网盘 | 每日签到 | 登录方式 | 播放链路（纯 Python `/dl2/`） | 原生 CAS 秒传 | `.strm` 生成 |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| **天翼云盘 (`189`)** | ✅ | App 扫码 / 短信 / 账密 | ✅ **真 302 直链**（含 >1 GB 回退） | ✅ | ✅ |
+| **夸克网盘 (`quark`)** | ✅ | **网页扫码自动得 Cookie** | ✅ **8 MiB 窗口流式反代** + 首尾内存快缓 | ✅* | ✅* |
+| **115 网盘 (`115`)** | ❌ | 8 端型扫码 / Cookie | ✅ **真 302 直链**（按播放器 UA 分桶） | ✅ | ✅ |
+| **阿里云盘 (`aliyun`)** | ❌ | App 扫码 | ✅ **真 302 直链** | ✅ | ✅ |
+| **123 云盘 (`123pan`)** | ❌ | 手机短信 / 账密 | ✅ **真 302 直链** | ✅ | ✅ |
+| **中国移动 (`139`)** | ✅ | **网页短信自动换 Authorization** | ✅ **真 302 直链** | ✅ | ✅ |
+| **UC 网盘 (`uc`)** | ❌ | TV 扫码 / 网页 Cookie | ✅ **8 MiB 窗口流式反代** | ✅* | ✅* |
+| **光鸭云盘 (`guangya`)** | ❌ | 手机短信 / Token | ✅ **流式反代** + 首尾内存快缓 | ✅ | ✅ |
+| **百度网盘 (`baidu`)** | ✅ | Cookie | 转存 / 签到 | ❌ | ❌ |
+| **迅雷网盘 (`xunlei`)** | ❌ | Token / Cookie | 转存 | ❌ | ❌ |
+
+> \* 注：夸克与 UC 的云端目录整理与 `.strm` 生成依赖有效**网页 Cookie**（夸克支持一键网页扫码自动获取）；天翼永久删除接口内置 **30 天 `/_回收/` 软删除隔离区**，115 支持原生回收站查看/还原/定时清空。
+
+### 2. 核心业务与自动化矩阵
+
+- **🔄 智能追剧与多源发现**：内置 `CloudSaver` / `PanSou` / `聚影` / `RE0` 搜源、豆瓣/TMDB 多维榜单与追剧日历，支持空链接自动搜源回填、旧源断更自动质量校验换链与「完结自删任务」开关。
+- **🗂️ 云盘 & 本地监控整理**：监控网盘暂存目录或宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别后分类重命名；硬校验先 `dry_run` 预演再 `apply` 执行，整理完联动 `strm → nfo → Emby/Plex/飞牛刷库 → 20+ 渠道通知`。
+- **⚡ 纯 Python `/dl2/` 播放 & 原生 CAS 秒传**：移除 Go 二进制，容器瘦身且不锁死内存；真 302 盘零流量走 NAS，夸克/UC 采用 8 MiB 窗口流式反代告别 CDN 限速卡顿；内置 `.cas` 跨盘多源故障转移与 115 / 天翼原生流式跨盘搬运。
+- **🧲 115 磁力离线 + Telegram 抓链**：支持 Torznab（Prowlarr/Jackett）& 磁力 RSS 定时离线并自动过滤广告视频/推广文本（绝不误删字幕与 NFO）；支持 Bot 与个人账号 MTProto（`/telegram`）实时捕获群组频道磁力与网盘链。
+- **🤖 内置 AI 智能体 `/agent` & 工作流引擎**：对接 OpenAI 兼容模型即可语音/文字调度全站 24 项业务工具（删除操作强制弹窗人工确认）；可视化画布串联 9 大动作节点自动化编排。
+- **🛡️ 安全与自检运维**：全网盘凭据 Fernet 加密、RBAC 权限隔离、出站代理分作用域走直连/代理、11 项系统探针自检（`/api/health/probes`）与每日 `04:50` 自动快照备份。
+
+---
+
+## 三、部署方式
+
+> ⚠️ 前提：已安装 Docker 与 Docker Compose（`linux/amd64` 或 `linux/arm64`）。仓库内含全部源码与官网源码，支持**直接源码一键构建镜像**。
+
+### 方式 1：从本仓库源码构建并启动（推荐）
+
+```bash
+git clone https://github.com/hufangchao123/cloudautostrm.git
+cd cloudautostrm
+
+# 1. 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
+docker build -t cloudautostrm:latest .
+# 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
+# sh deploy/build-image.sh --tag v2.37.6
+
+# 2. 创建持久化目录并启动（SQLite 默认轻量模式）
+cd deploy
+cp .env.example .env
+mkdir -p data strm
+docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
+
+# 3. 验证启动状态（约 15~25 秒就绪）
+curl -s http://127.0.0.1:5116/api/health
+```
+
+### 方式 2：Docker CLI 一行命令快速启动（SQLite）
+
+```bash
+mkdir -p ~/cloudautostrm/data ~/cloudautostrm/strm
+
+docker run -d \
+  --name cloudautostrm \
+  --restart unless-stopped \
+  -p 5115:5115 \
+  -p 5225:5225 \
+  -e TZ=Asia/Shanghai \
+  -e RUN_MIGRATIONS=1 \
+  -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
+  -v ~/cloudautostrm/data:/app/backend/data \
+  -v ~/cloudautostrm/strm:/strm \
+  cloudautostrm:latest
+```
+> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可。
+
+### 方式 3：Docker Compose + MySQL 8.0 生产版（大库高并发推荐）
+
+```bash
+cd cloudautostrm/deploy
+cp .env.example .env
+# ⚠️ 请务必先编辑 .env，修改 MYSQL_ROOT_PASSWORD 与 MYSQL_PASSWORD 为强密码！
+mkdir -p data strm mysql-data
+docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
+```
+> 若早期已使用 SQLite 积累了数据，启动 MySQL 版后可在容器内一键迁移历史库：`docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run` → `-y`。
+
+### 方式 4：运行/二次开发本仓库官网与 Wiki（`website/`）
+
+```bash
+cd cloudautostrm/website
+npm install
+npm run dev     # 本地调试官网（Vite + Vue3 + Tailwind + Three.js CC0 3D 首屏）
+npm run build   # 构建静态站点至 website/dist/
+```
+
+---
+
+## 四、基本功能使用（5 分钟上手指南）
+
+### 1. 初始化五步曲
+
+1. **创建管理员**：浏览器打开 `http://<你的IP>:5116`（CLI 版为 `:5115`），按向导注册首个管理员账号。系统自动在 `data/secrets.json` 生成加密主密钥，**升级迁移务必保留 `data/` 目录**。
+2. **添加网盘账号**：进入「网盘账号 → 添加」：夸克推荐「网页扫码登录」（直接拿 Cookie）、115 扫二维码、天翼/123/移动/光鸭支持页面内发短信直登；填写存储根目录（例如 `/媒体库`）并确保「缓存路径」与「STRM 扫描路径」一致。
+3. **填好 TMDB 与媒体库**：
+   - 在「设置 → TMDB 设置」填入 API Key（若网络受限，可在「出站代理」单独给 TMDB 勾上代理）；
+   - 在「媒体库目标」添加你的 Emby / Plex / 飞牛地址与 API Token 并点测试通过。
+4. **打开 302 与 `.strm` 前缀**：进入「302 代理 → 302 设置」，启用 STRM 生成，**前缀 URL 填 `http://<你的机器IP>:<宿主机WEB端口>`**（例如 `http://192.168.1.100:5116`，切勿填成 `127.0.0.1` 或反代端口 `5225`），勾选走 `/dl2/` 引擎。
+5. **挂载 `/strm` 到 Emby 开播**：将部署时映射的 `./strm` 目录以只读或同路径挂进 Emby/Jellyfin 媒体库扫描即可；每个视频在本地仅生成几十字节 `.strm` + 元数据，点播时自动 302 直链网盘原文件。
+
+### 2. 常见用法速查
+
+- **场景 A · 贴分享链接分钟级进 Emby**：「追剧任务 → 新建」粘入分享链接（含提取码 `&pwd=xxxx`），选好账号与目标目录，点预览确认命名后保存运行，1~3 分钟自动转存、出 `.strm` 并通知 Emby 刷库。
+- **场景 B · 追连载新番自动补集**：新建追剧任务仅填剧名关键字（或在「影视发现」榜单中直接点追更），开启「自动搜源 + 自动补新集」（建议 Cron `>= 2` 小时），已入库集数自动跳过，完结后可配「完结自删」。
+- **场景 C · 目录托管全自动洗版整理**：在「监控整理」建好监控源（如 `/转存目录`）和整理任务，先跑一遍 **`dry_run` 预演**查看识别计划，在右侧抽屉修正少数疑难剧名后再切 **`apply`**，全自动改名归档 + 生成 STRM/NFO + 刷库。
+- **场景 D · 乱库一键挽救**：访问「库内重整（`/tools/library-repair`）」扫描历史杂乱目录，核对分栏计划执行重整，不满意可从历史批次记录一键整批回滚。
+
+> 📚 需要深入配置**魔法正则变量、工作流编排、自定义 Python 插件开发或排障排查**？  
+> 👉 请访问官方在线指南 **[https://www.hfchfc.top/](https://www.hfchfc.top/)** 或查阅仓库完整手册 **[docs/WIKI.md](./docs/WIKI.md)** 与部署文档 **[deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md)**。
+
+---
+
+## 五、开源协议与项目结构
+
+```text
+cloudautostrm/
+├── README.md                 # 项目总览、声明、功能首页图与使用入口
+├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
+├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
+├── CHANGELOG.md              # v2.0.0 ~ v2.37.6 全版本详细变更日志
+├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
+├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
+├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码
+├── deploy/                   # Docker Compose 编排（SQLite / MySQL 8.0）、.env.example 与部署文档
+├── scripts/                  # 部署与完整回归测试脚本（run_tests.sh / deploy.sh）
+├── docs/                     # 详细功能 Wiki（WIKI.md）与首页配图
+└── website/                  # 官方主页 & 可视化教程网站源码（https://www.hfchfc.top/）
+```
+
+本项目严格遵循 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布。任何基于本项目的修改或通过网络提供给第三方用户的部署实例，均须按 AGPL-3.0 协议保留原始版权与来源声明并开放对应完整源码。

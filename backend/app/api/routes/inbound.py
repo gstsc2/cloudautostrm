@@ -1,0 +1,38 @@
+"""v2.26.0 / B 方案：Emby webhook 接收端点（公开路由，靠 URL 里的 token 鉴权）。
+
+Emby「Webhooks」插件配置里填：
+    http://<宿主机IP>:5115/api/inbound/emby/<你在设置页生成的 token>
+
+注意：
+- 本端点**不做用户登录校验**（Emby 无法带 Bearer），只用 URL token 做 constant-time 比对；
+- 永远返回 200（除 token 不匹配给 403），避免 Emby 反复重投同一事件；
+- 真正的删除判定在 `services/emby_webhook.handle_emby_event()` 里（含「`.strm` 仍在才算用户主动删」判据）。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.services.emby_webhook import handle_emby_event
+
+router = APIRouter()
+
+
+@router.post("/emby/{token}")
+async def emby_inbound(token: str, request: Request, db: Session = Depends(get_db)):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {"Event": "", "Item": {}}
+    result = handle_emby_event(db, payload, token=token)
+    if result.get("action") == "rejected":
+        return JSONResponse(status_code=403, content=result)
+    return result
+
+
+__all__ = ["router"]

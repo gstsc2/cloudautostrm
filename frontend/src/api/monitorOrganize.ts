@@ -1,0 +1,256 @@
+import { http } from '@/api/http'
+import type {
+  AIConfigItem,
+  AIConfigTestPayload,
+  AIConfigTestResult,
+  AIConfigUpdatePayload,
+  AIModelsFetchPayload,
+  AIModelsFetchResult,
+  BatchOverridePayload,
+  CategoryRules,
+  CategoryRulesPayload,
+  IdentifyCachePurgeResult,
+  IdentifyCacheStats,
+  IdentifyOverridePayload,
+  IdentifyTestPayload,
+  IdentifyTestResult,
+  MonitorOverrideItem,
+  MonitorSourceCreatePayload,
+  MonitorSourceItem,
+  MonitorSourceUpdatePayload,
+  OrganizePlanItem,
+  OrganizeRunDetail,
+  OrganizeRunItem,
+  OrganizeTaskCreatePayload,
+  OrganizeTaskItem,
+  OrganizeTaskUpdatePayload,
+  PlanItemOverridePayload,
+  RunBoardResult,
+  ScanPreviewResult,
+  StopTaskResult,
+} from '@/types/monitorOrganize'
+
+/** 写操作交给页面自己提示，避免 http 拦截器重复弹错 */
+const SILENT = { headers: { 'X-Silent-Toast': '1' } }
+
+/** 立即扫描会真的遍历网盘目录，给足超时 */
+const SCAN_TIMEOUT_MS = 300000
+
+/** 生成计划/执行会先落 run 记录再后台跑，接口本身很快，但留一点余量 */
+const RUN_TIMEOUT_MS = 120000
+
+// ---------------------------------------------------------------- 监控源
+
+export async function fetchMonitorSources() {
+  const { data } = await http.get<MonitorSourceItem[]>('/monitor-organize/sources')
+  return data
+}
+
+export async function createMonitorSource(payload: MonitorSourceCreatePayload) {
+  const { data } = await http.post<MonitorSourceItem>('/monitor-organize/sources', payload, SILENT)
+  return data
+}
+
+export async function updateMonitorSource(sourceId: number, payload: MonitorSourceUpdatePayload) {
+  const { data } = await http.patch<MonitorSourceItem>(`/monitor-organize/sources/${sourceId}`, payload, SILENT)
+  return data
+}
+
+export async function deleteMonitorSource(sourceId: number) {
+  const { data } = await http.delete<{ ok: boolean }>(`/monitor-organize/sources/${sourceId}`, SILENT)
+  return data
+}
+
+export async function scanMonitorSource(sourceId: number) {
+  const { data } = await http.post<ScanPreviewResult>(
+    `/monitor-organize/sources/${sourceId}/scan`,
+    {},
+    { ...SILENT, timeout: SCAN_TIMEOUT_MS },
+  )
+  return data
+}
+
+// ---------------------------------------------------------------- 整理任务
+
+export async function fetchOrganizeTasks() {
+  const { data } = await http.get<OrganizeTaskItem[]>('/monitor-organize/tasks')
+  return data
+}
+
+export async function createOrganizeTask(payload: OrganizeTaskCreatePayload) {
+  const { data } = await http.post<OrganizeTaskItem>('/monitor-organize/tasks', payload, SILENT)
+  return data
+}
+
+export async function updateOrganizeTask(taskId: number, payload: OrganizeTaskUpdatePayload) {
+  const { data } = await http.patch<OrganizeTaskItem>(`/monitor-organize/tasks/${taskId}`, payload, SILENT)
+  return data
+}
+
+export async function deleteOrganizeTask(taskId: number) {
+  const { data } = await http.delete<{ ok: boolean }>(`/monitor-organize/tasks/${taskId}`, SILENT)
+  return data
+}
+
+export async function cloneOrganizeTask(taskId: number) {
+  const { data } = await http.post<OrganizeTaskItem>(`/monitor-organize/tasks/${taskId}/clone`, {}, SILENT)
+  return data
+}
+
+/** 只生成计划（dry_run），返回刚创建的运行记录（后台线程会继续跑） */
+export async function planOrganizeTask(taskId: number) {
+  const { data } = await http.post<OrganizeRunDetail>(
+    `/monitor-organize/tasks/${taskId}/plan`,
+    {},
+    { ...SILENT, timeout: RUN_TIMEOUT_MS },
+  )
+  return data
+}
+
+/** 按计划真执行（需要任务 mode=apply 且已有成功的 dry-run） */
+export async function applyOrganizeTask(taskId: number) {
+  const { data } = await http.post<OrganizeRunDetail>(
+    `/monitor-organize/tasks/${taskId}/apply`,
+    {},
+    { ...SILENT, timeout: RUN_TIMEOUT_MS },
+  )
+  return data
+}
+
+export async function fetchOrganizeTaskRuns(taskId: number, limit = 20) {
+  const { data } = await http.get<OrganizeRunItem[]>(`/monitor-organize/tasks/${taskId}/runs`, {
+    params: { limit },
+  })
+  return data
+}
+
+export async function fetchOrganizeRunDetail(taskId: number, runId: number) {
+  const { data } = await http.get<OrganizeRunDetail>(`/monitor-organize/tasks/${taskId}/runs/${runId}`)
+  return data
+}
+
+export async function stopOrganizeTask(taskId: number) {
+  const { data } = await http.post<StopTaskResult>(`/monitor-organize/tasks/${taskId}/stop`, {}, SILENT)
+  return data
+}
+
+export async function fetchOrganizeRunBoard(taskId: number, runId: number) {
+  const { data } = await http.get<RunBoardResult>(`/monitor-organize/tasks/${taskId}/runs/${runId}/board`)
+  return data
+}
+
+export async function overridePlanItem(
+  taskId: number,
+  runId: number,
+  itemId: number,
+  payload: PlanItemOverridePayload,
+) {
+  const { data } = await http.patch<OrganizePlanItem>(
+    `/monitor-organize/tasks/${taskId}/runs/${runId}/items/${itemId}`,
+    payload,
+    SILENT,
+  )
+  return data
+}
+
+export async function batchOverridePlanItems(taskId: number, runId: number, payload: BatchOverridePayload) {
+  const { data } = await http.post<{ updated: number; items: OrganizePlanItem[] }>(
+    `/monitor-organize/tasks/${taskId}/runs/${runId}/items/batch-override`,
+    payload,
+    SILENT,
+  )
+  return data
+}
+
+export async function fetchTaskOverrides(taskId: number) {
+  const { data } = await http.get<MonitorOverrideItem[]>(`/monitor-organize/tasks/${taskId}/overrides`)
+  return data
+}
+
+export async function deleteTaskOverride(taskId: number, overrideId: number) {
+  const { data } = await http.delete<{ ok: boolean }>(`/monitor-organize/tasks/${taskId}/overrides/${overrideId}`, SILENT)
+  return data
+}
+
+// ---------------------------------------------------------------- 分类规则
+
+export async function fetchCategoryRules() {
+  const { data } = await http.get<CategoryRules>('/monitor-organize/category-rules')
+  return data
+}
+
+/** 整体覆盖式保存（movie / tv 可只传其中一组） */
+export async function saveCategoryRules(payload: CategoryRulesPayload) {
+  const { data } = await http.put<CategoryRules>('/monitor-organize/category-rules', payload, SILENT)
+  return data
+}
+
+// ---------------------------------------------------------------- 识别测试
+
+export async function testIdentify(payload: IdentifyTestPayload) {
+  const { data } = await http.post<IdentifyTestResult>('/monitor-organize/identify/test', payload, SILENT)
+  return data
+}
+
+/** F-046: 待确认项人工识别纠正（写 identify_stage='manual'、重算目标路径并清 needs_confirm） */
+export async function identifyOverridePlanItem(itemId: number, payload: IdentifyOverridePayload) {
+  const { data } = await http.post<OrganizePlanItem>(
+    `/monitor-organize/items/${itemId}/identify-override`,
+    payload,
+    SILENT,
+  )
+  return data
+}
+
+export async function fetchIdentifyCacheStats() {
+  const { data } = await http.get<IdentifyCacheStats>('/monitor-organize/identify/cache/stats')
+  return data
+}
+
+export async function purgeIdentifyCache(olderThanDays = 90) {
+  const { data } = await http.post<IdentifyCachePurgeResult>(
+    '/monitor-organize/identify/cache/purge',
+    { older_than_days: olderThanDays },
+    SILENT,
+  )
+  return data
+}
+
+// ---------------------------------------------------------------- AI 兜底识别配置
+
+export async function fetchAIConfig() {
+  const { data } = await http.get<AIConfigItem>('/monitor-organize/ai-config')
+  return data
+}
+
+export async function updateAIConfig(payload: AIConfigUpdatePayload) {
+  const { data } = await http.put<AIConfigItem>('/monitor-organize/ai-config', payload, SILENT)
+  return data
+}
+
+export async function testAIConfig(payload: AIConfigTestPayload) {
+  const { data } = await http.post<AIConfigTestResult>(
+    '/monitor-organize/ai-config/test',
+    payload,
+    { ...SILENT, timeout: 90000 },
+  )
+  return data
+}
+
+export async function fetchAIModels(payload: AIModelsFetchPayload = {}) {
+  // 若未传表单临时 api_key，优先走规范的 GET /ai-models；传了临时密钥时走 POST 避免密钥进 URL
+  if (!payload.api_key) {
+    const { data } = await http.get<AIModelsFetchResult>('/monitor-organize/ai-models', {
+      ...SILENT,
+      params: payload.base_url ? { base_url: payload.base_url } : undefined,
+      timeout: 30000,
+    })
+    return data
+  }
+  const { data } = await http.post<AIModelsFetchResult>(
+    '/monitor-organize/ai-config/models',
+    payload,
+    { ...SILENT, timeout: 30000 },
+  )
+  return data
+}

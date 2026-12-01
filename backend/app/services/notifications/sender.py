@@ -1,0 +1,625 @@
+"""通知发送服务（含 F-071 渠道失败 3 次指数退避重试、可配置去重 TTL、夜间静默聚合队列与 F-042 事件模板渲染）。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.settings import get_settings
+from app.models.system_config import SystemConfig
+from app.services.notifications import legacy_notify
+from app.services.notifications.settings import get_or_create_notification_setting, load_notification_config
+
+logger = logging.getLogger(__name__)
+
+NOTIFY_TEMPLATES_KEY = "notification_templates"
+
+DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
+    "quiet_hours_enabled": False,
+    "quiet_start": "23:00",
+    "quiet_end": "07:00",
+    "aggregate_window_s": 0,
+    "events": {
+        "drama_saved": {"enabled": True, "label": "追剧转存完成", "title": "🎬 追剧更新通知", "body": "{task_name} 新增转存 {count} 个文件"},
+        "task_done": {"enabled": True, "label": "追剧任务完成", "title": "🎬 追剧更新：{task_name}", "body": "{task_name} 完成转存，新增 {count} 个文件"},
+        "task_partial": {"enabled": True, "label": "追剧任务部分完成/异常", "title": "⚠️ 追剧任务异常：{task_name}", "body": "{task_name} 状态 {status}：{reason}"},
+        "organize_done": {"enabled": True, "label": "监控整理入库", "title": "📦 媒体整理完成", "body": "{task_name} 成功 {applied} / 跳过 {skipped} / 冗余 {redundant}"},
+        "organize_failed": {"enabled": True, "label": "监控整理失败", "title": "❌ 媒体整理失败：{task_name}", "body": "{task_name} 整理失败：{reason}"},
+        "workflow_failed": {"enabled": True, "label": "工作流执行失败", "title": "⚠️ 工作流异常告警", "body": "工作流 {workflow_name} 执行失败：{error}"},
+        "library_health_weekly": {"enabled": True, "label": "媒体库健康周报", "title": "📊 {task_name}", "body": "{reason}"},
+        "reconcile_partial": {"enabled": True, "label": "三方对账异常", "title": "⚠️ 三方对账异常", "body": "{reason}"},
+        "strm_broken": {"enabled": True, "label": "STRM 死链巡检告警", "title": "🔗 STRM 巡检发现坏链", "body": "巡检 {checked} 个文件，发现 {broken} 个异常链接"},
+        "account_offline": {"enabled": True, "label": "网盘账号失效", "title": "🔑 网盘凭据异常", "body": "账号 {account_name} 探测失败，请及时重新扫码"},
+        "backup_failed": {"enabled": True, "label": "自动备份失败", "title": "⚠️ 自动备份失败", "body": "{reason}"},
+    },
+}
+
+_DEDUP_LOCK = threading.Lock()
+_RECENT_EVENTS: dict[str, float] = {}
+_DEFAULT_DEDUP_TTL_SECONDS = 120.0
+_RETRY_BACKOFF_SECONDS = (0.4, 1.2)  # 首次 + 2 次重试 = 共 3 次尝试
+
+# F-071: 静默期暂存内存队列（零迁移，最多 50 条）
+_PENDING_LOCK = threading.Lock()
+_PENDING: list[dict[str, Any]] = []
+_MAX_PENDING_ITEMS = 50
+
+
+def clear_notify_dedup_cache() -> None:
+    with _DEDUP_LOCK:
+        _RECENT_EVENTS.clear()
+
+
+def clear_pending_notifications() -> None:
+    with _PENDING_LOCK:
+        _PENDING.clear()
+
+
+def get_pending_notifications_count() -> int:
+    with _PENDING_LOCK:
+        return len(_PENDING)
+
+
+def _get_dedup_ttl_seconds() -> float:
+    try:
+        raw = getattr(get_settings(), "notify_dedup_ttl_s", _DEFAULT_DEDUP_TTL_SECONDS)
+        val = float(raw)
+        return max(0.0, val)
+    except (TypeError, ValueError):
+        return _DEFAULT_DEDUP_TTL_SECONDS
+
+
+def load_notify_templates(db: Session) -> dict[str, Any]:
+    """F-042: 读取 SystemConfig(notification_templates) 并与默认事件矩阵合并。"""
+    merged = json.loads(json.dumps(DEFAULT_NOTIFY_TEMPLATES, ensure_ascii=False))
+    try:
+        row = db.execute(select(SystemConfig).where(SystemConfig.config_key == NOTIFY_TEMPLATES_KEY)).scalars().first()
+    except Exception:
+        row = None
+    if row and row.config_json:
+        try:
+            saved = json.loads(row.config_json)
+            if isinstance(saved, dict):
+                for k in ("quiet_hours_enabled", "quiet_start", "quiet_end", "aggregate_window_s"):
+                    if k in saved:
+                        merged[k] = saved[k]
+                if isinstance(saved.get("events"), dict):
+                    events = dict(merged["events"])
+                    for ek, ev in saved["events"].items():
+                        if isinstance(ev, dict):
+                            events[ek] = {**(events.get(ek) or {}), **ev}
+                    merged["events"] = events
+        except Exception as exc:
+            logger.debug("解析通知模板配置失败，回退默认配置: %s", exc)
+    return merged
+
+
+def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", default_content: str = "") -> dict[str, Any]:
+    raw = dict(ctx or {})
+    now_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+    task_name = str(raw.get("task_name") or raw.get("workflow_name") or raw.get("name") or default_title or "")
+    reason = str(raw.get("reason") or raw.get("error") or raw.get("message") or default_content or "")
+    account = str(raw.get("account") or raw.get("account_name") or "")
+    safe: dict[str, Any] = {
+        "task_name": task_name,
+        "workflow_name": str(raw.get("workflow_name") or task_name),
+        "episode": str(raw.get("episode") or ""),
+        "count": raw.get("count", 0),
+        "status": str(raw.get("status") or ""),
+        "reason": reason,
+        "error": str(raw.get("error") or reason),
+        "time": str(raw.get("time") or now_str),
+        "account": account,
+        "account_name": str(raw.get("account_name") or account),
+        "applied": raw.get("applied", 0),
+        "skipped": raw.get("skipped", 0),
+        "redundant": raw.get("redundant", 0),
+        "checked": raw.get("checked", 0),
+        "broken": raw.get("broken", 0),
+    }
+    for k, v in raw.items():
+        if k not in safe and v is not None:
+            safe[k] = v
+    return safe
+
+
+KNOWN_NOTIFY_TEMPLATE_VARS: frozenset[str] = frozenset(
+    {
+        "task_name",
+        "workflow_name",
+        "episode",
+        "count",
+        "status",
+        "reason",
+        "error",
+        "time",
+        "account",
+        "account_name",
+        "applied",
+        "skipped",
+        "redundant",
+        "checked",
+        "broken",
+        "message",
+        "summary",
+        "drive_type",
+        "name",
+    }
+)
+
+
+def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[str] | None = None) -> list[str]:
+    """F-093: 解析通知模板占位符，返回未在白名单中登记的未知变量名列表（去重保序）。"""
+    import string
+
+    text = str(tpl or "")
+    if not text:
+        return []
+    allowed = allowed_vars if allowed_vars is not None else KNOWN_NOTIFY_TEMPLATE_VARS
+    unknown: list[str] = []
+    try:
+        for _literal, field_name, _fmt, _conv in string.Formatter().parse(text):
+            if not field_name:
+                continue
+            root_var = field_name.split(".", 1)[0].split("[", 1)[0].strip()
+            if root_var and root_var not in allowed and root_var not in unknown:
+                unknown.append(root_var)
+    except ValueError as exc:
+        logger.warning("通知模板占位符语法异常 tpl=%r err=%s", text[:120], exc)
+    return unknown
+
+
+def _safe_render_template(tpl: str, safe_ctx: dict[str, Any]) -> str:
+    text = str(tpl or "")
+    if not text:
+        return ""
+    unknown = find_unknown_template_vars(text, allowed_vars=set(safe_ctx.keys()) | set(KNOWN_NOTIFY_TEMPLATE_VARS))
+    if unknown:
+        logger.warning("F-093 通知模板包含未知变量 %s，已触发回退防原样输出 tpl=%r", unknown, text[:120])
+        return ""
+    try:
+        return text.format(**safe_ctx)
+    except Exception as exc:
+        logger.warning("F-093 通知模板变量渲染失败，回退默认文本 tpl=%r err=%s", text[:120], exc)
+        return ""
+
+
+def render_event_message(
+    db: Session,
+    event_key: str,
+    ctx: dict[str, Any] | None = None,
+    *,
+    default_title: str = "",
+    default_content: str = "",
+    ignore_disabled: bool = False,
+    templates: dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    """F-042 / F-093: 按保存的事件模板渲染 (title, content)。
+    - 事件被禁用且 ignore_disabled=False 时返回 None；
+    - 未配置该事件时回退调用方传入的 (default_title, default_content)；
+    - 渲染遇未知变量或格式错误时记 debug 并回退 (default_title, default_content)，绝不把原始 {xxx} 发出。
+    """
+    key = str(event_key or "").strip()
+    if not key:
+        return (default_title, default_content)
+    tpl_cfg = templates if isinstance(templates, dict) else load_notify_templates(db)
+    events = tpl_cfg.get("events") if isinstance(tpl_cfg.get("events"), dict) else {}
+    ev = events.get(key)
+    if not isinstance(ev, dict):
+        return (default_title, default_content)
+    if not ignore_disabled and ev.get("enabled") is False:
+        return None
+    safe_ctx = _build_render_ctx(ctx, default_title=default_title, default_content=default_content)
+    raw_title = str(ev.get("title") or "").strip()
+    raw_body = str(ev.get("body") or "").strip()
+    rendered_title = (_safe_render_template(raw_title, safe_ctx) or "").strip() if raw_title else ""
+    rendered_body = (_safe_render_template(raw_body, safe_ctx) or "").strip() if raw_body else ""
+    return (rendered_title or default_title, rendered_body or default_content)
+
+
+def _get_channel_enabled_map(config: dict[str, Any]) -> dict[str, bool]:
+    raw = (config or {}).get("__channel_enabled")
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, bool] = {}
+    for key, value in raw.items():
+        if isinstance(key, str):
+            result[key] = bool(value)
+    return result
+
+
+def _is_in_quiet_hours(
+    config: dict[str, Any],
+    now_dt: datetime | None = None,
+    *,
+    templates: dict[str, Any] | None = None,
+) -> bool:
+    start_s = "23:00"
+    end_s = "07:00"
+    enabled = False
+    if isinstance(templates, dict) and "quiet_hours_enabled" in templates:
+        enabled = bool(templates.get("quiet_hours_enabled"))
+        start_s = str(templates.get("quiet_start") or "23:00").strip()
+        end_s = str(templates.get("quiet_end") or "07:00").strip()
+    else:
+        tpl = (config or {}).get("__templates")
+        if isinstance(tpl, dict):
+            qh = tpl.get("quiet_hours")
+            if isinstance(qh, dict):
+                enabled = bool(qh.get("enabled"))
+                start_s = str(qh.get("start") or "23:00").strip()
+                end_s = str(qh.get("end") or "07:00").strip()
+    if not enabled:
+        return False
+    try:
+        sh, sm = [int(x) for x in start_s.split(":", 1)]
+        eh, em = [int(x) for x in end_s.split(":", 1)]
+    except Exception:
+        return False
+    cur = now_dt or datetime.now(ZoneInfo("Asia/Shanghai"))
+    cur_m = cur.hour * 60 + cur.minute
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return False
+    if start_m < end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
+def _should_dedup(title: str, content: str, *, ttl_seconds: float | None = None) -> bool:
+    ttl = _get_dedup_ttl_seconds() if ttl_seconds is None else float(ttl_seconds)
+    if ttl <= 0:
+        return False
+    digest = hashlib.sha256(f"{title}\n{content}".encode("utf-8", errors="ignore")).hexdigest()
+    now = time.monotonic()
+    with _DEDUP_LOCK:
+        expired = [k for k, ts in _RECENT_EVENTS.items() if now - ts >= ttl]
+        for k in expired:
+            _RECENT_EVENTS.pop(k, None)
+        last = _RECENT_EVENTS.get(digest)
+        if last is not None and (now - last) < ttl:
+            return True
+        _RECENT_EVENTS[digest] = now
+    return False
+
+
+def _send_with_retry(
+    title: str,
+    content: str,
+    *,
+    merged: dict[str, Any],
+    channels: list[str] | None,
+    max_attempts: int = 3,
+) -> list[dict[str, Any]]:
+    """F-071: 仅对失败渠道做最多 3 次退避重试，已成功渠道不重复发送。"""
+    results = legacy_notify.send(title, content, ignore_default_config=True, channels=channels, **merged)
+    if not isinstance(results, list) or not results or max_attempts <= 1:
+        return results if isinstance(results, list) else []
+
+    by_channel: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for idx, r in enumerate(results):
+        if not isinstance(r, dict):
+            continue
+        ch = str(r.get("channel") or f"ch_{idx}")
+        by_channel[ch] = dict(r)
+        order.append(ch)
+
+    for attempt in range(1, max_attempts):
+        failed_channels = [ch for ch in order if not bool(by_channel[ch].get("ok"))]
+        if not failed_channels:
+            break
+        wait_s = _RETRY_BACKOFF_SECONDS[min(attempt - 1, len(_RETRY_BACKOFF_SECONDS) - 1)]
+        time.sleep(wait_s)
+        retry_res = legacy_notify.send(title, content, ignore_default_config=True, channels=failed_channels, **merged)
+        for r in retry_res or []:
+            if not isinstance(r, dict):
+                continue
+            ch = str(r.get("channel") or "")
+            if ch in by_channel:
+                updated = dict(r)
+                updated["attempts"] = attempt + 1
+                by_channel[ch] = updated
+
+    return [by_channel[ch] for ch in order]
+
+
+def _mask_notify_urls(text: str) -> str:
+    """R2-105: 脱敏内网/私网 host，仅保留 scheme、端口与路径，避免把内网 IP 暴露给前端。"""
+    def _repl(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        try:
+            p = urlparse(raw)
+            port_part = f":{p.port}" if p.port else ""
+            path_part = p.path or ""
+            return f"{p.scheme}://***{port_part}{path_part}"
+        except Exception:
+            return "***"
+
+    masked = re.sub(r"https?://[^\s'\"<>)\]]+", _repl, text)
+    masked = re.sub(r"host=['\"][^'\"]+['\"]", "host='***'", masked)
+    return masked
+
+
+def _humanize_notify_error(raw_error: str | None) -> tuple[str | None, str | None]:
+    """R2-105: 将通知底层 requests/网络异常转为中文人话并脱敏，原始调试串放 detail_debug。"""
+    if not raw_error:
+        return None, None
+    raw = str(raw_error).strip()
+    if not raw:
+        return None, None
+    masked_debug = _mask_notify_urls(raw)[:500]
+    low = raw.lower()
+    if "connection refused" in low or "failed to establish a new connection" in low:
+        return "目标地址拒绝连接（服务未启动或端口不对）", masked_debug
+    if "timed out" in low or "timeout" in low:
+        return "连接目标通知服务超时", masked_debug
+    if "name or service not known" in low or "getaddrinfo failed" in low or "temporary failure in name resolution" in low:
+        return "目标通知服务域名无法解析", masked_debug
+    if "ssl" in low or "certificate" in low:
+        return "TLS/SSL 证书校验失败", masked_debug
+    if "401" in low or "403" in low:
+        return "通知服务鉴权失败（401/403，请检查 Token 或密钥）", masked_debug
+    if "404" in low:
+        return "通知接口路径不存在（HTTP 404）", masked_debug
+    if "502" in low or "503" in low or "504" in low:
+        return "通知服务上游不可用（HTTP 5xx）", masked_debug
+    return _mask_notify_urls(raw)[:200], masked_debug
+
+
+def send_test(
+    title: str,
+    content: str,
+    *,
+    config: dict[str, Any],
+    channels: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    results = _send_with_retry(title, content, merged=merged, channels=channels, max_attempts=2)
+    sanitized: list[dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        if not row.get("ok") and row.get("error"):
+            human_err, dbg = _humanize_notify_error(str(row.get("error")))
+            row["error"] = human_err
+            if dbg:
+                row["detail_debug"] = dbg
+        sanitized.append(row)
+    return sanitized
+
+
+def _enqueue_pending_notification(*, title: str, content: str, event_key: str | None, at: datetime) -> None:
+    with _PENDING_LOCK:
+        if len(_PENDING) >= _MAX_PENDING_ITEMS:
+            dropped = _PENDING.pop(0)
+            logger.debug("静默期聚合队列已满（%d 条），丢弃最旧通知：%s", _MAX_PENDING_ITEMS, str(dropped.get("title") or "")[:60])
+        _PENDING.append(
+            {
+                "title": str(title or "").strip(),
+                "content": str(content or "").strip(),
+                "event_key": str(event_key or "") or None,
+                "at": at,
+            }
+        )
+
+
+def flush_pending_notifications(
+    db: Session,
+    *,
+    now_dt: datetime | None = None,
+    force: bool = False,
+) -> int:
+    """F-071: 静默期结束后将暂存通知合并为一条发出，返回合并发出的条数。"""
+    with _PENDING_LOCK:
+        if not _PENDING:
+            return 0
+    item = get_or_create_notification_setting(db)
+    config = load_notification_config(item)
+    templates = load_notify_templates(db)
+    if not force and _is_in_quiet_hours(config, now_dt=now_dt, templates=templates):
+        return 0
+
+    with _PENDING_LOCK:
+        if not _PENDING:
+            return 0
+        batch = list(_PENDING)
+        _PENDING.clear()
+
+    title = f"夜间合并通知（{len(batch)} 条）"
+    lines: list[str] = []
+    for entry in batch:
+        at_dt = entry.get("at")
+        hm = at_dt.strftime("%H:%M") if isinstance(at_dt, datetime) else "--:--"
+        e_title = str(entry.get("title") or "通知").strip()
+        e_body = " ".join(str(entry.get("content") or "").splitlines()).strip()[:80]
+        lines.append(f"[{hm}] {e_title} - {e_body}")
+    content = "\n".join(lines)
+
+    merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    try:
+        results = _send_with_retry(title, content, merged=merged, channels=None, max_attempts=3)
+        # T9: 静默期聚合通知同样下发至 Web Push 订阅端
+        try:
+            from app.services import webpush
+
+            wp_res = webpush.send_webpush_to_all(db, title, content, url="/logs")
+            if int(wp_res.get("total") or 0) > 0:
+                results.append(wp_res)
+        except Exception as wp_exc:
+            logger.debug("聚合通知 Web Push 发送异常: %s", wp_exc)
+        try:
+            from app.services import operation_logs
+
+            ok_cnt = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+            operation_logs.write_operation_log(
+                db,
+                module="notify",
+                action="flush_aggregate",
+                status="success" if (not results or ok_cnt > 0) else "failed",
+                trigger="runtime",
+                target_type="notification",
+                target_name=title[:128],
+                summary=f"{title}（成功 {ok_cnt}/{len(results)} 渠道）",
+            )
+        except Exception:
+            logger.debug("写入聚合通知运行日志失败", exc_info=True)
+        return len(batch)
+    except Exception:
+        logger.warning("夜间合并通知发送异常", exc_info=True)
+        return 0
+
+
+def _write_notify_op_log(
+    db: Session,
+    *,
+    action: str,
+    status: str,
+    target_id: str | None = None,
+    target_name: str = "",
+    summary: str = "",
+) -> None:
+    try:
+        from app.services import operation_logs
+
+        operation_logs.write_operation_log(
+            db,
+            module="notify",
+            action=action,
+            status=status,
+            trigger="runtime",
+            target_type="notification",
+            target_id=target_id,
+            target_name=str(target_name or "")[:128],
+            summary=str(summary or "")[:400],
+        )
+    except Exception:
+        logger.debug("写入通知运行日志失败", exc_info=True)
+
+
+def send_runtime(
+    db: Session,
+    title: str,
+    content: str,
+    *,
+    channels: list[str] | None = None,
+    event_key: str | None = None,
+    ctx: dict[str, Any] | None = None,
+    bypass_dedup: bool = False,
+    bypass_quiet_hours: bool = False,
+    now_dt: datetime | None = None,
+) -> list[dict[str, Any]]:
+    templates = load_notify_templates(db)
+
+    eff_title = str(title or "").strip()
+    eff_content = str(content or "").strip()
+    if event_key:
+        rendered = render_event_message(
+            db,
+            event_key,
+            ctx=ctx,
+            default_title=eff_title,
+            default_content=eff_content,
+            templates=templates,
+        )
+        if rendered is None:
+            logger.info("通知事件已关闭，跳过发送 event_key=%s", event_key)
+            _write_notify_op_log(
+                db,
+                action="send",
+                status="skipped",
+                target_id=str(event_key)[:128],
+                target_name=eff_title or str(event_key),
+                summary=f"通知事件 {event_key} 已禁用，已跳过发送",
+            )
+            return []
+        eff_title, eff_content = rendered
+
+    if not eff_content:
+        return []
+    item = get_or_create_notification_setting(db)
+    config = load_notification_config(item)
+
+    if not bypass_quiet_hours:
+        if _is_in_quiet_hours(config, now_dt=now_dt, templates=templates):
+            agg_window = max(0, int(templates.get("aggregate_window_s") or 0))
+            if agg_window > 0:
+                at_dt = now_dt or datetime.now(ZoneInfo("Asia/Shanghai"))
+                _enqueue_pending_notification(
+                    title=eff_title,
+                    content=eff_content,
+                    event_key=event_key,
+                    at=at_dt,
+                )
+                logger.info("通知处于静默聚合窗口（%ds），已暂存待合并：%s", agg_window, eff_title[:60])
+                _write_notify_op_log(
+                    db,
+                    action="quiet_queued",
+                    status="skipped",
+                    target_id=str(event_key or "") or None,
+                    target_name=eff_title,
+                    summary=f"静默期暂存待聚合：{eff_title[:60]}（当前队列 {get_pending_notifications_count()} 条）",
+                )
+                return []
+            logger.info("通知处于夜间免打扰时段，已静默跳过：%s", eff_title[:60])
+            return []
+        # 已离开静默期且有暂存队列时顺手 flush 合并发出
+        if get_pending_notifications_count() > 0:
+            flush_pending_notifications(db, now_dt=now_dt)
+
+    if not bypass_dedup and _should_dedup(eff_title, eff_content):
+        logger.info("重复通知已自动去重跳过：%s", eff_title[:60])
+        return []
+
+    merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    try:
+        want_webpush = channels is None or any(str(c).strip().lower() == "webpush" for c in channels)
+        legacy_channels = (
+            [c for c in channels if str(c).strip().lower() != "webpush"]
+            if channels is not None
+            else None
+        )
+        results: list[dict[str, Any]] = []
+        if legacy_channels is None or len(legacy_channels) > 0:
+            results.extend(
+                _send_with_retry(eff_title, eff_content, merged=merged, channels=legacy_channels, max_attempts=3)
+            )
+        if want_webpush:
+            try:
+                from app.services import webpush
+
+                wp_res = webpush.send_webpush_to_all(db, eff_title, eff_content)
+                if int(wp_res.get("total") or 0) > 0 or (channels is not None and "webpush" in [str(c).lower() for c in channels]):
+                    results.append(wp_res)
+            except Exception as wp_exc:
+                logger.warning("Web Push 通知发送异常: %s", wp_exc)
+                results.append({"channel": "webpush", "ok": False, "error": str(wp_exc)[:160]})
+        ok_cnt = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+        _write_notify_op_log(
+            db,
+            action="send",
+            status="success" if (not results or ok_cnt > 0) else "failed",
+            target_id=str(event_key or "") or None,
+            target_name=eff_title,
+            summary=f"通知发送：{eff_title[:60]}（成功 {ok_cnt}/{len(results)} 渠道）",
+        )
+        return results
+    except Exception:
+        logger.warning("通知发送异常：%s", eff_title[:60], exc_info=True)
+        return []

@@ -1,0 +1,139 @@
+export type DL302CASTask = {
+  id: number
+  task_id: string
+  drive_type: string
+  account: string
+  base_path: string
+  status: 'pending' | 'running' | 'pausing' | 'paused' | 'done' | 'failed' | 'cancelled'
+  total_items: number
+  done_items: number
+  failed_items: number
+  skipped_items: number
+  total_bytes: number
+  done_bytes: number
+  current_item_id: number
+  last_error: string
+  created_at?: string | null
+  updated_at?: string | null
+  finished_at?: string | null
+}
+
+export type DL302CASTaskItem = {
+  id: number
+  task_id: string
+  file_id: string
+  file_path: string
+  name: string
+  size: number
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | 'cancelled'
+  stage: string
+  stage_done: number
+  stage_total: number
+  retry_count: number
+  last_error: string
+  /** dl302 casengine 的失败分类，用于展示友好的错误徽标（旧后端可能缺省） */
+  error_class?: string
+  rapid_drive_types: string
+}
+
+export type DL302SkippedAccount = {
+  account_id: number
+  name: string
+  drive_type?: string
+  reason?: string
+}
+
+export type DL302SupportedAccount = {
+  account_id: number
+  account_name: string
+  drive_type: string
+  drive_name: string
+  enabled: boolean
+  is_default: boolean
+  runtime_status?: string | null
+  nickname?: string | null
+  username?: string | null
+  has_302_path: boolean
+  media_base_path?: string | null
+  cache_base_path?: string | null
+  strm_scan_base_path?: string | null
+  credential_mode?: 'cookie' | 'tv_only' | 'missing' | string
+  supports_302?: boolean
+  supports_cas?: boolean
+  unsupported_reason?: string | null
+  cas_task?: DL302CASTask | null
+}
+
+export type DL302SupportedDriver = {
+  code: string
+  drive_name: string
+  account_count: number
+  enabled_count: number
+  default_account_name?: string | null
+  accounts: DL302SupportedAccount[]
+}
+
+export type ProxyTarget = {
+  id: string
+  name: string
+  type: 'fnos' | 'emby' | 'jellyfin' | 'generic'
+  target_url: string
+  listen_addr: string
+  path_offset: number
+  enabled: boolean
+}
+
+export type DL302Config = {
+  proxy_url?: string | null
+  proxy_path_offset: number
+  intranet_cidrs: string[]
+  auto_balance: boolean
+  cas_root_dir: string
+  copy_download_mode: '0' | '1'
+  strm_enabled: boolean
+  strm_mode: 'auto' | 'independent'
+  strm_layout?: 'account' | 'flat'
+  strm_root_dir: string
+  strm_prefix_url?: string | null
+  strm_include_cas_root_dir: boolean
+  strm_source_priority: 'video_first' | 'cas_first'
+  cas_workers: number
+  dl2_strm_drives?: string[]
+  proxy_targets: ProxyTarget[]
+  strm_summary: {
+    enabled: boolean
+    mode: 'auto' | 'independent'
+    prefix_ready: boolean
+    root_exists: boolean
+    source_account_count: number
+    path_ready_account_count: number
+    path_missing_account_count: number
+    unsupported_account_count?: number
+    cookie_missing_accounts?: DL302SkippedAccount[]
+    generated_file_count: number
+    generated_dir_count: number
+  }
+}
+
+export type DL302StrmGenerateResult = {
+  ok: boolean
+  mode: 'auto' | 'independent'
+  strm_root_dir: string
+  generated_files: number
+  generated_dirs: number
+  skipped_accounts: number
+  collisions?: number
+  reason?: string | null
+  cookie_missing_accounts?: DL302SkippedAccount[]
+  message: string
+}
+
+export type DL302CasGenerateResult = {
+  ok: boolean
+  task: DL302CASTask
+  message: string
+}
+
+export type DL302CASTaskListResult = {
+  tasks: DL302CASTask[]
+}

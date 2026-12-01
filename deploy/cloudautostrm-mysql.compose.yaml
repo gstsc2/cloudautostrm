@@ -1,0 +1,119 @@
+# =============================================================================
+# cloudautostrm 生产级高并发部署（cloudautostrm + MySQL 8.0）
+#
+# 适用场景：
+#   - 媒体库较大、多任务并发执行、高频同步/302 播放遥测/工作流编排场景
+#   - 避免 SQLite 长事务写锁瓶颈，支持跨进程令牌锁与执行日志 v2 高频写入
+#
+# 启动步骤：
+#   1. 复制并修改密码：
+#        cp .env.example .env
+#        # 务必修改 .env 中的 MYSQL_ROOT_PASSWORD 与 MYSQL_PASSWORD
+#   2. 启动服务：
+#        mkdir -p data strm mysql-data
+#        docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
+#   3. 若需从旧 SQLite（./data/app.db & dl302.db）迁移历史数据：
+#        docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run
+#        docker exec -it cloudautostrm /app/migrate-to-mysql.sh -y
+#        docker restart cloudautostrm
+# =============================================================================
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: cloudautostrm-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --max-connections=200
+      - --innodb-buffer-pool-size=256M
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me_root_strong_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-cloudautostrm}
+      MYSQL_USER: ${MYSQL_USER:-cloudautostrm}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change_me_app_strong_password}
+    volumes:
+      - ${MYSQL_DATA_DIR:-./mysql-data}:/var/lib/mysql
+    networks:
+      - cloudautostrm-net
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  cloudautostrm:
+    image: ${CLOUDAUTOSTRM_IMAGE:-cloudautostrm:latest}
+    container_name: cloudautostrm
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-5116}:5115"
+      - "${PROXY_PORT:-5226}:5225"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-1}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+
+      # MySQL 数据库连接（backend 与 dl302 共用，dl302 会自动建 dl302_* 表）
+      DB_DRIVER: mysql
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${MYSQL_DATABASE:-cloudautostrm}
+      DB_USER: ${MYSQL_USER:-cloudautostrm}
+      DB_PASSWORD: ${MYSQL_PASSWORD:-change_me_app_strong_password}
+      DB_CHARSET: utf8mb4
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-cloudautostrm}:${MYSQL_PASSWORD:-change_me_app_strong_password}@mysql:3306/${MYSQL_DATABASE:-cloudautostrm}?charset=utf8mb4
+
+      # 追剧与扫描防风控限流
+      DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS: "${DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS:-30}"
+      DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS: "${DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS:-300}"
+      DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS: "${DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS:-0}"
+      DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "${DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND:-1.0}"
+
+      # 302 播放遥测日志
+      DL302_PLAYBACK_LOG_PATH: ${DL302_PLAYBACK_LOG_PATH:-/app/backend/data/dl302_access.log}
+
+      # AI 兜底：默认留空不注入，推荐直接在网页「监控整理 → AI 兜底」或「设置 → AI 识别配置」里配；仍可用以下变量做首启引导
+      MONITOR_AI_ENABLED: "${MONITOR_AI_ENABLED:-}"
+      MONITOR_AI_BASE_URL: "${MONITOR_AI_BASE_URL:-}"
+      MONITOR_AI_MODEL: "${MONITOR_AI_MODEL:-}"
+      MONITOR_AI_API_KEY: "${MONITOR_AI_API_KEY:-}"
+      MONITOR_AI_TIMEOUT: "${MONITOR_AI_TIMEOUT:-}"
+      MONITOR_AI_MIN_CONFIDENCE: "${MONITOR_AI_MIN_CONFIDENCE:-}"
+      MONITOR_AI_MAX_CANDIDATES: "${MONITOR_AI_MAX_CANDIDATES:-}"
+    volumes:
+      - ${DATA_DIR:-./data}:/app/backend/data
+      - ${STRM_DIR:-./strm}:/strm
+      # - ${MEDIA_DIR:-./media}:/media
+    networks:
+      - cloudautostrm-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  cloudautostrm-net:
+    driver: bridge

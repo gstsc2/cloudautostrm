@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.errors import bad_request, not_found
+from app.core.net_safety import merge_preserved_secrets, validate_local_organize_path, validate_outbound_url
+from app.extensions.runtime.sync_plugin_loader import SyncPluginLoader, sync_sync_plugin_definitions
+from app.models.sync_plugin_definition import SyncPluginDefinition
+from app.services.custom_plugins import (
+    CUSTOM_SOURCE_TYPE,
+    get_custom_plugins_dir,
+    reset_custom_plugin_guard,
+    save_and_verify_custom_plugin,
+    unload_custom_plugin_module,
+)
+
+
+def list_sync_plugins(db: Session) -> list[SyncPluginDefinition]:
+    sync_sync_plugin_definitions(db)
+    return (
+        db.execute(
+            select(SyncPluginDefinition)
+            .options(selectinload(SyncPluginDefinition.config))
+            .order_by(SyncPluginDefinition.plugin_key.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def get_sync_plugin(db: Session, plugin_key: str) -> SyncPluginDefinition:
+    sync_sync_plugin_definitions(db)
+    plugin = (
+        db.execute(
+            select(SyncPluginDefinition)
+            .options(selectinload(SyncPluginDefinition.config))
+            .where(SyncPluginDefinition.plugin_key == plugin_key)
+        )
+        .scalars()
+        .first()
+    )
+    if plugin is None:
+        raise not_found("SYNC_PLUGIN_NOT_FOUND", "同步插件不存在")
+    return plugin
+
+
+def refresh_sync_plugins(db: Session) -> list[SyncPluginDefinition]:
+    sync_sync_plugin_definitions(db)
+    return list_sync_plugins(db)
+
+
+def update_sync_plugin(
+    db: Session,
+    plugin_key: str,
+    *,
+    enabled: bool | None = None,
+    priority: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> SyncPluginDefinition:
+    plugin = get_sync_plugin(db, plugin_key)
+    if plugin.config is None:
+        raise not_found("SYNC_PLUGIN_CONFIG_NOT_FOUND", "同步插件配置不存在")
+    if enabled is not None:
+        plugin.config.enabled = enabled
+        if enabled and plugin.source_type == CUSTOM_SOURCE_TYPE:
+            reset_custom_plugin_guard(plugin_key)
+            if plugin.config.runtime_status == "circuit_open":
+                plugin.config.runtime_status = "discovered"
+                plugin.config.last_error = None
+    if priority is not None:
+        plugin.config.priority = priority
+    if config is not None:
+        try:
+            existing = json.loads(plugin.config.config_json) if plugin.config.config_json else {}
+        except Exception:
+            existing = {}
+        merged = merge_preserved_secrets(config, existing if isinstance(existing, dict) else {})
+        for key, val in merged.items():
+            kl = str(key).lower()
+            sval = str(val or "").strip()
+            if not sval:
+                continue
+            if kl in ("url", "endpoint", "base_url", "host", "webhook_url", "callback_url", "api_url", "server_url") and (sval.startswith("http://") or sval.startswith("https://")):
+                try:
+                    validate_outbound_url(sval)
+                except ValueError as exc:
+                    raise bad_request("SYNC_PLUGIN_CONFIG_URL_INVALID", f"同步插件参数 {key} 不合法：{exc}") from exc
+            if kl in ("strm_save_dir", "save_dir", "output_dir") and sval.startswith("/"):
+                try:
+                    validate_local_organize_path(sval, field_name=key)
+                except ValueError as exc:
+                    raise bad_request("SYNC_PLUGIN_CONFIG_PATH_INVALID", str(exc)) from exc
+        plugin.config.config_json = json.dumps(merged, ensure_ascii=False)
+    db.flush()
+    return plugin
+
+
+def upload_custom_sync_plugin(
+    db: Session,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    overwrite: bool = False,
+) -> SyncPluginDefinition:
+    loader = SyncPluginLoader()
+    builtin_modules, builtin_keys = loader.builtin_inventory()
+    meta, _ = save_and_verify_custom_plugin(
+        "sync",
+        filename,
+        raw_bytes,
+        builtin_modules=builtin_modules,
+        builtin_keys=builtin_keys,
+        overwrite=overwrite,
+    )
+    sync_sync_plugin_definitions(db)
+    return get_sync_plugin(db, meta.plugin_key)
+
+
+def delete_custom_sync_plugin(db: Session, plugin_key: str) -> str:
+    plugin = get_sync_plugin(db, plugin_key)
+    if plugin.source_type != CUSTOM_SOURCE_TYPE:
+        raise bad_request("PLUGIN_BUILTIN_READONLY", f"内置同步插件 {plugin_key} 为只读，不允许删除")
+    module_name = str(plugin.module_name or "").strip()
+    plugin_path = get_custom_plugins_dir("sync", create=False) / f"{module_name}.py"
+    if plugin_path.exists():
+        plugin_path.unlink()
+    unload_custom_plugin_module("sync", module_name)
+    if plugin.config is not None:
+        db.delete(plugin.config)
+        db.flush()
+    db.delete(plugin)
+    db.flush()
+    return plugin_key
+

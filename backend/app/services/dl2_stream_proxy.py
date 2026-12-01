@@ -1,0 +1,614 @@
+"""v2.31.0 / v2.35.0: 自研 `/dl2/` 服务端 Range 流式反代引擎（夸克 / UC / 光鸭）。
+
+核心提速特性：
+1. 进程级持久化 `httpx.AsyncClient` 连接池（`max_keepalive_connections=32`），消除 Emby 探测与进度条 seek 时的反复 TCP+TLS 握手；
+2. 有界线程安全 LRU「片头 2 MiB + 片尾 1 MiB」小块内存快缓（默认上限 128 MiB，可通过 `DL2_PROXY_HEAD_TAIL_MB` 配置）：
+   - 专门命中 Emby `ffprobe` / Infuse / mpv 开播前对片头元数据与片尾 MKV Cues / MP4 moov 索引的多次 206 Range 探测，1 ms 内存秒回；
+3. D-7 P0 上游有限区间窗口循环转发（默认每段 8 MiB，`DL2_PROXY_WINDOW_MB` 可配）：
+   - 夸克/UC 等阿里系 CDN 对无 Range / 开放式 `Range: bytes=0-` / 超大区间请求实施 ~100 KB/s 涓流限速，而对有界小区间（如 8 MiB）给足 6–8+ MB/s 满速；
+   - 本引擎自动将无 Range、开放式 `bytes=N-` 及跨度超过窗口的大 Range 改写为连续 8 MiB 有界窗口流式拉取（零整段缓存、零 sleep 节拍），同时保持精确的 200/206/416 语义与客户端断连即停；
+   - 长片播放中途如遇上游直链过期返回 401/403/412，支持通过 `refresh_upstream` 回调无感续链一次不中断播放；
+4. 完整支持 `HEAD` 与 `GET`、`Range` / `If-Range`，绝不向客户端泄露上游 Cookie / Authorization 头。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+import logging
+import os
+import re
+import threading
+import time
+from typing import Any, AsyncIterator, Callable
+
+import httpx
+from fastapi import Request
+from fastapi.responses import Response, StreamingResponse
+
+logger = logging.getLogger(__name__)
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_REQ_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+
+HEAD_CACHE_WINDOW_BYTES = 2 * 1024 * 1024  # 片头 2 MiB 窗口
+TAIL_CACHE_WINDOW_BYTES = 1 * 1024 * 1024  # 片尾 1 MiB 窗口
+MAX_SINGLE_CACHED_RANGE_BYTES = 2 * 1024 * 1024  # 单次 Range <= 2 MiB 才进内存块缓存
+STREAM_CHUNK_SIZE = 256 * 1024  # 256 KiB 零缓冲流式转发块
+DEFAULT_PROXY_WINDOW_MB = 8  # D-7 P0: 默认每段 8 MiB 有界窗口（夸克/UC CDN 满速区间）
+
+_PASS_THROUGH_RESP_HEADERS = (
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "etag",
+    "last-modified",
+    "content-disposition",
+)
+
+
+def _max_cache_bytes() -> int:
+    raw = os.getenv("DL2_PROXY_HEAD_TAIL_MB", "128")
+    try:
+        mb = int(str(raw or "128").strip())
+    except ValueError:
+        mb = 128
+    if mb <= 0:
+        return 0
+    return max(8, min(mb, 1024)) * 1024 * 1024
+
+
+def get_proxy_window_bytes() -> int:
+    """D-7 P0: 上游有界窗口大小（字节，默认 8 MiB，范围 2–16 MiB；设 0 可关闭窗口切分）。"""
+    raw = os.getenv("DL2_PROXY_WINDOW_MB", str(DEFAULT_PROXY_WINDOW_MB))
+    try:
+        mb = int(str(raw or DEFAULT_PROXY_WINDOW_MB).strip())
+    except ValueError:
+        mb = DEFAULT_PROXY_WINDOW_MB
+    if mb <= 0:
+        return 0
+    return max(2, min(mb, 16)) * 1024 * 1024
+
+
+@dataclass(slots=True)
+class _CachedRangeChunk:
+    status_code: int
+    body: bytes
+    headers: dict[str, str]
+    expires_at: float
+
+
+class _RangeBlockCache:
+    """线程安全有界字节 LRU 缓存（专存片头/片尾小块 Range 响应）与转发指标统计。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._store: OrderedDict[tuple[Any, ...], _CachedRangeChunk] = OrderedDict()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._proxied_requests = 0
+        self._proxied_bytes = 0
+        self._windowed_requests = 0
+
+    def get(self, key: tuple[Any, ...]) -> _CachedRangeChunk | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            if now >= entry.expires_at:
+                self._store.pop(key, None)
+                self._total_bytes = max(0, self._total_bytes - len(entry.body))
+                self._misses += 1
+                return None
+            self._store.move_to_end(key)
+            self._hits += 1
+            return entry
+
+    def set(self, key: tuple[Any, ...], chunk: _CachedRangeChunk) -> None:
+        cap = _max_cache_bytes()
+        size = len(chunk.body)
+        if cap <= 0 or size <= 0 or size > MAX_SINGLE_CACHED_RANGE_BYTES:
+            return
+        with self._lock:
+            old = self._store.pop(key, None)
+            if old is not None:
+                self._total_bytes = max(0, self._total_bytes - len(old.body))
+            while self._total_bytes + size > cap and self._store:
+                _, evicted = self._store.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - len(evicted.body))
+            if self._total_bytes + size <= cap:
+                self._store[key] = chunk
+                self._total_bytes += size
+
+    def record_proxied(self, nbytes: int, *, windowed: bool = False) -> None:
+        with self._lock:
+            self._proxied_requests += 1
+            self._proxied_bytes += max(0, int(nbytes))
+            if windowed:
+                self._windowed_requests += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._total_bytes = 0
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, v in self._store.items() if now >= v.expires_at]
+            for k in expired:
+                ev = self._store.pop(k, None)
+                if ev is not None:
+                    self._total_bytes = max(0, self._total_bytes - len(ev.body))
+            return {
+                "enabled": _max_cache_bytes() > 0,
+                "max_bytes": _max_cache_bytes(),
+                "used_bytes": self._total_bytes,
+                "entries": len(self._store),
+                "hits": self._hits,
+                "misses": self._misses,
+                "proxied_requests": self._proxied_requests,
+                "proxied_bytes": self._proxied_bytes,
+                "windowed_requests": self._windowed_requests,
+                "window_bytes": get_proxy_window_bytes(),
+            }
+
+
+range_block_cache = _RangeBlockCache()
+
+_async_client_lock = threading.Lock()
+_async_client: httpx.AsyncClient | None = None
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _async_client
+    with _async_client_lock:
+        if _async_client is None or _async_client.is_closed:
+            _async_client = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+            )
+        return _async_client
+
+
+def is_head_or_tail_range(content_range: str | None, content_length: int) -> bool:
+    """判断本次 206 响应是否落在片头 2 MiB 或片尾 1 MiB 窗口内（且块大小 <= 2 MiB）。"""
+    if content_length <= 0 or content_length > MAX_SINGLE_CACHED_RANGE_BYTES:
+        return False
+    cr = str(content_range or "").strip()
+    m = _CONTENT_RANGE_RE.match(cr)
+    if not m:
+        return False
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total_raw = m.group(3)
+    if start < HEAD_CACHE_WINDOW_BYTES and (end - start + 1) <= HEAD_CACHE_WINDOW_BYTES:
+        return True
+    if total_raw.isdigit():
+        total = int(total_raw)
+        if total > 0 and start >= max(0, total - TAIL_CACHE_WINDOW_BYTES):
+            return True
+    return False
+
+
+def _is_small_head_or_tail_request(range_header: str | None) -> bool:
+    """粗筛请求 Range 是否可能是小块探测（避免对整文件 0- 全量拉流做整块缓冲）。"""
+    if not range_header:
+        return False
+    m = _REQ_RANGE_RE.match(range_header.strip())
+    if not m:
+        return False
+    s_raw, e_raw = m.group(1), m.group(2)
+    if s_raw and e_raw:
+        start, end = int(s_raw), int(e_raw)
+        return end >= start and (end - start + 1) <= MAX_SINGLE_CACHED_RANGE_BYTES
+    if not s_raw and e_raw:
+        # bytes=-65536 后缀范围请求（典型片尾探测）
+        return int(e_raw) <= TAIL_CACHE_WINDOW_BYTES
+    return False
+
+
+def parse_client_range_for_windowing(range_header: str | None, window_bytes: int) -> tuple[str, int, int | None]:
+    """解析客户端 Range 以决定是否走 D-7 P0 上游有界窗口循环。
+
+    返回 `(mode, start, req_end)`：
+    - `"full"`: 客户端未带 Range，需窗口循环并回 `200 OK`；
+    - `"open"`: 客户端带开放式 `bytes=N-`，需窗口循环并回 `206 Partial Content`；
+    - `"bounded_large"`: 客户端带超大有界区间（跨度 > window_bytes），需窗口循环并在 `req_end` 截止；
+    - `"passthrough"`: 小有界区间（<= window_bytes）、后缀范围或非标准 Range，直接单次透传。
+    """
+    if window_bytes <= 0:
+        return "passthrough", 0, None
+    raw = str(range_header or "").strip()
+    if not raw:
+        return "full", 0, None
+    m = _REQ_RANGE_RE.match(raw)
+    if not m:
+        return "passthrough", 0, None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if s_raw and not e_raw:
+        return "open", int(s_raw), None
+    if s_raw and e_raw:
+        start = int(s_raw)
+        end = int(e_raw)
+        if end < start:
+            return "passthrough", start, end
+        if (end - start + 1) > window_bytes:
+            return "bounded_large", start, end
+        return "passthrough", start, end
+    return "passthrough", 0, None
+
+
+def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
+    m = _CONTENT_RANGE_RE.match(str(header_val or "").strip())
+    if not m or not m.group(3).isdigit():
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+async def _proxy_windowed_stream_response(
+    *,
+    client: httpx.AsyncClient,
+    drive_key: str,
+    clean_path: str,
+    upstream_url: str,
+    base_headers: dict[str, str],
+    extra_headers: dict[str, str],
+    range_mode: str,
+    start: int,
+    req_end: int | None,
+    window_bytes: int,
+    on_auth_error: Any = None,
+    refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
+) -> Response:
+    """D-7 P0 核心：将无 Range / 开放式 Range / 超大 Range 改写为上游 8 MiB 有界窗口连续流式转发。"""
+    cur_url = upstream_url
+    cur_base_headers = dict(base_headers)
+
+    first_end = start + window_bytes - 1
+    if req_end is not None:
+        first_end = min(first_end, req_end)
+
+    def _build_win_headers(s: int, e: int) -> dict[str, str]:
+        h = dict(cur_base_headers)
+        h["Range"] = f"bytes={s}-{e}"
+        return h
+
+    async def _open_segment(s: int, e: int, *, allow_refresh: bool = True) -> httpx.Response:
+        nonlocal cur_url, cur_base_headers
+        req_obj = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
+        resp = await client.send(req_obj, stream=True)
+        if resp.status_code in (401, 403, 412):
+            if callable(on_auth_error):
+                on_auth_error()
+            if allow_refresh and callable(refresh_upstream):
+                await resp.aclose()
+                try:
+                    new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
+                    if new_url:
+                        cur_url = new_url
+                        cur_base_headers = {k: v for k, v in new_hdrs if k and v}
+                        retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
+                        return await client.send(retry_req, stream=True)
+                except Exception as refresh_exc:
+                    logger.warning(
+                        "dl2 windowed proxy refresh upstream failed drive=%s path=%s err=%s",
+                        drive_key,
+                        clean_path[:120],
+                        refresh_exc,
+                    )
+        return resp
+
+    try:
+        first_resp = await _open_segment(start, first_end, allow_refresh=True)
+    except Exception as exc:
+        logger.warning("dl2 windowed proxy connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+        return Response(status_code=502, content=b"upstream connect failed")
+
+    # 越界 Range（如 bytes=total-）：原样返回 416
+    if first_resp.status_code == 416:
+        out_416: dict[str, str] = {}
+        for h in ("content-range", "accept-ranges"):
+            if h in first_resp.headers:
+                out_416[h] = first_resp.headers[h]
+        out_416.setdefault("accept-ranges", "bytes")
+        out_416.update(extra_headers)
+        out_416["X-DL2-Mode"] = "proxy"
+        out_416["X-DL2-Range-Cache"] = "windowed"
+        await first_resp.aclose()
+        return Response(status_code=416, headers=out_416)
+
+    # 非 206（如上游错误 4xx/5xx，或上游不支持 Range 直接给 200）：降级直传
+    parsed_cr = _parse_content_range(first_resp.headers.get("content-range")) if first_resp.status_code == 206 else None
+    if parsed_cr is None:
+        out_fallback: dict[str, str] = {}
+        for h in _PASS_THROUGH_RESP_HEADERS:
+            if h in first_resp.headers:
+                out_fallback[h] = first_resp.headers[h]
+        out_fallback.setdefault("accept-ranges", "bytes")
+        out_fallback.update(extra_headers)
+        out_fallback["X-DL2-Mode"] = "proxy"
+        out_fallback["X-DL2-Range-Cache"] = "stream"
+
+        async def _iter_fallback() -> AsyncIterator[bytes]:
+            sent = 0
+            try:
+                async for chunk in first_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                    if chunk:
+                        sent += len(chunk)
+                        yield chunk
+            except asyncio.CancelledError:
+                raise
+            finally:
+                range_block_cache.record_proxied(sent)
+                await first_resp.aclose()
+
+        return StreamingResponse(
+            _iter_fallback(),
+            status_code=first_resp.status_code,
+            headers=out_fallback,
+            media_type=out_fallback.get("content-type"),
+        )
+
+    r_start, r_end, total = parsed_cr
+    if total <= 0 or start >= total:
+        await first_resp.aclose()
+        out_416 = {"accept-ranges": "bytes", "content-range": f"bytes */{total}"}
+        out_416.update(extra_headers)
+        return Response(status_code=416, headers=out_416)
+
+    target_end = (total - 1) if req_end is None else min(req_end, total - 1)
+    client_status = 200 if range_mode == "full" else 206
+    client_total_len = (total if range_mode == "full" else (target_end - start + 1))
+
+    out_headers: dict[str, str] = {}
+    for h in ("content-type", "etag", "last-modified", "content-disposition"):
+        if h in first_resp.headers:
+            out_headers[h] = first_resp.headers[h]
+    out_headers["accept-ranges"] = "bytes"
+    out_headers["content-length"] = str(client_total_len)
+    if client_status == 206:
+        out_headers["content-range"] = f"bytes {start}-{target_end}/{total}"
+    out_headers.update(extra_headers)
+    out_headers["X-DL2-Mode"] = "proxy"
+    out_headers["X-DL2-Range-Cache"] = "windowed"
+    out_headers["X-DL2-Window-MB"] = str(max(1, window_bytes // (1024 * 1024)))
+
+    async def _iter_windowed() -> AsyncIterator[bytes]:
+        total_sent = 0
+        active_resp: httpx.Response | None = first_resp
+        cursor = r_start
+        try:
+            # 1) 流式输出首段（已在握手阶段拿到响应头，零额外 RTT、零整段缓冲）
+            seg_sent = 0
+            try:
+                async for chunk in first_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                    if chunk:
+                        seg_sent += len(chunk)
+                        total_sent += len(chunk)
+                        yield chunk
+            finally:
+                await first_resp.aclose()
+                active_resp = None
+
+            expected_first = (r_end - r_start + 1)
+            cursor = r_start + seg_sent
+            if seg_sent <= 0 or seg_sent < expected_first:
+                return
+
+            # 2) 连续拉取后续 8 MiB 有界窗口（段间零 sleep，客户端断开立即中止并释放连接）
+            while cursor <= target_end:
+                win_end = min(cursor + window_bytes - 1, target_end)
+                try:
+                    seg_resp = await _open_segment(cursor, win_end, allow_refresh=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as seg_exc:
+                    logger.warning(
+                        "dl2 windowed segment connect failed drive=%s path=%s cursor=%s err=%s",
+                        drive_key,
+                        clean_path[:120],
+                        cursor,
+                        seg_exc,
+                    )
+                    break
+                active_resp = seg_resp
+                if seg_resp.status_code not in (200, 206):
+                    logger.warning(
+                        "dl2 windowed segment status=%s drive=%s path=%s range=%s-%s",
+                        seg_resp.status_code,
+                        drive_key,
+                        clean_path[:120],
+                        cursor,
+                        win_end,
+                    )
+                    await seg_resp.aclose()
+                    active_resp = None
+                    break
+
+                seg_bytes = 0
+                try:
+                    async for chunk in seg_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                        if chunk:
+                            seg_bytes += len(chunk)
+                            total_sent += len(chunk)
+                            yield chunk
+                finally:
+                    await seg_resp.aclose()
+                    active_resp = None
+
+                if seg_bytes <= 0:
+                    break
+                cursor += seg_bytes
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if active_resp is not None:
+                try:
+                    await active_resp.aclose()
+                except Exception as close_exc:
+                    logger.debug("dl2 windowed close active_resp skipped: %s", close_exc)
+            range_block_cache.record_proxied(total_sent, windowed=True)
+
+    return StreamingResponse(
+        _iter_windowed(),
+        status_code=client_status,
+        headers=out_headers,
+        media_type=out_headers.get("content-type"),
+    )
+
+
+async def proxy_stream_response(
+    request: Request,
+    *,
+    drive_key: str,
+    clean_path: str,
+    fid: str,
+    upstream_url: str,
+    upstream_headers: tuple[tuple[str, str], ...],
+    extra_headers: dict[str, str],
+    is_head: bool,
+    on_auth_error: Any = None,
+    refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
+) -> Response:
+    """将上游网盘直链以零缓冲流式转发给客户端，自动命中片头片尾快缓并对无界/大区间启用 8 MiB 有界窗口循环。"""
+    req_range = str(request.headers.get("range") or "").strip()
+    req_if_range = str(request.headers.get("if-range") or "").strip()
+
+    # 1) 片头 2 MiB / 片尾 1 MiB 小块 206 快缓命中（1 ms 内存直出，保持不动）
+    cache_key: tuple[Any, ...] | None = None
+    if not is_head and req_range and _is_small_head_or_tail_request(req_range):
+        cache_key = (drive_key, fid or clean_path, req_range)
+        cached = range_block_cache.get(cache_key)
+        if cached is not None:
+            resp_headers = dict(cached.headers)
+            resp_headers.update(extra_headers)
+            resp_headers["X-DL2-Mode"] = "proxy"
+            resp_headers["X-DL2-Range-Cache"] = "hit"
+            return Response(content=cached.body, status_code=cached.status_code, headers=resp_headers)
+
+    base_headers: dict[str, str] = {k: v for k, v in upstream_headers if k and v}
+    client = _get_async_client()
+
+    # 2) HEAD 请求直接探测上游头（不拉体）
+    if is_head:
+        send_headers = dict(base_headers)
+        if req_range:
+            send_headers["Range"] = req_range
+        if req_if_range:
+            send_headers["If-Range"] = req_if_range
+        try:
+            up_resp = await client.request("HEAD", upstream_url, headers=send_headers)
+        except Exception as exc:
+            logger.warning("dl2 proxy HEAD failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+            return Response(status_code=502, content=b"upstream head failed")
+        if up_resp.status_code in (401, 403, 412) and callable(on_auth_error):
+            on_auth_error()
+        out_headers: dict[str, str] = {}
+        for h in _PASS_THROUGH_RESP_HEADERS:
+            if h in up_resp.headers:
+                out_headers[h] = up_resp.headers[h]
+        out_headers.setdefault("accept-ranges", "bytes")
+        out_headers.update(extra_headers)
+        out_headers["X-DL2-Mode"] = "proxy"
+        out_headers["X-DL2-Range-Cache"] = "bypass"
+        return Response(status_code=up_resp.status_code, headers=out_headers)
+
+    # 3) D-7 P0: 无 Range / 开放式 Range (bytes=N-) / 超大区间 (>8 MiB) → 上游有界窗口循环
+    window_bytes = get_proxy_window_bytes()
+    range_mode, r_start, r_end = parse_client_range_for_windowing(req_range, window_bytes)
+    if range_mode in ("full", "open", "bounded_large"):
+        return await _proxy_windowed_stream_response(
+            client=client,
+            drive_key=drive_key,
+            clean_path=clean_path,
+            upstream_url=upstream_url,
+            base_headers=base_headers,
+            extra_headers=extra_headers,
+            range_mode=range_mode,
+            start=r_start,
+            req_end=r_end,
+            window_bytes=window_bytes,
+            on_auth_error=on_auth_error,
+            refresh_upstream=refresh_upstream,
+        )
+
+    # 4) 小有界区间（<= 8 MiB，如 0-8388607、片头/片尾探测、后缀范围）直接单次拉取
+    send_headers = dict(base_headers)
+    if req_range:
+        send_headers["Range"] = req_range
+    if req_if_range:
+        send_headers["If-Range"] = req_if_range
+
+    req_obj = client.build_request("GET", upstream_url, headers=send_headers)
+    try:
+        up_resp = await client.send(req_obj, stream=True)
+    except Exception as exc:
+        logger.warning("dl2 proxy GET connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+        return Response(status_code=502, content=b"upstream connect failed")
+
+    if up_resp.status_code in (401, 403, 412) and callable(on_auth_error):
+        on_auth_error()
+
+    out_headers = {}
+    for h in _PASS_THROUGH_RESP_HEADERS:
+        if h in up_resp.headers:
+            out_headers[h] = up_resp.headers[h]
+    out_headers.setdefault("accept-ranges", "bytes")
+    out_headers.update(extra_headers)
+    out_headers["X-DL2-Mode"] = "proxy"
+
+    # 小块片头/片尾 206 响应：一次读入内存（<=2 MiB），写入快缓后直接返回
+    cl_raw = str(up_resp.headers.get("content-length") or "").strip()
+    cl_int = int(cl_raw) if cl_raw.isdigit() else 0
+    cr_raw = up_resp.headers.get("content-range")
+    if (
+        cache_key is not None
+        and up_resp.status_code == 206
+        and is_head_or_tail_range(cr_raw, cl_int)
+    ):
+        try:
+            body = await up_resp.aread()
+        finally:
+            await up_resp.aclose()
+        range_block_cache.record_proxied(len(body))
+        cache_headers = {k: v for k, v in out_headers.items() if k.lower() in _PASS_THROUGH_RESP_HEADERS}
+        range_block_cache.set(
+            cache_key,
+            _CachedRangeChunk(
+                status_code=206,
+                body=body,
+                headers=cache_headers,
+                expires_at=time.monotonic() + 600.0,
+            ),
+        )
+        out_headers["X-DL2-Range-Cache"] = "stored"
+        return Response(content=body, status_code=206, headers=out_headers)
+
+    out_headers["X-DL2-Range-Cache"] = "stream"
+
+    async def _iter_stream() -> AsyncIterator[bytes]:
+        sent = 0
+        try:
+            async for chunk in up_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                if chunk:
+                    sent += len(chunk)
+                    yield chunk
+        except asyncio.CancelledError:
+            raise
+        finally:
+            range_block_cache.record_proxied(sent)
+            await up_resp.aclose()
+
+    return StreamingResponse(
+        _iter_stream(),
+        status_code=up_resp.status_code,
+        headers=out_headers,
+        media_type=out_headers.get("content-type"),
+    )

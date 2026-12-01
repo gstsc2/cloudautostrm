@@ -1,0 +1,65 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from 'vue'
+import { RouterView } from 'vue-router'
+import MobileNav from '@/components/layout/MobileNav.vue'
+import Header from '@/components/layout/Header.vue'
+import OnboardingTour from '@/components/onboarding/OnboardingTour.vue'
+import AgentFloatingDrawer from '@/components/business/agent/AgentFloatingDrawer.vue'
+
+const swUpdateAvailable = ref(false)
+
+function onSwUpdated() {
+  swUpdateAvailable.value = true
+}
+
+function reloadApp() {
+  window.location.reload()
+}
+
+onMounted(() => {
+  window.addEventListener('cloudautostrm:sw-updated', onSwUpdated)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('cloudautostrm:sw-updated', onSwUpdated)
+})
+</script>
+
+<template>
+  <div class="mp-app-bg flex h-screen flex-col overflow-hidden text-[hsl(var(--foreground))]">
+    <!-- F-052 PWA 新版本轻提示条 -->
+    <div
+      v-if="swUpdateAvailable"
+      class="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-400/40 bg-[#14141a]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur md:bottom-5"
+    >
+      <button type="button" class="font-medium text-amber-300 hover:underline" @click="reloadApp">
+        有新版本，点此刷新
+      </button>
+      <button
+        type="button"
+        class="text-[11px] text-neutral-400 hover:text-neutral-200"
+        aria-label="忽略提示"
+        @click="swUpdateAvailable = false"
+      >
+        ✕
+      </button>
+    </div>
+
+    <!-- Full-width Cinema × Swiss Editorial shell (F-079: mobile uses bottom MobileNav exclusively) -->
+    <Header />
+
+    <!-- Main full-width gallery canvas -->
+    <main class="flex-1 overflow-auto pb-[76px] md:pb-4">
+      <RouterView />
+    </main>
+
+    <!-- Mobile floating bottom nav -->
+    <MobileNav />
+
+    <!-- Global AI Agent Floating Drawer -->
+    <AgentFloatingDrawer />
+
+    <!-- First-visit product tour (auto-shows once, replayable from top-right user menu) -->
+    <OnboardingTour />
+  </div>
+</template>

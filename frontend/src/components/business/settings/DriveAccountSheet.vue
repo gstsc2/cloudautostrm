@@ -1,0 +1,1208 @@
+<script setup lang="ts">
+import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone } from 'lucide-vue-next'
+import {
+  fetchCloud189Families,
+  fetchDriveAccountReferences,
+  pollPreCreateQrcodeAuth,
+  sendDriveAccountSms,
+  startPreCreateQrcodeAuth,
+  startPreCreateSmsAuth,
+  submitDriveAccountCaptcha,
+  submitPreCreateSmsAuth,
+} from '@/api/extensions'
+import DriveIcon from '@/components/business/drive/DriveIcon.vue'
+import { driveCaps, driveLoginHint } from '@/components/business/drive/driveUiMeta'
+import { useToast } from '@/composables/useToast'
+import {
+  CLOUD115_CLIENT_OPTIONS,
+  extractErrorMessage,
+  parseAuthChallenge,
+  qrcodeGuideText,
+  supportsQrcodeAuth,
+  supportsQrcodeClientType,
+  supportsSmsLoginAuth,
+  supportsTvQrcodeAuth,
+} from '@/lib/driveAuth'
+import type { Cloud189FamilyItem, ConfigFieldItem, DriveAccountItem, DriveTypeItem } from '@/types/extensions'
+
+interface Props {
+  open: boolean
+  editAccount?: DriveAccountItem | null
+  driveTypes: DriveTypeItem[]
+  submitting?: boolean
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  editAccount: null,
+  submitting: false,
+})
+
+const emit = defineEmits<{
+  close: []
+  save: [payload: {
+    name: string
+    drive_type: string
+    config: Record<string, any>
+    enabled: boolean
+    is_default: boolean
+    priority: number
+    capacity_warning_threshold: number
+  }]
+}>()
+
+const state = reactive({
+  name: '',
+  drive_type: '',
+  configData: {} as Record<string, any>,
+  enabled: true,
+  is_default: false,
+  priority: 100,
+  capacity_warning_threshold: 85,
+  step: 'pick' as 'pick' | 'config',
+  driveKeyword: '',
+})
+const renameRefsHint = ref('')
+
+const filteredDriveTypes = computed(() => {
+  const kw = state.driveKeyword.trim().toLowerCase()
+  if (!kw) return props.driveTypes
+  return props.driveTypes.filter(
+    (d) => d.drive_name.toLowerCase().includes(kw) || d.code.toLowerCase().includes(kw),
+  )
+})
+
+function pickDrive(code: string) {
+  state.drive_type = code
+  state.step = 'config'
+}
+
+async function checkRenameRefs() {
+  if (!props.editAccount?.id) {
+    renameRefsHint.value = ''
+    return
+  }
+  const trimmed = state.name.trim()
+  if (!trimmed || trimmed === props.editAccount.name) {
+    renameRefsHint.value = ''
+    return
+  }
+  try {
+    const res = await fetchDriveAccountReferences(props.editAccount.id)
+    if (res.total > 0) {
+      const parts = Object.entries(res.references || {})
+        .filter(([, cnt]) => cnt > 0)
+        .map(([label, cnt]) => `${label} ${cnt}`)
+      renameRefsHint.value = parts.length ? `改名将同步更新：${parts.join('、')}` : ''
+    } else {
+      renameRefsHint.value = ''
+    }
+  } catch {
+    renameRefsHint.value = ''
+  }
+}
+const revealedSecretFields = ref<Record<string, boolean>>({})
+
+const isEditing = computed(() => Boolean(props.editAccount?.id))
+const currentDriveType = computed(() => props.driveTypes.find((item) => item.code === state.drive_type) || null)
+const currentDriveFields = computed<ConfigFieldItem[]>(() => currentDriveType.value?.config_fields || [])
+const isTvCredentialDrive = computed(() => supportsTvQrcodeAuth(state.drive_type))
+const canInlineQrcode = computed(() => supportsQrcodeAuth(state.drive_type))
+const canInlineSms = computed(() => supportsSmsLoginAuth(state.drive_type))
+const hasClientTypeSelect = computed(() => supportsQrcodeClientType(state.drive_type))
+const { toast } = useToast()
+
+// v2.31.0: 抽屉内嵌「手机号 + 短信验证码」一键获取凭据（支持天翼 189 / 移动 139 / 123 / 光鸭）
+const smsState = reactive({
+  phone: '',
+  code: '',
+  sessionId: '',
+  sending: false,
+  submitting: false,
+  cooldown: 0,
+  confirmed: false,
+  captchaSessionId: '',
+  captchaImageBase64: '',
+  captchaCode: '',
+  captchaSubmitting: false,
+  hint: '',
+})
+let smsCooldownTimer: number | null = null
+
+function stopInlineSmsCooldown() {
+  if (smsCooldownTimer !== null) {
+    window.clearInterval(smsCooldownTimer)
+    smsCooldownTimer = null
+  }
+}
+
+function startInlineSmsCooldown(seconds = 60) {
+  stopInlineSmsCooldown()
+  smsState.cooldown = Math.max(1, Math.floor(seconds || 60))
+  smsCooldownTimer = window.setInterval(() => {
+    if (smsState.cooldown <= 1) {
+      smsState.cooldown = 0
+      stopInlineSmsCooldown()
+    } else {
+      smsState.cooldown -= 1
+    }
+  }, 1000)
+}
+
+function resetInlineSms() {
+  stopInlineSmsCooldown()
+  smsState.phone = ''
+  smsState.code = ''
+  smsState.sessionId = ''
+  smsState.sending = false
+  smsState.submitting = false
+  smsState.cooldown = 0
+  smsState.confirmed = false
+  smsState.captchaSessionId = ''
+  smsState.captchaImageBase64 = ''
+  smsState.captchaCode = ''
+  smsState.captchaSubmitting = false
+  smsState.hint = ''
+}
+
+async function handleInlineSendSms() {
+  const phone = (smsState.phone || String(state.configData?.username || state.configData?.phone_number || '')).trim()
+  if (!phone) {
+    toast.error('请先输入 11 位绑定手机号')
+    return
+  }
+  smsState.phone = phone
+  smsState.sending = true
+  smsState.confirmed = false
+  try {
+    if (!smsState.sessionId) {
+      const started = await startPreCreateSmsAuth({
+        drive_type: state.drive_type,
+        phone,
+        config: cloneConfig(state.configData),
+      })
+      smsState.sessionId = String(started.session_id || '')
+      smsState.hint = String(started.payload?.hint || '')
+    }
+    const res = await sendDriveAccountSms(smsState.sessionId, { phone })
+    startInlineSmsCooldown(Number(res?.cooldown_seconds || 60))
+    toast.success(String(res?.message || '短信验证码已发送，请查收'))
+  } catch (e) {
+    const challenge = parseAuthChallenge(e)
+    if (challenge && challenge.method === 'captcha') {
+      smsState.captchaSessionId = challenge.session_id
+      smsState.captchaImageBase64 = String(challenge.payload?.image_base64 || '')
+      smsState.captchaCode = ''
+      toast.info('发送短信前需要输入图形验证码，校验后将自动发送短信')
+      return
+    }
+    smsState.sessionId = ''
+    toast.error(extractErrorMessage(e, '发送短信验证码失败'))
+  } finally {
+    smsState.sending = false
+  }
+}
+
+async function handleInlineSubmitSmsCaptcha() {
+  if (!smsState.captchaSessionId || !smsState.captchaCode.trim()) return
+  smsState.captchaSubmitting = true
+  try {
+    await submitDriveAccountCaptcha(smsState.captchaSessionId, smsState.captchaCode.trim())
+    smsState.captchaSessionId = ''
+    smsState.captchaImageBase64 = ''
+    smsState.captchaCode = ''
+  } catch (e) {
+    const challenge = parseAuthChallenge(e)
+    if (challenge && challenge.method === 'sms') {
+      smsState.sessionId = challenge.session_id
+      smsState.captchaSessionId = ''
+      smsState.captchaImageBase64 = ''
+      smsState.captchaCode = ''
+      startInlineSmsCooldown(Number(challenge.payload?.cooldown_seconds || 60))
+      toast.success('图形验证码通过，短信验证码已发送')
+      return
+    }
+    toast.error(extractErrorMessage(e, '图形验证码校验失败'))
+  } finally {
+    smsState.captchaSubmitting = false
+  }
+}
+
+async function handleInlineSubmitSms() {
+  if (!smsState.sessionId || !smsState.code.trim()) return
+  smsState.submitting = true
+  try {
+    const res = await submitPreCreateSmsAuth(smsState.sessionId, smsState.code.trim())
+    const patch = res.config_patch || {}
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        state.configData[k] = v
+      }
+    }
+    if (smsState.phone && !state.configData.username && state.drive_type !== 'guangya') {
+      state.configData.username = smsState.phone
+    }
+    smsState.confirmed = true
+    smsState.sessionId = ''
+    smsState.code = ''
+    stopInlineSmsCooldown()
+    smsState.cooldown = 0
+    toast.success(res.message || '短信登录成功！凭据已自动填入表单，点击保存即可')
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '短信验证码校验失败'))
+  } finally {
+    smsState.submitting = false
+  }
+}
+
+// 抽屉内嵌扫码状态（支持添加账号一步扫码自动填入凭据）
+const qrState = reactive({
+  loading: false,
+  polling: false,
+  sessionId: '',
+  imageSrc: '',
+  status: '',
+  message: '',
+  confirmed: false,
+  clientType: 'web',
+  remainingSeconds: null as number | null,
+  retryDelay: 0,
+})
+let qrTimer: number | null = null
+let qrCountdownTimer: number | null = null
+let qrPollGeneration = 0
+
+const qrCountdownText = computed(() => {
+  if (qrState.remainingSeconds === null) return ''
+  const secs = Math.max(0, qrState.remainingSeconds)
+  const mins = Math.floor(secs / 60)
+  const rem = secs % 60
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+})
+
+function clearInlineQrPollTimer() {
+  if (qrTimer !== null) {
+    window.clearTimeout(qrTimer)
+    qrTimer = null
+  }
+}
+
+function stopInlineQrPoll() {
+  qrPollGeneration += 1
+  clearInlineQrPollTimer()
+  if (qrCountdownTimer !== null) {
+    window.clearInterval(qrCountdownTimer)
+    qrCountdownTimer = null
+  }
+}
+
+function scheduleInlineQrPoll(delayMs: number, gen: number) {
+  clearInlineQrPollTimer()
+  if (gen !== qrPollGeneration || !qrState.sessionId || qrState.confirmed || qrState.remainingSeconds === 0) {
+    return
+  }
+  qrTimer = window.setTimeout(() => {
+    qrTimer = null
+    void pollInlineQrOnce(gen)
+  }, delayMs)
+}
+
+function startInlineQrCountdown(p?: Record<string, any>) {
+  if (qrCountdownTimer !== null) {
+    window.clearInterval(qrCountdownTimer)
+    qrCountdownTimer = null
+  }
+  const nowSec = Math.floor(Date.now() / 1000)
+  let secs = 300
+  if (typeof p?.expires_at === 'number' && p.expires_at > nowSec) {
+    secs = p.expires_at - nowSec
+  } else if (typeof p?.expires_in === 'number' && p.expires_in > 0) {
+    secs = Math.floor(p.expires_in)
+  }
+  qrState.remainingSeconds = secs
+  qrCountdownTimer = window.setInterval(() => {
+    if (qrState.remainingSeconds === null) return
+    if (qrState.remainingSeconds <= 1) {
+      qrState.remainingSeconds = 0
+      stopInlineQrPoll()
+      qrState.status = 'EXPIRED'
+      qrState.message = '二维码已过期，请点击刷新二维码重试'
+      return
+    }
+    qrState.remainingSeconds -= 1
+  }, 1000)
+}
+
+function resetInlineQr() {
+  stopInlineQrPoll()
+  qrState.loading = false
+  qrState.polling = false
+  qrState.sessionId = ''
+  qrState.imageSrc = ''
+  qrState.status = ''
+  qrState.message = ''
+  qrState.confirmed = false
+  qrState.remainingSeconds = null
+  qrState.retryDelay = 0
+}
+
+async function pollInlineQrOnce(gen = qrPollGeneration) {
+  if (gen !== qrPollGeneration || !qrState.sessionId || qrState.polling || qrState.confirmed || qrState.remainingSeconds === 0) {
+    return
+  }
+  const activeSessionId = qrState.sessionId
+  qrState.polling = true
+  let nextDelay: number | null = 2000
+  try {
+    const res = await pollPreCreateQrcodeAuth(activeSessionId, { wait: 0 })
+    if (gen !== qrPollGeneration || qrState.sessionId !== activeSessionId) {
+      nextDelay = null
+      return
+    }
+    qrState.retryDelay = 0
+    qrState.status = res.status || ''
+    qrState.message = res.message || ''
+    if (res.confirmed) {
+      stopInlineQrPoll()
+      qrState.confirmed = true
+      qrState.sessionId = ''
+      qrState.remainingSeconds = null
+      nextDelay = null
+      if (res.config_patch && typeof res.config_patch === 'object') {
+        state.configData = { ...state.configData, ...res.config_patch }
+      }
+      toast.success(
+        state.drive_type === 'quark'
+          ? '已获取夸克网页 Cookie，保存后即可直接开始整理与 302/STRM'
+          : isTvCredentialDrive.value
+            ? 'TV 扫码成功，凭据已填入表单（如需目录整理/302 请补充网页 Cookie）'
+            : '扫码成功，登录凭据已自动填入表单',
+      )
+      return
+    }
+    const upperStatus = String(res.status || '').toUpperCase()
+    if (upperStatus === 'EXPIRED' || upperStatus === 'CANCELED') {
+      stopInlineQrPoll()
+      nextDelay = null
+      return
+    }
+  } catch (e: any) {
+    if (gen !== qrPollGeneration || qrState.sessionId !== activeSessionId) {
+      nextDelay = null
+      return
+    }
+    const httpStatus = Number(e?.response?.status || 0)
+    const errCode = String(e?.response?.data?.code || '')
+    if (httpStatus === 410) {
+      stopInlineQrPoll()
+      qrState.remainingSeconds = 0
+      qrState.status = 'EXPIRED'
+      qrState.message = extractErrorMessage(e, '二维码已过期，请点击刷新二维码重试')
+      nextDelay = null
+      return
+    }
+    if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404 || errCode === 'DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH') {
+      stopInlineQrPoll()
+      qrState.message = extractErrorMessage(e, '扫码会话已失效，请点击刷新二维码重试')
+      nextDelay = null
+      return
+    }
+    // D-32: 网络抖动 / 超时 / 5xx 等瞬态异常只退避不终止，避免永久停轮询且不暴露 raw "Network Error"
+    qrState.retryDelay = Math.min((qrState.retryDelay || 1000) * 2, 8000)
+    qrState.message = '网络不稳，正在重试…'
+    nextDelay = qrState.retryDelay
+  } finally {
+    qrState.polling = false
+    if (nextDelay !== null && gen === qrPollGeneration && qrState.sessionId && !qrState.confirmed && qrState.remainingSeconds !== 0) {
+      scheduleInlineQrPoll(nextDelay, gen)
+    }
+  }
+}
+
+async function startInlineQr() {
+  if (!state.drive_type) return
+  resetInlineQr()
+  const gen = qrPollGeneration
+  qrState.loading = true
+  try {
+    const res = await startPreCreateQrcodeAuth({
+      drive_type: state.drive_type,
+      client_type: hasClientTypeSelect.value ? qrState.clientType : undefined,
+      config: cloneConfig(state.configData),
+    })
+    if (gen !== qrPollGeneration) return
+    qrState.sessionId = String(res.session_id || '')
+    qrState.imageSrc = String(res.payload?.qrcode_image || res.payload?.qrcode_url || '')
+    qrState.status = String(res.payload?.status || 'NEW')
+    qrState.message = String(res.payload?.message || '等待扫码')
+    qrState.retryDelay = 0
+    startInlineQrCountdown(res.payload)
+    // D-32: 串行轮询（上一次返回后再排 2s 后的下一次，同源并发恒为 1）
+    scheduleInlineQrPoll(2000, gen)
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '获取二维码失败'))
+  } finally {
+    qrState.loading = false
+  }
+}
+
+onBeforeUnmount(stopInlineQrPoll)
+
+// 路径类配置字段：label 旁展示「路径说明」文档跳转
+const PATH_FIELD_KEYS = new Set(['lsdir_cache_path', 'strm_scan_path', 'static_lsdir_cache_path', '302_path'])
+const MULTI_ROOT_PATH_KEYS = new Set(['lsdir_cache_path', 'strm_scan_path'])
+function isPathField(key: string): boolean {
+  return PATH_FIELD_KEYS.has(String(key || '').trim())
+}
+function isMultiRootPathField(key: string): boolean {
+  return MULTI_ROOT_PATH_KEYS.has(String(key || '').trim())
+}
+
+function formatMultiRootForInput(val: unknown): string {
+  if (Array.isArray(val)) {
+    return val.map((item) => String(item ?? '').trim()).filter(Boolean).join('\n')
+  }
+  const text = String(val ?? '').trim()
+  if (!text) return ''
+  if (text.includes(',') || text.includes('，') || text.includes(';')) {
+    return text.split(/[\r\n,;，；]+/).map((s) => s.trim()).filter(Boolean).join('\n')
+  }
+  return text
+}
+
+function parseMultiRootForSubmit(val: unknown): string[] | string {
+  const parts = Array.isArray(val)
+    ? val.map((item) => String(item ?? '').trim()).filter(Boolean)
+    : String(val ?? '')
+        .split(/[\r\n,;，；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+  if (!parts.length) return ''
+  return parts
+}
+
+// R2-34: 检测 Cookie 字段是否误粘了非 ASCII 字符（如中文路径或说明文字）
+function hasNonAsciiCookieWarning(field: ConfigFieldItem): boolean {
+  const k = String(field.key || '').toLowerCase()
+  if (!k.includes('cookie')) return false
+  const val = String(state.configData[field.key] || '')
+  return /[^\x00-\x7f]/.test(val)
+}
+
+// cloud189 家庭云 ID：编辑态从接口拉取列表下拉选择（展示 remarkName，保存 familyId）
+const isCloud189Drive = computed(() => String(state.drive_type || '').trim().toLowerCase() === 'cloud189')
+const familyOptions = ref<Cloud189FamilyItem[]>([])
+const familyLoading = ref(false)
+const familyError = ref('')
+const familyLoadedAccountId = ref<number | null>(null)
+
+function isFamilyField(key: string): boolean {
+  return isCloud189Drive.value && String(key || '').trim() === 'family_id'
+}
+
+// 当前已保存的 family_id 不在拉取到的列表里时，额外补一个选项避免选中态丢失
+const currentFamilyIdMissing = computed(() => {
+  const current = String(state.configData?.family_id || '').trim()
+  if (!current) return ''
+  return familyOptions.value.some((f) => String(f.family_id) === current) ? '' : current
+})
+
+async function loadFamilyOptions(force = false) {
+  const accountId = props.editAccount?.id
+  if (!accountId || familyLoading.value) return
+  if (!force && familyLoadedAccountId.value === accountId) return
+  familyLoading.value = true
+  familyError.value = ''
+  try {
+    familyOptions.value = await fetchCloud189Families(accountId)
+    familyLoadedAccountId.value = accountId
+  } catch (e: any) {
+    familyError.value = e?.response?.data?.message || e?.message || '家庭云列表获取失败'
+  } finally {
+    familyLoading.value = false
+  }
+}
+
+function cloneConfig<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value ?? {}))
+}
+
+function resetRevealedSecretFields() {
+  revealedSecretFields.value = {}
+}
+
+function isSecretFieldRevealed(key: string) {
+  return Boolean(revealedSecretFields.value[key])
+}
+
+function toggleSecretField(key: string) {
+  revealedSecretFields.value = {
+    ...revealedSecretFields.value,
+    [key]: !revealedSecretFields.value[key],
+  }
+}
+
+function syncState() {
+  resetRevealedSecretFields()
+  resetInlineQr()
+  renameRefsHint.value = ''
+  state.driveKeyword = ''
+  if (props.editAccount) {
+    state.step = 'config'
+    state.name = props.editAccount.name
+    state.drive_type = props.editAccount.drive_type
+    const loadedConfig = cloneConfig(props.editAccount.config || {})
+    for (const k of MULTI_ROOT_PATH_KEYS) {
+      if (k in loadedConfig) {
+        loadedConfig[k] = formatMultiRootForInput(loadedConfig[k])
+      }
+    }
+    state.configData = loadedConfig
+    state.enabled = props.editAccount.enabled
+    state.is_default = props.editAccount.is_default
+    state.priority = Number(props.editAccount.priority ?? 100) || 100
+    state.capacity_warning_threshold = props.editAccount.capacity_warning_threshold || 85
+    return
+  }
+  state.step = 'pick'
+  state.name = ''
+  state.drive_type = props.driveTypes[0]?.code || ''
+  state.configData = cloneConfig(props.driveTypes[0]?.default_config || {})
+  state.enabled = true
+  state.is_default = false
+  state.priority = 100
+  state.capacity_warning_threshold = 85
+}
+
+watch(
+  () => [props.open, props.editAccount, props.driveTypes] as const,
+  ([visible]) => {
+    if (!visible) {
+      stopInlineQrPoll()
+      stopInlineSmsCooldown()
+      return
+    }
+    syncState()
+    if (props.editAccount?.id && String(props.editAccount.drive_type || '').toLowerCase() === 'cloud189') {
+      loadFamilyOptions()
+    } else {
+      familyOptions.value = []
+      familyError.value = ''
+      familyLoadedAccountId.value = null
+    }
+  },
+  { immediate: true, deep: true },
+)
+
+watch(
+  () => state.step,
+  (step) => {
+    if (step === 'pick') {
+      stopInlineQrPoll()
+    }
+  },
+)
+
+watch(
+  () => state.drive_type,
+  (value, oldValue) => {
+    if (!value || value === oldValue || isEditing.value) return
+    resetInlineQr()
+    resetInlineSms()
+    const target = props.driveTypes.find((item) => item.code === value)
+    state.configData = cloneConfig(target?.default_config || {})
+  },
+)
+
+const CREDENTIAL_FIELD_KEYS = new Set([
+  'cookie',
+  'ssoncookie',
+  'refresh_token',
+  'access_token',
+  'authorization',
+  'token',
+  'password',
+  'username',
+  'phone_number',
+  'passport',
+])
+
+function hasFilledLoginCredentials(config: Record<string, any>): boolean {
+  for (const field of currentDriveFields.value) {
+    const key = String(field.key || '').trim()
+    if (!key || isPathField(key) || field.input_type === 'switch' || key === 'recycle_password') continue
+    if (!field.secret && !CREDENTIAL_FIELD_KEYS.has(key.toLowerCase())) continue
+    const raw = config[key]
+    if (typeof raw === 'string' && raw.trim() !== '') return true
+    if (typeof raw === 'number' && !Number.isNaN(raw)) return true
+  }
+  for (const key of CREDENTIAL_FIELD_KEYS) {
+    const raw = config[key]
+    if (typeof raw === 'string' && raw.trim() !== '') return true
+  }
+  return false
+}
+
+function handleClose() {
+  resetRevealedSecretFields()
+  resetInlineQr()
+  resetInlineSms()
+  emit('close')
+}
+
+function handleSubmit() {
+  const prio = Math.max(1, Math.min(999, Math.round(Number(state.priority) || 100)))
+  const submitConfig = cloneConfig(state.configData)
+  for (const k of MULTI_ROOT_PATH_KEYS) {
+    if (k in submitConfig) {
+      submitConfig[k] = parseMultiRootForSubmit(submitConfig[k])
+    }
+  }
+  // D-33: 新建支持扫码的网盘账号时，未完成扫码且未填写任何登录凭据，前端直接拦下给出中文提示，不再发 400 请求
+  if (!isEditing.value && canInlineQrcode.value && !qrState.confirmed && !hasFilledLoginCredentials(submitConfig)) {
+    toast.error('请先用手机扫码完成登录（或改填下方 Cookie/凭据参数）')
+    return
+  }
+  emit('save', {
+    name: state.name.trim(),
+    drive_type: state.drive_type,
+    config: submitConfig,
+    enabled: state.enabled,
+    is_default: state.is_default,
+    priority: prio,
+    capacity_warning_threshold: state.capacity_warning_threshold,
+  })
+}
+</script>
+
+<template>
+  <Teleport to="body">
+    <Transition name="dialog-pop">
+      <div v-if="open" class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
+        <!-- Overlay -->
+        <div
+          class="absolute inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity"
+          @click="handleClose"
+        />
+        <!-- Centered Modal Panel (F-065) -->
+        <div class="relative z-10 flex max-h-[88vh] w-full max-w-[900px] flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl ring-1 ring-black/10">
+          <!-- Header -->
+          <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
+            <div class="flex items-center gap-2.5">
+              <button
+                v-if="!isEditing && state.step === 'config'"
+                type="button"
+                class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                title="返回选择网盘"
+                @click="state.step = 'pick'"
+              >
+                <ArrowLeft class="h-4 w-4" />
+              </button>
+              <DriveIcon v-if="state.step === 'config' && state.drive_type" :code="state.drive_type" :name="currentDriveType?.drive_name" size="sm" />
+              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
+                {{ isEditing ? '编辑网盘账号' : (state.step === 'pick' ? '添加网盘账号' : `配置 ${currentDriveType?.drive_name || state.drive_type}`) }}
+              </h3>
+            </div>
+            <button
+              type="button"
+              class="rounded-lg p-1.5 hover:bg-[hsl(var(--muted))] transition-colors cursor-pointer"
+              @click="handleClose"
+            >
+              <X class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </div>
+
+          <!-- Two-step indicator (create mode only) -->
+          <div v-if="!isEditing" class="flex items-center gap-2.5 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/.3)] px-5 py-2.5 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 transition cursor-pointer"
+              :class="state.step === 'pick' ? 'font-semibold text-[hsl(var(--primary))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="state.step = 'pick'"
+            >
+              <span
+                class="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold"
+                :class="state.step === 'pick' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+              >1</span>
+              选择网盘
+            </button>
+            <span class="h-px w-6 bg-[hsl(var(--border))]" />
+            <span
+              class="inline-flex items-center gap-1.5"
+              :class="state.step === 'config' ? 'font-semibold text-[hsl(var(--primary))]' : 'text-[hsl(var(--muted-foreground))]'"
+            >
+              <span
+                class="inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold"
+                :class="state.step === 'config' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+              >2</span>
+              输入配置
+            </span>
+          </div>
+
+          <!-- Step 1: Searchable Drive Type Card Grid -->
+          <div v-if="!isEditing && state.step === 'pick'" class="flex-1 overflow-y-auto px-5 py-4">
+            <div class="relative mb-4">
+              <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+              <Input v-model="state.driveKeyword" class="pl-9" placeholder="搜索网盘名称或标识，例如：夸克 / 115 / 天翼..." />
+            </div>
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <button
+                v-for="item in filteredDriveTypes"
+                :key="item.code"
+                type="button"
+                class="group flex flex-col items-start gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-left transition hover:-translate-y-0.5 hover:border-[hsl(var(--primary))]/50 hover:shadow-md cursor-pointer"
+                :class="state.drive_type === item.code ? 'ring-2 ring-[hsl(var(--primary))]' : ''"
+                @click="pickDrive(item.code)"
+              >
+                <div class="flex w-full items-center gap-2.5">
+                  <DriveIcon :code="item.code" :name="item.drive_name" size="lg" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ item.drive_name }}</div>
+                    <div class="mt-0.5 truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ driveLoginHint(item.code) }}</div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <span
+                    v-for="cap in driveCaps(item.code)"
+                    :key="cap"
+                    class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]"
+                  >{{ cap }}</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Step 2: Config Body -->
+          <div v-else class="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+            <!-- 基本信息 -->
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div class="space-y-2">
+                <label class="text-sm text-[hsl(var(--muted-foreground))]">账号名称</label>
+                <Input v-model="state.name" placeholder="例如：夸克主账号" @blur="checkRenameRefs" />
+                <p v-if="renameRefsHint" class="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-300">
+                  {{ renameRefsHint }}
+                </p>
+              </div>
+
+              <div class="space-y-2">
+                <label class="text-sm text-[hsl(var(--muted-foreground))]">当前网盘类型</label>
+                <div class="flex h-10 items-center justify-between rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--muted)/.45)] px-3 text-sm">
+                  <span class="inline-flex items-center gap-2 font-medium text-[hsl(var(--foreground))]">
+                    <DriveIcon :code="state.drive_type" :name="currentDriveType?.drive_name" size="xs" />
+                    {{ currentDriveType?.drive_name || state.drive_type }}
+                  </span>
+                  <button
+                    v-if="!isEditing"
+                    type="button"
+                    class="text-xs font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                    @click="state.step = 'pick'"
+                  >
+                    更换网盘
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 状态、优先级与预警 -->
+            <div class="space-y-4">
+              <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">状态、优先级与预警</h4>
+
+              <div class="grid gap-4 sm:grid-cols-2">
+                <div class="space-y-2">
+                  <label class="text-sm text-[hsl(var(--muted-foreground))]">选号优先级 (1–999，越小越优先)</label>
+                  <Input
+                    v-model="state.priority"
+                    type="number"
+                    min="1"
+                    max="999"
+                    placeholder="100"
+                  />
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    同资源多网盘聚合或自动选号时，优先使用数字更小的账号。
+                  </p>
+                </div>
+
+                <div class="space-y-2">
+                  <label class="text-sm text-[hsl(var(--muted-foreground))]">容量预警阈值 (%)</label>
+                  <Input
+                    v-model="state.capacity_warning_threshold"
+                    type="number"
+                    min="1"
+                    max="100"
+                    placeholder="85"
+                  />
+                </div>
+              </div>
+
+              <div class="flex flex-wrap gap-4">
+                <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    v-model="state.enabled"
+                    class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                  />
+                  启用账号
+                </label>
+                <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    v-model="state.is_default"
+                    class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                  />
+                  设为同网盘默认
+                </label>
+              </div>
+            </div>
+
+            <!-- 登录配置 -->
+            <div class="space-y-4">
+              <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">登录配置</h4>
+
+              <div
+                v-if="isEditing"
+                class="rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted))] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]"
+              >
+                当前显示的是已保存的登录参数，保存后会直接覆盖当前账号配置。
+              </div>
+
+              <div
+                v-if="isTvCredentialDrive"
+                class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-600 dark:text-amber-300"
+              >
+                <div class="font-semibold">TV 扫码与网页 Cookie 能力说明</div>
+                <p class="mt-1">
+                  TV 扫码仅产出 TV 刷新令牌（不含网页 Cookie），<strong>不支持查询空间容量与 302 直链</strong>。如需完整功能，请浏览器登录网盘网页版 → 按 F12 打开 Network → 复制任意请求的 <code class="rounded bg-black/15 px-1">cookie</code> 请求头粘贴到下方 Cookie 字段。
+                </p>
+              </div>
+
+              <!-- 抽屉内嵌扫码获取凭据（支持 115 / 天翼 / 阿里云盘 / 夸克 TV / UC TV） -->
+              <div
+                v-if="canInlineQrcode"
+                class="space-y-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-3"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
+                    <QrCode class="h-4 w-4 text-[hsl(var(--primary))]" />
+                    <span>
+                      {{
+                        state.drive_type === 'quark'
+                          ? '扫码登录（自动获取网页 Cookie，推荐）'
+                          : isTvCredentialDrive
+                            ? 'TV 扫码填入凭据'
+                            : '扫码获取登录凭据'
+                      }}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <select
+                      v-if="hasClientTypeSelect"
+                      v-model="qrState.clientType"
+                      class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                    >
+                      <option v-for="opt in CLOUD115_CLIENT_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </option>
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-7 px-2.5 text-xs"
+                      :disabled="qrState.loading"
+                      @click="startInlineQr"
+                    >
+                      <RefreshCw v-if="qrState.loading" class="mr-1 h-3 w-3 animate-spin" />
+                      <QrCode v-else class="mr-1 h-3 w-3" />
+                      {{ qrState.imageSrc ? '刷新二维码' : '生成二维码' }}
+                    </Button>
+                  </div>
+                </div>
+                <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  {{ qrcodeGuideText(state.drive_type) }}
+                </p>
+
+                <div
+                  v-if="qrState.confirmed"
+                  class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
+                >
+                  <CheckCircle2 class="h-4 w-4 shrink-0" />
+                  <span>扫码成功！凭据已自动填入下方配置，补全名称/缓存路径后点击保存即可。</span>
+                </div>
+
+                <div v-else-if="qrState.imageSrc" class="flex flex-col items-center gap-2 pt-1">
+                  <img
+                    :src="qrState.imageSrc"
+                    alt="登录二维码"
+                    class="h-[180px] w-[180px] rounded-lg border border-[hsl(var(--border))] bg-white p-1.5 object-contain"
+                  />
+                  <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                    {{ qrState.message || qrState.status || '等待扫码' }}
+                  </div>
+                  <div
+                    v-if="qrCountdownText"
+                    class="font-mono text-[11px]"
+                    :class="(qrState.remainingSeconds ?? 0) <= 30 ? 'text-amber-500' : 'text-[hsl(var(--muted-foreground))]'"
+                  >
+                    {{ (qrState.remainingSeconds ?? 0) > 0 ? `有效期剩余 ${qrCountdownText}` : '二维码已过期，请点击上方「刷新二维码」' }}
+                  </div>
+                </div>
+              </div>
+
+              <!-- v2.31.0: 抽屉内嵌「手机号 + 短信验证码」一键获取凭据（支持天翼 189 / 移动 139 / 123 / 光鸭） -->
+              <div
+                v-if="canInlineSms"
+                class="space-y-2.5 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3"
+              >
+                <div class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
+                  <Smartphone class="h-4 w-4 text-sky-500" />
+                  <span>手机号 + 短信验证码一键登录（免输密码 / 自动填入凭据）</span>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ smsState.hint || '填写绑定手机号并获取短信验证码，验证通过后自动填入 Cookie / Authorization 凭据；若选择下方账密登录并在保存后触发二次短信校验，也会自动弹出验证码窗口。' }}
+                </p>
+
+                <div
+                  v-if="smsState.confirmed"
+                  class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
+                >
+                  <CheckCircle2 class="h-4 w-4 shrink-0" />
+                  <span>短信登录成功！凭据已自动填入下方配置，补全名称/缓存路径后点击保存即可。</span>
+                </div>
+
+                <div v-else class="space-y-2">
+                  <div class="flex gap-2">
+                    <Input
+                      v-model="smsState.phone"
+                      type="tel"
+                      inputmode="numeric"
+                      maxlength="16"
+                      placeholder="输入 11 位手机号"
+                      class="h-8 flex-1 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-8 shrink-0 min-w-[104px] text-xs"
+                      :disabled="smsState.sending || smsState.cooldown > 0"
+                      @click="handleInlineSendSms"
+                    >
+                      {{ smsState.sending ? '发送中...' : smsState.cooldown > 0 ? `${smsState.cooldown}s 后重发` : '获取验证码' }}
+                    </Button>
+                  </div>
+
+                  <!-- 发送前若触发图形验证码 -->
+                  <div
+                    v-if="smsState.captchaSessionId"
+                    class="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2"
+                  >
+                    <img
+                      v-if="smsState.captchaImageBase64"
+                      :src="`data:image/png;base64,${smsState.captchaImageBase64}`"
+                      alt="captcha"
+                      class="h-9 rounded border border-[hsl(var(--border))] bg-white object-contain"
+                    />
+                    <Input
+                      v-model="smsState.captchaCode"
+                      placeholder="输入图形验证码"
+                      class="h-8 flex-1 text-xs"
+                      @keyup.enter="handleInlineSubmitSmsCaptcha"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      class="h-8 text-xs"
+                      :disabled="smsState.captchaSubmitting || !smsState.captchaCode.trim()"
+                      @click="handleInlineSubmitSmsCaptcha"
+                    >
+                      {{ smsState.captchaSubmitting ? '校验中...' : '确认图形码' }}
+                    </Button>
+                  </div>
+
+                  <div v-if="smsState.sessionId" class="flex gap-2">
+                    <Input
+                      v-model="smsState.code"
+                      inputmode="numeric"
+                      maxlength="10"
+                      placeholder="输入收到的短信验证码"
+                      class="h-8 flex-1 text-xs"
+                      @keyup.enter="smsState.code.trim() && !smsState.submitting && handleInlineSubmitSms()"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      class="h-8 shrink-0 text-xs"
+                      :disabled="smsState.submitting || !smsState.code.trim()"
+                      @click="handleInlineSubmitSms"
+                    >
+                      {{ smsState.submitting ? '验证中...' : '验证并填入' }}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div v-for="field in currentDriveFields" :key="field.key" class="space-y-2">
+                <label class="flex items-center justify-between text-sm text-[hsl(var(--muted-foreground))]">
+                  <span>{{ field.label || field.key }}</span>
+                  <a
+                    v-if="isPathField(field.key)"
+                    href="/docs#drive-paths"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="查看路径配置说明（新页面打开）"
+                    class="inline-flex items-center gap-0.5 text-xs text-[hsl(var(--primary))] hover:underline"
+                  >
+                    <BookOpen class="h-3 w-3" />
+                    路径说明
+                  </a>
+                </label>
+
+                <!-- Switch -->
+                <label
+                  v-if="field.input_type === 'switch'"
+                  class="flex items-center gap-2 text-sm cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    v-model="state.configData[field.key]"
+                    class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                  />
+                  <span class="text-[hsl(var(--foreground))]">{{ state.configData[field.key] ? '开启' : '关闭' }}</span>
+                </label>
+
+                <!-- Number -->
+                <Input
+                  v-else-if="field.input_type === 'number'"
+                  v-model="state.configData[field.key]"
+                  type="number"
+                  :placeholder="field.placeholder || ''"
+                />
+
+                <!-- F-110: 多同步根目录（每行一个，保存为数组；不得互相包含） -->
+                <div v-else-if="isMultiRootPathField(field.key)" class="space-y-1">
+                  <textarea
+                    v-model="state.configData[field.key]"
+                    :placeholder="field.placeholder || '每行填写一个网盘目录，例如：\n/媒体库\n/转存目录'"
+                    rows="3"
+                    class="flex w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] placeholder:text-[hsl(var(--muted-foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-y"
+                  />
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    支持多根目录（每行一个），根目录间不得互相包含；暂存目录（如 /转存目录）默认不生成 .strm，变更根目录后将自动全量重建缓存。
+                  </p>
+                </div>
+
+                <!-- Textarea -->
+                <textarea
+                  v-else-if="field.input_type === 'textarea'"
+                  v-model="state.configData[field.key]"
+                  :placeholder="field.placeholder || ''"
+                  :rows="field.secret ? 4 : 3"
+                  class="flex w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] placeholder:text-[hsl(var(--muted-foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-none"
+                />
+
+                <!-- cloud189 家庭云 ID：下拉选择（展示 remarkName，保存 familyId） -->
+                <div v-else-if="isFamilyField(field.key)" class="space-y-1.5">
+                  <div v-if="isEditing" class="flex items-center gap-2">
+                    <select
+                      v-model="state.configData[field.key]"
+                      :disabled="familyLoading"
+                      class="flex h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <option value="">不使用家庭云</option>
+                      <option v-for="f in familyOptions" :key="f.family_id" :value="String(f.family_id)">
+                        {{ f.remark_name || f.family_id }}
+                      </option>
+                      <option v-if="currentFamilyIdMissing" :value="currentFamilyIdMissing">
+                        {{ currentFamilyIdMissing }}（当前已保存）
+                      </option>
+                    </select>
+                    <button
+                      type="button"
+                      class="rounded-md border border-[hsl(var(--input))] p-2.5 text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] disabled:cursor-not-allowed disabled:opacity-50"
+                      title="重新获取家庭云列表"
+                      :disabled="familyLoading"
+                      @click="loadFamilyOptions(true)"
+                    >
+                      <RefreshCw class="h-4 w-4" :class="familyLoading ? 'animate-spin' : ''" />
+                    </button>
+                  </div>
+                  <Input
+                    v-else
+                    v-model="state.configData[field.key]"
+                    :placeholder="field.placeholder || '保存账号并登录后可下拉选择'"
+                  />
+                  <p v-if="familyError" class="text-xs text-[hsl(var(--destructive))]">{{ familyError }}</p>
+                  <p v-else-if="isEditing && !familyLoading && !familyOptions.length" class="text-xs text-[hsl(var(--muted-foreground))]">
+                    未获取到家庭云，可点右侧按钮重试（需账号已登录）
+                  </p>
+                </div>
+
+                <!-- Password / Text -->
+                <div v-else class="relative">
+                  <Input
+                    v-model="state.configData[field.key]"
+                    :type="field.input_type === 'password' && !isSecretFieldRevealed(field.key) ? 'password' : 'text'"
+                    :placeholder="field.placeholder || ''"
+                    :class="field.input_type === 'password' ? 'pr-10' : ''"
+                  />
+                  <button
+                    v-if="field.input_type === 'password'"
+                    type="button"
+                    class="absolute right-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))]"
+                    :aria-label="isSecretFieldRevealed(field.key) ? '隐藏' : '显示'"
+                    @click="toggleSecretField(field.key)"
+                  >
+                    <EyeOff v-if="isSecretFieldRevealed(field.key)" class="h-4 w-4" />
+                    <Eye v-else class="h-4 w-4" />
+                  </button>
+                </div>
+
+                <p v-if="hasNonAsciiCookieWarning(field)" class="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-300">
+                  检测到 Cookie 中包含中文或非 ASCII 字符，请确认没有把路径或说明文字误粘贴进来（保存后后端会自动编码/过滤）。
+                </p>
+                <p v-if="field.description" class="text-xs text-[hsl(var(--muted-foreground))]">
+                  {{ field.description }}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Footer -->
+          <div class="flex items-center justify-end gap-3 border-t border-[hsl(var(--border))] px-5 py-4">
+            <Button variant="outline" size="sm" @click="handleClose">取消</Button>
+            <Button
+              v-if="isEditing || state.step === 'config'"
+              size="sm"
+              :disabled="submitting || !state.name.trim() || !state.drive_type"
+              @click="handleSubmit"
+            >
+              {{ submitting ? '保存中...' : '保存' }}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+</template>
+
+<style scoped>
+.dialog-pop-enter-active,
+.dialog-pop-leave-active {
+  transition: opacity 0.18s ease;
+}
+.dialog-pop-enter-active > div:last-child,
+.dialog-pop-leave-active > div:last-child {
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s ease;
+}
+.dialog-pop-enter-from,
+.dialog-pop-leave-to {
+  opacity: 0;
+}
+.dialog-pop-enter-from > div:last-child,
+.dialog-pop-leave-to > div:last-child {
+  transform: translateY(10px) scale(0.97);
+  opacity: 0;
+}
+</style>

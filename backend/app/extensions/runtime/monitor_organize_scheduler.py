@@ -1,0 +1,130 @@
+"""把「监控整理」的监控源注册进站点既有的 TaskSchedulerManager。
+
+设计：
+- 不新建 crontab 配置表，直接按每个监控源的 `poll_seconds` 用 IntervalTrigger 注册；
+- job id 固定为 `monitor_source_{id}`，由 TaskSchedulerManager.reload() 每次全量重算，
+  已删除/已停用/间隔为 0 的源对应 job 会被移除；
+- 到点后的动作：先扫描指纹，再按该源下所有启用的整理任务各自跑一次
+  （dry-run 任务只出计划，apply 任务才会真动网盘）。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy import select
+
+from app.db.session import SessionLocal
+from app.models.monitor_organize_task import MonitorOrganizeTask
+from app.models.monitor_source import MonitorSource
+
+logger = logging.getLogger(__name__)
+
+JOB_ID_PREFIX = "monitor_source_"
+
+
+def job_id_for(source_id: int) -> str:
+    return f"{JOB_ID_PREFIX}{int(source_id)}"
+
+
+def run_monitor_source(source_id: int) -> None:
+    """到点执行：扫描一个监控源，并跑该源下启用的整理任务。"""
+    from app.services.monitor_organize import runner, scanner
+
+    with SessionLocal() as db:
+        source = db.get(MonitorSource, source_id)
+        if source is None or not source.enabled:
+            logger.info("监控源已删除或停用，跳过 source_id=%s", source_id)
+            return
+        try:
+            # 与手动触发保持同一套取适配器逻辑：local 源走 LocalAdapter，
+            # account 源走网盘账号适配器（否则本地源定时跑到点必报「无法访问监控目录」）
+            adapter = runner.get_source_adapter(db, source)
+            if adapter is None:
+                source.last_error = f"取不到适配器（源类型 {getattr(source, 'source_type', 'account')}）：{source.dir_path}"
+                db.commit()
+                return
+            root_fid = None
+            if not scanner.is_local_source(source):
+                root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
+                if not root_fid:
+                    source.last_error = f"无法访问监控目录：{source.dir_path}"
+                    db.commit()
+                    return
+            outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
+            db.commit()
+            logger.info(
+                "监控源扫描完成 source_id=%s 文件=%s 新增=%s 变化=%s",
+                source_id,
+                outcome.scanned_files,
+                len(outcome.new_files),
+                len(outcome.changed_files),
+            )
+
+            tasks = db.scalars(
+                select(MonitorOrganizeTask).where(
+                    MonitorOrganizeTask.source_id == source_id,
+                    MonitorOrganizeTask.enabled.is_(True),
+                )
+            ).all()
+            for task in tasks:
+                if runner.is_task_running(task.id):
+                    logger.info("整理任务正在运行中，跳过本次定时触发 task_id=%s", task.id)
+                    continue
+                mode = task.mode if task.mode in ("dry_run", "apply") else "dry_run"
+                runner.run_task(db, task, mode=mode, trigger="schedule", adapter=adapter)
+                db.commit()
+        except Exception as exc:  # 定时任务里绝不能抛出去
+            logger.exception("监控源定时执行失败 source_id=%s: %s", source_id, exc)
+            db.rollback()
+
+
+def apply_monitor_organize_jobs(scheduler: Any) -> None:
+    """按监控源全量重算 job（由 TaskSchedulerManager.reload() 调用）。"""
+    if scheduler is None:
+        return
+
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    desired: dict[str, int] = {}
+    with SessionLocal() as db:
+        sources = db.scalars(select(MonitorSource)).all()
+        for source in sources:
+            if not source.enabled:
+                continue
+            poll_seconds = int(source.poll_seconds or 0)
+            if poll_seconds <= 0:
+                continue
+            desired[job_id_for(source.id)] = poll_seconds
+
+    # 移除不再需要的 job
+    for job in scheduler.get_jobs():
+        job_id = getattr(job, "id", "")
+        if job_id.startswith(JOB_ID_PREFIX) and job_id not in desired:
+            scheduler.remove_job(job_id)
+            logger.info("已移除监控整理调度 job_id=%s", job_id)
+
+    for job_id, poll_seconds in desired.items():
+        source_id = int(job_id[len(JOB_ID_PREFIX):])
+        try:
+            scheduler.add_job(
+                run_monitor_source,
+                trigger=IntervalTrigger(seconds=poll_seconds),
+                args=[source_id],
+                id=job_id,
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=60,
+            )
+        except Exception as exc:
+            logger.error("监控整理调度注册失败 job_id=%s: %s", job_id, exc)
+
+    if desired:
+        logger.info("已加载监控整理调度 %s 个监控源：%s", len(desired), ", ".join(sorted(desired)))
+    else:
+        logger.info("没有启用的监控整理监控源")
+
+
+__all__ = ["JOB_ID_PREFIX", "apply_monitor_organize_jobs", "job_id_for", "run_monitor_source"]

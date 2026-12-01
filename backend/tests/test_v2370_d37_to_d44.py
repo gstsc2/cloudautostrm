@@ -1,0 +1,1591 @@
+"""v2.37.0 回归测试：覆盖 D-43 / D-41 / D-42 / D-37 / D-38 / D-40 / D-44 与 overview dl2 统计。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.core.errors import ApiError
+from app.extensions.adapters.aliyun_adapter import AliyunAdapter
+from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+from app.extensions.runtime.sync_executor_dl302 import Dl302SyncExecutor
+from app.models.category_rule import CategoryRule
+from app.models.dl302_setting import DL302Setting
+from app.models.drive_account import DriveAccount
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.models.sync_task import SyncTask
+from app.services import cloud115_upload, dl302_strm, drive_trash, library_migrate
+from app.services.dl302_settings import serialize_dl302_config_kv
+from app.services.monitor_organize import applier, classify
+
+
+# ---------------------------------------------------------------- D-43: 115 & Aliyun move_files + 移动后核验
+
+
+def test_d43_cloud115_move_files_calls_real_endpoint():
+    adapter = Cloud115Adapter(cookie="UID=123;CID=456;SEID=789", no_login=True)
+    captured = {}
+
+    def _fake_request(session, method, url, data=None, timeout=15, **kw):
+        captured["method"] = method
+        captured["url"] = url
+        captured["data"] = data
+        resp = MagicMock()
+        resp.json.return_value = {"state": True, "error": ""}
+        return resp
+
+    adapter._request = _fake_request  # type: ignore[method-assign]
+    res = adapter.move_files(["fid_a", "fid_b"], "pid_target")
+    assert res["code"] == 0
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://webapi.115.com/files/move"
+    assert captured["data"] == {"pid": "pid_target", "fid[0]": "fid_a", "fid[1]": "fid_b"}
+
+    # 失败响应必须返回 code=1
+    def _fake_fail(session, method, url, data=None, timeout=15, **kw):
+        resp = MagicMock()
+        resp.json.return_value = {"state": False, "error": "目录不存在", "errno": 99}
+        return resp
+
+    adapter._request = _fake_fail  # type: ignore[method-assign]
+    res_fail = adapter.move_files(["fid_a"], "pid_missing")
+    assert res_fail["code"] == 1
+    assert "目录不存在" in res_fail["message"]
+
+    # 空参数拒绝，不假成功
+    assert adapter.move_files([], "pid_target")["code"] == 1
+    assert adapter.move_files(["fid_a"], "")["code"] == 1
+
+
+def test_d43_aliyun_move_files_calls_batch_move():
+    adapter = AliyunAdapter(cookie="", no_login=True)
+    adapter._ensure_token_valid = lambda: True  # type: ignore[method-assign]
+    adapter._token = SimpleNamespace(default_drive_id="drive_01")  # type: ignore[assignment]
+    called = {}
+
+    def _fake_req(method, url, body=None, **kw):
+        called["method"] = method
+        called["url"] = url
+        called["body"] = body
+        return MagicMock()
+
+    adapter._request = _fake_req  # type: ignore[method-assign]
+    adapter._check_response = lambda _r: {"responses": [{"id": "f1", "status": 200}]}  # type: ignore[method-assign]
+    res = adapter.move_files(["f1"], "dir_2")
+    assert res["code"] == 0
+    assert called["body"]["requests"][0]["url"] == "/file/move"
+    assert called["body"]["requests"][0]["body"]["to_parent_file_id"] == "dir_2"
+
+    # 子项非 2xx 必须返回失败
+    adapter._check_response = lambda _r: {
+        "responses": [{"id": "f1", "status": 404, "body": {"code": "NotFound.File", "message": "not found"}}]
+    }  # type: ignore[method-assign]
+    assert adapter.move_files(["f1"], "dir_2")["code"] == 1
+
+
+def test_d43_verify_move_landed_catches_fake_success():
+    class _StubCloudAdapter(Cloud115Adapter):
+        def __init__(self, target_items: list[dict]):
+            super().__init__(cookie="UID=1;CID=2;SEID=3", no_login=True)
+            self._target_items = target_items
+
+        def ls_dir(self, pdir_fid="0", **kwargs):
+            return {"code": 0, "data": {"list": list(self._target_items)}}
+
+        def move_files(self, fids, to_pdir_fid):
+            return {"code": 0, "message": "success"}
+
+    # 假成功（目标目录空）必须被 verify_move_landed 拦住
+    fake_empty = _StubCloudAdapter(target_items=[])
+    ok, err = applier.verify_move_landed(
+        fake_empty, "dir_dst", moved_fid="fid_99", expected_name="奥德赛.2026.mkv", retry_delay=0.0
+    )
+    assert ok is False
+    assert "移动后核验失败" in err
+
+    # 目标目录中能查到 fid 时通过
+    real_moved = _StubCloudAdapter(target_items=[{"fid": "fid_99", "file_name": "奥德赛.2026.mkv", "dir": False}])
+    ok2, err2 = applier.verify_move_landed(
+        real_moved, "dir_dst", moved_fid="fid_99", expected_name="奥德赛.2026.mkv", retry_delay=0.0
+    )
+    assert ok2 is True
+    assert err2 == ""
+
+
+# ---------------------------------------------------------------- D-41 & D-42: STRM 子集 prune 保护 + sidecar 清理
+
+
+def test_d41_strm_sync_account_ids_prune_never_deletes_other_accounts(db_session, tmp_path, monkeypatch):
+    strm_root = tmp_path / "strm"
+    strm_root.mkdir()
+
+    setting = DL302Setting(
+        config_kv=serialize_dl302_config_kv(
+            {
+                "StrmEnabled": "true",
+                "StrmMode": "independent",
+                "StrmLayout": "flat",
+                "StrmRootDir": str(strm_root),
+                "StrmPrefixURL": "http://127.0.0.1:5116",
+                "Dl2StrmDrives": "cloud189,quark",
+            }
+        )
+    )
+    db_session.add(setting)
+
+    acc_189 = DriveAccount(
+        name="电信网盘",
+        drive_type="cloud189",
+        cookie="refresh_token=rt189;lsdir_cache_path=/媒体库;strm_scan_path=/媒体库",
+        config_json=json.dumps({"refresh_token": "rt189", "lsdir_cache_path": "/媒体库", "strm_scan_path": "/媒体库"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+        is_default=True,
+    )
+    acc_quark = DriveAccount(
+        name="夸克",
+        drive_type="quark",
+        cookie="__puus=abc123",
+        config_json=json.dumps({"cookie": "__puus=abc123", "lsdir_cache_path": "/媒体库", "strm_scan_path": "/媒体库"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+        is_default=False,
+    )
+    db_session.add_all([acc_189, acc_quark])
+    db_session.flush()
+
+    # 缓存中：189 仅有 keep_189.mkv；夸克有 dune2.mkv
+    db_session.add_all(
+        [
+            DriveAccountLsdirCache(
+                account_id=acc_189.id,
+                drive_type="cloud189",
+                parent_fid="p189",
+                full_path="/媒体库/电影/keep_189.mkv",
+                name="keep_189.mkv",
+                fid="f189_1",
+                is_dir=False,
+                size=1024,
+            ),
+            DriveAccountLsdirCache(
+                account_id=acc_quark.id,
+                drive_type="quark",
+                parent_fid="pq",
+                full_path="/媒体库/电影/沙丘2.mkv",
+                name="沙丘2.mkv",
+                fid="fq_1",
+                is_dir=False,
+                size=2048,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    # 磁盘预先存在：189 正常文件、189 旧孤儿文件、夸克正常文件
+    movie_dir = strm_root / "电影"
+    movie_dir.mkdir(parents=True)
+    (movie_dir / "keep_189.strm").write_text("http://127.0.0.1:5116/dl2/189/电影/keep_189.mkv", encoding="utf-8")
+    (movie_dir / "old_189_orphan.strm").write_text("http://127.0.0.1:5116/dl2/189/电影/old_189_orphan.mkv", encoding="utf-8")
+    (movie_dir / "沙丘2.strm").write_text("http://127.0.0.1:5116/dl2/quark/电影/沙丘2.mkv", encoding="utf-8")
+    manifest = strm_root / f"{dl302_strm._MANIFEST_PREFIX}independent.json"
+    manifest.write_text(
+        json.dumps(["电影/keep_189.strm", "电影/old_189_orphan.strm", "电影/沙丘2.strm"], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "app.services.drive_account_lsdir_scan.refresh_drive_account_lsdir_paths",
+        lambda *a, **kw: SimpleNamespace(scanned_dirs=1, cached_items=1, failed_dirs=0, interrupted=False),
+    )
+    monkeypatch.setattr(
+        "app.services.drive_account_lsdir_scan.scan_is_complete",
+        lambda *a, **kw: True,
+    )
+
+    res = dl302_strm.run_strm_sync(
+        db_session,
+        mode="full",
+        account_ids=[acc_189.id],
+        prune_orphans=True,
+        refresh_first=True,
+    )
+    assert res["ok"] is True
+    assert res["pruned"] == 1
+    assert res["pruned_paths"] == ["电影/old_189_orphan.strm"]
+    assert not (movie_dir / "old_189_orphan.strm").exists()
+    assert (movie_dir / "keep_189.strm").exists()
+    # 核心红线：夸克账号的 .strm 绝对不能被误删，且仍在 manifest 中！
+    assert (movie_dir / "沙丘2.strm").exists()
+    saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+    assert "电影/沙丘2.strm" in saved_manifest
+    assert "电影/keep_189.strm" in saved_manifest
+    assert "电影/old_189_orphan.strm" not in saved_manifest
+
+
+def test_d42_prune_cleans_orphan_artwork_sidecars_but_keeps_active_show(tmp_path):
+    root = tmp_path / "strm"
+    # 1. 空剧目录（仅剩被删的 1 集 + tvshow.nfo / poster.jpg / fanart.jpg / -thumb.jpg）
+    dead_show = root / "电视剧" / "旧剧 (2025)"
+    dead_season = dead_show / "Season 01"
+    dead_season.mkdir(parents=True)
+    (dead_season / "S01E01.strm").write_text("http://127.0.0.1/dl2/189/a.mkv", encoding="utf-8")
+    (dead_season / "S01E01.nfo").write_text("<episodedetails/>", encoding="utf-8")
+    (dead_season / "S01E01-thumb.jpg").write_bytes(b"jpg")
+    (dead_season / "season.nfo").write_text("<season/>", encoding="utf-8")
+    (dead_show / "tvshow.nfo").write_text("<tvshow/>", encoding="utf-8")
+    (dead_show / "poster.jpg").write_bytes(b"poster")
+    (dead_show / "fanart.jpg").write_bytes(b"fanart")
+    (dead_show / "season01-poster.jpg").write_bytes(b"sp")
+
+    # 2. 仍在播剧目录（删 S01E01 但保留 S01E02，目录级 poster.jpg / tvshow.nfo 必须保留）
+    alive_show = root / "电视剧" / "新剧 (2026)"
+    alive_show.mkdir(parents=True)
+    (alive_show / "S01E01.strm").write_text("http://127.0.0.1/dl2/189/b1.mkv", encoding="utf-8")
+    (alive_show / "S01E01-thumb.jpg").write_bytes(b"thumb1")
+    (alive_show / "S01E02.strm").write_text("http://127.0.0.1/dl2/189/b2.mkv", encoding="utf-8")
+    (alive_show / "poster.jpg").write_bytes(b"keep-poster")
+    (alive_show / "tvshow.nfo").write_text("<tvshow/>", encoding="utf-8")
+
+    stats = dl302_strm._write_strm_files(
+        root_dir=str(root),
+        mode="independent",
+        tree={"电视剧/新剧 (2026)/S01E02.strm": "http://127.0.0.1/dl2/189/b2.mkv"},
+        prune_orphans=True,
+    )
+    assert stats["removed_files"] == 2
+    assert stats["removed_sidecars"] >= 6
+    # 旧剧整个空壳目录连带 poster/fanart/tvshow.nfo 已被清空
+    assert not dead_show.exists()
+    # 新剧被删集的同名 thumb 已清理，但剧集目录的 poster.jpg / tvshow.nfo / S01E02.strm 完整保留
+    assert not (alive_show / "S01E01.strm").exists()
+    assert not (alive_show / "S01E01-thumb.jpg").exists()
+    assert (alive_show / "S01E02.strm").exists()
+    assert (alive_show / "poster.jpg").exists()
+    assert (alive_show / "tvshow.nfo").exists()
+
+
+# ---------------------------------------------------------------- D-37 & D-38: 115 上传器 + 跨盘错误码映射
+
+
+def test_d37_ecdh115_cipher_and_lz4_block():
+    cipher = cloud115_upload.Ecdh115Cipher()
+    token = cipher.encode_token(1700000000)
+    assert isinstance(token, str) and len(token) >= 60
+
+    # 测试纯 Python LZ4 解压（纯 literal + 重复回溯 match）
+    # token = (4 << 4) | 0 -> 4 literals "abcd", offset=4, match_len=4 => "abcdabcd"
+    lz4_payload = bytes([0x40]) + b"abcd" + bytes([0x04, 0x00])
+    assert cloud115_upload._lz4_decompress_block(lz4_payload) == b"abcdabcd"
+
+    # 加密/解密闭环
+    raw_block = bytes([len(lz4_payload) & 0xFF, (len(lz4_payload) >> 8) & 0xFF]) + lz4_payload
+    enc = cipher.encrypt(raw_block)
+    assert cipher.decrypt(enc) == b"abcdabcd"
+
+
+def test_d37_cloud115_upload_stream_rapid_and_oss_put(monkeypatch):
+    adapter = Cloud115Adapter(cookie="UID=100;CID=200;SEID=300", no_login=True)
+    payload = b"hello 115 cloud upload test data!"
+    sha1_hex = hashlib.sha1(payload).hexdigest().upper()
+
+    # 1. 秒传命中（status=2）
+    monkeypatch.setattr(
+        cloud115_upload,
+        "init_upload",
+        lambda *a, **kw: {"status": 2, "fileid": "fid_rapid_1", "pickcode": "pc1"},
+    )
+    res_rapid = cloud115_upload.upload_stream(
+        adapter,
+        parent_folder_id="dir_1",
+        file_name="demo.mkv",
+        file_size=len(payload),
+        stream=[payload],
+    )
+    assert res_rapid["ok"] is True
+    assert res_rapid["rapid"] is True
+    assert res_rapid["sha1"] == sha1_hex
+
+    # 2. 未命中秒传（status=1）走 OSS PutObject + x-oss-callback
+    monkeypatch.setattr(
+        cloud115_upload,
+        "init_upload",
+        lambda *a, **kw: {
+            "status": 1,
+            "bucket": "fhnfile",
+            "object": "obj/test.mkv",
+            "callback": {"callback": '{"callbackUrl":"https://115.com/cb"}', "callback_var": '{"x:user":"100"}'},
+        },
+    )
+    monkeypatch.setattr(
+        cloud115_upload,
+        "get_oss_token",
+        lambda *a, **kw: {
+            "AccessKeyID": "ak_test",
+            "AccessKeySecret": "sk_test",
+            "SecurityToken": "sts_test",
+            "Expiration": "",
+        },
+    )
+    monkeypatch.setattr(cloud115_upload, "get_oss_endpoint", lambda *a, **kw: "cn-shenzhen.oss.aliyuncs.com")
+
+    oss_calls = []
+
+    def _fake_put(url, data=None, headers=None, timeout=120):
+        oss_calls.append({"url": url, "len": len(data or b""), "headers": dict(headers or {})})
+        r = MagicMock()
+        r.status_code = 200
+        r.text = json.dumps({"state": True, "data": {"file_id": "fid_oss_9", "pick_code": "pc9", "sha1": sha1_hex}})
+        return r
+
+    monkeypatch.setattr(cloud115_upload.requests, "put", _fake_put)
+    res_oss = cloud115_upload.upload_stream(
+        adapter,
+        parent_folder_id="dir_1",
+        file_name="demo.mkv",
+        file_size=len(payload),
+        stream=[payload],
+    )
+    assert res_oss["ok"] is True
+    assert res_oss["rapid"] is False
+    assert res_oss["file_id"] == "fid_oss_9"
+    assert len(oss_calls) == 1
+    assert oss_calls[0]["url"] == "https://fhnfile.cn-shenzhen.oss.aliyuncs.com/obj/test.mkv"
+    assert oss_calls[0]["headers"]["Authorization"].startswith("OSS ak_test:")
+    assert "x-oss-callback" in oss_calls[0]["headers"]
+    assert "x-oss-callback-var" in oss_calls[0]["headers"]
+    assert oss_calls[0]["headers"]["x-oss-security-token"] == "sts_test"
+
+
+def test_d38_migrate_dl302_and_sync_unsupported_return_structured_400(db_session, monkeypatch):
+    acc_189 = DriveAccount(
+        name="电信A",
+        drive_type="cloud189",
+        cookie="refresh_token=rt;lsdir_cache_path=/媒体库",
+        config_json=json.dumps({"refresh_token": "rt", "lsdir_cache_path": "/媒体库"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+    )
+    acc_quark = DriveAccount(
+        name="夸克B",
+        drive_type="quark",
+        cookie="__puus=ok",
+        config_json=json.dumps({"cookie": "__puus=ok", "lsdir_cache_path": "/媒体库"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add_all([acc_189, acc_quark])
+    db_session.commit()
+
+    # 1. library_migrate 传 transfer_backend=dl302 返回 400 MIGRATE_BACKEND_UNAVAILABLE
+    monkeypatch.setattr(
+        library_migrate,
+        "preflight",
+        lambda *a, **kw: {
+            "ok": True,
+            "scope": "work",
+            "src_account": "电信A",
+            "dst_account": "夸克B",
+            "src_path": "/媒体库/电影/测试 (2026)",
+            "dst_path": "/媒体库/电影/测试 (2026)",
+            "src_files": 1,
+            "src_bytes": 100,
+            "dst_exists": False,
+            "conflict_policy": "skip",
+            "allowed": True,
+            "reason": None,
+        },
+    )
+    with pytest.raises(ApiError) as exc_mig:
+        library_migrate.submit(
+            db_session,
+            work_path="/媒体库/电影/测试 (2026)",
+            src_account_name="电信A",
+            dst_account_name="夸克B",
+            transfer_backend="dl302",
+            dry_run=False,
+        )
+    assert exc_mig.value.code == "MIGRATE_BACKEND_UNAVAILABLE"
+    assert exc_mig.value.http_status == 400
+
+    # 2. sync_executor_dl302 目标为夸克时返回 400 SYNC_BACKEND_UNAVAILABLE（绝不漏 500 RuntimeError）
+    task = SyncTask(
+        uid="sync_test_d38",
+        name="189到夸克",
+        enabled=True,
+        source_type="netdisk",
+        source_path="/媒体库/电影",
+        source_account_id=acc_189.id,
+        target_type="netdisk",
+        target_path="/媒体库/电影",
+        target_account_id=acc_quark.id,
+        mode="one_way",
+        strategy_json="{}",
+    )
+    db_session.add(task)
+    db_session.commit()
+
+    executor = Dl302SyncExecutor(db_session)
+    monkeypatch.setattr(executor, "_read_with_session", lambda loader: loader(db_session))
+    monkeypatch.setattr(executor, "_write_with_session", lambda writer: (writer(db_session), db_session.commit())[0])
+    monkeypatch.setattr(executor, "_refresh_netdisk_endpoints_if_needed", lambda **kw: None)
+    monkeypatch.setattr("app.extensions.runtime.sync_executor_dl302.send_sync_execution_notification", lambda *a, **kw: None)
+    with pytest.raises(ApiError) as exc_sync:
+        executor.run_sync_task(task)
+    assert exc_sync.value.code == "SYNC_BACKEND_UNAVAILABLE"
+    assert exc_sync.value.http_status == 400
+
+
+# ---------------------------------------------------------------- D-40: 路径先验跳过兜底/未分类规则
+
+
+def test_d40_path_prior_skips_fallback_and_uncategorized():
+    rules = [
+        CategoryRule(id=1, media_type="tv", name="韩剧", target="电视剧/韩剧", match_json='{"origin_country":["KR"]}', sort_order=1, enabled=True),
+        CategoryRule(id=2, media_type="tv", name="综艺", target="电视剧/综艺", match_json='{"genre_ids":[10764]}', sort_order=2, enabled=True),
+        CategoryRule(id=3, media_type="tv", name="未分类", target="电视剧/未分类", match_json="{}", sort_order=99, enabled=True),
+        # 即使人工给未分类写了非空条件，也绝不能当路径先验锁死
+        CategoryRule(id=4, media_type="tv", name="未分类剧集", target="电视剧/未分类", match_json='{"genre_ids":[99999]}', sort_order=100, enabled=True),
+    ]
+    # 位于 /媒体库/电视剧/未分类/某韩剧 时，路径先验必须返回 None，交由 TMDB 规则重新归类！
+    segs_uncat = classify.path_segments("/媒体库", "电视剧/未分类/某韩剧 (2026)")
+    assert classify.match_rule_by_path(rules, segs_uncat) is None
+
+    # 位于真实明确分类目录 /媒体库/电视剧/综艺/某综艺 时，路径先验仍正常命中「综艺」
+    segs_variety = classify.path_segments("/媒体库", "电视剧/综艺/某综艺 (2026)")
+    hit = classify.match_rule_by_path(rules, segs_variety)
+    assert hit is not None and hit.name == "综艺"
+
+
+# ---------------------------------------------------------------- D-44: purge-expired 返回 skipped_accounts
+
+
+def test_d44_purge_expired_reports_skipped_115_account(db_session):
+    acc_115 = DriveAccount(
+        name="115主号",
+        drive_type="115",
+        cookie="UID=1;CID=2;SEID=3",
+        enabled=True,
+        runtime_status="active",
+    )
+    acc_ali = DriveAccount(
+        name="阿里备份",
+        drive_type="aliyun",
+        cookie="refresh_token=rt",
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add_all([acc_115, acc_ali])
+    db_session.commit()
+
+    res = drive_trash.purge_expired_soft_delete_items(db_session, account_id=acc_115.id, trigger="manual")
+    assert res["ok"] is True
+    assert res["purged"] == 0
+    assert len(res["skipped_accounts"]) == 1
+    assert res["skipped_accounts"][0]["account"] == "115主号"
+    assert res["skipped_accounts"][0]["reason"] == "recycle_auto_clean_disabled"
+    assert "115" in res["message"] and "定时自动清空回收站" in res["message"]
+
+    res_ali = drive_trash.purge_expired_soft_delete_items(db_session, account_id=acc_ali.id, trigger="manual")
+    assert res_ali["ok"] is True
+    assert len(res_ali["skipped_accounts"]) == 1
+    assert res_ali["skipped_accounts"][0]["reason"] == "supports_recycle=false"
+    assert "App" in res_ali["message"]
+
+
+def test_overview_includes_dl2_p50_ms(db_session):
+    from app.api.routes.overview import _build_overview_payload
+    from app.services.dl2_redirect import dl2_stats
+
+    dl2_stats.record_success(drive="115", cache_hit=False, elapsed_ms=35.0)
+    payload = _build_overview_payload(db_session, hours=24)
+    assert "dl2" in payload
+    assert payload["dl2"]["p50_ms"] is not None
+    assert payload["dl2"]["sample_count"] >= 1
+
+
+# ---------------------------------------------------------------- 库内重整异步后台任务 / 进度 / 熔断 / 目录缓存
+
+
+def test_task_heartbeat_string_fraction_and_dedup_outer_long_task(db_session):
+    from app.services import operation_logs, task_heartbeat
+
+    with task_heartbeat.start_task(
+        "long_task:library_repair:apply:test_outer",
+        kind="long_task",
+        module="library_repair",
+        action="apply",
+        name="库内重整应用",
+        stage="apply",
+        progress="正在执行",
+    ):
+        with task_heartbeat.start_task(
+            "library_repair:apply:/媒体库",
+            kind="library_repair",
+            module="library_repair",
+            action="apply",
+            name="库内重整执行（/媒体库）",
+            stage="apply",
+        ) as inner_hb:
+            inner_hb.beat("apply", progress="15/120")
+            running = operation_logs.list_running_operations(db_session)
+            matched = [it for it in running["items"] if it["module"] == "library_repair" and it["action"] == "apply"]
+            # 外层空进度 @long_task 必须被去重，只留下带真实 15/120 的内层心跳
+            assert len(matched) == 1
+            assert matched[0]["progress"]["done"] == 15
+            assert matched[0]["progress"]["total"] == 120
+
+
+def test_library_repair_apply_circuit_breaker_and_dir_cache(db_session, monkeypatch):
+    from app.services.library_repair import service as lr_service
+
+    # 1. 同目标目录查重缓存：5 个文件移入同一目录只调 1 次 list_dir_names
+    list_calls = {"count": 0}
+
+    class _OkAdapter:
+        DRIVE_TYPE = "cloud189"
+        supports_move = True
+
+        def mkdir(self, _p):
+            return {"code": 0, "data": {"fid": "dst_dir_fid"}}
+
+        def rename(self, _fid, _name):
+            return {"code": 0}
+
+        def move_files(self, _fids, _to):
+            return {"code": 0}
+
+    monkeypatch.setattr(lr_service.applier, "ensure_dir_path", lambda *a, **kw: "dst_dir_fid")
+
+    def _counting_list_dir_names(*a, **kw):
+        list_calls["count"] += 1
+        return set()
+
+    monkeypatch.setattr(lr_service.applier, "list_dir_names", _counting_list_dir_names)
+
+    ok_items = [
+        {
+            "action": "move",
+            "src_fid": f"fid_{i}",
+            "src_path": f"/媒体库/源/ep{i}.mkv",
+            "dst_path": f"/媒体库/目标/ep{i}.mkv",
+        }
+        for i in range(5)
+    ]
+    res_ok = lr_service.apply_library_repair(
+        db_session,
+        items=ok_items,
+        root="/媒体库",
+        refresh_strm=False,
+        adapter_override=_OkAdapter(),
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["moved"] == 5
+    assert list_calls["count"] == 1
+
+    # 2. 连续失败熔断：8 个持续失败项 + limit=3 -> 第 3 次失败后立即熔断停止
+    class _FailAdapter(_OkAdapter):
+        def move_files(self, _fids, _to):
+            return {"code": 1, "message": "upstream error"}
+
+    fail_items = [
+        {
+            "action": "move",
+            "src_fid": f"bad_{i}",
+            "src_path": f"/媒体库/源/bad{i}.mkv",
+            "dst_path": f"/媒体库/目标/bad{i}.mkv",
+        }
+        for i in range(8)
+    ]
+    res_cb = lr_service.apply_library_repair(
+        db_session,
+        items=fail_items,
+        root="/媒体库",
+        refresh_strm=False,
+        adapter_override=_FailAdapter(),
+        max_consecutive_failures=3,
+    )
+    assert res_cb["ok"] is False
+    assert res_cb["circuit_broken"] is True
+    assert res_cb["failed"] == 3
+
+
+def test_library_repair_apply_cancel_event_stops_gracefully(db_session, monkeypatch):
+    import threading
+    from app.services.library_repair import service as lr_service
+
+    cancel_ev = threading.Event()
+    moved_seen = []
+
+    class _SlowAdapter:
+        DRIVE_TYPE = "cloud189"
+        supports_move = True
+
+        def move_files(self, fids, _to):
+            moved_seen.append(fids[0])
+            if len(moved_seen) >= 2:
+                cancel_ev.set()
+            return {"code": 0}
+
+    monkeypatch.setattr(lr_service.applier, "ensure_dir_path", lambda *a, **kw: "dst_dir_fid")
+    monkeypatch.setattr(lr_service.applier, "list_dir_names", lambda *a, **kw: set())
+
+    items = [
+        {
+            "action": "move",
+            "src_fid": f"f_{i}",
+            "src_path": f"/媒体库/源/e{i}.mkv",
+            "dst_path": f"/媒体库/目标/e{i}.mkv",
+        }
+        for i in range(6)
+    ]
+    res = lr_service.apply_library_repair(
+        db_session,
+        items=items,
+        root="/媒体库",
+        refresh_strm=False,
+        adapter_override=_SlowAdapter(),
+        cancel_event=cancel_ev,
+    )
+    assert res["cancelled"] is True
+    assert res["moved"] == 2
+    assert res["batch_id"] > 0
+
+
+# ---------------------------------------------------------------- D-45: 跨盘 native 同步 DetachedInstanceError 回归
+
+
+def test_d45_native_sync_189_to_115_no_detached_instance_and_monotonic_progress(db_session, monkeypatch):
+    from contextlib import contextmanager
+    from app.extensions.runtime import sync_executor_dl302 as sync_mod
+
+    acc_189 = DriveAccount(
+        name="电信主号",
+        drive_type="cloud189",
+        cookie="refresh_token=rt189",
+        config_json=json.dumps({"refresh_token": "rt189", "lsdir_cache_path": "/媒体库"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+    )
+    acc_115 = DriveAccount(
+        name="115主号",
+        drive_type="115",
+        cookie="UID=1;CID=2;SEID=3",
+        config_json=json.dumps({"cookie": "UID=1;CID=2;SEID=3", "lsdir_cache_path": "/测试"}, ensure_ascii=False),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add_all([acc_189, acc_115])
+    db_session.commit()
+
+    task = SyncTask(
+        uid="sync_test_d45",
+        name="189到115",
+        enabled=True,
+        source_type="netdisk",
+        source_path="/媒体库/电视剧/冬季 (2026)",
+        source_account_id=acc_189.id,
+        target_type="netdisk",
+        target_path="/测试/跨盘测试",
+        target_account_id=acc_115.id,
+        mode="one_way",
+        strategy_json="{}",
+    )
+    db_session.add(task)
+    db_session.commit()
+
+    # 精确复现生产触发条件：离开 SessionLocal() 时 expunge_all + resolve_write_adapter 内部 commit
+    @contextmanager
+    def _fake_session_local():
+        try:
+            yield db_session
+        finally:
+            db_session.expire_all()
+            db_session.expunge_all()
+
+    monkeypatch.setattr(sync_mod, "SessionLocal", _fake_session_local)
+    monkeypatch.setattr(sync_mod, "send_sync_execution_notification", lambda *a, **kw: None)
+
+    class _DummyAdapter:
+        def mkdir(self, _p):
+            return {"code": 0, "data": {"fid": "dir_115"}}
+
+        def ls_dir(self, _fid="0", **kw):
+            return {"code": 0, "data": {"list": []}}
+
+    def _fake_resolve(db, name):
+        db.commit()  # 复现 resolve_write_adapter 内部 commit 导致 ORM 属性过期
+        return _DummyAdapter(), name
+
+    monkeypatch.setattr("app.services.account_resolver.resolve_write_adapter", _fake_resolve)
+    monkeypatch.setattr(
+        library_migrate,
+        "_collect",
+        lambda _ad, _root: (
+            [
+                {"rel": "Season 01/冬季.S01E01.mkv", "size": 1000, "fid": "f1"},
+                {"rel": "Season 01/冬季.S01E02.mkv", "size": 2000, "fid": "f2"},
+            ],
+            3000,
+        ),
+    )
+    monkeypatch.setattr(library_migrate, "_list_entries", lambda _ad, _dir: [])
+
+    opened_urls: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"Content-Length": "1000"}
+
+        def iter_content(self, chunk_size=1024):
+            yield b"x" * 1000
+
+        def close(self):
+            return None
+
+    def _fake_requests_get(url, **kw):
+        opened_urls.append(url)
+        return _FakeResp()
+
+    monkeypatch.setattr(library_migrate.requests, "get", _fake_requests_get)
+
+    observed_done_bytes: list[int] = []
+
+    def _fake_115_upload(_ad, *, file_size, progress_cb=None, stream=None, stream_reopener=None, **kw):
+        # D-47: 验证延迟打开源流（stream=None），触发 stream_reopener 时同样验证 D-45 无 DetachedInstanceError
+        assert stream is None
+        if callable(stream_reopener):
+            list(stream_reopener())
+        if callable(progress_cb):
+            progress_cb(file_size // 2, file_size)
+            progress_cb(file_size, file_size)
+        return {"ok": True, "rapid": False, "file_id": "new_fid"}
+
+    monkeypatch.setattr(cloud115_upload, "upload_stream", _fake_115_upload)
+
+    executor = Dl302SyncExecutor(db_session)
+    monkeypatch.setattr(executor, "_read_with_session", lambda loader: loader(db_session))
+    monkeypatch.setattr(executor, "_write_with_session", lambda writer: (writer(db_session), db_session.commit())[0])
+    monkeypatch.setattr(executor, "_refresh_netdisk_endpoints_if_needed", lambda **kw: None)
+    monkeypatch.setattr(executor, "_trigger_post_sync_lsdir_refresh", lambda **kw: None)
+    monkeypatch.setattr(executor, "_sync_file_rows", lambda *a, **kw: None)
+
+    orig_emit = executor._emit_progress
+
+    def _spy_emit(log, stats, event=None):
+        observed_done_bytes.append(int(stats.get("done_bytes", 0) or 0))
+        return orig_emit(log, stats, event=event)
+
+    monkeypatch.setattr(executor, "_emit_progress", _spy_emit)
+
+    exe = executor.run_sync_task(task)
+    assert exe.status == "success"
+    final_stats = json.loads(exe.stats_json or "{}")
+    assert final_stats["copied_files"] == 2
+    assert final_stats["failed_files"] == 0
+    assert final_stats["done_bytes"] == 3000
+    assert len(final_stats.get("recent_events") or []) >= 4
+    # 验证 done_bytes 严格单调不减
+    assert observed_done_bytes == sorted(observed_done_bytes)
+    assert len(opened_urls) == 2
+
+
+def test_d45_open_source_stream_translates_detached_instance(monkeypatch):
+    from sqlalchemy.orm.exc import DetachedInstanceError
+
+    def _raise_detached(*_a, **_kw):
+        raise DetachedInstanceError("detached")
+
+    monkeypatch.setattr(library_migrate, "_build_source_dl_urls", _raise_detached)
+    with pytest.raises(ApiError) as exc:
+        library_migrate._open_source_stream(object(), object(), full_path="/媒体库/a.mkv", fid="f1")
+    assert exc.value.code == "NATIVE_SOURCE_ROW_DETACHED"
+
+
+# ---------------------------------------------------------------- v2.37.1: 全仓限流防封号与有界线程池加固
+
+
+def test_v2371_global_adapter_throttle_shared_across_instances(monkeypatch):
+    from app.extensions.adapters.base_adapter import reset_global_rate_limit_slots
+    from app.extensions.adapters.cloud189_adapter import Cloud189Adapter
+    from app.extensions.adapters.quark_adapter import QuarkAdapter
+
+    reset_global_rate_limit_slots()
+    q1 = QuarkAdapter(cookie="shared_quark_cookie_abc", no_login=True)
+    q2 = QuarkAdapter(cookie="shared_quark_cookie_abc", no_login=True)
+    c189 = Cloud189Adapter(cookie="cookie_189_xyz", no_login=True)
+
+    # 默认间隔已从过激的 0.05-0.10s 提升至安全区间
+    assert q1._rate_limit_min_interval >= 0.20
+    assert c189._rate_limit_min_interval >= 0.15
+    # 同驱动+同账号指纹的两个独立实例必须共享同一全局锁与时间戳槽位
+    assert q1._rate_limit_lock is q2._rate_limit_lock
+    assert q1._global_last_request_box is q2._global_last_request_box
+
+    slept: list[float] = []
+    monkeypatch.setattr("app.extensions.adapters.base_adapter.time.sleep", lambda s: slept.append(float(s)))
+    q1._throttle_request()
+    q2._throttle_request()
+    assert slept and slept[0] > 0.0
+    reset_global_rate_limit_slots()
+
+
+def test_v2371_authenticated_site_hourly_quota_and_429_abort(monkeypatch):
+    from app.services import resource_search_providers as rsp
+
+    rsp.reset_authenticated_site_rate_state()
+    monkeypatch.setenv("RESOURCE_SEARCH_JUYING_HOURLY_LIMIT", "2")
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code=200, text="{}"):
+            self.status_code = status_code
+            self.text = text
+            self.headers = {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return json.loads(self.text)
+
+    def _fake_get(url, **_kw):
+        calls.append(url)
+        if "/api/read/v1/movies/" in url:
+            return _FakeResp(200, json.dumps({"results": [{"id": 1, "title": "A"}, {"id": 2, "title": "B"}]}))
+        return _FakeResp(200, json.dumps({"resources": []}))
+
+    monkeypatch.setattr(rsp.requests, "get", _fake_get)
+    prov = rsp.JuyingProvider()
+    # 1次列表 + 1次详情已用满 2 次小时配额，第 2 部详情应被配额拦截
+    res1 = prov.search("三体", 0, config={"server": "https://www.jying.top", "token": "my_api_key"})
+    assert res1.error is None
+    assert len(calls) == 2
+
+    # 再搜一次直接返回 RateLimited 且不再发网络请求
+    res2 = prov.search("三体2", 0, config={"server": "https://www.jying.top", "token": "my_api_key"})
+    assert res2.error_class == "RateLimited"
+    assert len(calls) == 2
+
+    # RE0 详情页遇 429 应立即中止剩余详情抓包
+    rsp.reset_authenticated_site_rate_state()
+    re0_calls = []
+
+    def _fake_re0_get(url, **_kw):
+        re0_calls.append(url)
+        if "/search" in url:
+            return _FakeResp(200, '<a href="/movie/m111111">A</a><a href="/movie/m222222">B</a>')
+        return _FakeResp(429, "Too Many Requests")
+
+    monkeypatch.setattr(rsp.requests, "get", _fake_re0_get)
+    re0_res = rsp.Re0Provider().search("三体", 0, config={"server": "https://re0.me", "token": "session=abc; cf_clearance=xyz"})
+    assert re0_res.error is None
+    assert len(re0_calls) == 2  # 1 search + 1 detail(429 -> break)
+    rsp.reset_authenticated_site_rate_state()
+
+
+def test_v2371_telegram_queue_and_share_preview_and_dl2_prewarm(monkeypatch):
+    from app.services import dl2_redirect, share_preview_batch, telegram_capture
+    from app.services.monitor_organize import runner as mo_runner
+
+    # 1) TG 捕获转存单通道有界队列 + 同任务去重
+    assert telegram_capture._TG_SHARE_EXECUTOR._max_workers == 1
+    with telegram_capture._TG_QUEUE_LOCK:
+        telegram_capture._TG_PENDING_TASK_IDS.add(999001)
+    try:
+        assert telegram_capture._run_share_task_async(999001) is False
+    finally:
+        with telegram_capture._TG_QUEUE_LOCK:
+            telegram_capture._TG_PENDING_TASK_IDS.discard(999001)
+
+    # 2) 分享批量预览分盘并发上限（115 强制串行 1，其余上限 2）
+    assert share_preview_batch._resolve_preview_workers("115", 6, 10) == 1
+    assert share_preview_batch._resolve_preview_workers("quark", 6, 10) == 2
+    assert share_preview_batch._resolve_preview_workers("cloud189", 6, 10) == 2
+
+    # 3) dl2 预热默认跳过 115（ua_bound=True），保留 189；且在途单飞锁防重叠触发
+    urls = [
+        "http://127.0.0.1:5116/dl2/115/Movies/A.mkv",
+        "http://127.0.0.1:5116/dl2/189/Movies/B.mkv",
+    ]
+    targets_default = dl2_redirect.extract_dl2_prewarm_targets(urls)
+    assert targets_default == [("189", "Movies/B.mkv")]
+    targets_with_ua = dl2_redirect.extract_dl2_prewarm_targets(urls, include_ua_bound=True)
+    assert len(targets_with_ua) == 2
+
+    monkeypatch.setattr(dl2_redirect, "_PREWARM_INFLIGHT", True)
+    assert dl2_redirect.prewarm_dl2_urls_async(urls, force_in_testing=True) == 0
+
+    # 4) 监控整理使用有界线程池 + _call_with_retry 429 退避
+    assert mo_runner._ORGANIZE_EXECUTOR._max_workers == 2
+    monkeypatch.delenv("XXM_TESTING", raising=False)
+    retry_sleeps: list[float] = []
+    monkeypatch.setattr("app.services.monitor_organize.applier.time.sleep", lambda s: retry_sleeps.append(float(s)))
+    attempts = {"n": 0}
+
+    def _flaky_429():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        return "ok"
+
+    assert applier._call_with_retry(_flaky_429, retries=2) == "ok"
+    assert retry_sleeps == [1.5]
+
+
+# ---------------------------------------------------------------- v2.37.2: D-46 / D-47 / D-48 / D-49
+
+
+def test_d46_cloud115_init_upload_uses_10digit_seconds_and_refreshes_stale_userkey(monkeypatch):
+    from urllib.parse import parse_qs
+
+    adapter = Cloud115Adapter(cookie="UID=100;CID=200;SEID=300", no_login=True)
+    # 预先放入过期的 userkey 缓存
+    adapter._upload_info_cache = {"user_id": "100", "userkey": "stale_old_key", "size_limit": 0}
+    refresh_calls = {"n": 0}
+    captured_forms: list[dict[str, str]] = []
+    captured_k_ec: list[str] = []
+
+    def _fake_uploadinfo_post(url, headers=None, params=None, data=None, timeout=15):
+        if "uploadinfo" in url:
+            refresh_calls["n"] += 1
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {"user_id": "100", "userkey": "fresh_valid_key_123456", "size_limit": 0}
+            return r
+        # initupload.php
+        captured_k_ec.append(str((params or {}).get("k_ec") or ""))
+        r = MagicMock()
+        r.status_code = 200
+        if len(captured_k_ec) == 1:
+            r.content = json.dumps({"statuscode": 400, "statusmsg": "token invalid"}).encode("utf-8")
+        else:
+            r.content = json.dumps({"status": 1, "statuscode": 0, "bucket": "b1", "object": "o1"}).encode("utf-8")
+        return r
+
+    orig_encrypt = cloud115_upload.Ecdh115Cipher.encrypt
+
+    def _spy_encrypt(self, plain: bytes) -> bytes:
+        parsed = {k: v[0] for k, v in parse_qs(plain.decode("utf-8")).items()}
+        captured_forms.append(parsed)
+        return orig_encrypt(self, plain)
+
+    monkeypatch.setattr(cloud115_upload.requests, "post", _fake_uploadinfo_post)
+    monkeypatch.setattr(cloud115_upload.Ecdh115Cipher, "encrypt", _spy_encrypt)
+
+    sha1_lower = hashlib.sha1(b"d46-sample").hexdigest().lower()
+    res = cloud115_upload.init_upload(
+        adapter,
+        parent_folder_id="12345",
+        file_name="movie.mkv",
+        file_size=1024,
+        file_sha1=sha1_lower,
+    )
+    assert res["status"] == 1
+    assert refresh_calls["n"] == 1
+    assert len(captured_forms) == 2
+    # 关键验证 1：t 必须是 10 位秒级时间戳（不溢出 uint32），fileid 保持大写
+    for f in captured_forms:
+        assert len(f["t"]) == 10 and f["t"].isdigit()
+        assert int(f["t"]) < 0xFFFFFFFF
+        assert f["fileid"] == sha1_lower.upper()
+    # 关键验证 2：刷新 userkey 后 sig 重新计算并发生变化
+    assert captured_forms[0]["sig"] != captured_forms[1]["sig"]
+
+
+def test_d47_cloud115_upload_stream_preflight_before_downloading_large_file(monkeypatch):
+    adapter = Cloud115Adapter(cookie="UID=100;CID=200;SEID=300", no_login=True)
+    stream_opened = {"n": 0}
+
+    def _never_open():
+        stream_opened["n"] += 1
+        yield b"should_not_be_read"
+
+    # 1) 大文件无预知 SHA1 且超出 size_limit：必须在打开源流前直接失败（0 字节下载）
+    monkeypatch.setattr(
+        cloud115_upload,
+        "get_upload_info",
+        lambda *_a, **_kw: {"user_id": "100", "userkey": "uk", "size_limit": 1024 * 1024 * 1024},
+    )
+    with pytest.raises(cloud115_upload.Cloud115UploadError, match="上限"):
+        cloud115_upload.upload_stream(
+            adapter,
+            parent_folder_id="0",
+            file_name="huge.mkv",
+            file_size=2 * 1024 * 1024 * 1024,
+            stream=None,
+            stream_reopener=_never_open,
+        )
+    assert stream_opened["n"] == 0
+
+    # 2) 已知 SHA1 命中秒传：直接先 init_upload，全程不打开源流（0 字节下载）
+    monkeypatch.setattr(
+        cloud115_upload,
+        "init_upload",
+        lambda *_a, **_kw: {"status": 2, "fileid": "fid_rapid", "pickcode": "pc_rapid"},
+    )
+    out = cloud115_upload.upload_stream(
+        adapter,
+        parent_folder_id="0",
+        file_name="cached.mkv",
+        file_size=1600 * 1024 * 1024,
+        stream=None,
+        file_sha1="A" * 40,
+        stream_reopener=_never_open,
+    )
+    assert out["rapid"] is True
+    assert stream_opened["n"] == 0
+
+
+def test_d48_library_repair_apply_rejects_out_of_root_with_400(db_session):
+    from app.services.library_repair import apply_library_repair, submit_library_repair_apply_job
+
+    bad_items = [
+        {
+            "action": "move",
+            "src_fid": "f1",
+            "src_path": "/测试/越界文件.mkv",
+            "dst_path": "/媒体库/电影/越界文件.mkv",
+        }
+    ]
+    # 同步 apply 必须直接抛 400 LIBRARY_REPAIR_PATH_OUT_OF_ROOT，不落入 failed=1
+    with pytest.raises(ApiError) as exc1:
+        apply_library_repair(db_session, root="/媒体库", items=bad_items, dry_run=False)
+    assert exc1.value.http_status == 400
+    assert exc1.value.code == "LIBRARY_REPAIR_PATH_OUT_OF_ROOT"
+
+    # 异步 submit 也必须同步拦截返 400，不创建后台任务
+    with pytest.raises(ApiError) as exc2:
+        submit_library_repair_apply_job(db_session, root="/媒体库", items=bad_items, dry_run=False)
+    assert exc2.value.http_status == 400
+    assert exc2.value.code == "LIBRARY_REPAIR_PATH_OUT_OF_ROOT"
+
+
+def test_drama_auto_delete_on_complete_toggle_safety_and_deletion(db_session, monkeypatch):
+    from datetime import datetime, timezone
+    from app.models.operation_log import OperationLog
+    from app.models.sync_task_drama_link import SyncTaskDramaLink
+    from app.models.task import Task
+    from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+    from app.services import drama_update_progress as dup
+
+    tmdb_stub = {"status": "Returning Series", "last_episode_to_air": {"season_number": 1, "episode_number": 12, "air_date": "2026-01-01"}}
+    monkeypatch.setattr(
+        "app.services.tmdb_cache.get_tmdb_detail_cached",
+        lambda _db, *, media_type, tmdb_id: (True, dict(tmdb_stub), [], [], None),
+    )
+
+    def _mk_task(uid: str, *, auto_del: bool, media_type: str = "tv", tmdb_id: int = 1001, saved_ep: int = 12):
+        t = Task(
+            task_uid=uid,
+            task_type="drama",
+            taskname=f"剧集-{uid}",
+            shareurl="https://pan.quark.cn/s/demo",
+            savepath=f"/媒体库/{uid}",
+            tmdb_id=tmdb_id,
+            tmdb_media_type=media_type,
+            enabled=True,
+            extra_json=json.dumps({"auto_delete_on_complete": auto_del}, ensure_ascii=False),
+        )
+        db_session.add(t)
+        db_session.flush()
+        db_session.add(SyncTaskDramaLink(sync_task_uid="sync_u1", task_uid=uid, sort_order=0))
+        if media_type == "tv":
+            snap = TaskSavepathSnapshot(
+                task_uid=uid,
+                savepath=f"/媒体库/{uid}",
+                files_json="[]",
+                file_count=saved_ep,
+                saved_latest_season=1,
+                saved_latest_episode=saved_ep,
+                captured_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            db_session.add(snap)
+        db_session.commit()
+        return t
+
+    # 1) 开关关闭：即使已完结且追平也绝不删除
+    tmdb_stub["status"] = "Ended"
+    t_off = _mk_task("uid_off", auto_del=False, saved_ep=12)
+    ok_off, _ = dup.maybe_auto_delete_completed_drama_task(db_session, t_off.id, execution=SimpleNamespace(status="success"))
+    assert ok_off is False
+    assert db_session.get(Task, t_off.id) is not None
+
+    # 2) 开关开启但连载中（Returning Series）：绝不删除
+    tmdb_stub["status"] = "Returning Series"
+    t_airing = _mk_task("uid_airing", auto_del=True, saved_ep=12)
+    ok_air, _ = dup.maybe_auto_delete_completed_drama_task(db_session, t_airing.id, execution=SimpleNamespace(status="success"))
+    assert ok_air is False
+    assert db_session.get(Task, t_airing.id) is not None
+
+    # 3) 开关开启 + 已完结但仍落后（saved=8 / latest=12）：绝不删除
+    tmdb_stub["status"] = "Ended"
+    t_behind = _mk_task("uid_behind", auto_del=True, saved_ep=8)
+    ok_beh, _ = dup.maybe_auto_delete_completed_drama_task(db_session, t_behind.id, execution=SimpleNamespace(status="success"))
+    assert ok_beh is False
+    assert db_session.get(Task, t_behind.id) is not None
+
+    # 4) 开关开启 + 已完结且追至最新 + 执行失败/partial：绝不删除
+    t_fail = _mk_task("uid_fail", auto_del=True, saved_ep=12)
+    ok_fail, _ = dup.maybe_auto_delete_completed_drama_task(db_session, t_fail.id, execution=SimpleNamespace(status="partial"))
+    assert ok_fail is False
+    assert db_session.get(Task, t_fail.id) is not None
+
+    # 5) 开关开启 + 已完结且追至最新 + success：自动删除任务、清理关联链接并写操作日志
+    t_done = _mk_task("uid_done", auto_del=True, saved_ep=12)
+    tid_done = t_done.id
+    ok_done, reason_done = dup.maybe_auto_delete_completed_drama_task(
+        db_session, tid_done, execution=SimpleNamespace(status="success"), trigger="scheduler"
+    )
+    db_session.commit()
+    assert ok_done is True
+    assert "S01E12" in reason_done
+    assert db_session.get(Task, tid_done) is None
+    assert db_session.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == "uid_done").count() == 0
+    oplog = (
+        db_session.query(OperationLog)
+        .filter(OperationLog.module == "drama", OperationLog.action == "auto_delete_completed", OperationLog.target_id == str(tid_done))
+        .first()
+    )
+    assert oplog is not None
+
+    # 6) 电影任务 + 开关开启 + 本次转存成功：自动删除
+    t_movie = _mk_task("uid_movie", auto_del=True, media_type="movie", tmdb_id=2002)
+    tid_movie = t_movie.id
+    ok_mv, _ = dup.maybe_auto_delete_completed_drama_task(
+        db_session, tid_movie, execution=SimpleNamespace(status="success", _has_new_files=True), trigger="manual_stream"
+    )
+    db_session.commit()
+    assert ok_mv is True
+    assert db_session.get(Task, tid_movie) is None
+
+
+def test_d46_sorted_form_encoding_and_status7_and_stream_truncation(monkeypatch):
+    adapter = Cloud115Adapter(cookie="UID=100;CID=200;SEID=300", no_login=True)
+    adapter._upload_info_cache = {"user_id": "100", "userkey": "uk_test_1234", "size_limit": 0}
+    raw_plains: list[str] = []
+
+    orig_encrypt = cloud115_upload.Ecdh115Cipher.encrypt
+
+    def _spy_encrypt(self, plain: bytes) -> bytes:
+        raw_plains.append(plain.decode("utf-8"))
+        return orig_encrypt(self, plain)
+
+    step = {"n": 0}
+
+    def _fake_post(url, headers=None, params=None, data=None, timeout=20):
+        step["n"] += 1
+        r = MagicMock()
+        r.status_code = 200
+        if step["n"] == 1:
+            r.content = json.dumps(
+                {"status": 7, "statuscode": 701, "sign_key": "sk_abc", "sign_check": "0-15"}
+            ).encode("utf-8")
+        else:
+            r.content = json.dumps({"status": 2, "statuscode": 0, "fileid": "f_ok", "pickcode": "pc_ok"}).encode("utf-8")
+        return r
+
+    monkeypatch.setattr(cloud115_upload.Ecdh115Cipher, "encrypt", _spy_encrypt)
+    monkeypatch.setattr(cloud115_upload.requests, "post", _fake_post)
+
+    # 1) status=7 完整闭环：无论 STEP 1（无 preid）还是 STEP 2（带 sign_key/sign_val），最后一个键必须是 userid（绝不能是 token 或 sign_val）
+    res = cloud115_upload.init_upload(
+        adapter,
+        parent_folder_id="123",
+        file_name="冬季.S01E02.mkv",
+        file_size=1024,
+        file_sha1="A" * 40,
+        pre_sha1="",
+        sign_range_reader=lambda s, e: b"0123456789abcdef"[s : e + 1],
+    )
+    assert res["status"] == 2
+    assert len(raw_plains) == 2
+    for qs in raw_plains:
+        keys = [part.split("=", 1)[0] for part in qs.split("&")]
+        assert keys == sorted(keys)
+        assert keys[-1] == "userid"
+
+    # 2) status=7 但未提供 sign_range_reader 时必须明确抛错，绝不静默返回
+    step["n"] = 0
+    with pytest.raises(cloud115_upload.Cloud115UploadError, match="sign_range_reader"):
+        cloud115_upload.init_upload(
+            adapter,
+            parent_folder_id="123",
+            file_name="x.mkv",
+            file_size=1024,
+            file_sha1="A" * 40,
+            sign_range_reader=None,
+        )
+
+    # 3) upload_stream 上游源流截断（期望 1000 B，实读 10 B）直接中止报错
+    with pytest.raises(cloud115_upload.Cloud115UploadError, match="源流不完整"):
+        cloud115_upload.upload_stream(
+            adapter,
+            parent_folder_id="123",
+            file_name="trunc.mkv",
+            file_size=1000,
+            stream=[b"0123456789"],
+        )
+
+
+def test_v2375_stop_completed_includes_movies_and_card_run_stream_auto_deletes(db_session, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from app.api.routes import tasks as tasks_route
+    from app.models.task import Task
+    from app.models.tmdb_media_cache import TMDBMediaCache
+
+    lang, plang = tasks_route._tmdb_lang_pair(db_session)
+    db_session.add_all(
+        [
+            TMDBMediaCache(
+                media_type="movie",
+                tmdb_id=9001,
+                language=lang,
+                poster_language=plang,
+                display_title="电影A",
+                status="Released",
+                payload_json=json.dumps({"id": 9001, "status": "Released", "title": "电影A"}, ensure_ascii=False),
+            ),
+            TMDBMediaCache(
+                media_type="movie",
+                tmdb_id=9002,
+                language=lang,
+                poster_language=plang,
+                display_title="电影B",
+                status="Released",
+                payload_json=json.dumps({"id": 9002, "status": "Released", "title": "电影B"}, ensure_ascii=False),
+            ),
+        ]
+    )
+    t_mv_del = Task(
+        task_uid="uid_mv_del",
+        task_type="drama",
+        taskname="电影A",
+        shareurl="https://pan.quark.cn/s/mva",
+        savepath="/转存目录",
+        enabled=True,
+        tmdb_id=9001,
+        tmdb_media_type="movie",
+        transferred_history_json=json.dumps([{"file_name": "电影A.mkv"}], ensure_ascii=False),
+        extra_json=json.dumps({"auto_delete_on_complete": True}, ensure_ascii=False),
+    )
+    t_mv_stop = Task(
+        task_uid="uid_mv_stop",
+        task_type="drama",
+        taskname="电影B",
+        shareurl="https://pan.quark.cn/s/mvb",
+        savepath="/转存目录",
+        enabled=True,
+        tmdb_id=9002,
+        tmdb_media_type="movie",
+        transferred_history_json=json.dumps([{"file_name": "电影B.mkv"}], ensure_ascii=False),
+        extra_json=json.dumps({"auto_delete_on_complete": False}, ensure_ascii=False),
+    )
+    db_session.add_all([t_mv_del, t_mv_stop])
+    db_session.commit()
+    id_del, id_stop = t_mv_del.id, t_mv_stop.id
+
+    fake_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={"user-agent": "pytest"})
+    fake_cur = SimpleNamespace(user=SimpleNamespace(id=1, username="admin"))
+
+    # 1) stop-completed 同时覆盖已上映电影（Released）：开自删的删掉，未开的停用
+    out = tasks_route.post_stop_completed_drama_tasks(fake_req, current=fake_cur, db=db_session)
+    assert out.checked >= 2
+    assert out.deleted == 1
+    assert out.stopped == 1
+    assert db_session.get(Task, id_del) is None
+    rem = db_session.get(Task, id_stop)
+    assert rem is not None and rem.enabled is False
+
+    # 2) 卡片「▶ 运行」调用的 POST /api/tasks/run/stream 执行成功后触发自动删除，并在 done 事件带 task_deleted=True
+    t_card = Task(
+        task_uid="uid_mv_card_stream",
+        task_type="drama",
+        taskname="电影卡片运行测试",
+        shareurl="https://pan.quark.cn/s/mvc",
+        savepath="/转存目录",
+        enabled=True,
+        tmdb_id=9001,
+        tmdb_media_type="movie",
+        transferred_history_json=json.dumps([{"file_name": "电影A.mkv"}], ensure_ascii=False),
+        extra_json=json.dumps({"auto_delete_on_complete": True}, ensure_ascii=False),
+    )
+    db_session.add(t_card)
+    db_session.commit()
+    id_card = t_card.id
+
+    class _SessionProxy:
+        def __enter__(self):
+            return db_session
+
+        def __exit__(self, *args):
+            return False
+
+        def close(self):
+            return None
+
+        def __getattr__(self, name):
+            return getattr(db_session, name)
+
+    monkeypatch.setattr(tasks_route, "SessionLocal", lambda: _SessionProxy())
+    fake_exe = SimpleNamespace(
+        id=999,
+        task_id=id_card,
+        status="success",
+        started_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(timezone.utc),
+        tree_summary=None,
+        message="ok",
+        stage="完成",
+        run_log="ok",
+        adapter_snapshot=None,
+        plugins_snapshot=None,
+        adapter_snapshot_json=None,
+        plugins_snapshot_json=None,
+        tree_summary_json=None,
+        _has_new_files=False,
+    )
+    monkeypatch.setattr(tasks_route.TaskExecutor, "run_task", lambda self, *a, **kw: fake_exe)
+
+    from app.schemas.task import TaskCreateIn
+
+    payload = TaskCreateIn(
+        task_uid="uid_mv_card_stream",
+        task_type="drama",
+        taskname="电影卡片运行测试",
+        shareurl="https://pan.quark.cn/s/mvc",
+        savepath="/转存目录",
+        tmdb_id=9001,
+        tmdb_media_type="movie",
+        extra={"auto_delete_on_complete": True},
+    )
+    resp = tasks_route.post_run_task_stream_by_payload(fake_req, payload=payload, current=fake_cur)
+    import asyncio
+
+    async def _drain() -> bytes:
+        buf = bytearray()
+        async for part in resp.body_iterator:
+            buf.extend(part if isinstance(part, (bytes, bytearray)) else str(part).encode("utf-8"))
+        return bytes(buf)
+
+    chunks = asyncio.run(_drain()).decode("utf-8")
+    assert '"task_deleted": true' in chunks
+    assert db_session.get(Task, id_card) is None
+
+
+def test_d12_option_b_library_health_tiers_ignore_and_selfcheck(db_session, tmp_path, monkeypatch):
+    from app.models.drive_account import DriveAccount
+    from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+    from app.services import dl302_strm, library_health
+    from app.services.selfcheck.checks import check_data_library_health
+
+    strm_root = tmp_path / "strm"
+    sd_dir = strm_root / "电视剧" / "父子刑警 (2014)" / "Season 01"
+    var_dir = strm_root / "电视剧" / "综艺" / "后会友期" / "Season 01"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    var_dir.mkdir(parents=True, exist_ok=True)
+    # 放封面 + 1024x576 SD 老片 mediainfo（1.5 Mbps，介于 SD 剧集阈值 2 Mbps 与半档 1 Mbps 之间 → info，有字幕轨）
+    (sd_dir.parent / "poster.jpg").write_bytes(b"jpg")
+    (sd_dir / "父子刑警.S01E01-mediainfo.json").write_text(
+        json.dumps(
+            {
+                "format": {"bit_rate": "1500000", "duration": "2700"},
+                "streams": [
+                    {"codec_type": "video", "width": 1024, "height": 576},
+                    {"codec_type": "subtitle"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    acc = DriveAccount(name="夸克D12", drive_type="quark", enabled=True, runtime_status="active", cookie="k=v")
+    db_session.add(acc)
+    db_session.flush()
+    db_session.add_all(
+        [
+            DriveAccountLsdirCache(
+                account_id=acc.id,
+                drive_type="quark",
+                parent_fid="p1",
+                fid="f1",
+                full_path="/媒体库/电视剧/父子刑警 (2014)/Season 01/父子刑警.S01E01.mkv",
+                name="父子刑警.S01E01.mkv",
+                is_dir=False,
+                size=506_000_000,
+            ),
+            # 综艺目录（应被默认 LIBRARY_HEALTH_IGNORE_GLOBS=**/综艺/** 跳过，既不计入命名/无封面也不计入总数）
+            DriveAccountLsdirCache(
+                account_id=acc.id,
+                drive_type="quark",
+                parent_fid="p2",
+                fid="f2",
+                full_path="/媒体库/电视剧/综艺/后会友期/Season 01/bad_variety_clip.avi",
+                name="bad_variety_clip.avi",
+                is_dir=False,
+                size=100_000_000,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(dl302_strm, "load_effective_strm_config", lambda _db: {"strm_root_dir": str(strm_root)})
+    monkeypatch.setenv("LIBRARY_HEALTH_IGNORE_GLOBS", "**/综艺/**")
+
+    # 验收 1 & 3：SD 老片（1.5 Mbps）只归 info、综艺被忽略 → selfcheck 必须 PASS！
+    rep1 = library_health.scan_library_health(db_session, root="/媒体库", strm_root_override=str(strm_root))
+    assert rep1["total_videos"] == 1
+    assert rep1["ignored_count"] == 1
+    assert rep1["counts"]["low_bitrate"] == 1
+    assert rep1["severe_counts"]["low_bitrate"] == 0
+    assert rep1["severe_total"] == 0
+    assert rep1["samples"]["low_bitrate"][0]["severity"] == "info"
+    assert rep1["samples"]["low_bitrate"][0]["resolution_tier"] == "sd"
+    chk1 = check_data_library_health(db_session)
+    assert chk1["status"] == "pass"
+    assert "需处理 0 项" in chk1["message"]
+    assert "severe_counts" in chk1["evidence"] and "counts" in chk1["evidence"]
+
+    # 验收 4：移除 mediainfo → 归 quality_unknown（info），不进 low_bitrate，不触发 WARN
+    (sd_dir / "父子刑警.S01E01-mediainfo.json").unlink()
+    rep4 = library_health.scan_library_health(db_session, root="/媒体库", strm_root_override=str(strm_root))
+    assert rep4["counts"]["low_bitrate"] == 0
+    assert rep4["counts"]["quality_unknown"] == 1
+    assert rep4["samples"]["quality_unknown"][0]["severity"] == "info"
+    assert rep4["severe_total"] == 0
+    chk4 = check_data_library_health(db_session)
+    assert chk4["status"] == "pass"
+
+    # 验收 2：480p / 0.4 Mbps 糊片（< SD 剧集半档 1.0 Mbps）→ severe，selfcheck 必须仍报 WARN！
+    (sd_dir / "父子刑警.S01E01-mediainfo.json").write_text(
+        json.dumps(
+            {
+                "format": {"bit_rate": "400000", "duration": "2700"},
+                "streams": [
+                    {"codec_type": "video", "width": 854, "height": 480},
+                    {"codec_type": "subtitle"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep2 = library_health.scan_library_health(db_session, root="/媒体库", strm_root_override=str(strm_root))
+    assert rep2["counts"]["low_bitrate"] == 1
+    assert rep2["severe_counts"]["low_bitrate"] == 1
+    assert rep2["samples"]["low_bitrate"][0]["severity"] == "severe"
+    chk2 = check_data_library_health(db_session)
+    assert chk2["status"] == "warn"
+    assert "需处理 1 项" in chk2["message"]
+
+    # 文件级 .healthignore 优先级高于 env：写规则忽略父子刑警后应 0 视频 0 告警
+    (strm_root / ".healthignore").write_text("# 忽略测试老片\n**/父子刑警*/**\n", encoding="utf-8")
+    rep_ig = library_health.scan_library_health(db_session, root="/媒体库", strm_root_override=str(strm_root))
+    assert rep_ig["total_videos"] == 0
+    assert rep_ig["ignored_count"] == 2
+    assert check_data_library_health(db_session)["status"] == "pass"
+
+
+def test_v2376_115_recycle_list_restore_and_scheduled_clean(db_session, monkeypatch):
+    import time
+    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+    from app.models.drive_account import DriveAccount
+
+    adapter = Cloud115Adapter(cookie="UID=1;CID=2;SEID=3", no_login=True)
+    assert adapter.supports_recycle is True
+    calls: list[tuple[str, str, dict]] = []
+
+    now_ts = int(time.time())
+    old_ts = now_ts - 45 * 86400
+    fresh_ts = now_ts - 2 * 86400
+
+    def _fake_req(session, method, url, **kw):
+        calls.append((method, url, kw))
+        r = MagicMock()
+        if url.endswith("/rb"):
+            r.json.return_value = {
+                "state": True,
+                "data": [
+                    {"id": "rid_old", "file_name": "old.mkv", "file_size": "1024", "dtime": str(old_ts), "cid": "10", "parent_name": "电影"},
+                    {"id": "rid_fresh", "file_name": "fresh.mkv", "file_size": "2048", "dtime": str(fresh_ts), "cid": "10", "parent_name": "电影"},
+                ],
+            }
+        else:
+            r.json.return_value = {"state": True}
+        return r
+
+    monkeypatch.setattr(adapter, "_request", _fake_req)
+
+    # 1) 回收站列表与还原协议校验
+    items = adapter.recycle_list(page=1, size=30)
+    assert [it["record_id"] for it in items] == ["rid_old", "rid_fresh"]
+    assert items[0]["dtime"] == old_ts
+    res_rev = adapter.recycle_restore(["rid_fresh"])
+    assert res_rev["code"] == 0
+    assert any(u.endswith("/rb/revert") and kw["data"] == {"rid[0]": "rid_fresh"} for _m, u, kw in calls)
+
+    # 2) 按保留 30 天定时清理：仅删 rid_old，保留 rid_fresh，并按 6 位安全密钥传参
+    acc_115 = DriveAccount(
+        name="115自动清理",
+        drive_type="115",
+        cookie="UID=1;CID=2;SEID=3",
+        config_json=json.dumps(
+            {
+                "cookie": "UID=1;CID=2;SEID=3",
+                "recycle_auto_clean_enabled": True,
+                "recycle_keep_days": "30",
+                "recycle_password": "123456",
+            },
+            ensure_ascii=False,
+        ),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add(acc_115)
+    db_session.commit()
+
+    calls.clear()
+    out_30d = drive_trash.purge_expired_soft_delete_items(
+        db_session, account_id=acc_115.id, trigger="scheduler", adapter_override=adapter
+    )
+    assert out_30d["ok"] is True
+    assert out_30d["purged"] == 1
+    assert out_30d["recycle_cleaned_accounts"] == 1
+    clean_calls = [(u, kw["data"]) for _m, u, kw in calls if u.endswith("/rb/secret_del")]
+    assert clean_calls == [("https://webapi.115.com/rb/secret_del", {"tid": "rid_old", "password": "123456"})]
+
+    # 3) recycle_keep_days=0 且未填密码：传 tid="" + password="000000" 一键清空全部回收站
+    acc_115.config_json = json.dumps(
+        {
+            "cookie": "UID=1;CID=2;SEID=3",
+            "recycle_auto_clean_enabled": True,
+            "recycle_keep_days": "0",
+            "recycle_password": "",
+        },
+        ensure_ascii=False,
+    )
+    db_session.commit()
+    calls.clear()
+    out_all = drive_trash.purge_expired_soft_delete_items(
+        db_session, account_id=acc_115.id, trigger="scheduler", adapter_override=adapter
+    )
+    assert out_all["ok"] is True
+    assert out_all["recycle_cleaned_accounts"] == 1
+    clean_calls_all = [(u, kw["data"]) for _m, u, kw in calls if u.endswith("/rb/secret_del")]
+    assert clean_calls_all == [("https://webapi.115.com/rb/secret_del", {"tid": "", "password": "000000"})]
+
+
+
+
+
+
+
+
+
+

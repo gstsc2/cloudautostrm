@@ -1,0 +1,695 @@
+"""F-037 统一运行日志中心服务：跨模块记录、分页查询、汇总统计与过期清理。"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import re
+import time
+from typing import Any, Iterator
+
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import Session
+
+from app.db.session import SessionLocal
+from app.models.operation_log import OperationLog, OperationLogEntry
+
+logger = logging.getLogger(__name__)
+
+OPERATION_MODULES: tuple[tuple[str, str], ...] = (
+    ("dl302_strm", "STRM 生成"),
+    ("dl302_cas", "CAS 生成"),
+    ("strm_scrape", "NFO 刮削"),
+    ("lsdir_cache", "目录缓存"),
+    ("tmdb_cache", "TMDB 缓存"),
+    ("notify", "通知推送"),
+    ("subscription", "订阅同步"),
+    ("hdhive", "HDHive 签到"),
+    ("playback_ingest", "播放采集"),
+    ("workflow", "工作流"),
+    ("monitor_organize", "监控整理"),
+    ("backup", "备份与配置"),
+    ("strm_health", "STRM 巡检"),
+    ("strm_rewrite", "STRM 改址"),
+    ("strm_sync", "STRM 同步"),
+    ("strm_reconcile", "STRM 孤儿对账"),
+    ("organize_redundant", "冗余区整理"),
+    ("library_repair", "库内重整"),
+    ("drive_account", "网盘账号"),
+    ("account_select", "账号调度"),
+    ("drive_trash", "网盘回收站"),
+    ("drama_auto_search", "任务自动追更"),
+    ("keyword_sub", "关键词订阅"),
+    ("rss_sub", "RSS 订阅"),
+    ("tmdb_sub", "TMDB 榜单订阅"),
+    ("offline", "离线监控"),
+    ("offline_download", "磁力离线"),
+    ("outbound", "出站代理"),
+    ("maintenance", "保留期清理"),
+    ("scheduler", "定时调度"),
+    ("template", "任务模板"),
+    ("reconcile", "三方对账"),
+    ("library_health", "库健康周报"),
+    ("sync", "网盘同步"),
+    ("selfcheck", "系统体检"),
+    ("credentials", "凭据安全"),
+    ("webpush", "浏览器推送"),
+)
+OPERATION_MODULE_LABELS = dict(OPERATION_MODULES)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _safe_json(detail: Any) -> str | None:
+    if detail is None:
+        return None
+    try:
+        return json.dumps(detail, ensure_ascii=False, default=str)[:65535]
+    except Exception:
+        return str(detail)[:4096]
+
+
+class OperationRunHandle:
+    """单次模块运行的日志句柄，自动统计耗时并在退出时安全落库。"""
+
+    def __init__(
+        self,
+        *,
+        module: str,
+        action: str,
+        trigger: str = "manual",
+        target_type: str | None = None,
+        target_id: str | None = None,
+        target_name: str | None = None,
+    ) -> None:
+        self.module = str(module or "system")[:48]
+        self.action = str(action or "run")[:64]
+        self.trigger = str(trigger or "manual")[:32]
+        self.target_type = str(target_type)[:48] if target_type else None
+        self.target_id = str(target_id)[:128] if target_id else None
+        self.target_name = str(target_name)[:255] if target_name else None
+        self.status = "success"
+        self.summary: str | None = None
+        self.detail: Any = None
+        self.error_message: str | None = None
+        self.entries: list[tuple[str, str | None, str]] = []
+        self._started_at = _now()
+        self._started_mono = time.monotonic()
+
+    def log(self, message: str, *, level: str = "INFO", stage: str | None = None) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        self.entries.append((str(level or "INFO").upper()[:16], str(stage)[:64] if stage else None, text))
+
+    def set_result(
+        self,
+        *,
+        status: str,
+        summary: str | None = None,
+        detail: Any = None,
+        error_message: str | None = None,
+    ) -> None:
+        self.status = str(status or "success")[:16]
+        if summary is not None:
+            self.summary = str(summary)
+        if detail is not None:
+            self.detail = detail
+        if error_message is not None:
+            self.error_message = str(error_message)
+
+
+def _write_operation_log_once(
+    sess: Session,
+    *,
+    own_session: bool,
+    module: str,
+    action: str,
+    status: str,
+    trigger: str,
+    target_type: str | None,
+    target_id: str | None,
+    target_name: str | None,
+    summary: str | None,
+    detail: Any,
+    error_message: str | None,
+    duration_ms: int,
+    entries: list[tuple[str, str | None, str]] | list[str] | None,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+) -> int:
+    now = _now()
+    row = OperationLog(
+        module=str(module or "system")[:48],
+        action=str(action or "run")[:64],
+        target_type=str(target_type)[:48] if target_type else None,
+        target_id=str(target_id)[:128] if target_id else None,
+        target_name=str(target_name)[:255] if target_name else None,
+        trigger=str(trigger or "manual")[:32],
+        status=str(status or "success")[:16],
+        summary=str(summary)[:4096] if summary else None,
+        detail_json=_safe_json(detail),
+        error_message=str(error_message)[:4096] if error_message else None,
+        duration_ms=max(0, int(duration_ms or 0)),
+        started_at=started_at or now,
+        finished_at=finished_at or now,
+    )
+    sess.add(row)
+    sess.flush()
+
+    for idx, item in enumerate(entries or [], start=1):
+        if isinstance(item, tuple):
+            lvl, stg, msg = item[0], item[1], item[2]
+        elif isinstance(item, dict):
+            lvl = str(item.get("level") or "INFO")
+            stg = str(item.get("stage")) if item.get("stage") else None
+            msg = str(item.get("message") or "")
+        else:
+            lvl, stg, msg = "INFO", None, str(item)
+        text = str(msg or "").strip()
+        if not text:
+            continue
+        sess.add(
+            OperationLogEntry(
+                log_id=row.id,
+                seq=idx,
+                level=str(lvl or "INFO").upper()[:16],
+                stage=str(stg)[:64] if stg else None,
+                message=text,
+            )
+        )
+    if own_session:
+        sess.commit()
+    else:
+        sess.flush()
+    return int(row.id)
+
+
+def write_operation_log(
+    db: Session | None,
+    *,
+    module: str,
+    action: str,
+    status: str = "success",
+    trigger: str = "manual",
+    target_type: str | None = None,
+    target_id: str | None = None,
+    target_name: str | None = None,
+    summary: str | None = None,
+    detail: Any = None,
+    error_message: str | None = None,
+    duration_ms: int = 0,
+    entries: list[tuple[str, str | None, str]] | list[str] | None = None,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> int | None:
+    """安全写入一条运行日志及明细行；R2-74: 撞锁自动 rollback 并退避重试，绝不让会话卡死在 PendingRollbackError。"""
+    from app.db.session import is_lock_error
+
+    own_session = db is None
+    if not own_session and db is not None:
+        try:
+            return _write_operation_log_once(
+                db,
+                own_session=False,
+                module=module,
+                action=action,
+                status=status,
+                trigger=trigger,
+                target_type=target_type,
+                target_id=target_id,
+                target_name=target_name,
+                summary=summary,
+                detail=detail,
+                error_message=error_message,
+                duration_ms=duration_ms,
+                entries=entries,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+        except Exception as exc:
+            if is_lock_error(exc):
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                # 退回独立短会话重试写入，避免外部会话继续带毒
+                own_session = True
+            else:
+                logger.warning("写入运行日志失败 module=%s action=%s: %s", module, action, exc)
+                return None
+
+    for attempt in range(3):
+        sess = SessionLocal()
+        try:
+            return _write_operation_log_once(
+                sess,
+                own_session=True,
+                module=module,
+                action=action,
+                status=status,
+                trigger=trigger,
+                target_type=target_type,
+                target_id=target_id,
+                target_name=target_name,
+                summary=summary,
+                detail=detail,
+                error_message=error_message,
+                duration_ms=duration_ms,
+                entries=entries,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+        except Exception as exc:
+            try:
+                sess.rollback()
+            except Exception:
+                pass
+            if is_lock_error(exc) and attempt < 2:
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            logger.warning("写入运行日志失败 module=%s action=%s: %s", module, action, exc)
+            return None
+        finally:
+            sess.close()
+    return None
+
+
+@contextmanager
+def record_operation(
+    db: Session | None,
+    *,
+    module: str,
+    action: str,
+    trigger: str = "manual",
+    target_type: str | None = None,
+    target_id: str | None = None,
+    target_name: str | None = None,
+) -> Iterator[OperationRunHandle]:
+    handle = OperationRunHandle(
+        module=module,
+        action=action,
+        trigger=trigger,
+        target_type=target_type,
+        target_id=target_id,
+        target_name=target_name,
+    )
+    try:
+        yield handle
+    except Exception as exc:
+        handle.status = "failed"
+        handle.error_message = str(exc)
+        handle.log(f"执行异常：{exc}", level="ERROR", stage="exception")
+        raise
+    finally:
+        elapsed_ms = int((time.monotonic() - handle._started_mono) * 1000)
+        write_operation_log(
+            db,
+            module=handle.module,
+            action=handle.action,
+            status=handle.status,
+            trigger=handle.trigger,
+            target_type=handle.target_type,
+            target_id=handle.target_id,
+            target_name=handle.target_name,
+            summary=handle.summary,
+            detail=handle.detail,
+            error_message=handle.error_message,
+            duration_ms=elapsed_ms,
+            entries=handle.entries,
+            started_at=handle._started_at,
+            finished_at=_now(),
+        )
+
+
+def list_operation_logs(
+    db: Session,
+    *,
+    module: str | None = None,
+    action: str | None = None,
+    status: str | None = None,
+    trigger: str | None = None,
+    q: str | None = None,
+    hours: int | None = None,
+    page: int = 1,
+    page_size: int = 30,
+) -> dict[str, Any]:
+    stmt = select(OperationLog)
+    if module and module.strip():
+        stmt = stmt.where(OperationLog.module == module.strip())
+    if action and action.strip():
+        stmt = stmt.where(OperationLog.action == action.strip())
+    if status and status.strip():
+        stmt = stmt.where(OperationLog.status == status.strip())
+    if trigger and trigger.strip():
+        stmt = stmt.where(OperationLog.trigger == trigger.strip())
+    if hours and hours > 0:
+        cutoff = _now() - timedelta(hours=int(hours))
+        stmt = stmt.where(OperationLog.started_at >= cutoff)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                OperationLog.action.ilike(like),
+                OperationLog.target_name.ilike(like),
+                OperationLog.summary.ilike(like),
+                OperationLog.error_message.ilike(like),
+            )
+        )
+
+    total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
+    p = max(1, int(page))
+    ps = max(1, min(200, int(page_size)))
+    rows = list(
+        db.scalars(stmt.order_by(OperationLog.id.desc()).offset((p - 1) * ps).limit(ps)).all()
+    )
+    return {"total": total, "page": p, "page_size": ps, "items": rows}
+
+
+def _is_expected_failure_log(row: OperationLog) -> bool:
+    """v2.22 R2-123: 判定是否为预期失败（健康探测 probe 或预期 4xx 校验失败），不计入首页 24h 非预期异常口径。"""
+    mod = str(getattr(row, "module", "") or "").strip().lower()
+    act = str(getattr(row, "action", "") or "").strip().lower()
+    if mod in {"probe", "health_probe"} or "probe" in act:
+        return True
+    detail_raw = str(getattr(row, "detail_json", "") or "").strip()
+    if detail_raw:
+        try:
+            detail = json.loads(detail_raw)
+            if isinstance(detail, dict):
+                if detail.get("expected_4xx") is True:
+                    return True
+                for k in ("http_status", "status_code"):
+                    st = detail.get(k)
+                    if isinstance(st, int) and 400 <= st < 500:
+                        return True
+        except Exception as exc:
+            logger.debug("解析 operation_log detail_json 跳过 id=%s err=%s", getattr(row, "id", None), exc)
+    err_msg = str(getattr(row, "error_message", "") or "").strip()
+    if err_msg and re.search(r"\b(?:http[\s/:]+)?4[0-4]\d\b", err_msg, re.I):
+        return True
+    return False
+
+
+def get_operation_logs_summary(db: Session, *, hours: int = 24) -> dict[str, Any]:
+    from app.services import ui_ack
+
+    cutoff = _now() - timedelta(hours=max(1, min(24 * 90, int(hours))))
+    rows = list(db.scalars(select(OperationLog).where(OperationLog.started_at >= cutoff)).all())
+    ack_state = ui_ack.get_ack_state(db)
+    acked_until_id = int(ack_state.get("until_id") or 0)
+
+    by_module: dict[str, dict[str, int]] = {}
+    by_status: dict[str, int] = {}
+    failed_new = 0
+    expected_failed_excluded = 0
+    for r in rows:
+        is_expected_fail = r.status == "failed" and _is_expected_failure_log(r)
+        if is_expected_fail:
+            expected_failed_excluded += 1
+        else:
+            by_status[r.status] = by_status.get(r.status, 0) + 1
+            if r.status == "failed" and int(r.id or 0) > acked_until_id:
+                failed_new += 1
+        bucket = by_module.setdefault(r.module, {"total": 0, "success": 0, "failed": 0, "partial": 0, "skipped": 0})
+        bucket["total"] += 1
+        if r.status in bucket and not is_expected_fail:
+            bucket[r.status] += 1
+    modules_out = [
+        {
+            "key": key,
+            "label": label,
+            **(by_module.get(key) or {"total": 0, "success": 0, "failed": 0, "partial": 0, "skipped": 0}),
+        }
+        for key, label in OPERATION_MODULES
+    ]
+    return {
+        "hours": int(hours),
+        "total": len(rows),
+        "by_status": by_status,
+        "failed_new": failed_new,
+        "expected_failed_excluded": expected_failed_excluded,
+        "scope_detail": "仅统计非预期失败（已排除健康探测 probe 与预期 4xx 错误）",
+        "acked_until_id": acked_until_id,
+        "acked_at": ack_state.get("until_at"),
+        "modules": modules_out,
+    }
+
+
+def purge_operation_logs(db: Session, *, retention_days: int = 30) -> int:
+    cutoff = _now() - timedelta(days=max(1, int(retention_days)))
+    res = db.execute(delete(OperationLog).where(OperationLog.started_at < cutoff))
+    return int(getattr(res, "rowcount", 0) or 0)
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _elapsed_ms_since(dt: datetime | None, now_utc: datetime) -> int:
+    if dt is None:
+        return 0
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return max(0, int(round((now_utc - aware).total_seconds() * 1000)))
+
+
+def list_running_operations(db: Session) -> dict[str, Any]:
+    """F-076: 零写库实时聚合 5 个运行态来源（内存心跳 / 监控整理 / 工作流 / 库内重整 / 调度器）。"""
+    from app.models.monitor_organize_run import MonitorOrganizeRun
+    from app.models.monitor_organize_task import MonitorOrganizeTask
+    from app.models.workflow import Workflow, WorkflowRun
+    from app.services import library_repair, task_heartbeat
+
+    now_utc = _now()
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    # 1. 内存心跳注册表（工作流步骤 / STRM 自动重建 / 定时调度长任务等）
+    # 当路由外层 @long_task 与内部细粒度服务同时登记相同 (module, action) 时，优先展示带真实进度的内层心跳，
+    # 避免前端 .find() 永远命中外层固定的 "正在执行 (0/0)" 导致进度条卡死。
+    hb_snap = task_heartbeat.snapshot_active_tasks()
+    raw_hb_tasks = list(hb_snap.get("tasks") or [])
+    detailed_pairs: set[tuple[str, str]] = set()
+    for t in raw_hb_tasks:
+        t_kind = str(t.get("kind") or "")
+        if t_kind != "long_task":
+            detailed_pairs.add((str(t.get("module") or t_kind or "system"), str(t.get("action") or t.get("stage") or "run")))
+
+    for t in raw_hb_tasks:
+        tid = str(t.get("task_id") or "")
+        if not tid or tid in seen_keys:
+            continue
+        t_kind = str(t.get("kind") or "")
+        mod = str(t.get("module") or t_kind or "system")
+        act = str(t.get("action") or t.get("stage") or "run")
+        if t_kind == "long_task" and (mod, act) in detailed_pairs:
+            continue
+        seen_keys.add(tid)
+        raw_prog = t.get("progress")
+        prog_text = t.get("progress_text")
+        if isinstance(raw_prog, dict):
+            prog_obj = {
+                "stage": str(raw_prog.get("stage") or t.get("stage") or ""),
+                "done": int(raw_prog.get("done") or 0),
+                "total": int(raw_prog.get("total") or 0),
+                "message": str(raw_prog.get("message") or prog_text or ""),
+            }
+            if prog_text is None:
+                prog_text = prog_obj["message"] or None
+        else:
+            prog_text = str(raw_prog) if raw_prog else (str(prog_text) if prog_text else None)
+            prog_obj = {
+                "stage": str(t.get("stage") or ""),
+                "done": int(t.get("progress_done") or 0),
+                "total": int(t.get("progress_total") or 0),
+                "message": prog_text or "",
+            }
+        items.append(
+            {
+                "id": tid,
+                "source": "heartbeat",
+                "module": mod,
+                "module_label": OPERATION_MODULE_LABELS.get(mod, mod),
+                "action": act,
+                "name": str(t.get("name") or tid),
+                "started_at": t.get("started_at"),
+                "elapsed_ms": int(t.get("elapsed_ms") or round(float(t.get("elapsed_seconds") or 0.0) * 1000)),
+                "stage": str(t.get("stage") or ""),
+                "progress": prog_obj,
+                "progress_text": prog_text,
+                "stale": bool(t.get("timed_out") or float(t.get("seconds_since_heartbeat") or 0.0) > 120.0),
+                "stoppable": bool(t.get("stoppable")),
+                "stop_target": t.get("stop_target"),
+            }
+        )
+
+    # 2. monitor_organize_runs (status=running)
+    try:
+        org_rows = list(
+            db.scalars(
+                select(MonitorOrganizeRun)
+                .where(MonitorOrganizeRun.status == "running")
+                .order_by(MonitorOrganizeRun.id.desc())
+                .limit(20)
+            ).all()
+        )
+        for r in org_rows:
+            key = f"monitor_organize_run:{r.id}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            task_row = db.get(MonitorOrganizeTask, int(r.task_id)) if r.task_id else None
+            tname = str(getattr(task_row, "name", "") or f"整理任务 #{r.task_id}")
+            elapsed_ms = _elapsed_ms_since(r.started_at, now_utc)
+            items.append(
+                {
+                    "id": key,
+                    "source": "monitor_organize_runs",
+                    "module": "monitor_organize",
+                    "module_label": OPERATION_MODULE_LABELS.get("monitor_organize", "监控整理"),
+                    "action": str(r.mode or "apply"),
+                    "name": tname,
+                    "started_at": _iso_utc(r.started_at),
+                    "elapsed_ms": elapsed_ms,
+                    "stage": str(r.mode or "running"),
+                    "progress": None,
+                    "stale": elapsed_ms > 600_000,
+                    "stoppable": True,
+                    "stop_target": f"monitor_organize_run:{r.id}",
+                }
+            )
+    except Exception as exc:
+        logger.debug("list_running_operations monitor_organize_runs failed: %s", exc)
+
+    # 3. workflow_runs (status=running)
+    try:
+        wf_rows = list(
+            db.scalars(
+                select(WorkflowRun)
+                .where(WorkflowRun.status == "running")
+                .order_by(WorkflowRun.id.desc())
+                .limit(20)
+            ).all()
+        )
+        for r in wf_rows:
+            key = f"workflow_run:{r.id}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            wf_row = db.get(Workflow, int(r.workflow_id)) if r.workflow_id else None
+            wname = str(getattr(wf_row, "name", "") or f"工作流 #{r.workflow_id}")
+            elapsed_ms = _elapsed_ms_since(r.started_at, now_utc)
+            items.append(
+                {
+                    "id": key,
+                    "source": "workflow_runs",
+                    "module": "workflow",
+                    "module_label": OPERATION_MODULE_LABELS.get("workflow", "工作流"),
+                    "action": f"run:{r.trigger_source or 'manual'}",
+                    "name": wname,
+                    "started_at": _iso_utc(r.started_at),
+                    "elapsed_ms": elapsed_ms,
+                    "stage": "running",
+                    "progress": None,
+                    "stale": elapsed_ms > 600_000,
+                    "stoppable": True,
+                    "stop_target": f"workflow:{r.workflow_id}",
+                }
+            )
+    except Exception as exc:
+        logger.debug("list_running_operations workflow_runs failed: %s", exc)
+
+    # 4. library_repair 活跃批次
+    try:
+        rep_state = library_repair.get_repair_state()
+        for batch in rep_state.get("active_batches") or []:
+            root_path = str(batch.get("root") or "/媒体库")
+            key = f"library_repair:{root_path}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            started_str = batch.get("started_at")
+            elapsed_ms = 0
+            if started_str:
+                try:
+                    dt = datetime.fromisoformat(str(started_str))
+                    elapsed_ms = _elapsed_ms_since(dt, now_utc)
+                except Exception:
+                    elapsed_ms = 0
+            total = int(batch.get("total") or 0)
+            items.append(
+                {
+                    "id": key,
+                    "source": "library_repair",
+                    "module": "library_repair",
+                    "module_label": OPERATION_MODULE_LABELS.get("library_repair", "库内重整"),
+                    "action": "apply",
+                    "name": f"库内重整 {root_path}",
+                    "started_at": started_str,
+                    "elapsed_ms": elapsed_ms,
+                    "stage": "applying",
+                    "progress": {
+                        "stage": "applying",
+                        "done": 0,
+                        "total": total,
+                        "message": f"0/{total}" if total > 0 else "",
+                    },
+                    "progress_text": f"0/{total}" if total > 0 else None,
+                    "stale": elapsed_ms > 600_000,
+                    "stoppable": False,
+                    "stop_target": None,
+                }
+            )
+    except Exception as exc:
+        logger.debug("list_running_operations library_repair failed: %s", exc)
+
+    # 5. APScheduler 正在执行的作业（若未在心跳表中登记则补充展示）
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        sched = getattr(task_scheduler_manager, "scheduler", None)
+        if sched is not None:
+            for job in list(sched.get_jobs() or []):
+                if getattr(job, "next_run_time", None) is not None:
+                    # 仅对明确有正在执行实例的作业补充（APScheduler 内部 _instances 计数 > 0）
+                    instances = int(getattr(sched, "_instances", {}).get(job.id, 0) or 0)
+                    if instances <= 0:
+                        continue
+                    key = f"scheduler:{job.id}"
+                    if key in seen_keys or f"scheduler:run_{job.id}" in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    items.append(
+                        {
+                            "id": key,
+                            "source": "apscheduler",
+                            "module": "scheduler",
+                            "module_label": OPERATION_MODULE_LABELS.get("scheduler", "定时调度"),
+                            "action": str(job.id),
+                            "name": str(getattr(job, "name", None) or job.id),
+                            "started_at": now_utc.isoformat(),
+                            "elapsed_ms": 0,
+                            "stage": "scheduled_job",
+                            "progress": None,
+                            "stale": False,
+                            "stoppable": False,
+                            "stop_target": None,
+                        }
+                    )
+    except Exception as exc:
+        logger.debug("list_running_operations apscheduler failed: %s", exc)
+
+    items.sort(key=lambda x: (-int(x.get("elapsed_ms") or 0), str(x.get("id") or "")))
+    return {
+        "as_of": now_utc.isoformat(),
+        "running_count": len(items),
+        "items": items,
+    }

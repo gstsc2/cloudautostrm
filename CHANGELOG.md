@@ -1,0 +1,2036 @@
+# 更新日志（CHANGELOG）
+
+本文档记录 **cloudautostrm** 相比上游归档基线（`20260823_media_post`）的全部版本变动、新增功能、数据库迁移、安全修复与升级说明。  
+后续每次版本迭代或重要功能变更均同步维护本文件与 `deploy/DEPLOYMENT.md`。
+
+---
+
+## [v2.37.6] - 2026-12-01（D-12 媒体库健康方案 B + TMDB 关联搜索改搜全部 + 115 回收站查看/还原/定时自动清空，零新迁移）
+
+> **交付范围**：
+> 1. **D-12 媒体库健康巡检口径（方案 B：分辨率分档 + 两级忽略清单 + `quality_unknown` 独立桶 + 分级输出与收紧 `selfcheck` warn 口径）**：
+>    - **分辨率分档码率阈值**（[settings.py](./backend/app/core/settings.py) + [library_health.py](./backend/app/services/library_health.py)）：`_parse_mediainfo_file()` 补齐 5 类 JSON 格式的 `width`/`height` 解析，按 `height >= 2000`（UHD）/ `>= 1000`（FHD）/ `< 1000`（SD/720p 及以下）自动分档；SD 档采用电影 3 Mbps / 剧集 2 Mbps，全部阈值支持 `LIBRARY_HEALTH_MOVIE_MIN_MBPS` / `LIBRARY_HEALTH_TV_MIN_MBPS` / `LIBRARY_HEALTH_MOVIE_SD_MIN_MBPS` / `LIBRARY_HEALTH_TV_SD_MIN_MBPS` 动态覆盖（零迁移）；
+>    - **两级忽略清单**：支持 `LIBRARY_HEALTH_IGNORE_GLOBS`（逗号分隔或 JSON 数组，默认 `**/综艺/**,**/预告/**,**/花絮/**`）与库根 `.healthignore`（每行一条 glob、`#` 注释、支持 `!pattern` 反选且优先级高于 env），命中文件在扫描阶段直接跳过、不参与任何分类也不计数；
+>    - **无 mediainfo 独立分桶**：缺 mediainfo 或缺码率字段的条目改归第 7 个桶 `quality_unknown`（`severity="info"`），保留原有 6 个 `counts` 键兼容，`low_bitrate` 仅保留 mediainfo 证实的真低码率；
+>    - **分级输出与收紧自检口径**（[selfcheck/checks.py](./backend/app/services/selfcheck/checks.py)）：每条明细附带 `severity: "severe" | "info"`（`low_bitrate` 仅低于同档阈值一半才算 `severe`，`no_subtitle` 有 mediainfo 确认无字幕轨为 `severe`，`duplicate`/`no_poster`/`bad_naming` 为 `severe`）；`selfcheck` 仅当 `severe` 合计 > 0 才报 WARN，文案分两段展示「需处理 N 项 / 仅提示 M 项（内容本身如此）」，`evidence` 同时输出 `counts` 与 `severe_counts`；前端 [LibraryHealthSection.vue](./frontend/src/components/business/mediaTargets/LibraryHealthSection.vue) 同步增加「质量未知」卡片与 `需处理`/`仅提示` 徽标。
+> 2. **追剧任务 TMDB 关联搜索框改搜全部（`multi`）**（[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue)）：
+>    - 搜索请求由按当前下拉框类型单查改为 `type: 'multi'`（同时检索电影与剧集），结果卡片新增醒目「电影 / 剧集」徽章，点选后自动带入 `tmdb_id` 并同步切换「类型」下拉框。
+> 3. **115 网盘原生回收站查看 / 还原 + 定时自动清空**（[cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) + [drive_trash.py](./backend/app/services/drive_trash.py)）：
+>    - 对齐 `SheltonZhu/115driver` 与 `p115client` 协议实现 `recycle_list`（`GET /rb?aid=7`）、`recycle_restore`（`POST /rb/revert`）与 `recycle_clean`（`POST /rb/secret_del`，支持 `tid` 分批按期清理或空 `tid` 全量清空 + 可选 6 位安全密钥 `password`），`Cloud115Adapter.supports_recycle = True`；
+>    - 115 账号配置新增 3 项零迁移字段：`recycle_auto_clean_enabled`（定时自动清空开关，默认关闭防误删）、`recycle_keep_days`（保留天数，默认 `30` 天，`0` 表示每次清空全部）与 `recycle_password`（可选 6 位安全密钥，加密存储且不计入登录凭据检测）；
+>    - 接入每日 `03:15` 定时清理任务与 `POST /api/drive-accounts/trash/purge-expired`：开启开关的 115 账号按保留天数自动清理到期回收站条目，未开启的清晰记入 `skipped_accounts`（`reason="recycle_auto_clean_disabled"`）并提示开启路径。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增 D-12 方案 B 全 5 条验收回归测试（SD 老片 info/PASS、480p 0.4 Mbps 糊片 severe/WARN、`LIBRARY_HEALTH_IGNORE_GLOBS` 与 `.healthignore` 优先级、缺 mediainfo 归 `quality_unknown`）及 115 回收站列表/还原/按 30 天与全量定时清空测试，受影响 5 套测试全绿（`PYTEST_RC=0`）；四道静态门禁全绿（`SWALLOW_BASELINE_OK (baseline=305, current=241, new=0)`）；前端 `pnpm build` 0 错通过；OpenAPI 保持 **390 路由**，零新迁移、零新依赖。
+
+---
+
+## [v2.37.5] - 2026-12-01（补齐卡片「运行」/ 批量运行 / 电影「停止已完结」自动删除追剧任务全入口，零新迁移）
+
+> **交付范围**：
+> 1. **补齐全部运行入口的完结自动删除闭环**（[api/routes/tasks.py](./backend/app/api/routes/tasks.py)）：
+>    - **任务卡片「▶ 运行」**（`POST /api/tasks/run/stream`）执行已保存追剧任务（`existing_task_id > 0`）后自动接入 `maybe_auto_delete_completed_drama_task()`，满足条件时删除任务并记录 `operation_logs`，日志输出「自动清理」段落并在 SSE `done` 事件附带 `task_deleted: true` / `task_deleted_reason`（新建任务未落库试跑不触发）；
+>    - **批量执行**（`POST /api/tasks/run-all` 与 `POST /api/tasks/run-all/stream`）在每个任务执行成功后同步检查完结自动删除；
+>    - **一键「停止已完结任务」**（`POST /api/tasks/drama/stop-completed`）补全电影类型（`tmdb_media_type == "movie"` 且 TMDB 缓存状态为 `Released`），与剧集 `Ended`/`Canceled` 统一处理：已勾选 `完结自删` 且满足条件的直接删除，未勾选的停用。
+> 2. **前端即时反馈优化**：
+>    - [StreamLogDialog.vue](./frontend/src/components/business/common/StreamLogDialog.vue) 收到 SSE `done` 且 `task_deleted=true` 时弹出中文成功提示并输出明确日志，列表随即自动刷新移除卡片；
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 编辑已完结任务并开启 `完结自删` 保存时，提示用户可直接点击「▶ 运行」或顶部「停止已完结」触发清理。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增电影 `stop-completed`（自删 vs 停用）与卡片 `POST /api/tasks/run/stream` 自动删除并输出 `task_deleted: true` 回归单测，31/31 passed（`PYTEST_RC=0`）；四道静态门禁全绿（`F823=0` / `ERROR_CATALOG=0` / `CROSS_MODULE_CALLS=0` / `SWALLOW_BASELINE_OK (baseline=305, current=252, new=0)`）；前端 `pnpm build` 0 错通过；OpenAPI 保持 **390 路由**，零新迁移、零新依赖。
+
+---
+
+## [v2.37.4] - 2026-12-01（彻底根治 D-46 115 `initupload` `token invalid` 与 D-47 跨盘 `cas_hash_cache` 零下载秒传，零新迁移）
+
+> **交付范围**：
+> 1. **D-46（P1，彻底根治 115 `4.0/initupload.php` 恒报 `statuscode=400 msg=token invalid`）**：
+>    - **终极根因实测确认**：115 服务端解密 AES-CBC 表单体时**不剥离尾部 PKCS#7 填充字节**，直接交给 PHP `parse_str()`。原先 Python `urlencode(form)` 未按 key 排序，导致无 `preid` 时 `token` 处于末尾、以及 `status=7` 二次校验时 `sign_val` 处于末尾，末尾字段值被追加 `\x01..\x10` 填充字节，从而必然触发 `statuscode=400 msg=token invalid`（而 Go `url.Values.Encode()` 与 `p115cipher` 均按 key 字典序编码，使 PHP 按整型解析的 `userid` 位于末尾）；
+>    - **修复落点**（[cloud115_upload.py](./backend/app/services/cloud115_upload.py)）：① `init_upload()` 改为 `urlencode(sorted(form.items()))`（`userid` 恒在末尾）；② `status == 7` 二次校验分支缺失 `sign_range_reader` 或区间长度不足时明确抛 `Cloud115UploadError`（不再静默 `return result`）；③ 异常信息补充脱敏诊断上下文（`statuscode`/`statusmsg`/`size`/`fileid[:8]`/`target`/`has_preid`/`pre_len`/`has_sign_key`/`attempt`，零凭据明文）；④ `upload_stream()` 校验上游源流完整读取（`counted == actual_size`），发现截断立即中止上传。
+> 2. **D-47（P2，修复 `sync_executor_dl302` 查询 `cas_hash_cache` 传参错位导致的 1.6 GB 白下载）**：
+>    - [sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 修正 `native_cas.lookup_cached_hashes(account_id, full_src, fid, size)` 调用（移除多余的 `SessionLocal` 首参），使已入缓存的大文件跨盘同步可直接零字节下载进入 `init_upload` 判秒传；
+>    - [cloud115_upload.py](./backend/app/services/cloud115_upload.py) 在已知完整 `file_sha1` 但缺少 `pre_sha1` 时自动通过 `sign_range_reader(0, 131071)` 仅拉前 128 KiB 补齐 `preid`。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增字典序表单编码、`status=7` 完整闭环/缺 reader 报错与源流截断防护单测，受影响套件 **56/56 passed**（`PYTEST_RC=0`）；四道静态门禁全绿（`SWALLOW_BASELINE_OK (baseline=305, current=252, new=0)`）；OpenAPI 保持 **390 路由**，零新迁移、零新依赖。
+
+---
+
+## [v2.37.3] - 2026-12-01（追剧任务新增「订阅完成后自动删除追剧任务」开关，零新迁移）
+
+> **交付范围**：
+> 1. **后端完结判定与安全自动删除引擎**（[drama_update_progress.py](./backend/app/services/drama_update_progress.py)）：
+>    - 基于 `Task.extra["auto_delete_on_complete"]`（默认关闭，零新迁移）提供 `evaluate_drama_task_completed()` 与 `maybe_auto_delete_completed_drama_task()`；
+>    - 严格防误删口径：仅当执行状态为 `success` 且满足 **① 剧集关联 TMDB 时已完结（`Ended`/`Canceled` 或 `extra.ended`）且已追至最新集（或集齐全部集数且无缺集）**、**② 电影已实际转存完成**、或 **③ 未绑 TMDB 但显式设定 `total_episodes` 且全部集齐** 时才删除任务本身（并清理 `SyncTaskDramaLink`），绝不删除网盘文件与 `.strm`，同步落库 `operation_logs`（`module="drama", action="auto_delete_completed"`）留痕；
+>    - 全链路挂接（均在通知、联动同步与工作流钩子执行完毕后触发）：[task_scheduler.py](./backend/app/extensions/runtime/task_scheduler.py)（定时追剧）、[api/routes/tasks.py](./backend/app/api/routes/tasks.py)（手动运行 `POST /api/tasks/{id}/run`、流式运行 `/run/stream` 返回 `task_deleted` 字段、以及「一键停止已完结」`POST /api/tasks/drama/stop-completed` 新增 `deleted` 统计）。
+> 2. **前端配置开关与卡片标识**：
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 新增「订阅完成后自动删除追剧任务」勾选框与清晰提示文案；
+>    - [TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue) 对已开启该开关的追剧任务展示 `完结自删` 标签；[TasksPage.vue](./frontend/src/pages/TasksPage.vue) 「一键停止已完结」提示同时汇报自动删除数量。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增 6 场景安全回归测试（关闭开关/连载中/已完结但缺集/partial 失败均不删；完结且追平及电影转存成功自动删除并写日志），29/29 passed；四道静态门禁全绿（`SWALLOW_BASELINE_OK (baseline=305, current=252, new=0)`）；前端 `pnpm build` 0 错通过，OpenAPI 保持 **390 路由**。
+
+---
+
+## [v2.37.2] - 2026-12-01（修复 D-46 / D-47 / D-48 / D-49：115 4.0 `initupload` 秒级时间戳与 `userkey` 自动刷新 + 大文件上传预检防白下 + 库内重整越界整体 400 + 静态超时测试修复，零新迁移）
+
+> **交付范围**：
+> 1. **D-46（P1，115 原生上传 `initupload` 返回 `statuscode=400 msg=token invalid`）**：对照实时维护的 `p115client` / `p115cipher` 4.0 协议，定位根因为 `v2.37.1` 将 `t` 与 `k_ec` 改成了 13 位毫秒（导致 `encode_token` 的 4 字节 `uint32` 时间戳截断溢出并与表单 `t` 不一致）；[cloud115_upload.py](./backend/app/services/cloud115_upload.py) 恢复 **10 位秒级 UNIX 时间戳**、升级 `_APP_VER = "36.2.28"` 与对应 `User-Agent`、保持 `fileid` 40 位大写 SHA1；新增 `get_upload_info(..., force_refresh=True)`，遇 HTTP 401 或 `token`/`sig`/`auth` 失败时自动失效 `_upload_info_cache` 重拉 `userkey` 重试一次（日志仅记 `user_id` 与 `userkey_len`，绝不输出明文凭据）。
+> 2. **D-47（P2，跨盘传 115 先整段白下载 1.6 GB 再 init）**：[cloud115_upload.py](./backend/app/services/cloud115_upload.py) 对大于 `64 MiB` 且无预知 SHA1 的上传在打开源流前先执行 `get_upload_info`（含单文件上限检查）与 `get_oss_token` 预检，并对未知体积流强制封顶 `64 MiB` 临时 spool；[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 与 [library_migrate.py](./backend/app/services/library_migrate.py) 改为延迟打开源流（`stream=None` + `stream_reopener`）并优先查询 `cas_hash_cache`（命中已缓存 SHA1 时零字节下载直接 `init_upload` 判秒传）。
+> 3. **D-48（P3，库内重整 `apply` 传越界 `src_path`/`dst_path` 落入 `failed=1`）**：[error_catalog.py](./backend/app/core/error_catalog.py) 注册 `LIBRARY_REPAIR_PATH_OUT_OF_ROOT`；[library_repair/service.py](./backend/app/services/library_repair/service.py) 在同步 `apply_library_repair()` 与异步 `submit_library_repair_apply_job()` 启动前统一校验所有待操作项位于 `root` 内，越界直接返回 HTTP `400 LIBRARY_REPAIR_PATH_OUT_OF_ROOT`，不再创建后台任务或计入 `failed`。
+> 4. **D-49（P3，`test_r2_55_no_requests_without_timeout` 误报 `library_migrate.py:439/450`）**：[library_migrate.py](./backend/app/services/library_migrate.py) 改为直接显式传递 `stream=True, timeout=(15, 180)` 关键字参数（仅可选 `headers` 走 `**req_hdr_kwargs`），无需放宽静态安全单测即全绿通过。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 新增 D-46 / D-47 / D-48 专项单测，连同 `test_v280_fixes_and_features.py`（含 D-49 `test_r2_55_no_requests_without_timeout`）、`test_v2270_migrate.py`、`test_v2160_fixes.py` 共 **54/54 passed**（`PYTEST_RC=0`）；四道静态门禁全绿（`F823_STATIC_CHECK_OK`、`ERROR_CATALOG_OK (used=323, catalog=336, missing=0)`、`CROSS_MODULE_CALLS_OK (files=407, calls=3904, issues=0)`、`SWALLOW_BASELINE_OK (baseline=305, current=256, new=0)`）；OpenAPI 保持 **390 路由**，零新迁移、零新依赖。
+
+---
+
+## [v2.37.1] - 2026-12-01（修复 D-45 跨盘 native 同步 + 库内重整有界异步引擎与平滑进度条 + 全仓 5 项限流防封号加固，零新迁移）
+
+> **交付范围**：
+> 1. **D-45（P1，跨盘 native 同步 `DetachedInstanceError`）与 115 双向协议加固**：
+>    - [library_migrate.py](./backend/app/services/library_migrate.py) 新增 `_snapshot_account(row)` 在退出 `SessionLocal` / `commit` 前将 `DriveAccount` ORM 对象快照为纯内存对象；[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 同步完成 `src_row` 与 `_build_endpoint()` 跨会话快照；`_open_source_stream()` / `_read_source_range()` 捕获 `DetachedInstanceError` 并翻译为 `NATIVE_SOURCE_ROW_DETACHED` 中文业务错误（已注册至 [error_catalog.py](./backend/app/core/error_catalog.py)）；
+>    - [cloud115_upload.py](./backend/app/services/cloud115_upload.py) 对齐 `SheltonZhu/115driver` 将 4.0 `initupload` 的 `t`/`k_ec` 时间戳修正为 **13 位毫秒**；[library_migrate.py](./backend/app/services/library_migrate.py) 统一 `/dl/` 与 `get_download_url_by_fid()` 的浏览器 `User-Agent` 保障 115→189 反向直链 UA 一致；[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 接入节流单调 `progress_cb`、`recent_events` 与 `SyncExecutionFile` 明细行同步。
+> 2. **库内重整后台有界线程池、平滑进度条与大批量冗余防护**：
+>    - [task_heartbeat.py](./backend/app/services/task_heartbeat.py) 与 [operation_logs.py](./backend/app/services/operation_logs.py) 修复双心跳覆盖与 `"done/total"` 分数解析，彻底消除进度条死锁 `35%`；
+>    - [library_repair/service.py](./backend/app/services/library_repair/service.py) 与 [api/routes/library_repair.py](./backend/app/api/routes/library_repair.py) 新增有界后台线程池（`max_workers=2`）、`async_mode` 异步作业、`GET /api/library-repair/jobs/{job_id}` 与 `POST /api/library-repair/jobs/{job_id}/cancel`（OpenAPI 增至 **390 路径**，注册 `LIBRARY_REPAIR_JOB_NOT_FOUND`）；执行与应用回滚均支持分盘写节流抖动、429 指数退避、连续失败熔断器（`≥10` 次中止并保留已完成台账）、目标目录文件名缓存与优雅安全停止；
+>    - 前端 [useLongJob.ts](./frontend/src/composables/useLongJob.ts)、[opsCenter.ts](./frontend/src/api/opsCenter.ts) 与 [LibraryRepairSection.vue](./frontend/src/components/business/tools/LibraryRepairSection.vue) 升级为串行 `setTimeout` 轮询 + 僵尸恢复自收敛 + 实时阶段/数量/百分比/ETA/当前文件名/「安全停止」按钮 + 切页刷新自动接管回显 + D-40「忽略路径先验」勾选框。
+> 3. **全仓 5 项限流防封号与线程安全加固**：
+>    - **全局账号级节流锁**：[base_adapter.py](./backend/app/extensions/adapters/base_adapter.py) 将实例级锁升级为按 `(drive_type, cookie_sha256[:12])` 共享的进程级节流锁，同时提升过激默认间隔（`quark/uc: 0.20–0.35s`、`cloud189/cloud139/123pan: 0.15–0.28s`、`guangya: 0.12–0.22s`，115 维持 `0.70–1.00s`）；
+>    - **带登录态资源站防掉 Cookie / 防封号**：[resource_search_providers.py](./backend/app/services/resource_search_providers.py) 为 `juying`（`1.2–2.2s` / 120 次/小时）与 `re0`（`1.5–2.6s` / 80 次/小时）新增站点级进程节流与 1 小时滑动窗口软配额，收紧详情页扇出并在遇 `401/403/429/CF` 时立即中止扇出；[drama_share_autoupdate.py](./backend/app/services/drama_share_autoupdate.py) 多关键词连续找源之间注入 `0.6–1.2s` 抖动休眠；
+>    - **Telegram 捕获转存单通道有界队列**：[telegram_capture.py](./backend/app/services/telegram_capture.py) 移除无界 `threading.Thread`，改用 `ThreadPoolExecutor(max_workers=1)` 串行排队 + 队列上限 50 + 同任务去重 + `1.5–3.0s` 任务间抖动；
+>    - **分享批量预览降并发与分盘节流**：[share_preview_batch.py](./backend/app/services/share_preview_batch.py) 默认并发由 `6` 降至 `2`（115 强制串行 `1`）并增加分盘提交抖动；
+>    - **`/dl2/` 预热、监控整理与回滚收口**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 默认跳过 `ua_bound=True`（115）后台预热并增加单飞去重锁（并发 `1`、间隔 `450ms`）；[monitor_organize/applier.py](./backend/app/services/monitor_organize/applier.py) 与 [runner.py](./backend/app/services/monitor_organize/runner.py) 补齐重试退避（429 感知）、分盘写节流、连续失败熔断（`≥10`）与 `max_workers=2` 有界线程池。
+>
+> **本地验证**：[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py) 扩充至 19 组专项回归测试，受影响套件全部通过（`PYTEST_RC=0`）；四道静态门禁全绿（`F823_STATIC_CHECK_OK`、`ERROR_CATALOG_OK (used=322, catalog=335, missing=0)`、`CROSS_MODULE_CALLS_OK (files=407, calls=3901, issues=0)`、`SWALLOW_BASELINE_OK (baseline=305, current=256, new=0)`，顺手清零 27 处历史静默 `except`）；前端 `pnpm build`（**390 路由**）0 错通过。
+
+---
+
+## [v2.37.0] - 2026-12-01（修复 D-43 / D-41 / D-42 / D-37 / D-38 / D-40 / D-44：115 真实移动与纯 Python 原生上传器 + STRM 按账号子集 prune 保护与图片 sidecar 清理 + 路径先验解除未分类锁死 + 跨盘错误码翻译 + 回收站跳过明细，零新迁移）
+
+> **交付范围**：
+> 1. **D-43（P0，115/阿里云盘 `move_files` 空实现 & 移动后核验）**：[cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) 真实实现 `POST https://webapi.115.com/files/move`（`pid` + `fid[i]`，200 条分批、严格检查 `state`、拒绝空参数）；顺查并补齐 [aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py) 真实批量 `/file/move`；[applier.py](./backend/app/services/monitor_organize/applier.py) 与 [library_repair/service.py](./backend/app/services/library_repair/service.py) 新增移动前 `supports_move` 防护与移动后 `verify_move_landed()` 目标目录 `ls_dir` 核验，彻底杜绝「假成功」。
+> 2. **D-41（P1，`/strm/sync` 带 `account_ids` 时 `prune_orphans` 跨账号误删）**：[dl302_strm.py](./backend/app/services/dl302_strm.py) 在 `account_ids` 为活跃账号真子集时，自动计算其他账号的 `protected_keys` 与精准归属谓词（`account` 布局按账号目录隔离、`flat` 布局按独占驱动路由 `/dl2/<drive>/` 隔离，同驱动多账号或 `auto` 模式自动降级保护禁删并保留其他账号 manifest），彻底杜绝跨账号误删 `.strm`。
+> 3. **D-42（P3，`prune_orphans` 残留空剧图片 sidecar）**：[dl302_strm.py](./backend/app/services/dl302_strm.py) 扩展 `_delete_managed_file_with_stats()` 与 `_is_orphan_strm_sidecar_file()`，删除孤儿 `.strm` 时同步清理同名 `-thumb/-poster/-fanart` 图片，并在目录已无 `.strm`/子目录仅剩 `tvshow.nfo`/`poster.jpg`/`fanart.jpg`/`season*-poster.jpg` 等元数据与图片时清空整个空剧目录（仍被其他集引用的目录级 sidecar 严格保留）。
+> 4. **D-37（P1，新增纯 Python 115 原生上传器 & 跨盘搬运/同步支持 115 目标）**：新增 [cloud115_upload.py](./backend/app/services/cloud115_upload.py)（对齐 `SheltonZhu/115driver` 协议：ECDH P-224 + AES-128-CBC + 纯 Python LZ4 块解压 4.0 `initupload.php` 秒传/区间二次校验 + 阿里云 OSS HMAC-SHA1 单传与顺序分片上传 + `x-oss-callback` 回调入库 + STS 续期，零新依赖）；[library_migrate.py](./backend/app/services/library_migrate.py) 与 [sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 放开 `native` 支持目标 `cloud189` / `115`（及同账号不同路径快移），同步升级 [cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) 的 115 4.0 秒传。
+> 5. **D-38（P2，跨盘/同步后端不可用报错翻译）**：[error_catalog.py](./backend/app/core/error_catalog.py) 注册 `MIGRATE_BACKEND_UNAVAILABLE` 与 `SYNC_BACKEND_UNAVAILABLE`；`library_migrate` 显式选 `dl302` 与 `sync_executor_dl302` 遇不支持目标盘或 Go dl302 移除 `RuntimeError` 时统一返回结构化 `400` 中文引导，彻底消除 `500 INTERNAL_ERROR`。
+> 6. **D-40（P2，路径先验把「未分类」当强信号导致误分类锁死）**：[classify.py](./backend/app/services/monitor_organize/classify.py) 的 `match_rule_by_path()` 跳过 `match` 为空的兜底规则及「未分类/未分类电影/未分类剧集」类目录名；[library_repair](./backend/app/api/routes/library_repair.py) 预览新增 `ignore_path_prior: bool = False` 开关（同步透传至 AI 工具）。
+> 7. **D-44（P3，回收站过期清理对不支持接口清理的账号静默成功）**：[drive_trash.py](./backend/app/services/drive_trash.py) `purge_expired_soft_delete_items()` 返回 `skipped_accounts`（含 `reason="supports_recycle=false"`）并在 `message` 明确提示「115 等网盘需到对应 App 手动清空回收站」。
+> 8. **观测与交付顺手修复**：[overview.py](./backend/app/api/routes/overview.py) 补齐 `dl2` 节点（含 `p50_ms` / `p95_ms` / `hits` / `misses` / `warm_hit_ratio`）；`deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.37.0`。
+>
+> **本地验证**：新增 [test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)（9 组核心单测），受影响回归集 **86 passed / 0 failed**；4 道静态门禁全绿（`F823_STATIC_CHECK_OK`、`ERROR_CATALOG_OK (used=320, catalog=333, missing=0)`、`CROSS_MODULE_CALLS_OK (files=407, calls=3883, issues=0)`、`SWALLOW_BASELINE_OK (baseline=305, current=284, new=0)`）；前端 `pnpm build`（388 路由）0 错通过。
+
+---
+
+## [v2.36.7] - 2026-12-01（修复 D-32 / D-33 / D-34：扫码登录串行轮询 + 退避重试 + 115 短超时/wait=0 缓存 + 未扫码保存拦截 + UC TV 扫码等待态修复，零新迁移）
+
+> **交付范围**：① **D-32（P1，扫码登录轮询打满连接池 & 一次失败即永久停止）**：前端 [DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) 与 [DriveAccountAuthDialog.vue](./frontend/src/components/business/settings/DriveAccountAuthDialog.vue) 将 `setInterval(2000)` 改为带代际令牌的**串行 `setTimeout` 轮询**（上一次返回后再排下一次，同源并发恒为 1），`catch` 区分 `410` 过期与瞬态网络/超时/5xx 异常（瞬态错误只做 `2s→4s→8s` 指数退避并显示中文「网络不稳，正在重试…」绝不永久终止），[driveAuth.ts](./frontend/src/lib/driveAuth.ts) 屏蔽 axios 原始英文 `Network Error` / `timeout`；后端 [cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) 将 115 上游 `/get/status/` 读超时由 `10s` 降至 `3.5s`（且超时不将 `SCANED` 回退为 `NEW`，实测单次 poll `~3.6s` 零 `slow >5000ms`），[drive_accounts.py](./backend/app/api/routes/drive_accounts.py) 与 [drive_account_auth_sessions.py](./backend/app/services/drive_account_auth_sessions.py) 为两条扫码 poll 路由增加 `?wait=0`（2s 内直接复用会话缓存状态 + 每会话串行锁）；② **D-33（P3，未扫码直接保存报错指向不清）**：[DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) 提交前校验支持扫码的新建账号是否已完成扫码或填写登录凭据，未填直接前端中文提示「请先用手机扫码完成登录（或改填下方 Cookie/凭据参数）」不发 400 请求；③ **D-34（P2，UC TV 扫码首轮 poll 误报 HTTP 400）**：[uc_adapter.py](./backend/app/extensions/adapters/uc_adapter.py) 与 [quark_adapter.py](./backend/app/extensions/adapters/quark_adapter.py) 的 `_tv_api_request()` 改为先解析 JSON 业务错误再兜底 `raise_for_status()`，将 UC 上游正常等待态 `HTTP 400 {"errno":11003,"error_info":"用户未确认授权"}` 正确识别为 `WAITING / 等待扫码确认`。本版 **零数据库迁移、零新依赖**，OpenAPI 保持 **388 路径**，新增 3 条 D-32/D-34 回归单测并通过全部 4 道静态门禁（`SWALLOW 289/305, new=0`）与前端构建。
+
+---
+
+## [v2.36.6] - 2026-12-01（修复 D-31 全量 pytest 0 失败 + 补齐核心防线直接单测，纯绿收口版，零新迁移）
+
+> **交付范围**：① **D-31（P3）彻底清零全量 pytest 失败项**：[resource_search.py](./backend/app/services/resource_search.py#L1168-L1180) `execute_re0_checkin_request()` 改为防御性读取 `getattr(resp, "text", "")`（为空回退解码 `resp.content`）与 `getattr(resp, "status_code", 200)`；同步补齐 [test_phase3_and_infra.py](./backend/tests/test_phase3_and_infra.py#L204-L208) 与 [test_runtime_wiring.py](./backend/tests/test_runtime_wiring.py#L302-L306) 测试桩的 `status_code`/`text`/`headers` 属性；② **根治并发单测偶发竞态**：[test_v2210_dl2_perf.py](./backend/tests/test_v2210_dl2_perf.py#L219-L221) 补全 `_select_accounts` 打桩消除 5 并发线程共用单 SQLite Session 竞态；③ **补齐 3 组核心防线直接单测**：[test_v2360_magnet_telegram_and_d14.py](./backend/tests/test_v2360_magnet_telegram_and_d14.py#L1644-L1760) 新增 `scan_is_complete()` 全 5 分支、`rapid-dry-run` `hash_confidence` 三态（含前 128 KiB `pre_md5` 抽样核验）与 `force=False/True` 300s 内存缓存严格隔离直接断言。本版 **零数据库迁移、零新依赖**，OpenAPI 保持 **388 路径**，全量 pytest **649 条测试 0 failed**（641 passed / 8 skipped），四道静态门禁全绿（`SWALLOW 290/305, new=0`）。
+
+---
+
+## [v2.36.5] - 2026-12-01（v2.36.4 核验包 6 条缺陷 D-28/D-25/D-29/D-26/D-27/D-30 全部闭环 + 收录 CAS 哈希一致性体检脚本，零新迁移）
+
+> **交付范围**：① **D-28（P1，CAS 哈希跨账号复用防张冠李戴）**：[native_cas.py](./backend/app/services/native_cas.py) 彻底移除「仅凭末级文件名 + 同体积」的宽松跨账号匹配，检测同一 `(file_path, size)` 存在多 MD5 冲突时直接拒绝复用；`lookup_cached_hashes()`（真实写 `.cas` 与秒传）默认 `strict_cross_account=True` 仅在已知 `expected_md5`/`expected_pre_md5` 精确一致时才允许跨账号复用；只读试算 `dry_run_native_cas_rapid_probe()` 新增 `hash_confidence: "high"|"low"|"none"`（[dl302_settings.py](./backend/app/schemas/dl302_settings.py)），支持 `_verify_pre_md5_sample()` 读取前 128 KiB 抽样核验（一致升为 `cross_account_verified` + `high`，不一致拒复重算，未抽样如实标 `low`）；同步收录只读体检脚本 `backend/scripts/check-cas-hash-consistency.py`；② **D-25（P2，STRM 禁删保护统一提到分支外）**：[drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py) 新增统一判据 `scan_is_complete()` 统一收口 3 处自动扫盘触发点与 `run_strm_sync()`；[dl302_strm.py](./backend/app/services/dl302_strm.py) 将完整性校验移至 `if refresh_first` 之外，当 `refresh_first=False` 且 `mode="full"` + `prune_orphans=True` 时强制降级 `prune_orphans=False` 并返 `prune_downgraded_reason="stale_cache_without_refresh"`，当刷新失败或存在未完成扫盘状态时降级 `partial_refresh_incomplete`；③ **D-29（P2，`dedupe` 默认严格校验 MD5）**：[cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) `_find_existing_remote_replica(..., strict_hash=True)` 与 `attempt_rapid_upload(..., dedupe_strict=True)` 严格执行「有哈希且一致才复用；无哈希或不一致时禁止仅凭同目录同名同体积复用，降级走真实秒传/上传校验」；④ **D-26（P3，Checkpoint 超大库分片续扫）**：[drive_account_lsdir_static_state.py](./backend/app/services/drive_account_lsdir_static_state.py) 将 `visited_keys` 超过 10,000 条时自动按 10,000 条/片原子分片落盘（上限 50 片 / 50 万目录），持久化 `visited_total`、`truncated`、`visited_shards` 与 `missing_visited_count`，并在 `ScanStats` 中暴露 `resume_partial`，扫盘完成后自动清理分片；⑤ **D-27（P3，显式区分 `default` 与 `explicit` 空作用域）**：[resource_search.py](./backend/app/services/resource_search.py) 返回 `default_drive_scopes` 与 `drive_scopes_source: "default"|"explicit"`，新增 `reset_drive_scopes` 一键恢复默认；前端 [ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue) 在显式清空为空数组时展示红色警示「不限（可能触发风控）」并提供一键「恢复默认」；⑥ **D-30（P3，显式点名搜索源支持 `force=true` 旁路）**：[tasks.py](./backend/app/api/routes/tasks.py) `GET /api/tasks/suggestions` 新增 `force: bool = False`，[resource_search.py](./backend/app/services/resource_search.py) 分离显式点名被跳过提示并在 `force=true` 时豁免作用域发起真实请求，前端 [ResourceSearchDialog.vue](./frontend/src/components/business/drama/ResourceSearchDialog.vue) 提示条新增可点击「仍要强制尝试」按钮。本版 **零数据库迁移、零新依赖**，OpenAPI 保持 **388 路径**，静默 `except` 维持 **290/305**。
+
+---
+
+## [v2.36.4] - 2026-12-01（搜索源按网盘作用域请求前短路 + 大盘首扫与 STRM 四项生产防护，零新迁移）
+
+> **交付范围**：① **搜索源适用网盘/能力作用域（`drive_scopes`）与请求前短路**：[resource_search_providers.py](./backend/app/services/resource_search_providers.py) 为 `SearchProvider` 新增 `default_drive_scopes`（`juying`/`re0`/`torznab`/`magnet_rss` 默认限定 `["115", "magnet"]`，存量已配置聚影/RE0 升级即自动生效），并补齐 Provider 内部 `drive_type` + `drive_types` 双重守卫；[resource_search.py](./backend/app/services/resource_search.py) 在发起并发 HTTP 前按「有效目标网盘 ∩ 搜索源作用域」短路跳过不匹配源（未启用 115 或夸克/天翼追番时零请求，不耗站点频次、不掉 Cookie、不触发熔断；显式点名或全跳过时清晰提示 `已按适用网盘跳过`，保存配置立即清搜索缓存）；前端 [ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue) 全部 5 张搜索源卡片新增「适用网盘范围」多选芯片与清空（不限）按钮，[MagnetSubscriptionsTab.vue](./frontend/src/components/business/subscriptions/MagnetSubscriptionsTab.vue) 新建 115 磁力订阅新增来源多选（含 `juying`/`re0`）；② **大盘首次全量扫盘与 STRM 生成四项生产防护**：[settings.py](./backend/app/core/settings.py) 与 [drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py) 新增跨账号全局扫盘并发闸门（`DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY`，默认 2，超限自动排队）、分网盘保守初始速率（115 默认 `0.5 req/s`）与 `±25%` 随机抖动；新增目录级限流/瞬时故障 3 级阶梯退避重试（`3s → 10s → 25s`）+ 速率自适应减半（最低 `0.2 req/s`）+ 偶发单目录容错跳过（连续 5 次失败或 401 凭据失效安全落盘断点退出）；[drive_account_lsdir_static_state.py](./backend/app/services/drive_account_lsdir_static_state.py) 新增原子持久化 Checkpoint（每 20 目录自动落盘，重启或中断恢复后直接从断点续扫，不重扫已完成目录）；[dl302_strm.py](./backend/app/services/dl302_strm.py) 新增半截刷新保护——无论自动触发或 `run_strm_sync(mode="full", prune_orphans=True)`，只要前置扫盘存在报错或 `failed_dirs > 0`，强制降级 `prune_orphans=False`（只增不删，标记 `prune_downgraded_reason="partial_refresh_incomplete"`）防止误删存量 `.strm`。本版 **零数据库迁移、零新依赖**，OpenAPI 保持 **388 路径**，静默 `except` 降至 **290/305**。
+
+---
+
+## [v2.36.3] - 2026-12-01（新增 RE0 `re0.me` 资源站 + 聚影/RE0 每日自动签到 + 出站代理 `juying`/`re0` 作用域 + D-19~D-24 全面修复，零新迁移）
+
+> **交付范围**：① **新增 RE0 / 影巢（`https://re0.me/`）资源搜索源与每日/赌狗签到**：[resource_search_providers.py](./backend/app/services/resource_search_providers.py) 注册 `Re0Provider`（支持浏览器 Cookie 站内检索/详情提取 115/夸克/天翼等直链与 OpenAPI 兼容网关双模式，遇 Cloudflare Turnstile 403 明确提示绝不绕过）；[resource_search.py](./backend/app/services/resource_search.py) 与 [resource_search.py](./backend/app/api/routes/resource_search.py) 新增 `POST /api/resource-search/sources/re0/checkin`、`POST /api/resource-search/sources/juying/checkin`、`GET /api/resource-search/sources/juying/checkin-stats`，接入 [task_scheduler.py](./backend/app/extensions/runtime/task_scheduler.py) 每日 `08:17` `site_daily_checkins` 定时自动签到（聚影 + RE0 + HDHive 账号表）；同步升级 [hdhive.py](./backend/app/services/hdhive.py)、[ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue) 与 [SubscriptionsHubPage.vue](./frontend/src/pages/SubscriptionsHubPage.vue)（聚影/RE0 首填凭据自动启用 + 赌狗签到选项）；② **出站代理新增 `juying` 与 `re0` 独立作用域**：[outbound.py](./backend/app/core/outbound.py) 与 [OutboundProxySection.vue](./frontend/src/components/business/settings/system/OutboundProxySection.vue) 新增「聚影 (jying.top)」与「RE0 / 影巢 (re0.me)」独立代理开关并全量接入搜索/探活/签到请求；③ **D-19~D-24 + D-17 容错全面清零**：**D-19** 为 `rapid_results` 补 `confidence:"protocol"|"precheck"`/`file_id`/`remote_path`，`rapid-dry-run` 严格拆分 `rapid_hit_drives` 与 `rapid_ready_drives`；**D-20** `cas_hash_cache` 新增 `(file_path, size)` / `(size)` 索引并支持跨账号同文件零下载复用（`hash_source="cross_account_cache"`）；**D-21** [cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) 默认开启 `dedupe=True` 落副本前查目标目录复用同体积已有副本（`reused=true`），消除 `(1)(2)(3)` 重复落盘；**D-22** [library_migrate.py](./backend/app/services/library_migrate.py) `switch_strm=false` 时跳过全量 STRM 重建与刷库；**D-23** `GET /api/library-admin/migrate` 列表补全 `done_items`/`total_items`/`done_bytes`/`total_bytes`/`progress`/`current_file`；**D-24** [http.ts](./frontend/src/api/http.ts) 401 失效时去重弹出「登录已失效，请重新登录」提示并跳登录页；**D-17 容错** `read_local_cas_manifest()` 自动剥离 `/媒体库` 首段前缀。本版 **零数据库迁移、零新依赖**，OpenAPI 385 → **388 路径**，静默 `except` 降至 **296/305**。
+
+---
+
+## [v2.36.2] - 2026-12-01（修复 D-17 `/dl2/cas/` 播放全形状 & D-18 `purge` 清理 `done` + CAS 可观测性与只读秒传试算 + 搜索源凭据脱敏 + 聚影 jying.top 115 资源站，零新迁移）
+
+> **交付范围**：① **D-17（P2）彻底打通 `/dl2/cas/` 与 `/dl2/<drive>/cas/` 全形状播放链路**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 与 [native_cas.py](./backend/app/services/native_cas.py) `read_local_cas_manifest()` 全面支持 `/dl2/cas/<rel_path>[.cas]`、`/dl2/cas/<preferred_drive>/<rel_path>[.cas]` 及 `/dl2/<drive>/cas/<rel_path>[.cas]`（自动补全 `.cas` 后缀、优先首选驱动并按多源自动故障转移，不存在时返回 404 而非 501 `DL2_DRIVE_UNSUPPORTED`）；② **D-18（P3）修复 `POST /api/dl302/cas/tasks/purge` 无法默认清理 `done` 任务**：[dl302_cas.py](./backend/app/services/dl302_cas.py) `_DEFAULT_PURGE_STATUSES` 升级为全部终态 `("failed", "done", "success", "cancelled", "canceled")`，无参调用即可一次性清掉已完成/已取消/已失败任务且绝不误删运行中任务；③ **CAS 任务详情与明细可观测性升级**：[native_cas.py](./backend/app/services/native_cas.py) 与 [dl302_settings.py](./backend/app/schemas/dl302_settings.py) 在 `GET /api/dl302/cas/tasks/{task_id}` 与 `/items` 返回中新增截断展示的 **`hashes`**（如 `01234567...cdef`），并将 **`rapid_hit_drives`**（真正命中秒传的盘，去重）与 **`rapid_probed_drives`**（探测过的目标盘）及逐目标明细 **`rapid_results`** 严格分离返回（`dl302.db` 幂等补列 `rapid_detail_json`，零主库迁移）；④ **单文件只读秒传试算接口**：新增 **`POST /api/dl302/cas/accounts/{account_id}/rapid-dry-run`**（`TASK_READ` 权限，严格保证 `file_created=false`、不写任务行与 `.cas`、不建远端目录）；天翼云盘（`cloud189`）通过 [cloud189_upload.py](./backend/app/services/cloud189_upload.py) `dry_run=True` 仅调用 `initMultiUpload(lazyCheck=0)` 而不调用 `commitMultiUploadFile` 返回协议级真实 `matched=true/false`；夸克/UC/115/123/139/阿里等命中即原子落文件的网盘通过 [cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) `probe_rapid_upload_readonly()` 如实执行哈希完备性与凭据就绪只读预检（返回 `matched=null` 与 `probe_mode="read_only_precheck"`）；⑤ **安全加固——`GET /api/resource-search/sources` 全量凭据脱敏**：修复 [resource_search_providers.py](./backend/app/services/resource_search_providers.py) 中 `CloudSaverProvider.public_fields` 误暴露 `token` 导致 `TASK_READ` 权限可直接读出 CloudSaver JWT 明文的泄露面；[resource_search.py](./backend/app/services/resource_search.py) 统一将全部 `secret_fields`（`token`/`password`）脱敏为 `"***"` 并补全 `configured` / `token_configured` / `password_configured` 布尔标志，且 `PATCH` 收到 `"***"` 占位符时绝不覆盖存量真凭据；⑥ **新增 115 及多网盘影视资源站「聚影（https://www.jying.top/）」**：注册 `JuyingProvider`（`key="juying"`，默认预填 `https://www.jying.top`，支持个人 `X-API-Key` 与开发者 `X-App-Id + X-App-Key` 双模式、自动识别 115 等多盘链接并拼接 `?pwd=<提取码>`），同步落地「系统设置 → 资源搜索」前端配置卡片（[ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue)）与健康探测分支。本版 **零数据库迁移、零新依赖**，OpenAPI 384 → **385 路径**。
+
+---
+
+## [v2.36.1] - 2026-12-01（修复单 D-16 自研 CAS 终态 `status="done"` 对齐与历史 `success` 兼容 + 对称清理，零新迁移）
+
+> **交付范围**：① **D-16（P1）彻底根治自研 CAS 完工后接口 500 故障**：[native_cas.py](./backend/app/services/native_cas.py) 任务与明细完工终态统一写入 `done`（对齐 `DL302CASTaskOut` / `DL302CASTaskItemOut` 与前端状态白名单），并新增 `_normalize_cas_status()` 在读取时兼容映射历史 Go/旧版残留的 `success`/`partial`/`completed`/`finished` → `done`、`canceled` → `cancelled`，根除 CAS 任务成功后 `GET /api/dl302/cas/tasks/{id}`、`/items`、`GET /api/dl302/drivers` 及 `POST /api/selfcheck/run`（`api.openapi_get_smoke`）触发 Pydantic `Literal` 校验 500 的问题；② **补全明细时间戳与对称终态清理**：[dl302_settings.py](./backend/app/schemas/dl302_settings.py) 为 `DL302CASTaskItemOut` 补全 `created_at`/`updated_at` 字段；[dl302_cas.py](./backend/app/services/dl302_cas.py) `_normalize_purge_statuses()` 补全 `done` ↔ `success` 双向映射，使 `POST /api/dl302/cas/tasks/purge` 传 `["done"]` 也可一并清理历史 `success` 任务；③ **D-16 回归测试锁死**：[test_v2360_magnet_telegram_and_d14.py](./backend/tests/test_v2360_magnet_telegram_and_d14.py) 新增 `test_d16_legacy_success_cas_status_does_not_500_on_all_endpoints`（直接写入历史 `status='success'` 行，断言 4 个 CAS/drivers 路由均返回 `done` 不 500 且可按 `done` 清理）。本版 **零数据库迁移、零新依赖**，OpenAPI 保持 **384 路径**。
+
+---
+
+## [v2.36.0] - 2026-12-01（115 磁力搜索订阅源 + 离线广告文件智能过滤 + Telegram 机器人自动捕获 & MTProto 个人号群组监控 + D-14/D-9/D-13 修复，零新迁移）
+
+> **交付范围**：① **D-14（P1）彻底根治自研 CAS 提交必 500 故障**：[native_cas.py](./backend/app/services/native_cas.py) 对齐生产 Go 时代 `dl302.db` 真实表结构（`dl302_cas_task_items.created_at/updated_at NOT NULL` 与 `dl302_cas_tasks.options_json`），统一写入时间戳且空任务 `finished_at=None`，彻底打通自研 CAS 提交、多哈希计算与 `.cas` 播放全链路；② **D-9 日剧分类修正 + D-13 短信错码 400 单测**：[classify.py](./backend/app/services/monitor_organize/classify.py) 将日剧（`ja`/`JP`）归入 `电视剧/韩剧`（对齐 Emby「日韩剧」库），不再落入 `电视剧/未分类`；③ **115 磁力搜索订阅源 + 离线广告文件智能过滤**：[resource_search_providers.py](./backend/app/services/resource_search_providers.py) 新增 `torznab`（Prowlarr/Jackett）与 `magnet_rss`（DMHY/Nyaa/AcgnX 及自定义 BT RSS）两大磁力搜索源；新增 [magnet_subscriptions.py](./backend/app/services/magnet_subscriptions.py)（关键词+正则+体积筛选+`info_hash` 幂等去重+每 30 分钟定时巡检自动提交 115 离线）与 [offline_ad_filter.py](./backend/app/services/offline_ad_filter.py)（拦截危险/推广扩展名、广告关键词/自定义正则、小体积广告视频、小型 `.txt` 推广页与空广告目录，绝不误删正片/字幕/NFO；在 `poll_offline_tasks` 离线完成后、整理入库前自动执行，并支持手动 `dry_run` 预览清理）；④ **Telegram 机器人自动捕获 + 个人号 MTProto 群组/频道监控**：新增 [telegram_capture.py](./backend/app/services/telegram_capture.py)、[telegram_user_monitor.py](./backend/app/services/telegram_user_monitor.py)（引入纯 Python `telethon==1.38.1`，Web 面板手机号验证码/2FA 登录，会话经 Fernet 加密落库，实时监听勾选群组/频道 + 一键扫描最近消息）及 [telegram.py](./backend/app/api/routes/telegram.py)（`/api/telegram/*`），增强 Bot 支持 `channel_post`、白名单群组捕获及管理员私聊直丢磁力/网盘链接秒级提交；⑤ **前端页面落地**：新增独立页面 **`/telegram`**（[TelegramPage.vue](./frontend/src/pages/TelegramPage.vue)）并在 [SubscriptionsHubPage.vue](./frontend/src/pages/SubscriptionsHubPage.vue) 新增「115 磁力与广告过滤」标签页（[MagnetSubscriptionsTab.vue](./frontend/src/components/business/subscriptions/MagnetSubscriptionsTab.vue)）。本版 **零数据库迁移**，OpenAPI 365 → **384 路径**，静默 `except` 基线再降 4 处（305 → **301**）。
+
+---
+
+## [v2.35.1] - 2026-12-01（修复单 D-8 解密精准定位与坏密文一键清理 + 红队体检 6 项核心加固，零新迁移）
+
+> **交付范围**：① **D-8（P3 可观测性）彻底闭环**：[crypto.py](./backend/app/core/crypto.py) 与 [base.py](./backend/app/db/base.py) 新增密文安全指纹 `key_hint` 与 ORM `load/refresh` 零开销哨兵钩子，任意表字段解密失败均精准输出 `table.field id=<row_id> label=<name> key_hint=<前6位...(len=N)>`（零明文泄露）；新增 `POST /api/credentials/cleanup-undecryptable`（支持 `dry_run` 预演、指定目标或全量清理、默认强制前置含密钥安全备份，绝不触碰正常密文与明文）及前端 [CredentialsHealthCard.vue](./frontend/src/components/business/settings/CredentialsHealthCard.vue)「一键清理异常密文」按钮，根除历史旧密钥残留导致的持续 `凭据解密失败` 日志噪音；② **红队 P1 #1 修复自研 CAS 夸克/UC 100 KB/s 慢车道**：[native_cas.py](./backend/app/services/native_cas.py) 新增 `_iter_source_stream_chunks()`，对 `quark`/`uc`/`guangya` 流式反代盘改为 **8 MiB 有界 Range 窗口循环 + 会话长连接复用 + 中途 401/403 无感续链**，1.7 GB 单集哈希耗时由 ~4.7 小时降至 ~2 分钟；③ **红队 P1 #2 修复自研 CAS `AdapterFactory.create_adapter` 参数错位**：修正两处误把 `dict` 当位置参数 `cookie` 传入导致跨盘秒传与天翼 `.cas` 上传静默失败的真 Bug；④ **红队 P2 #3 消除 `/dl2/` 异步事件循环阻塞**：[dl2.py](./backend/app/api/routes/dl2.py) 与 [dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 将同步 `resolve_for_redirect`（线程独立 `SessionLocal`）、`probe_redirect_head_meta` 与 `refresh_upstream` 全部下沉 `asyncio.to_thread`；⑤ **红队 P2 #4 加固自定义插件 `/test` 接口权限与频控**：补齐超管校验 `ensure_custom_plugin_upload_allowed` 与 20 次/分钟干跑频控；⑥ **红队 P2 #5 补全令牌锁落库加密**：[drive_account_token_lock.py](./backend/app/models/drive_account_token_lock.py) `refresh_token` 升级 `EncryptedText` 并纳入静态加密体检（11 表 → **12 表**）；⑦ **红队 P3 #6 反代安全上限与热重载收尾**：[dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py) 为非 GET 请求体增加 50 MiB 流式上限（超限返回 `413`）并在 `_stop_all_locked()` 等待旧监听线程安全退出。本版 **零数据库迁移、零新依赖**，OpenAPI 364 → **365 路径**。
+
+---
+
+## [v2.35.0] - 2026-12-01（修复单 D-7 P0 夸克/UC/光鸭播放卡死根治 + 路线 B 体验闭环，零新迁移）
+
+> **交付范围**：① **根治 D-7（P0）夸克/UC/光鸭开放式 Range 播放卡死**：针对阿里系 CDN（夸克/UC）对无 `Range` / 开放式 `Range: bytes=0-` / 超大区间限速 ~100 KB/s 的特性，[dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 升级为**上游 8 MiB 有界窗口连续流式转发**（`DL2_PROXY_WINDOW_MB=8`，零整段缓冲、零额外首包 RTT、零 sleep 节拍，保持精确 `200`/`206`/`416` 与片头 2 MiB/片尾 1 MiB 快缓，并支持长片中途 401/403 无感续链），同时覆盖 `/dl/{quark|uc|guangya}/` 与 `/dl2/{quark|uc|guangya}/`；② **`/dl2/` 同盘备用账号自动故障切换 + 连续 401/403 去重告警**：主号换链遇鉴权失效或文件缺失时自动无缝切至同网盘类型启用备号；单账号 10 分钟内连续 3 次 401/403 自动推送去重通知（默认 6 小时冷却）提醒续期 Cookie；③ **自定义插件在线「干跑测试 + 运行日志/熔断状态查看」**：新增 `POST /api/(sync-)plugins/{key}/test` 与 `GET /api/(sync-)plugins/{key}/logs` 及前端 [PluginsSection.vue](./frontend/src/components/business/settings/PluginsSection.vue) 干跑按钮与日志弹窗；④ **单作品 / 指定路径 CAS 前端入口**：[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 为每个账号卡片新增「单作品 CAS」弹窗（支持填 `dir_paths` / `file_paths` + `fast_compute` 精准生成 `.cas`）。本版 **零数据库迁移、零新依赖**，OpenAPI 360 → **364 路径**。
+
+### 一、D-7（P0）夸克 / UC / 光鸭流式反代窗口循环（吞吐 0.09 MB/s → 满速）
+- [dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 新增 `parse_client_range_for_windowing()` 与 `_proxy_windowed_stream_response()`：对无 Range、开放式 `bytes=N-` 及跨度大于 `DL2_PROXY_WINDOW_MB`（默认 8 MiB）的请求自动改写为上游连续 8 MiB 有界 Range 流式拉取（256 KiB chunk 零缓冲 `yield`），客户端断开立即关闭上游连接无泄漏；8 MiB 及以下有界请求与片头 2 MiB / 片尾 1 MiB 快缓保持原路径零退化；[dl2.py](./backend/app/api/routes/dl2.py) 接入 `refresh_upstream` 回调实现长片中途直链过期自动续链。
+
+### 二、路线 B 三项实用体验闭环
+- **`/dl2/` 自动备号故障切换与 401/403 去重告警**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 新增 `_select_accounts()`、`record_dl2_auth_failure()`（10 分钟内连续 ≥3 次触发后台异步 `send_runtime` 通知 + 操作日志，6 小时冷却去重），并在 `/api/dl2/stats` 暴露 `failover_switches`、`auth_alerts_sent`、`proxy_cache.windowed_requests`。
+- **自定义插件在线干跑与最近 20 条运行日志**：[custom_plugins.py](./backend/app/services/custom_plugins.py) 新增 `_EXEC_HISTORY` 环形日志缓冲、`get_custom_plugin_runtime_logs()` 与 `dry_run_custom_plugin()`（有界线程池 10s 超时 + AST 复检 + 实例化与 `task_before([])` 安全探测）；[plugins.py](./backend/app/api/routes/plugins.py)、[sync_plugins.py](./backend/app/api/routes/sync_plugins.py) 暴露 `/test` 与 `/logs` 接口，[PluginsSection.vue](./frontend/src/components/business/settings/PluginsSection.vue) 增加「干跑」与「日志」操作及熔断状态展示。
+- **单作品 / 指定路径 CAS 前端入口**：[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 新增「单作品 CAS」弹窗直接透传 `dir_paths` / `file_paths` / `fast_compute`。
+
+---
+
+## [v2.34.0] - 2026-12-01（路线 A · 工程基建、死代码收口、依赖探针修复与一键明文凭据加密，零新迁移）
+
+> **交付范围**：① 固化**第四道静态门禁** [check_cross_module_calls.py](./backend/scripts/check_cross_module_calls.py)（AST 全仓扫描跨模块 import / 属性访问 / 函数调用参数签名，接入 `scripts/run_tests.sh` 与 `tests/test_cross_module_calls.py`），首次上线即捕获并修复 `app/core/http.py:38`（`allow_private` 错名）与 `app/services/backup_restore.py:491`（位置参数传参）2 处隐藏生产缺陷；② 修复用户实机反馈的 **`/api/health/probes` 两大缺陷**：将失效的旧 Go `dl302 :9000/:9001` TCP 探针替换为真实纯 Python **自研 302 / CAS 引擎探针**，修正探针总状态仅判 `database` 导致“存在报错仍显示全部健康”的逻辑错误，并支持精确识别 TMDB 密文主密钥不匹配；③ 新增**11 张凭据表静态加密审计与一键安全加密存量明文**（`GET /api/credentials/encryption-audit`、`POST /api/credentials/encrypt-plaintext` + 前端 [CredentialsHealthCard.vue](./frontend/src/components/business/settings/CredentialsHealthCard.vue) 静态加密体检卡片与异常密文定位列表，加密前强制生成含 `secrets.json` 安全备份）；④ 收口 [dl302_grpc_client.py](./backend/app/thirdparty/dl302_grpc_client.py) 与 [dl302_cas.py](./backend/app/services/dl302_cas.py) 不可达的默认 `127.0.0.1:9001` gRPC 死路径（0ms 快速报错，仅显式配 `DL302_GRPC_ADDR` 时惰性加载 `grpc`）；⑤ 压降核心模块静默 `except:` **41 处**（基线 `346` → **`305`**，其中 `dl302_strm.py` 14→0 清零）、消除 `IdentifyTestIn` 的 2 条 Pydantic v2 告警、刷新 `frontend/openapi.json` 至 **360 路径**并同步生成 `api.gen.ts`。本版 **零数据库迁移、零新依赖**，OpenAPI 358 → **360 路径**。
+
+### 一、第四道静态门禁 & 跨模块隐藏缺陷修复
+- 新建 [check_cross_module_calls.py](./backend/scripts/check_cross_module_calls.py) 与 [test_cross_module_calls.py](./backend/tests/test_cross_module_calls.py)，接入 [run_tests.sh](./scripts/run_tests.sh)，覆盖 401 文件 / 2982 导入 / 3651 跨模块调用，永久阻断“改了实现、漏改调用方”。
+- 修复 [http.py](./backend/app/core/http.py) `validate_outbound_url(url, allow_private_networks=allow_private)` 错参；修复 [backup_restore.py](./backend/app/services/backup_restore.py) `update_notification_setting(db, config=n_cfg)` 位置参数错误。
+
+### 二、依赖连通性探针修复 & 死 gRPC 路径清理
+- [health.py](./backend/app/api/routes/health.py) 将旧 `:9000`/`:9001` TCP 探针升级为「自研 302 / CAS 引擎」真实探针；`overall_ok` 改为全部探针均正常方为 `ok`，新增 `failed_count`/`ok_count` 并区分 TMDB 未配置与密文不匹配；[OperationLogsPage.vue](./frontend/src/pages/OperationLogsPage.vue) 顶部总状态精确显示「存在 N 项异常」。
+- [dl302_grpc_client.py](./backend/app/thirdparty/dl302_grpc_client.py) 与 [dl302_cas.py](./backend/app/services/dl302_cas.py) 移除默认顶层 `import grpc` 与 `127.0.0.1:9001` 拨号重试。
+
+### 三、一键加密存量明文凭据 & 静默异常压降 & OpenAPI 同步
+- [crypto.py](./backend/app/core/crypto.py) 新增 `verify_encrypted_secret()`；[credentials_health.py](./backend/app/services/credentials_health.py) 与 [credentials.py](./backend/app/api/routes/credentials.py) 新增 11 表静态加密体检与一键幂等加密接口（默认强制前置含 `secrets.json` 备份，跳过且列出异常密文行供管理员定位）；[CredentialsHealthCard.vue](./frontend/src/components/business/settings/CredentialsHealthCard.vue) 上线可视化体检卡片与一键加密按钮。
+- 清理 `dl302_strm.py`（14→0）、`sync_executor.py`（-16）、`cloud189_adapter.py`（-10）、`health.py`（-1）共 41 处静默吞错（基线 `346` → **`305`**）；[monitor_organize.py](./backend/app/schemas/monitor_organize.py) `IdentifyTestIn` 改用 `@model_validator(mode="before")` 消除 2 条 Pydantic v2 告警；刷新 `frontend/openapi.json`（346 → **360 路径**）。
+
+---
+
+## [v2.33.0] - 2026-12-01（100% 纯 Python 架构里程碑：彻底移除 84 MB Go `dl302` + 可选纯 Python 反代 302 插件 + 全站 10 盘 Fernet 加密 + 全局前后端审计清零，零新迁移）
+
+> **交付范围**：① **彻底移除 84 MB 闭源 Go `dl302` 二进制**（删除 `dl302-master-linux-amd64`/`arm64`、`Dockerfile` `[program:dl302]` 及 Nginx `127.0.0.1:9000`），容器仅保留 `uvicorn` + `nginx` 双常驻进程，镜像体积大幅瘦身，消除 `:9000`/`:9001` 内部端口；② Nginx `/dl/` 与 `/dl2/` 统一通过 `upstream python_backend (keepalive 32)` 无缝路由至纯 Python FastAPI，补齐 `/dl/{drive}/{path}` 与 `/dl/auto/{path}` 全兼容路由，历史 `.strm` 零修改无缝播放；③ 新增**可选纯 Python 播放器反代 302 插件**（`dl2_reverse_proxy.py`，默认 `REVERSE_PROXY_302_ENABLED=0` 关闭零内存/CPU 开销，开启后复用 UI「反代设置」支持 Emby/Jellyfin 302 劫持与 CIDR 内网旁路）；④ 解除 Go 二进制明文读库限制，**全部 10 大网盘默认启用 Fernet 落库加密**（`DRIVE_CREDENTIALS_ENCRYPT_ALL` 默认 `1`，透明向后兼容存量明文）；⑤ CAS 任务接口支持单作品/文件粒度范围提交（`base_path`/`dir_paths`/`file_paths`）；⑥ 完成**全局前后端功能与安全代码审计**（前端 `vue-tsc -b && vite build` 0 错、`v-html=0`、路由菜单 100% 对齐、清理占位内网 IP；后端全量回归测试 100% 通过、OpenAPI 155/168 GET 0 个 5xx、358 路由权限矩阵全审计、三道静态门禁全绿）。本版 **零数据库迁移、零新依赖**，OpenAPI 356 → **358 路径**。
+
+### 一、彻底移除 Go `dl302` 与全兼容纯 Python `/dl/` 路由
+- **二进制与进程清理**：永久移除 `fork-full/dl302-master-linux-amd64` 与 `dl302-master-linux-arm64`（共 ~84 MB），移除 [Dockerfile](./Dockerfile) 中的 `[program:dl302]`；[default](./default) 新增 `upstream python_backend { server 127.0.0.1:8000; keepalive 32; }`，`/dl2/` 与 `/dl/` 均直通 `python_backend` 保持零缓冲与 HTTP/1.1 长连接复用；[settings.py](./backend/app/core/settings.py) 与 [library_migrate.py](./backend/app/services/library_migrate.py) 默认 `migrate_dl_base_url` 由 `http://127.0.0.1:9000` 切换为 `http://127.0.0.1:8000`。
+- **历史 `.strm` 零中断兼容**：[dl2.py](./backend/app/api/routes/dl2.py) 新增 `/dl/{drive}/{path:path}` 别名路由，[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 新增 `_resolve_auto_drive_key()` 自动按 `lsdir` 缓存与账号优先级匹配 `/dl/auto/<path>`，全面兼容老 `.strm` 文件。
+
+### 二、可选纯 Python 播放器反代 302 插件（默认关闭零开销）
+- 新建 [dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py)，默认 `REVERSE_PROXY_302_ENABLED=0`（不监听任何额外端口、零运行时开销）；开启 `REVERSE_PROXY_302_ENABLED=1` 后按现有「反代设置」的 `proxy_targets` 在独立监听端口启动纯 Python Starlette + `httpx` 反代，支持 Emby/Jellyfin `.strm` 302 劫持复用自研 `/dl2/` 引擎及 CIDR 内网直连旁路；[dl302_grpc_client.py](./backend/app/thirdparty/dl302_grpc_client.py) `reload_dl302()` 改为热重载纯 Python 反代插件（不再连接已移除的 `127.0.0.1:9001`）；新增监控与热重载路由 `GET /api/dl2/reverse-proxy/status`、`POST /api/dl2/reverse-proxy/reload`。
+
+### 三、全站 10 大网盘默认 Fernet 加密 + 单作品 CAS 范围提交 + 全局审计收口
+- **全站 10 盘凭据加密**：[crypto.py](./backend/app/core/crypto.py) 将 `DRIVE_CREDENTIALS_ENCRYPT_ALL` 默认值由 `"0"` 切换为 `"1"`，解除 Go `dl302` 共享读明文的历史包袱，全部 10 大网盘新写入/更新凭据默认落 `enc:v1:` Fernet 密文（读取侧仍透明兼容历史明文行，可显式设 `0` 回退）。
+- **单作品/指定文件 CAS 提交**：[dl302_settings.py](./backend/app/schemas/dl302_settings.py) `DL302CasGenerateIn` 新增可选 `base_path` / `dir_paths` / `file_paths`，支持小范围快速生成与验证单作品 `.cas` 清单。
+- **全局前后端审计收口**：统一 AI 智能体工具数文档为 **24 项**（`tools.py`、`DocsPage.vue`、`README.md`、`DEPLOYMENT.md`）；通用化前端 `Dl302Section.vue` 与后端 `inbound.py` 个人内网 IP 占位示例；修复全部 7 项全量回归/基线与 Nginx 配置测试，达成后端全量 620+ 回归测试 **0 失败**、静态门禁全绿、OpenAPI **358 路径**。
+
+---
+
+## [v2.32.0] - 2026-12-01（自研 Python CAS 秒传引擎 + `.cas` 多源故障转移播放 + 全仓跨模块调用体检修复 + 用户手册全面完善 + D-5 清理，零新迁移）
+
+> **交付范围**：① 上线**纯 Python 自研 CAS 秒传引擎**（单遍流式多哈希 + `fast_compute` 本地 WAL 哈希复用 + 7 盘原生秒传 + `.cas` 多源自动故障转移播放 + 跨盘搬运天翼秒传优先），默认全面接管 `/api/dl302/cas/*`（支持全部 8 大网盘，零 Go `dl302` 依赖，保留 `CAS_BACKEND=dl302` 回退开关）；② 执行**全仓跨模块调用 AST 深度体检**，一举修复 AI 智能体 [tools.py](./backend/app/services/ai_agent/tools.py) 13 处函数名/解包/参数签名不匹配（含实机暴露的 `check_strm_and_emby_health`、`query_operation_logs`、`run_system_selfcheck`），以及工作流 CAS 节点（`workflows/modules.py` `start_cas_task`）、`library_episode_dedup.py`、`scheduler_calendar.py`、`resource_grouping.py` 共计 18 处跨模块隐患，实现全仓 **0 处失效跨模块引用**；③ 修复 **D-5**（自动清理仓内已移除内置旧插件 `alist_strm`/`alist_strm_gen`/`alist_sync`/`smartstrm` 残留 DB 幽灵行）；④ 全面完善站内**用户手册（`/docs`）**，补齐自研 `/dl2/` 8 盘播放、自研 CAS 秒传、扫码/短信登录与回收站隔离区、AI 智能体助手与自定义插件 5 层安全护栏完整指南。本版 **零数据库迁移、零新依赖**，OpenAPI 355 → **356 路径**。
+
+### 一、自研 Python CAS 秒传引擎与 `.cas` 多源播放
+- **单遍流式多哈希与 `fast_compute` 缓存复用**：新建 [native_cas.py](./backend/app/services/native_cas.py)，通过自研 `/dl2/` 直链 1 MiB 流式单遍同时计算 `MD5` / `SHA1` / `SHA256` / `115 pre_sha1(128 KiB)` / `pre_md5(128 KiB)` / `天翼 10 MiB slice_md5`（大视频绝不落盘），持久化至独立 WAL 模式 SQLite `cas_hash_cache`（零主库锁竞争、零 Alembic 迁移），支持 `fast_compute=true` 零下载复用与实时 `pause`/`resume`/`cancel`。
+- **7 盘零流量原生秒传**：在 [cloud189_upload.py](./backend/app/services/cloud189_upload.py) 新增 `rapid_upload_file()`（`initMultiUpload(lazyCheck=0)` 命中 `fileDataExists=1` 后直接 `commitMultiUploadFile`），并新建 [cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) 覆盖 `cloud189` / `115`（含 `sign_check` Range 区间校验）/ `cloud139` / `123pan` / `quark` / `uc` / `aliyun` 7 盘原生秒传；[library_migrate.py](./backend/app/services/library_migrate.py) 跨盘搬运至天翼时自动优先尝试 CAS 缓存秒传，命中即 0 流量秒级完成。
+- **`.cas` 多源自动故障转移播放与监控**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 新增 `_resolve_cas_manifest_link()`，支持 `/dl2/{drive|cas}/.../*.cas` 按「真 302 优先 → 请求驱动优先 → 单源失败自动切换备源」调度播放；新增 `GET /api/dl302/cas/engine` 并在 [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 展示自研 CAS 引擎与哈希缓存实时指标。
+
+### 二、全仓跨模块调用体检修复 & D-5 幽灵插件清理
+- **AI 智能体 22 项业务工具全面修复**：[tools.py](./backend/app/services/ai_agent/tools.py) 修正 `check_strm_and_emby_health`（`reconcile_orphan_strm_files` + `dl2_stats.snapshot()` + 附带 CAS 引擎指标）、`query_operation_logs`（修复 dict 解包 `ValueError`）、`run_system_selfcheck`（移除无效 `actor` 参数）、`sync_strm_files`（`run_strm_sync`）、`refresh_drive_lsdir_cache`（`trigger_drive_account_lsdir_scan`）、`list_monitor_organize`（`SystemConfig.config_key`）、`identify_media_filename`（`parent_dir`/`ai_enabled`）、`run_monitor_organize_task`（传 `task` 实例）、`scrape_strm_nfo`（`missing_only`）、`search_cloud_resources`（三元组解包）、`run_workflow_now`（传 `wf` 与 `trigger_source`）、`manage_subreq_requests`（`list_subreqs`/`approve_subreq`/`reject_subreq`）、`browse_drive_files`（`app.schemas.task_browse.DriveBrowseIn`）与 `delete_library_media`（`deleted_by`）。
+- **全仓其他跨模块调用修复**：修复 [workflows/modules.py](./backend/app/services/workflows/modules.py) CAS 步骤误调 `start_cas_task`（改为 `submit_dl302_cas_task` 并支持全 8 盘）；清理 [library_episode_dedup.py](./backend/app/services/library_episode_dedup.py)、[scheduler_calendar.py](./backend/app/services/scheduler_calendar.py)、[resource_grouping.py](./backend/app/services/resource_grouping.py) 遗留失效引用。
+- **D-5 修复**：[plugin_loader.py](./backend/app/extensions/runtime/plugin_loader.py) 与 [sync_plugin_loader.py](./backend/app/extensions/runtime/sync_plugin_loader.py) 在同步目录时自动移除已从镜像下线的旧内置插件残留 DB 行（用户自定义 `custom_py` 缺失文件则保留为禁用+缺失提醒）。
+
+### 三、站内用户手册（`/docs`）全面完善与验证基线
+- [DocsPage.vue](./frontend/src/pages/DocsPage.vue) 新增并更新「自研 `/dl2/` 8 盘播放与提速」「自研 CAS 秒传与多源故障转移」「扫码/短信登录与回收站隔离区」「AI 智能体助手（22 项工具与三档安全分级审批）」「自定义插件上传与 5 层防瘫痪/防爆破护栏」完整章节。
+- **验证基线**：新增 [test_v2320_native_cas_and_audit.py](./backend/tests/test_v2320_native_cas_and_audit.py) 联跑 `test_v2311` / `test_v2310` / `test_v2280` / `test_v2264` 共 **26 passed**；全仓跨模块 AST 审计 **0 issues**；三道静态门禁全绿（`F823`、`ERROR_CATALOG 308/321 missing=0`、`SWALLOW 346/346 new=0`）；OpenAPI **356 路径**；前端 `vue-tsc -b && vite build` 0 错误通过。
+
+---
+
+## [v2.31.1] - 2026-12-01（自定义插件安全上传 + 5 层防瘫痪/防爆破护栏 + `/dl2/` 缺陷 D-3/D-4 修复，零新迁移）
+
+> **交付范围**：① 修复 `v2.31.0` 实机验收报告的两条 P3 缺陷：**D-3**（`HEAD /dl2/189/...` 服务端直出 `200 OK` + `Content-Length` + `Accept-Ranges: bytes`，消除跟随 `307` 触发 S3 GET-only 预签名 `403`）与 **D-4**（`POST /api/dl2/resolve` 默认不暴露 `account_name`、返回精确 `expires_in`/`expires_at` UTC `Z` 并支持 `?include_account=1`；`/dl2/*` 响应头去 `X-DL2-Account` 改为数字 `X-DL2-Account-Id`）；② 新增**自定义转存/同步插件安全上传系统**（持久化至 `<APP_DATA_DIR>/custom_plugins/{cas|sync}/`，升级镜像不丢失，内置 5 层容器防瘫痪与防网络爆破护栏 + 标准模板一键下载）。本版 **零数据库迁移、零新依赖**，OpenAPI 350 → **355 路径**。
+
+### 一、自研 `/dl2/` 缺陷修复（D-3 / D-4）
+- **D-3（`HEAD` 兼容性修复）**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 新增 `probe_redirect_head_meta()`，[dl2.py](./backend/app/api/routes/dl2.py) 对 `redirect` 驱动的 `HEAD` 请求改为服务端直接返回 `200 OK` + `Accept-Ranges: bytes` + 精确 `Content-Length` + `Content-Type`（命中 `lsdir` 缓存体积 0 ms 直出；未命中时服务端通过 `_HOP_SESSION` 发起 `GET Range: bytes=0-0` 探测总大小），彻底解决 `curl -sIL` / Emby / mpv 跟随 307 触发天翼 S3 预签名 `403` 问题。
+- **D-4（直链解析脱敏与有效期契约）**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 新增 `_parse_url_expiry()` / `_compute_link_expires_at()`（解析 AWS S3 `X-Amz-Date`+`X-Amz-Expires` 与 Unix `Expires`，与缓存 TTL 取更小值并同步约束内存缓存有效期）；`POST /api/dl2/resolve` 默认省略 `account_name`（仅传 `?include_account=1` 时返回）、补充 `account_id` / `expires_in` / `expires_at`（UTC `Z`）；`/dl2/*` 响应头移除 `X-DL2-Account` 改为 `X-DL2-Account-Id`。
+
+### 二、自定义插件安全上传与 5 层防瘫痪/防爆破护栏
+- **持久化双目录加载与热更新**：新建 [custom_plugins.py](./backend/app/services/custom_plugins.py)，扩展 [plugin_loader.py](./backend/app/extensions/runtime/plugin_loader.py)、[plugin_registry.py](./backend/app/extensions/runtime/plugin_registry.py)、[sync_plugin_loader.py](./backend/app/extensions/runtime/sync_plugin_loader.py) 与 [sync_plugin_registry.py](./backend/app/extensions/runtime/sync_plugin_registry.py) 扫描 `<APP_DATA_DIR>/custom_plugins/{cas|sync}/`（`source_type="custom_py"`，支持大驼峰与首字母大写双命名约定，升级容器镜像自动保留）。
+- **5 层容器防瘫痪与防网络爆破护栏**：
+  1. **权限与全局开关**：仅超级管理员可上传/删除（`PLUGIN_UPLOAD_ADMIN_ONLY`），环境变量 `ALLOW_CUSTOM_PLUGIN_UPLOAD=0` 可一键锁死；新上传插件**默认禁用（`enabled=false`）**且严禁覆盖或删除内置核心插件；
+  2. **静态 AST 安全扫描**（`CUSTOM_PLUGIN_STRICT_AST=1` 默认开启）：上传前拦截 `subprocess` / `ctypes` / `pty` / `multiprocessing` / `signal` / `eval` / `exec` / `os.system` / `shutil.rmtree` / 危险魔术属性与模块顶层 `while True` 死循环，单文件上限 256 KB，加载校验超时 10s 失败自动回滚；
+  3. **超时与线程池隔离**（`CUSTOM_PLUGIN_TIMEOUT_SEC=30`）：[plugin_hooks.py](./backend/app/extensions/runtime/plugin_hooks.py) 对所有 `custom_py` 钩子使用有界 4 线程池执行并限时 30s（初始化 10s），绝不阻塞调度器或拖垮主进程；
+  4. **频控防网络爆破**（`CUSTOM_PLUGIN_MAX_CALLS_PER_MIN=30` + 上传 10 次/分钟 + 外联 URL 合法性校验）：单插件超频自动跳过限流，配置保存时扩展校验 `webhook_url` / `callback_url` / `api_url` / `server_url`；
+  5. **异常彻底隔离与自动熔断**（`CUSTOM_PLUGIN_MAX_CONSECUTIVE_ERRORS=5`）：单插件异常绝不影响主任务及其他插件，连续失败/超时 5 次自动落库置为 `enabled=False, runtime_status='circuit_open'`；管理员修复后手动重新开启自动复位熔断器。
+- **接口与前端管理台**：[plugins.py](./backend/app/api/routes/plugins.py) 与 [sync_plugins.py](./backend/app/api/routes/sync_plugins.py) 新增 `GET /api/plugins/upload-policy`、`GET /api/(sync-)plugins/template`、`POST /api/(sync-)plugins/upload`、`DELETE /api/(sync-)plugins/{plugin_key}`（全部审计留痕，13 个新错码全量登记至 [error_catalog.py](./backend/app/core/error_catalog.py)）；[PluginsSection.vue](./frontend/src/components/business/settings/PluginsSection.vue) 新增「下载模板」「上传插件（带 5 层护栏说明弹窗）」「自定义徽标」「已自动熔断状态」与自定义插件删除按钮。
+
+### 三、验证基线
+- 新增 [test_v2311_dl2_and_custom_plugins.py](./backend/tests/test_v2311_dl2_and_custom_plugins.py) 联跑 `test_v2310_d1_d2_dl2_proxy.py` + `test_v2300_sms_and_dl2.py` + `test_v2210_dl2_perf.py`：**16 passed**；
+- 三道静态门禁全绿：`F823_STATIC_CHECK_OK`、`ERROR_CATALOG_OK (used=308, catalog=321, missing=0)`、`SWALLOW_BASELINE_OK (baseline=346, current=346, new=0)`（较上版净降 2 处历史静默异常）；OpenAPI **355 路径**；前端 `vue-tsc -b && vite build` 0 错误通过。
+
+---
+
+## [v2.31.0] - 2026-12-01（自研 `/dl2/` 8 盘全原生播放 + 3 项 STRM 提速优化 + 缺陷 D-1/D-2 修复 + 抽屉内嵌短信登录 + 上游死文件清理，零新迁移）
+
+> **交付范围**：① 彻底修复实机验收缺陷 **D-1**（`migrate _dst_exists` 三态防误判）与 **D-2**（夸克/UC 回收站还原端点 `recycle/recover` + 异步任务轮询）；② 自研 `/dl2/` 补齐 **夸克 / UC / 光鸭 Range 流式反代**（至此 8 大网盘播放 100% 自研）并落地 **3 项 STRM 提速优化**（播放时异步预热下一集、天翼 >950 MiB 短路直调 `getFileInfo`、流式反代长连接池 + 片头 2 MiB/片尾 1 MiB 内存快缓）；③ 开放标准直链解析接口 `POST /api/dl2/resolve`（供外部反代/未来可选反代插件对接）与 Python 原生天翼家庭云接口；④ 在「添加/编辑网盘账号」抽屉内嵌短信验证码登录与编辑保存自动触发二次短信弹窗；⑤ 清理上游遗留死文件与冗余旧插件（`frontend-old/`、`dockerignore`/`gitignore`/`github/`、旧 `alist-strm`/`smartstrm` 等）。本版 **零数据库迁移、零新依赖**，OpenAPI 347 → **350 路径**。
+
+### 一、P2 缺陷修复（D-1 / D-2）与网盘登录体验补齐
+- **D-1 修复（`migrate` 防重复上传）**：[library_migrate.py](./backend/app/services/library_migrate.py) 新增 `_walk_path_fid()` 逐级实时解析目录 fid（不再依赖易失进程内路径缓存），`_dst_exists()` 升级为三态（`True` 确存在 / `False` 确不存在 / `None` 无法确认）；遇到 `None` 时 `preflight()` 返回 `allowed=false` 与清晰中文 `reason` 拦截，绝不再把列举失败当成目标不存在。
+- **D-2 修复（夸克 / UC 回收站还原）**：[quark_adapter.py](./backend/app/extensions/adapters/quark_adapter.py) 与 [uc_adapter.py](./backend/app/extensions/adapters/uc_adapter.py) 将 404 错误端点 `/1/clouddrive/file/recycle/restore` 修正为真实端点 `/1/clouddrive/file/recycle/recover` 并短轮询异步 `task_id`；[drive_trash.py](./backend/app/services/drive_trash.py) 同步校验 `status != 200` 并在异步未完成时返回 `ok=true, pending=true, task_id` 与操作日志留痕（天翼 `/_回收` 软删还原零回归）。
+- **添加/编辑账号抽屉内嵌短信登录 + 账密保存自动弹二次短信**：新增预创建短信接口 `POST /api/drive-accounts/auth/sms/start` 与 `POST /api/drive-accounts/auth/sms/{session_id}/submit`；[DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) 内嵌手机号短信登录卡片（含 60s 倒计时与发送前图形码衔接）；[DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue) 在编辑保存更新账密后自动探测并在触发 409 二次短信校验时立刻弹出验证码窗口。
+
+### 二、自研 `/dl2/` 8 盘全原生播放引擎 + 3 项 STRM 提速优化 + `/api/dl2/resolve`
+- **全网盘播放原生化**：新建 [dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py)，在 [dl2_redirect.py](./backend/app/services/dl2_redirect.py) 与 [dl2.py](./backend/app/api/routes/dl2.py) 接入 **夸克 (`quark`) / UC (`uc`) / 光鸭 (`guangya`)** 服务端 `GET`/`HEAD`/`206 Range` 流式反代（加上 5 大真 302 盘 `189/115/139/123/aliyun`，全站 8 盘全覆盖）；[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 升级展示全部 8 盘开关与片头片尾快缓指标。
+- **3 项 STRM 播放提速优化**：
+  1. **下一集自动预热（`schedule_next_episode_prewarm`）**：播放当前集时后台线程自然排序查找同目录下一集并预热直链入缓存，切集命中 5 ms 秒开；
+  2. **天翼 >950 MiB 大文件短路**：[cloud189_adapter.py](./backend/app/extensions/adapters/cloud189_adapter.py) 对已知 >=950 MiB 文件跳过必败的 `getFileDownloadUrl.action` 直调 `getFileInfo.action`，冷启动省 ~250 ms；
+  3. **流式反代长连接池 + 片头 2 MiB / 片尾 1 MiB 内存快缓**（默认上限 128 MiB，`DL2_PROXY_HEAD_TAIL_MB` 可配）：复用 `httpx.AsyncClient` 连接池，Emby `ffprobe`/Infuse 探测与 seek 1 ms 内存秒回 206。
+- **外部反代扩展接口与去 `dl302` 准备**：新增 `POST /api/dl2/resolve`（鉴权、绝不泄露 Cookie）；新增 `Cloud189Adapter.list_families()` 优先 Python 原生查天翼家庭云（仅失败回退 gRPC）。
+
+### 三、上游遗留死文件与冗余旧插件清理
+- 删除废弃的 `fork-full/frontend-old/`（107 文件）、重复无点前缀配置（`dockerignore` / `gitignore` / `github/`）、历史散件 `发布说明-v2.25.3.md` 及已被内置 STRM 替代的 6 个外部旧插件（`alist_strm*`、`smartstrm*`、`alist_sync`），保留 `auto_unarchive.py`、`aria2.py`、`openlist.py` 等实用插件。
+
+### 四、验证基线
+- 新增 [test_v2310_d1_d2_dl2_proxy.py](./backend/tests/test_v2310_d1_d2_dl2_proxy.py) 联跑 `test_v2300_sms_and_dl2.py`、`test_v2210_dl2_perf.py` **13 passed**；`F823` / `ERROR_CATALOG (used=295, catalog=308, missing=0)` / `SWALLOW (baseline=348, current=348, new=0，较上版减少 3 处遗留静默异常)` 全绿；OpenAPI **350 路径**；前端 `pnpm build` 0 错误通过。
+
+---
+
+## [v2.30.0] - 2026-12-01（多网盘手机短信验证码登录 + 自研 `/dl2/` 302 引擎扩展至 5 大直链网盘，零新迁移）
+
+> **交付范围**：① 补齐 **天翼云盘 (`cloud189`) / 中国移动云盘 (`cloud139`) / 123 云盘 (`123pan`)** 手机号 + 短信验证码一键登录闭环（含前端「短信登录」入口与 60 秒防超发倒计时）；② 将自研 `/dl2/` 真 302 引擎从仅天翼单盘扩展至 **5 大直链网盘（天翼 189 / 115 / 移动 139 / 123 / 阿里云盘）**，并新增 Web UI 可视化各网盘 `/dl2/` STRM 路由开关与运行态监控，向逐步替代内置 Go `dl302` 迈出核心一步。本版 **零数据库迁移、零新增第三方依赖**（Alembic 保持单一 head `20260911_ai_agent`），OpenAPI 346 → **347 路径**。
+
+### 一、全网盘「手机号 + 短信验证码登录」闭环
+- **统一后端接口**：新增 `POST /api/drive-accounts/{account_id}/auth/sms/start`（支持 `cloud189` / `cloud139` / `123pan` / `guangya`，允许传 `phone` 覆盖），升级 `POST /api/drive-accounts/auth/{session_id}/sms/send` 支持弹窗内直接修改手机号发送并自动处理发送前图形码挑战（409）；校验失败返回 `400 DRIVE_ACCOUNT_AUTH_SMS_FAILED` 且保留会话允许重试，成功后自动落库配置并驱逐 `/dl2/` 适配器缓存。
+- **天翼云盘 (`cloud189`)**：在 [cloud189_adapter.py](./backend/app/extensions/adapters/cloud189_adapter.py) 新增直接手机号 + 短信登录（`smsNeedcaptcha.do` → `sendSmsCode.do` → `loginSubmit.do` `dynamicCheck=TRUE`），免输密码一键拿到 SSON 网页 Cookie；完整保留「获取 302 令牌」二次短信闭环。
+- **中国移动云盘 (`cloud139`)**：对齐 `OpenList drivers/139` 协议，在 [cloud139_adapter.py](./backend/app/extensions/adapters/cloud139_adapter.py) 新增 `mail.10086.cn` RSA 2048 加密登录名 + `login:sendSmsCodeByScene` 短信下发 + `/login/inlogin.action` 校验换取 `sid`/`RMKEY` → 接力 `_step2_get_artifact` → `_step3_third_party_login` 自动落库完整 `Authorization`（免手动抓包）；账密登录遇风控码（`PML401010062`/`MW0016`/`S025`/`S035`）时自动弹出短信认证挑战。
+- **123 云盘 (`123pan`)**：在 [pan123_adapter.py](./backend/app/extensions/adapters/pan123_adapter.py) 升级支持 `login.123pan.com/api/user/sign_in` 与手机号短信登录（`send_sms` + `sign_in` `type=2`），若触发官方阿里云滑块人机风控则返回清晰中文指引提示。
+- **前端体验升级**：[DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue) 为支持短信登录的 4 家网盘新增「短信登录」快捷按钮；[DriveAccountAuthDialog.vue](./frontend/src/components/business/settings/DriveAccountAuthDialog.vue) 支持手机号编辑、**60 秒重发倒计时**、回车提交与短信前图形码无缝衔接。
+
+### 二、自研 `/dl2/` 多网盘真 302 引擎（5 大网盘全接入）
+- **多网盘直链解析实现**：
+  - **115 网盘 (`/dl2/115/`)**：[cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) 内置零依赖纯 Python `m115` RSA+XOR 加解密（对齐 `SheltonZhu/115driver`），调用 `proapi.115.com/app/chrome/downurl`（失败回退 Android 接口）并透传播放器 `User-Agent`；`/dl2/` 对 115 自动启用 **`ua_bound` 按 UA 分桶缓存**，彻底杜绝 Emby / Infuse / mpv 跨客户端 403。
+  - **中国移动云盘 (`/dl2/139/`)**：[cloud139_adapter.py](./backend/app/extensions/adapters/cloud139_adapter.py) 对齐 `OpenList personalGetLink`，调用 `/hcy/file/getDownloadUrl`（优先 `cdnUrl`，失败回退 `downloadRequest`）。
+  - **123 云盘 (`/dl2/123/`)**：[pan123_adapter.py](./backend/app/extensions/adapters/pan123_adapter.py) 实现 `signPath` 时间 CRC32 签名 + `/b/api/file/download_info` + `?params=` Base64 解包与最终 `302 Location`/`redirect_url` 提取。
+  - **阿里云盘 (`/dl2/aliyun/`)**：[aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py) 支持开放平台 `openFile/getDownloadUrl` 优先，回退 `/v2/file/get_download_url`。
+- **通用引擎与 STRM 路由可控切换**：
+  - [dl2_redirect.py](./backend/app/services/dl2_redirect.py) 重构为基于 `DL2_DRIVE_SPECS` 的通用多网盘引擎；`/api/dl2/stats` 返回完整 `drive_specs`，`/api/dl2/health` 预热所有已配置账号的真 302 驱动。
+  - [dl302_settings.py](./backend/app/services/dl302_settings.py) 与 [dl302_strm.py](./backend/app/services/dl302_strm.py) 新增 `dl2_strm_drives` 配置项（支持环境变量 `STRM_DL2_DRIVES` 及 Web UI 勾选，默认保持 `["cloud189"]` 零回归），支持按网盘逐步切换 `.strm` 输出至自研 `/dl2/<drive>/`；同步在 [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 上线「自研 `/dl2/` 多网盘真 302 引擎」状态监控与网盘路由开关面板。
+  - **架构边界如实说明**：夸克网盘 CDN 直链绑定登录 Cookie 无法纯 302（`/dl2/quark/` 返回 501），夸克服务端流代理（`/dl/quark/`）与 CAS 加速仍由内置 Go `/app/dl302` 承担。
+
+### 三、线上排查缺陷修复（STRM `flat` 幽灵目录与搬运预检提示）
+- **修复 STRM `flat` 布局跨盘搬运后生成 `<账号名>/` 幽灵目录**：[dl302_strm.py](./backend/app/services/dl302_strm.py) 在 `strm_layout=flat` 且多账号存在同名相对路径（例如保留源盘副本的跨盘搬运：`天翼` 与 `夸克` 同时有《冬季》）时，改按驱动优先级去重（高优先级如天翼 `/dl2/189` 保留唯一 `.strm`，低优先级重复项计入 `collisions` 并跳过），不再在 STRM 根目录生成 `夸克/电视剧/...` 重复幽灵目录，并在下次 `POST /api/dl302/strm/generate` 时自动清掉历史幽灵文件。
+- **完善跨盘搬运预检 `allowed=false` 原因文案**：[library_migrate.py](./backend/app/services/library_migrate.py) 在 `dst_exists=true` 且 `conflict_policy!=overwrite` 时显式返回中文 `reason`（提示目标已存在同名内容及如何传 `conflict_policy=overwrite`）。
+
+### 四、验证基线
+- 新增 [test_v2300_sms_and_dl2.py](./backend/tests/test_v2300_sms_and_dl2.py) 联跑 `test_v2210_dl2_perf.py` 与 `test_v210_security_and_contract.py` 全部通过；`F823` / `ERROR_CATALOG (used=295, catalog=308, missing=0)` / `SWALLOW (baseline=351, current=351, new=0)` 全绿；OpenAPI **347 路径**；前端 `pnpm build` 0 错误通过。
+
+---
+
+## [v2.29.0] - 2026-12-01（全新特性：内置 AI 智能体助手 `/agent` + 全局悬浮抽屉 + 24 项全站业务工具 + 三档安全分级审批，1 个单一迁移）
+
+> **交付范围**：新增全项目 **AI 智能体（Agent）** 能力，接入任意 OpenAI 兼容大模型 API 后可直接通过自然语言调度全站 4 大领域 **24 项真实业务工具**（媒体库刮削 NFO、重命名与库内重整、STRM/302 巡检同步、跨盘搬运、追剧任务/工作流/求片审批、系统自检/日志排障与安全软删除）。新增 **1 个单一双库幂等迁移**（`20260911_ai_agent`，`down_revision="20260910_task_variety_mode"`，新增 `agent_sessions` / `agent_messages` / `agent_action_approvals` 3 表），OpenAPI 338 → **346 路径**，零新增第三方依赖。
+
+### 一、大模型 API 接入与配置（复用 + 独立覆写）
+- 新建 [ai_agent/config.py](./backend/app/services/ai_agent/config.py)：配置持久化于 `system_configs["ai_agent_settings"]`（Fernet 透明加密落库、SSRF `validate_outbound_url` 防护、脱敏回显）。
+- 默认无缝复用「设置 → AI 识别配置」，支持单独覆写更强模型名（`model_override`），也可一键切换独立 API 配置（内置 DeepSeek / OpenAI / OpenRouter / 阿里云百炼 / 硅基流动 / 智谱 GLM / 本地 Ollama / 自定义 8 套预设）并提供一键连通性与 Tool Calling 兼容检测（`POST /api/ai-agent/settings/test`）。
+
+### 二、24 项全站业务工具与 ReAct 多轮执行引擎
+- 新建 [ai_agent/tools.py](./backend/app/services/ai_agent/tools.py) 与 [ai_agent/runtime.py](./backend/app/services/ai_agent/runtime.py)：
+  - **整理与刮削（7 项）**：查看监控源/整理任务、单条文件名识别测试、监控整理预览/应用、库内重整与批量重命名预览/应用、综艺存量库重编号、NFO 与海报元数据刮削（查状态/刷索引/补刮与全量刮削）。
+  - **STRM 与 302 播放（6 项）**：STRM 巡检+三方对账+Emby 漂移一站式体检、同步生成 STRM、刷新网盘目录缓存、刷新 Emby 媒体库、查看搬运任务、跨盘搬运（夸克→天翼，默认 native 含预检与提交）。
+  - **任务与工作流（6 项）**：查看/运行追剧任务、搜索网盘资源、查看/手动触发工作流、查看/审批或拒绝订阅求片。
+  - **系统与网盘运维（5 项）**：系统概览、浏览网盘账号与目录、检索运行与异常日志、11 项全量只读自检、安全删除媒体库作品或单集（五层联动）。
+- **三档安全分级闸门**：
+  - `read`（只读查询与 `dry_run=true` 预演）：自动执行；
+  - `medium`（刮削/重命名/STRM/刷缓存/工作流/搬运不删源等）：默认弹窗确认，可在智能体设置中开关 `auto_execute_medium`；
+  - `high`（删除网盘作品或单集、搬运并删源）：**无条件强制挂起为待审批卡片**，须人工点击「批准执行」后才真实执行并写入审计日志。
+- **兼容性与写锁保护**：原生支持 OpenAI Function Calling，遇不支持 `tools` 字段的网关自动降级 JSON 工具调用模式；每次 LLM 请求与长耗时工具执行前均提交释放 SQLite 事务锁；全量校验当前用户 RBAC 权限不越权。
+
+### 三、后端 API 与前端双入口 UI
+- 新增 8 组 `/api/ai-agent/*` 路由（[ai_agent.py](./backend/app/api/routes/ai_agent.py)），新增 9 个错误码全部登记至 [error_catalog.py](./backend/app/core/error_catalog.py)。
+- 前端新增 **独立完整页面 `/agent`**（[AgentPage.vue](./frontend/src/pages/AgentPage.vue)，已注册至 `routes.ts` 与 `navigation.ts` 同步覆盖桌面顶栏/侧栏与移动端底部导航）与 **全局悬浮对话抽屉**（[AgentFloatingDrawer.vue](./frontend/src/components/business/agent/AgentFloatingDrawer.vue)，顶栏新增一键「AI 助手」按钮随手唤起，ESC 可关）：支持多会话管理、6 项一键快捷指令、可折叠工具调用结果卡片、高/中危审批操作卡片（批准执行/拒绝）、内嵌 API 配置与 24 项能力清单浏览。
+
+### 四、验证基线
+- 新增专项单测 [test_v2290_ai_agent.py](./backend/tests/test_v2290_ai_agent.py)（**5 passed**）；Alembic 单一 Head `20260911_ai_agent` 升级通过；
+- 三道静态门禁全绿：`F823_STATIC_CHECK_OK (app)`、`ERROR_CATALOG_OK (used=295, catalog=308, missing=0)`、`SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)`；
+- OpenAPI **346 路径**，`gen-types` + `vue-tsc -b` + `vite build` 零错误零警告通过。
+
+---
+
+## [v2.28.4] - 2026-12-01（实机验收修复：天翼 >1GB 大文件 `/dl2/189` 302 播放回退 `getFileInfo.action` + 搬迁递归刷缓存与源盘 `.strm` 切换，零迁移）
+
+> **交付范围**：`v2.28.3` 在 NAS 实机打通《冬季 (2026)》3.34 GB（2 集）自研搬运落盘天翼后，实播验证暴露天翼大文件取链与搬迁后置钩子 3 处边界问题，本版一次性根治。**零数据库迁移、零新增依赖**（单一 Alembic Head `20260910_task_variety_mode`，OpenAPI 338 路径）。
+
+### 修复
+- **天翼 >1 GB 大文件 `/dl2/189/` 播放报 502（`HTTP 400 FileTooLarge`）**：天翼网页端 `/api/open/file/getFileDownloadUrl.action` 对超过 1 GB 文件固定返回 `HTTP 400 {"res_code":"FileTooLarge"}`；[cloud189_adapter.py](./backend/app/extensions/adapters/cloud189_adapter.py) `get_download_url_by_fid()` 在主接口失败时自动回退 `/api/open/file/getFileInfo.action` 提取 `fileDownloadUrl`（NAS 实测 1.6 GB 文件纯 302 → `cloudcube.wuxi.cn` → 无 Cookie `206` + MKV 魔数 `1a45dfa3`）。
+- **搬迁完成钩子漏扫新上传子目录**：[library_migrate.py](./backend/app/services/library_migrate.py) `_run_hooks()` 调用 `refresh_drive_account_lsdir_paths()` 改为 `savepath=dst_path, recursive_savepath=True`，确保目标作品下 `Season 01` 等子目录及新上传视频全部写入 `drive_account_lsdir_cache`。
+- **不删源（`delete_src=false`）时 `.strm` 未从 `/dl/quark/` 切至 `/dl2/189/`**：`_rewrite_dl2_prefix()` 新增 `src_drive_type` 参数，开启 `switch_strm=True` 时同步将目标作品 `.strm` 中的 `/dl/<src_drive>/` 切换为 `/dl2/189/`。
+
+---
+
+## [v2.28.3] - 2026-11-30（P0 修复：天翼自研上传协议对齐 OpenList + 同步 v2.28.2 修复 + 短信校验错码 400，零迁移）
+
+> **交付范围**：接手 `v2.28.2` 交接清单，根治线上唯一 P0 阻塞（自研天翼上传 `decrypt encryptionText failed` / `analysis params failed`），完整合入 `v2.28.2` 线上三项修复，并顺带修复 §6.3 天翼短信二次校验错码返回 `500` 的缺陷。**零数据库迁移、零新增依赖**（单一 Alembic Head 保持 `20260910_task_variety_mode`，OpenAPI 实测 **338 路径**，新增环境变量 `STRM_CLOUD189_VIA_DL2` 默认 `true`）。
+
+### 一、P0 修复 · 自研天翼上传协议全面对齐 OpenList `drivers/189`
+- **根因定位（[cloud189_upload.py](./backend/app/services/cloud189_upload.py)）**：逐行核对 `OpenListTeam/OpenList` `drivers/189/util.go` 与 `help.go`，定位 6 处精确协议偏差：
+  1. **`EncryptionText` 编码错误**：原实现输出大写 HEX 导致天翼服务端 RSA 解密直接报 `decrypt encryptionText failed`；实际协议要求对 `RSA-PKCS1v15(pubKey, l)` 结果做**标准 Base64**（`rsa_encrypt_b64()`）。
+  2. **`params` 密文与 `Signature` 大小写与密钥长度**：对齐 OpenList 使用 16..31 位随机小写十六进制串 `l`，`params = AES-128-ECB(params_str, l[:16])` 输出**小写 hex**，`Signature = HMAC-SHA1(key=l, payload)` 输出**小写 hex**（原实现均输出大写 hex）。
+  3. **`partInfo` 二次转义错误**：`getMultiUploadUrls` 的 `partInfo=1-<md5Base64>` 必须原样拼入待加密串，严禁对 `+`/`/`/`=` 做 `quote()`；仅对 `initMultiUpload` 的 `fileName` 做 `quote_plus()`。
+  4. **`requestHeader` 缺少 URL 解码**：天翼返回的 `requestHeader` 为 URL 编码后的 `&` 分隔串（`Host%3D...%26Content-MD5%3D...`），`parse_upload_headers()` 补齐 `unquote()`（对齐 `decodeURIComponent`）后再拆分 `k=v`。
+  5. **`commitMultiUploadFile` MD5 口径**：分片收集使用大写 hex，提交的 `fileMd5` 与聚合 `sliceMd5` 统一输出小写 hex。
+  6. **RSA 公钥过期自愈 + 参数顺序修复**：同步 `v2.28.2` `_request_with_retry("GET", url, session=session, ...)` 正确调用顺序，并在 403 `pkId`/`rsa`/`expire`/`encryptionText` 错误时自动 `force_refresh=True` 刷公钥重试 1 次，后续分片自动复用缓存新公钥。
+
+### 二、同步合入 `v2.28.2` 线上修复
+- **天翼 `.strm` 默认改走自研旁路 `/dl2/189`**：[dl302_strm.py](./backend/app/services/dl302_strm.py) 新增 `_drive_route_for()` 与配置开关 `STRM_CLOUD189_VIA_DL2`（[settings.py](./backend/app/core/settings.py)，默认 `true`，设 `0`/`false` 可回退 `/dl/189`），避免 dl302 缺开放平台令牌时直接 500。
+- **单集删除 sidecar 前缀清理（R2-161）**：[library_delete.py](./backend/app/services/library_delete.py) `_cleanup_episode_sidecars()` 改为按 `stem.` 与 `stem-` 前缀遍历同目录清理 `-poster.jpg` / `-thumb.jpg` / `-mediainfo.json` / `.nfo` 等全部 sidecar 并准确计入本集 `.strm`，跳过视频本体与其它集（兼容含 `[` `]` 等特殊字符文件名）。
+
+### 三、P2 修复 · 天翼短信二次校验错码返回 400（§6.3）
+- [drive_accounts.py](./backend/app/api/routes/drive_accounts.py) `POST /api/drive-accounts/auth/{session_id}/sms/send` 与 `/sms/submit` 捕获 `(RuntimeError, ValueError)`，写失败审计并返回 `400 DRIVE_ACCOUNT_AUTH_SMS_FAILED` 中文提示（不再冒泡 `500 INTERNAL_ERROR`）；验证码输错时不销毁 `auth_session`，支持直接重输。新增错误码已登记至 [error_catalog.py](./backend/app/core/error_catalog.py)。
+
+### 四、验证基线
+- 新增专项单测 [test_v2283_fixes.py](./backend/tests/test_v2283_fixes.py)（4 例，含模拟服务端 RSA 私钥解密 + HMAC 验签 + AES 解密全链路）并更新 [test_v2280_features.py](./backend/tests/test_v2280_features.py)；定向回归 `test_v2283_fixes` + `test_v2280_features` + `test_v2270_migrate` + `test_v2260_fixes`（**44 passed**）与 `-k "strm or cloud189"`（**32 passed**）全部通过；
+- 三道静态门禁：`F823_STATIC_CHECK_OK (app)`、`ERROR_CATALOG_OK (used=286, catalog=299, missing=0)`、`SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)`；
+- Alembic 单一 Head：`20260910_task_variety_mode`（零迁移）；OpenAPI 实测 **338 路径**；前端 `gen-types` + `vue-tsc -b` + `vite build` 零错误通过。
+
+---
+
+## [v2.28.2] - 2026-11-30（运维侧直改：自研上传参数顺序 + 天翼 `.strm` 默认走 `/dl2/189` + R2-161 单集删除 sidecar 清理，零迁移）
+- 详见 `v2.28.3` 同步合入记录；线上验证 `/api/health` 为 `v2.28.2`，`.strm` 63/63 健康、`/dl2/189/` 307→206 正常，仅自研天翼上传卡 `decrypt encryptionText failed`（已于 `v2.28.3` 根治）。
+
+---
+
+## [v2.28.0] - 2026-11-30（F-152 天翼自研流式搬运 native + 失败 CAS 任务可清理 + 订阅请求设置页 UI + CHANGELOG 基线修正，零迁移）
+
+> **交付范围**：基于 `v2.27.1` 基线完整落地 `v2.28.0` 交付单全部 3 项代码功能 + 1 项文档修正；**零数据库迁移、零新增表、零新增第三方依赖**（单一 Alembic Head 保持 `20260910_task_variety_mode`，OpenAPI 实测 **338 路径**，新增环境变量 `MIGRATE_DL_BASE_URL` / `MIGRATE_DEFAULT_BACKEND` / `DL302_DB_PATH`）。
+> **实机专项说明（项 5 & 项 6）**：本机为 Windows 开发环境且禁止连入外部现网实例，因此项 5（`后会友期.S01E03.抢鲜版.mp4` 线上单集删除实测）与项 6（夸克 TV `/open/v1/` 现网取链探测）需在 NAS 宿主机容器内执行；单集删除作用域判定（`episode` vs `work`）已补齐单测覆盖，交付汇报附可直接运行的 NAS 实测命令。
+
+### 一、代码交付（3 项）
+- **项 1 · F-152 自研搬运（`transfer_backend=native`，默认启用）**：
+  - 新建 [cloud189_upload.py](./backend/app/services/cloud189_upload.py)：实现天翼云盘网页端流式分片上传 `upload_stream()`，覆盖 `getUserBriefInfo` 获取 `sessionKey`、`generateRsaKey` 动态 RSA 公钥缓存、AES-128-ECB + RSA-PKCS1v15 + HMAC-SHA1 参数签名、`initMultiUpload`（`lazyCheck=1` 无需先落盘算全文件 MD5）、10 MiB 分片 `getMultiUploadUrls` + `PUT`（含 `429/5xx`/网络瞬断 3 次退避重试与协同取消）及 `commitMultiUploadFile`（聚合 `sliceMd5` 提交落盘）。
+  - 改造 [library_migrate.py](./backend/app/services/library_migrate.py) 与 [library_admin.py](./backend/app/api/routes/library_admin.py)：`MigrateIn` 与 `submit()` 新增 `transfer_backend` 开关（`"native"` 默认 / `"dl302"` 保留兼容）；`native` 后台线程按账号 `302_path` 构造本机 `/dl/<drive>/` 流式读取（默认直连容器内 `http://127.0.0.1:9000`，支持 `MIGRATE_DL_BASE_URL` 覆盖，失败时回退适配器直链）→ 流式直传天翼目标目录 → 自动执行既有完成钩子（刷目标盘 `lsdir` 缓存 → 重建 `.strm` → 切换 `/dl2/189/` 前缀，兼容 `flat`/`account` 布局与 `302_path` 前缀剥离 → 刷 Emby → 可选软删源）；`refresh_job` / `cancel_job` / `list_jobs` 完整适配 `native` 实时进度与取消信号。
+  - 新增错误码：`MIGRATE_BACKEND_INVALID`、`MIGRATE_BACKEND_UNSUPPORTED`。
+- **项 2 · 失败 CAS 任务可清理（后端 API + 前端弹窗）**：
+  - 后端 [dl302_cas.py](./backend/app/services/dl302_cas.py) 与 [dl302_settings.py](./backend/app/api/routes/dl302_settings.py) 新增 `DELETE /api/dl302/cas/tasks/{task_id}` 与 `POST /api/dl302/cas/tasks/purge`（同时兼容 SQLite `dl302.db` 与 MySQL `dl302_cas_tasks`/`dl302_cas_task_items` 双库，并记录审计日志 `dl302.cas.delete` / `dl302.cas.purge`）；严格限制仅可清理终态（`success` / `failed` / `cancelled`），运行中或已暂停任务强制拒绝返回 `400 DL302_CAS_TASK_NOT_TERMINAL`（须先 cancel）。
+  - 前端 [dl302.ts](./frontend/src/api/dl302.ts) 与 [Dl302CasTaskDialog.vue](./frontend/src/components/business/settings/Dl302CasTaskDialog.vue) 工具栏新增「清理失败任务 (N)」一键批量清理按钮，选中任务卡片新增终态「删除记录」按钮（运行中自动禁用并给出中文提示）。
+  - 新增错误码：`DL302_CAS_TASK_NOT_TERMINAL`、`DL302_CAS_STORE_UNAVAILABLE`。
+- **项 3 · 订阅请求界面（subreq 设置页）**：
+  - 后端 [subreq.py](./backend/app/services/subreq.py) 与 [routes/subreq.py](./backend/app/api/routes/subreq.py) 新增零迁移全局总开关 `GET/PUT /api/subreq/settings`（存 `system_configs` 键 `subreq_settings`，默认开启；关闭后提交与入站 Webhook 返回 `400 SUBREQ_GLOBAL_DISABLED`）。
+  - 前端新增 [SubreqSection.vue](./frontend/src/components/business/settings/SubreqSection.vue) 并注册至 [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue)「设置 → 订阅请求」页签（桌面侧栏与移动端胶囊同步生效）：包含总开关与状态计数、4 张通道配置卡（`web` / `telegram` / `webhook` / `emby`，支持启用、自动审批、默认网盘账号与脱敏 Webhook 密钥/一键复制入站地址）、手动新建求片表单，以及待审/已通过/已拒绝筛选列表与一键通过（自动建追剧任务）/拒绝/删除操作。
+
+### 二、文档修正（项 4）与验证基线
+- **CHANGELOG 尾注修正**：将文末历史基线「`pytest 147 passed`」更新为当前 `v2.28.0` 真实全量基线并保留历史对照说明。
+- 全量后端 `pytest -q`：**573 passed, 8 skipped, 0 failed（581 collected，在 v2.27.1 574 基线上新增 `tests/test_v2280_features.py` 6 例）**；
+- 三道静态门禁：`ERROR_CATALOG_OK (used=285, catalog=298, missing=0)`、`F823_STATIC_CHECK_OK (app)`、`SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)`；
+- Alembic 单一 Head：`20260910_task_variety_mode`（零迁移）；OpenAPI 实测 **338 路径**；前端 `gen-types` + `vue-tsc -b` + `vite build` 零错误零警告通过。
+
+---
+
+## [v2.27.1] - 2026-11-30
+
+### 修复
+- **F-152 预检恒报 `MIGRATE_NO_FILES`（两处）**
+  - `_list_entries()` 只认 `raw["items"]`，而各驱动 `ls_dir()` 返回结构不同（夸克为 `{"data": {"list": [...]}}`）。新增 `_extract_items()` 兼容 `items` / `list` / `file_list` / `files`、嵌套 `data.*` 与裸列表。
+  - 夸克 `ls_dir()` 只接受 fid，不认路径。新增 `_path_to_fid()`（经 `applier.path_to_fid` → `adapter.get_fids`）先解析 fid 再列目录，失败时退回路径方式。
+
+### 测试与门禁
+- `tests/test_v2270_migrate.py` 增 `test_extract_items_understands_adapter_shapes`（13 例全过）。
+- `F823_STATIC_CHECK_OK`；`SWALLOW_BASELINE_OK (351/351)`；`ERROR_CATALOG_OK (280/293)`。
+
+## [v2.27.0] - 2026-11-30（运维侧直改：F-152 入库搬迁 + 同步任务三处修补 + 多根目录写入侧修正，零迁移）
+
+### 新增
+- **F-152 入库搬迁（跨盘搬家，仅后端 API）**：把已入库作品从慢盘（如夸克，只能代理播放）复制到支持 302 的盘（天翼），完成后自动把该作品的 `.strm` 指向 `/dl2/189/`，播放走直链（实测 38–108 MB/s vs 夸克代理 13–20 MB/s）。
+  - 新服务 `services/library_migrate.py`：`preflight()`（预检：单集拒绝、同账号拒绝、文件/bate 上限、目标已存在）、`submit()`（调 dl302 `submit_copy_task`，不复制字节到本地）、`refresh_job()`（轮询进度，成功后跑钩子）、`cancel_job()`、`list_jobs()`；状态写 `operation_logs(module="library_migrate")`，`detail.hooks_done` 保证钩子幂等。
+  - 钩子顺序：刷新目标账号 lsdir 缓存 → 重建 `.strm` → 把该目录下 `.strm` 首行 `/dl/<drive>/` 换成 `/dl2/<drive>/`（仅目标盘启用旁路时）→ 刷新媒体库目标 → 可选删源（走软删除进 `/_回收`，30 天可还原）。
+  - 新路由：`POST /api/library-admin/migrate`、`GET /api/library-admin/migrate`、`GET /api/library-admin/migrate/{job_id}`、`POST /api/library-admin/migrate/{job_id}/cancel`；`dry_run` 默认 **true**（只预检不提交）。
+  - 安全线：只整部作品粒度；不跨账号混搬；删除源默认关闭且只做软删；超过 `MIGRATE_MAX_BYTES`(默认 50 GiB)/`MIGRATE_MAX_FILES`(默认 200) 拒绝；`_回收` 路径不可作为源。
+  - 新增错误码：`MIGRATE_UNSUPPORTED_SCOPE` / `MIGRATE_SAME_ACCOUNT` / `MIGRATE_NO_FILES` / `MIGRATE_TOO_LARGE` / `MIGRATE_TOO_MANY_FILES` / `MIGRATE_DST_EXISTS` / `MIGRATE_SUBMIT_FAILED` / `MIGRATE_JOB_NOT_FOUND`。
+
+### 修复
+- **删除同步任务时先取消正在跑的执行**：`services/sync_tasks.py` 新增 `_cancel_running_executions()`，`delete_sync_task()` 开头调用——之前「先删任务再取消」会得到 `SYNC_EXECUTION_NOT_FOUND`，dl302 侧 copy task 会一直挂 `running` 直到容器重启。
+- **同步任务建档支持只给账号名**：新增 `_resolve_account_id()`（int / 数字串 / 账号名三态解析，同名多个报新码 `SYNC_NETDISK_ACCOUNT_AMBIGUOUS`），`_validate_endpoint()` 四处调用点都带上 `account_name`；之前只传 `account_name` 必 400 `SYNC_NETDISK_ACCOUNT_INVALID`。
+- **R2-158 写入侧**：`services/drive_accounts.py::_normalize_account_payload()` 不再把多同步根目录写成 Python 列表（kv 型驱动会被 `str()` 成 `['/媒体库', '/转存目录']`，进而污染 CAS/STRM 链路），统一写逗号分隔字符串；读取侧 `_coerce_list_literal()` 已有兼容（v2.26.4）。
+
+### 其它
+- `core/settings.py` 新增 `migrate_max_bytes`（env `MIGRATE_MAX_BYTES`）、`migrate_max_files`（env `MIGRATE_MAX_FILES`）。
+- 门禁：`F823_STATIC_CHECK_OK` / `SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)` / `ERROR_CATALOG_OK (used=280, catalog=293, missing=0)`；pytest **574 例全过**（新增 12 例 `tests/test_v2270_migrate.py`）；OpenAPI **340** 路径，`frontend/src/types/api.gen.ts` 已重生成。
+- **本版只有后端 API**：前端没有加「入库搬迁」按钮/页面（交付单里画了交互，实际留到下一版），当前用 curl 调用上述 4 个路由。
+
+
+## [v2.26.4] - 2026-11-30（运维侧直改：多根目录脏数据兼容 + 空根目录不阻塞 CAS + dl302 报错中文化，零迁移）
+
+> 用户反馈「天翼 CAS 任务管理里 11 条全失败、错误是 parse time: Nov 29, 2026, 1:36:52 AM」。追下去发现是**多同步根目录被写成了 Python 列表字面量字符串**，把 CAS/缓存链路一起带偏了。
+
+- **根因**：F-110 多根目录功能早期把 `lsdir_cache_path` / `strm_scan_path` 存成了 `"['/媒体库', '/转存目录']"`（Python list 的 `str()` 结果），而下游 `extract_dl302_strm_scan_base_paths()` 按逗号切分 ⇒ 得到 `/['/媒体库'` 与 `/'/转存目录']` 两个垃圾路径 ⇒ 缓存就绪检查永远查不到文件 ⇒ `POST /api/dl302/cas/accounts/{id}/tasks` 恒 400 `DL302_CAS_LSDIR_CACHE_NOT_READY`，错误消息里还漏出 repr 残渣。
+- **修复 1（R2-158 根治）**：`services/dl302_settings.py::_normalize_account_posix_paths()` 先调新增的 `_coerce_list_literal()`——值是字符串但以 `[`/`(` 开头时，先按 JSON 再按 `ast.literal_eval` 还原成列表，再走原有分隔符拆分；解析不出来就按旧规则处理，不抛错。这样历史脏数据无需迁移即可正确解析，也避免再次写坏。
+- **修复 2（空根目录不阻塞）**：`services/dl302_cas.py::_ensure_media_lsdir_cache_ready()` 从「要求每个根目录都有缓存」改为「**至少一个根目录有缓存即放行**」；空根目录只尽力补一次定向刷新（失败仅 `logger.warning`，不阻塞）。天翼的 `/转存目录` 本身是空目录，旧逻辑会让 CAS 永久提交不了。
+- **修复 3（R2-159 一部分）**：新增 `_humanize_dl302_error()`，把 dl302 的 `parse time: ...` 原样文案后补一句中文说明（「dl302 无法解析该时间字段：通常是同步根目录配置异常，或网盘返回的文件时间为空」），任务级与条目级 `last_error` 都生效。
+- **配套数据修复（已在生产执行）**：账号 9「电信网盘」的 `lsdir_cache_path` / `strm_scan_path` 由 `"['/媒体库', '/转存目录']"` 改为 `/媒体库,/转存目录`（容器内直连 ORM 改，绕开 PATCH 掩码回写）。修后缓存按正确根重扫，`.strm` 由 53 → 64（11 集《父子刑警》此前根本没被扫到），`health-check 64/64`、`reconcile 64/64 orphan 0`。
+- 新增测试 8 例（列表字面量解析 3 例、空根放行/全空仍报错/入队失败不影响提交 3 例、报错中文化 2 例）⇒ pytest **562 passed / 0 failed / 8 skipped**；门禁三件套绿（swallow 基线 351 条不变，仅行号位移后重写基线）；OpenAPI 仍 333 路径（无新端点）。
+- 版本号 `v2.26.4`；**零迁移**（head 仍 `20260910_task_variety_mode`）。
+
+## [v2.26.3] - 2026-11-30（运维侧直改：追剧卡片「未知」修复——快照为空时回落媒体库缓存，零迁移）
+
+> 用户截图：任务卡「后会友期（综艺·订阅）」显示「**未知** → S01E12」「快照 11/30 00:32 快照未记录已存最新集数」，但 TMDB 剧集已关联。
+
+- **根因**：`services/drama_update_progress.py::resolve_saved_latest_episode_from_snapshot()` 只认 `TaskSavepathSnapshot.saved_latest_season/episode`，而快照抓的是**任务的 savepath**（`/转存目录/后会友期`）。该目录在整理完成、文件搬进媒体库后已不存在（`GET /api/drive-accounts/8/files?path=/转存目录/后会友期` → 404），抓不到文件 ⇒ 快照里 `saved_*` 恒为 null ⇒ 卡片显示「未知」「快照未记录已存最新集数」。真实文件在 `/媒体库/电视剧/综艺/后会友期 (2026)/Season 01`。另一条口径（F-045 的追剧进度视图）走 lsdir 缓存，所以那个页面是对的，只有卡片错。
+- **修复**：新增 `apply_library_fallback(progress, *, library_episode_numbers)`——快照链路拿不到时，用**媒体库缓存里的集号**补齐，并按 TMDB 已播期数封顶（`min(max(eps), tmdb_episode)`，避免综艺「每文件一集」显示「已存 E36 / 最新 E12」），`reason` 写「已存集数取自媒体库缓存（转存目录快照为空）」。
+- **落点**：`api/routes/tasks.py` 新增 `_load_library_eps_map()`（任务列表页一次批量算、单任务详情按需算，异常只 `logger.warning` 不中断），`_task_out()` 增 `library_eps_map` 参数并在快照不可用时兜底。
+- 新增测试 5 例（补齐、封顶、已是最新、已可用不改、无数据不动）⇒ pytest **554 passed / 0 failed / 8 skipped**；门禁三件套绿。
+- 版本号 `v2.26.3`；**零迁移**。
+
+## [v2.26.2] - 2026-11-30（运维侧直改：删除管线支持「单集级」+ 隔离区路径保护，零迁移）
+
+> 用户提问「删除支持整部作品或者只删其中一集吗」——v2.26.0/1 只支持整部作品，本版补上单集级。
+
+- **新增单集级删除**：`POST /api/library-admin/delete` 的 `work_path` 末段是视频文件（`.mp4/.mkv/.ts/...`，见 `VIDEO_EXTS`）时按 **单集口径** 处理，响应带 `scope: "episode"`：
+  - 网盘只删这一个文件（走既有回收站/软删除语义）；
+  - `.strm` 只清**该集**那一个（按 `.strm` 首行 URL 末段匹配），刮削产物只清同名前缀（`<stem>.nfo` / `<stem>-mediainfo.json` / `<stem>-thumb.jpg`），**不动同目录其它集**；目录空了才删；
+  - 容器记录：`drive_account_lsdir_cache` 按精确路径删 1 行，`monitor_file_records` 按该文件的 `fid` 精确删。
+- **加固**：路径校验除了拒绝 `/_回收` 根本身，现在还拒绝**任何层级**出现 `_回收` 段的路径（防止对隔离区里的文件二次删除）。
+- 作品级行为不变（`scope: "work"`，仍按整棵子树清）。
+- **修复（真实删除 H&M-dynastin 时暴露）**：作品级删除只清了「季目录」里的产物，**作品目录这一层**的 `poster.jpg`/`fanart.jpg`/`tvshow.nfo` 与空目录留在盘上。现在季目录清完后再清作品层产物，空了才删目录；单集删除若把整季删空，也会顺手清作品层。
+- **修复**：清理步骤原本在 `rebuild_dl302_strm` + prune **之后**重新扫 `.strm` 来定位目录，但那时 `.strm` 已被 prune 掉 → 一个都扫不到（实测 `sidecar.removed_files: 0`）。改为复用**删除前**扫到的目录/文件清单。
+- **修复（对账仍会误报）**：`GET /api/library-admin/emby-drift` 把**其它业务线**的媒体库（如 `/media/115/...`）条目也拉进比对，导致 `emby_only` 报出两万多条假「死条目」。现在只对账「本项目 strm 目录下」的条目（匹配 `/strm/` 或 strm 根目录名），其余计入 `ignored_items` 不再参与比对。
+- 新增测试 5 例（scope 判定与路径校验、单集只清单集产物、作品级清整目录、作品层产物清理、prune 后仍能按 stem 清产物）⇒ pytest **549 passed / 0 failed / 8 skipped**；门禁三件套绿；OpenAPI 仍 333 路径（无新端点）。
+- 版本号 `v2.26.2`；**零迁移**。
+
+## [v2.26.1] - 2026-11-30（运维侧直改：v2.26.0 上线复查的两处修正 + 回归测试，零迁移）
+
+> v2.26.0 部署后立刻用它做第一次真实删除（`H&M-dynastin (2026)`）时，暴露了两个「判定逻辑没对上真实数据」的问题。
+
+- **修复**：`services/library_delete.py::_find_strm_dirs()` 用 `quote()` 生成的 percent-encoded 片段去匹配 `.strm` 首行 URL，但真实 URL 里中文原样、空格 `%20`、`&` 是 `%26` 混着出现 ⇒ 作品名含 `&`/空格时定位失败（dry_run 报 `strm_files: 0`，刮削产物不会被清理）。改为**两边都 `unquote` 后比较**。
+- **修复**：`services/emby_drift.py` 只用「条目的相对路径」直接与本地 rel 比对，但 Emby 媒体库的 `Locations` 可能指向 strm 根的**子目录**（如 `/media/strm/cloudautostrm/电影/外语电影`），相对路径会少几级 ⇒ 对账把 55 个本地文件全判成「Emby 缺失」、并把整库 25,426 条判成「死条目」。改为建立**后缀索引**对齐层级。
+- 新增回归测试 2 例（percent-encoded 路径定位、深层 Locations 的对账对齐）；pytest **544 passed / 0 failed / 8 skipped**。
+- 版本号 `v2.26.1`；**零迁移**（head 仍 `20260910_task_variety_mode`）；OpenAPI 仍 333 路径。
+
+## [v2.26.0] - 2026-11-30（运维侧直改：Emby 删除联动三件套 A 删除管线 / B webhook 入口 / C 反向对账，零迁移）
+
+> 用户诉求：在 Emby 里删条目后，`.strm` 还在本地 → 下一次工作流会把它重新扫回 Emby（「删了又复活」）；云盘源文件与容器记录永远不清理。
+
+- **新增 A：作品级删除管线 `POST /api/library-admin/delete`** —— 一次调用清五层：网盘（`drive_trash.trash_drive_files`；夸克/UC/115 进回收站，天翼默认软删除进 `/_回收/<日期>/…` 30 天可还原）→ lsdir 缓存定向刷新 → `.strm` 全量重建 + 孤儿 prune → 刮削产物（`.nfo`/`poster.jpg`/`-thumb.jpg`/`-mediainfo.json`）与空目录 → 容器记录（`drive_account_lsdir_cache`、`monitor_file_records`）→ 外部媒体库刷新。`dry_run` 默认 `true`（只预览）；只接受作品级路径（≥2 级，拒绝 `/`、`/_回收`）；`permanent` 默认 `false`；失败写 `operation_logs(module=library_delete)` 并中止；幂等。
+- **新增 `services/account_resolver.py`** —— 统一「按账号名/默认账号取可写适配器」，先 `db.commit()` 释放写锁再 `init()` 登录（避免网络 I/O 占锁，R2-65 教训）。
+- **新增 B：Emby webhook 入口 `POST /api/inbound/emby/{token}`** —— 默认**关闭**；核心安全判据「同名 `.strm` 还在=用户主动删（可联动）/ 已不在=我们自己 prune（跳过，绝不删网盘）」；按作品去抖 600 s；`dry_run` 默认 `true`；`permanent` 硬编码 `False`。配置读写 `GET|PUT /api/library-admin/emby-webhook`（token 脱敏）。
+- **新增 C：Emby 反向对账 `GET /api/library-admin/emby-drift`** —— 对比 Emby 条目 vs 本地 `.strm`，输出 `strm_only`（Emby 缺失，多为未刷库）与 `emby_only`（死条目），只报告不自动删；自检新增第 11 项 `data.emby_drift`（无目标 `skip`，有漂移 `warn`）。
+- 新增错误码：`LIBRARY_DELETE_INVALID_PATH`、`LIBRARY_DELETE_PROTECTED_PATH`、`DRIVE_ACCOUNT_UNAVAILABLE`、`DRIVE_ACCOUNT_INIT_FAILED`。
+- 版本号 `v2.26.0`；**零迁移**（head 仍 `20260910_task_variety_mode`）；OpenAPI 329 → **333 路径**；前端无功能改动（仅重生成 `api.gen.ts`）。
+- 自测：pytest **542 passed / 0 failed / 8 skipped**（新增 14 例）；`F823_STATIC_CHECK_OK`；`SWALLOW_BASELINE_OK (351/351)`；`ERROR_CATALOG_OK (used=271, catalog=284)`。
+
+## [v2.25.3] - 2026-11-30（运维侧直改：PATCH 取值校验 + renumber 默认账号与排序幂等 + 自检缺函数 `_is_db_busy_response`，纯后端零迁移）
+
+> 补 v2.25.2 上线复查发现的两处漏检，无新增功能、无迁移。
+
+- **修复**：`PATCH /api/monitor-organize/tasks/{id}` 对 `variety_episode_mode` 不做校验，任意字符串都返回 200 并被写入库（下次整理静默回落）。现在非法值 → `400 MONITOR_EPISODE_MODE_INVALID`，空值规范为 `NULL`（=继承全局）。落点 `app/api/routes/monitor_organize.py::update_task()`。
+- **修复**：`POST /api/monitor-organize/renumber` 不传 `account_name` 时必然 `400 MONITOR_RENUMBER_FAILED`「取不到网盘账号适配器」——空账号名被直接交给 `get_adapter_for_task()` 匹配。现在未指定账号时用 `AccountManager.get_default_adapter()`，`commit()` 之后再 `init()` 登录，失败带 `last_init_error`。落点 `app/services/monitor_organize/renumber.py::renumber_variety()`。
+- 版本号 `v2.25.3`；head 仍 `20260910_task_variety_mode`。
+- **修复（第三次，我自测发现）**：`renumber` 的排序把「抢鲜/加更」排到了「上/下」之前，且对**已经规整过的库**会再洗一遍（实测 dry_run `changed=33`）。现在改为「按期判定该期是否存在上/下」：有上下 → 上正片/上沉浸/中正片/中沉浸/下正片/下沉浸/抢鲜/加更；无上下 → 正片/沉浸/抢鲜/加更。文件名已无「期号」时按现有集号幂等排序，`changed=0`。落点 `app/services/monitor_organize/renumber.py`。
+- 测试增至 **527 例**（新增 3 例：规整库幂等、同集号多版本拆分与顺序、带期号排序）。
+
+## [v2.25.2] - 2026-11-30（运维侧直改：自检误报 R2-155 + 存量库一键重编号 R2-156/F-149 剩余 + 任务级集号策略 + 首页异常按模块 R2-123 + 回收站 keep_days，1 个迁移）
+
+> **背景**：v2.25.1 上线验收时发现的 7 件遗留小事一次性清完 —— 自检在长任务持锁期会误报、综艺存量库缺少批量重排入口、集号策略只能全局设、首页异常看不到分布、`GET /trash` 缺 `keep_days`。**1 个 Alembic 迁移**（`20260910_task_variety_mode`，`down_revision="20260909_soft_delete_items"`，给 `monitor_organize_tasks` 加 `variety_episode_mode` 列，`inspect().get_columns` 守卫 + `batch_alter_table` 幂等），OpenAPI 328 → **329 路径**（新增 `POST /api/monitor-organize/renumber`），零新增第三方依赖。
+
+### R2-155 · 自检把「写锁保护」当成服务故障
+- 现象：订阅同步/长任务持锁时跑自检，`api.openapi_get_smoke` 报「68 处 5xx」判 FAIL。
+- 根因：写锁保护返回 `503 DB_BUSY`（设计行为、带 `Retry-After`），冒烟把所有 `>=500` 一律计入 `server_errors`。
+- 修法：新增 `_is_db_busy_response(resp)`（`503` 且 body 含 `DB_BUSY`）；命中则计入 `db_busy`、`sleep(1.0)` 重试一次，重试后 <500 记 `db_busy_recovered`，仍 5xx 且非 DB_BUSY 才算失败；evidence 增 `db_busy_503` / `db_busy_recovered`，message 追加「期间 N 条路由命中文档锁保护 503 DB_BUSY（已重试，M 条恢复），不计为 5xx」。
+- 落点：`app/services/selfcheck/checks.py::check_api_openapi_get_smoke`。
+
+### R2-156 / F-149 剩余 · 存量库一键重编号
+- 新接口 `POST /api/monitor-organize/renumber`（权限 `TASK_WRITE`），入参 `{root, account_name?, dry_run=true, max_depth, max_dirs, stop_after}`，默认**只预览**。
+- 排序规则：按期分组先判定该期是否存在「上/下」——有上下 → 上正片/上沉浸/中正片/中沉浸/下正片/下沉浸/抢鲜/加更；无上下 → 正片/沉浸/抢鲜/加更/未删减/加长版。
+- **幂等**：文件名已不含「期号」时按现有集号排序，规整过的库 `changed=0`（实测《后会友期》55 个文件 `changed:0 / skipped:52`）。
+- 落点：`app/services/monitor_organize/renumber.py`（`renumber_variety()`，走 `AdapterFactory`/`DatabaseAccountManager` 真身 `app.extensions.runtime.account_manager` + `applier.path_to_fid`/`norm_join` + `adapter.rename(fid, new)`），路由 `app/api/routes/monitor_organize.py`，错误码 `MONITOR_RENUMBER_INVALID` / `MONITOR_RENUMBER_FAILED` 登记进 `error_catalog._V219_EXTRA_CATALOG`，审计 `monitor_organize.renumber`。
+
+### F-149 剩余 · 任务级集号策略 + 模板占位符
+- `monitor_organize_tasks` 新增 `variety_episode_mode`（`String(16)`，可空）；优先级 **任务级 > 全局（`system_config.monitor_organize`）> 环境变量 `MONITOR_VARIETY_EPISODE_MODE` > 默认 `per_period`**；非法值回落全局并写日志；建任务/克隆（`POST /tasks/{id}/clone`）都带上该字段。
+- 模板占位符新增 `{period}`（两位期号）、`{period_num}`、`{part}`、`{variant}`、`{variant_suffix}`；`naming.build_template_values()` / `build_name_plan()` 增参并透传到 `identify.py` 调用处。
+- 注：v2.25.3 补上了 `PATCH /tasks/{id}` 对该字段的**取值校验**（非法 → `400 MONITOR_EPISODE_MODE_INVALID`）。
+
+### R2-123 · 首页「24h 异常」可看分布
+- `GET /api/system/overview` 的 `oplogs` 段新增 `by_module`（窗口内 `failed` 且 `id > acked_until_id`，按 `module` 分组取前 10）。
+- 前端首页异常卡按钮 `:title` 改为「按模块：xxx 12 / yyy 3」，点击仍直达 `/logs?status=failed&hours=24`。
+- 落点：`app/api/routes/overview.py`、`frontend/src/pages/HomePage.vue`。
+
+### 小瑕疵
+- `GET /api/drive-accounts/{id}/trash` 的两个分支（live / soft_delete）都补上 `keep_days`（取 `get_soft_delete_keep_days(account)`）。
+- 任务卡操作栏在 640–1024 px 区间溢出（R2-153）也在此版修掉：`.drama-card__foot{flex-wrap:wrap}`、`.exec{flex:1 1 auto;min-width:0;text-overflow:ellipsis}`、`.actions{flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;min-width:0;margin-left:auto}`（零断点零魔法数字）。
+
+### 验证
+- 门禁：`F823_STATIC_CHECK_OK`、`SWALLOW_BASELINE_OK (351/351,new=0)`、`ERROR_CATALOG_OK (used=269,catalog=282,missing=0)`
+- `pytest` **524 passed / 0 failed / 0 errors / 8 skipped / 84.3 s**；前端 `vite build` 13.3 s；`api.gen.ts` 按 329 路径重生成
+- 真机：`PATCH` 设置/回读 `variety_episode_mode` 正常；`renumber` dry_run 200
+
+## [v2.25.1] - 2026-11-30（运维侧直改：综艺集号策略 F-149 + 命名冲突巡检 F-150 + 任务卡自适应 R2-153 + 剩余天数取整 R2-154，零迁移）
+
+> **背景**：v2.25.0 上线后发现 Emby 把《后会友期》36 个 `.strm` 归成 7 集、每集 4~6 个「版本」（Same `SxxEyy` 即「同一集的多版本」是 Emby 的官方语义），根因是集号分配阶段把同一期的上/下与沉浸/抢鲜/加更压成同一个集号。本版从「分配策略」层面修掉该类问题，并补一道自检让它以后能自己暴露；同时带上两条 UI/文案小修。**零数据库迁移**（策略开关存在既有 `system_config` KV 表里，`config_key="monitor_organize"`），OpenAPI 327 → **328 路径**（新增 `GET/PUT /api/monitor-organize/episode-mode`），新增可选环境变量 `MONITOR_VARIETY_EPISODE_MODE`，零新增第三方依赖。
+
+### F-149 · 综艺/多版本资源的「集号分配策略」可切换（核心）
+- **现象**：同一期的 `上/下` 与 `沉浸版/抢鲜版/加更版` 共用同一个集号（`后会友期.S01E03.上.mp4` 与 `后会友期.S01E03.下.mp4` 同为 `S01E03`），Emby 视为「同一集的多个版本」并合并展示；一季 36 个文件只显示 7 集。
+- **根因**：`app/services/monitor_organize/episode_seq.py` 文件头规则第 1 条「同一「期」的多个版本共用同一个集号」；`build_episode_key()` 只用 `period_no > date_period > episode > 文件名` 建键，`part` / `version_tag` 不参与建键。
+- **修法**：
+  - `episode_seq.py` 新增 `VARIETY_EPISODE_MODE_PER_PERIOD`（`per_period`，默认、历史行为）/ `VARIETY_EPISODE_MODE_PER_FILE`（`per_file`）、`normalize_variety_mode()`；`build_episode_key(state, *, mode=...)` 在 `per_file` 下返回 `p{期号}:{上/下}:{版本词}`，让每个版本各自成键 → `assign_sequences()` 自然各分一个集号（**已落库的集号仍沿用，绝不重排**）。
+  - 配置三层：`GET/PUT /api/monitor-organize/episode-mode`（DB 里的 `system_config` KV，`source` 回显 `db|env|default`）→ 环境变量 `MONITOR_VARIETY_EPISODE_MODE` → 默认 `per_period`。
+  - `runner.py` 每次运行开头解析一次策略并传入 `build_episode_key()`；普通剧集（无期号）行为**完全不变**。
+- **验收**：`pytest tests/test_v2251_fixes.py -k episode` 覆盖「默认策略同期共用集号」「per_file 下 6 个版本拿到 6 个互不相同且连续的集号」「无期号的剧集不受影响」「非法值回落默认」；线上验证：`PUT /api/monitor-organize/episode-mode {"mode":"per_file"}` 后新一期文件各占一集。
+
+### F-150 · 命名冲突巡检（同目录重复 `SxxEyy`）
+- **现象**：集号撞车后只有进 Emby 才发现（合并成一集多版本），面板与自检都没有信号。
+- **修法**：`app/services/selfcheck/checks.py` 新增纯函数 `find_naming_conflicts(entries)` 与 `check_data_naming_conflicts(db)`（遍历 `.strm` 树，按「目录 + 季 + 集」分组，重复即 `warn`，`evidence.conflicts` 给出最多 10 组样例），并在 `selfcheck/runner.py` 注册为第 10 项 `data.naming_conflicts`。
+- **验收**：`pytest tests/test_v2251_fixes.py -k naming`；线上 `POST /api/selfcheck/run` 的 `total` 由 9 变 **10**，本次实测该项 `pass`（库里已无重复集号）。
+
+### R2-153 · 追剧任务卡底部操作栏溢出（窄卡片自适应）
+- **现象**：卡片宽度 300~360 px 时，8 个文字按钮把「最近执行」压成 0 宽、`编辑/删除` 冲出卡片右边界。
+- **根因**：`TaskCard.vue` 的 `.drama-card__foot` 无 `flex-wrap`、`.drama-card__actions` 为 `flex-shrink: 0`（宽度永不让步）、`.drama-card__exec` 未声明 `flex`。
+- **修法（零断点、零魔法数字）**：`.drama-card__foot{flex-wrap:wrap;gap:.4rem .5rem}`、`.drama-card__exec{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`、`.drama-card__actions{flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;min-width:0;margin-left:auto}`。不新增 `@media` 断点、不用 px 阈值、不加横向滚动。
+- **验收**：任意宽度下末按钮右边界不超出卡片；收缩时「最近执行」显示省略号而不是消失；浏览器字号放大到 150% 时换行点同步后移。
+
+### R2-154 · 软删除列表「剩余天数」向上取整
+- **现象**：刚删除的文件显示「还剩 29 天」（实际保留 30 天），看起来像配置没生效。
+- **根因**：`app/services/drive_trash.py` 用 `//86400` 向下取整，`purge_after - now` 是「29 天 23:59:5x」。
+- **修法**：抽出 `compute_left_days(purge_after, now_utc)`，改用 `math.ceil` 并夹到 `>= 0`。
+- **验收**：`pytest tests/test_v2251_fixes.py -k left_days`（首日 30 天、剩 1 小时算 1 天、已过期算 0）。
+
+### 门禁与回归
+- `check_static_f823.py app` → `F823_STATIC_CHECK_OK`；`check_swallow.py --baseline` → `SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)`（基线仅因行号位移重写，**逐文件条数完全未变**）；`check_error_catalog.py` → `ERROR_CATALOG_OK (used=267, catalog=280, missing=0)`（新码 `MONITOR_EPISODE_MODE_INVALID`）。
+- `pytest`：**518 passed / 0 failed / 8 skipped**（v2.25.0 为 509，新增 `tests/test_v2251_fixes.py` 9 例含接口用例 + 自检项断言 9→10）。
+- 迁移：**零新增**（`alembic heads` 仍为单 head `20260909_soft_delete_items`）。
+
+---
+
+## [v2.25.0] - 2026-11-30（多网盘可靠性加固 R2-146/147/148/150 + 删除语义分级与回收站防误导 R2-151/149 + 天翼软删除隔离区 R2-152，1 个单一迁移）
+
+> **交付范围**：完成 `v2.25.0` 交付单 **7 项功能与修复**（A 块适配器稳定性 4 项 + B 块删除语义/回收站体验 2 项 + C 块天翼软删除闭环 1 项）；新增 **1 个单一 Alembic 迁移**（`20260909_soft_delete_items`，`down_revision="20260908_identify_cache"`，SQLite / MySQL 8.0 双库幂等可回滚），OpenAPI 更新为 **327 路径**（新增 `POST /api/drive-accounts/trash/purge-expired`），新增可选环境变量 `SOFT_DELETE_KEEP_DAYS`（默认 `30`），零新增第三方依赖。
+> **架构边界与延期说明（F-148 夸克转码直链旁路）**：需求单明确要求先在 NAS 生产容器内执行 Step 0 实机探测（`docker exec -it cloudautostrm ...` 用真实夸克 Cookie 请求 `/1/clouddrive/file/v2/play` 验证是否返回可播 `.m3u8`），并约定「探测拿不到可播 m3u8 就只交其余 7 项」。本机为 Windows 开发环境无本地 Docker 且规范禁止连入外部现网实例，因此 **F-148 未盲写、明确延后至 `v2.26.0`**（待在 NAS 容器内跑完 Step 0 探测确认有效 `.m3u8` 负载后再行接入）。
+
+### A 块 · 多网盘可靠性与代码审视修复（4 项）
+- **R2-146（P1 · 123 网盘 `ls_dir` 只取第一页，超过 100 文件丢数据）**：
+  - 现象：123 网盘目录下超过 100 个文件/子目录时只返回首页数据，目录浏览、监控扫描与缓存刷新均漏文件。
+  - 根因：`app/extensions/adapters/pan123_adapter.py:801` `ls_dir()` 写死 `"next": "0"` 单次请求，未读取响应里的 `Next`/`next` 游标继续翻页。
+  - 修法：改为循环请求并跟随响应 `data.Next` / `data.next`（非空且不为 `"-1"` / `"0"` 时继续，内置重复游标与 200 页死循环防护），合并全部 `InfoList` 条目，按 `max_items` 准确截断并累计 `metadata._total`。
+  - 验收：`pytest tests/test_v2250_fixes.py -k r2_146` 验证 2 页与 `max_items` 截断场景均准确合并返回。
+- **R2-147（P2 · 光鸭适配器完全没有请求节流，高频易触发 429/风控）**：
+  - 现象：全仓仅光鸭适配器未走 `BaseCloudDriveAdapter._throttle_request()`，连续扫描/列目录无 QPS 限速。
+  - 根因：`app/extensions/adapters/guangya_adapter.py:216` `GuangyaClientLite._request()` 直接调用 `self.session.request(...)`，未接入基类节流钩子。
+  - 修法：`GuangyaClientLite` 新增 `throttle_fn` 与 `request_fn` 构造注入，`GuangyaAdapter` 传入 `self._throttle_request` 与 `self._request_with_retry`，确保每次出网请求前均触发基类单账号节流。
+  - 验收：`pytest tests/test_v2250_fixes.py -k r2_147` 构造 `qps=20`（最小间隔 `0.05s`）验证连续两次请求时间差 `>= 0.045s`。
+- **R2-150（P3 · 天翼云盘 `delete()` 批任务轮询写死 120 次上限）**：
+  - 现象：批量删除较多文件时，固定 `range(120)` 轮询可能提前报超时，且未在报错前复核最终状态或携带 `taskId`。
+  - 根因：`app/extensions/adapters/cloud189_adapter.py:2658` `delete()` 轮询上限写死 120 次，且退出循环后直接抛无上下文超时错误。
+  - 修法：将轮询上限改为 `max(120, len(task_infos) * 2)`；若循环耗尽仍未完成，在抛异常前额外执行 1 次最终状态复核（已成功则返回成功，否则抛出携带 `taskId` 与已等待秒数的错误）。
+  - 验收：`pytest tests/test_v2250_fixes.py -k r2_150` 验证「先忙后成功」不误报、以及持续忙碌时错误信息含 `taskId` 与等待秒数。
+- **R2-148（P2 · 除夸克外的 6 个核心网盘适配器缺少统一瞬断/5xx/429 重试）**：
+  - 现象：123 / 光鸭 / 天翼 / 百度 / 115 / 移动网盘在单次网络抖动、`429` 或 `5xx` 时直接失败，缺乏与夸克对齐的退避重试策略。
+  - 根因：`BaseCloudDriveAdapter` 缺少公共 HTTP 重试封装，6 个适配器各自分散直接调用 `session.request()`。
+  - 修法：在 `app/extensions/adapters/base_adapter.py:82` 新增 `_request_with_retry()`（默认 3 次尝试，仅对 `429/500/502/503/504` 与 `Timeout`/`ConnectionError` 按 `(0.6s, 1.4s)` 退避重试，确定性 `4xx` 立刻返回不重试；每次重试打 `logger.warning` 仅记录 `url_tail`/`status`/`attempt`，剥离 query 参数杜绝凭据泄露；重试耗尽原样抛错，不引入任何静默 swallow），并接入 `pan123` / `guangya` / `cloud189` / `baidu` / `cloud115` / `cloud139` 6 个适配器。
+  - 验收：`pytest tests/test_v2250_fixes.py -k r2_148` 验证「2 次 503 + 1 次 200」最终成功且记录 2 条不含 query 秘密的 warning，「3 次 503」尝试 3 次后返回/抛错。
+
+### B 块 · 网盘文件删除语义分级与回收站防误导（2 项）
+- **R2-151（P1 · 天翼等永久删除网盘在删除弹窗仍提示「移入回收站」）**：
+  - 现象：天翼云盘开放接口删除不进回收站且不可恢复，但旧版接口和弹窗文案统一写「移入回收站」，易导致误删资料。
+  - 根因：`BaseCloudDriveAdapter` 未声明删除语义能力位，`app/services/drive_trash.py:354` 与 `frontend/src/components/business/settings/DriveFileTrashDialog.vue` 写死「移入回收站」文案。
+  - 修法：① 在 `BaseCloudDriveAdapter` 新增 `delete_semantics: "recycle" | "permanent" | "unknown"` 与 `supports_recycle: bool`（夸克/UC=`recycle, True`、115=`recycle, False`、天翼=`permanent, False`、其余=`unknown, False`）；② `list_drive_files` / `trash_drive_files` / `list_drive_trash` 统一透出 `delete_semantics` 与 `supports_recycle`；③ 真正执行不可逆永久删除时（如显式 `permanent=true` 或未启用软删的 `permanent`/`unknown` 盘），日志与接口统一写 `stage="permanent_delete"` 与明确中文提示「永久删除（该网盘开放接口不进回收站，无法恢复）」，绝不出现「回收站」字样；④ 前端弹窗按语义展示红框强警告、按钮文案「永久删除」及默认未勾选的确认复选框。
+  - 验收：`pytest tests/test_v2250_fixes.py -k "r2_151 or r2_149"` 验证能力位分级与永久删除文案不含「回收站」。
+- **R2-149（P2 · 仅夸克/UC 支持原生回收站，其他网盘切到回收站 Tab 体验割裂）**：
+  - 现象：百度、123、光鸭、115 等不支持回收站列表/恢复的网盘，前端仍允许点击「回收站」页签并在内部呈现混淆的空态或恢复入口。
+  - 根因：`list_drive_trash` 未基于统一能力位返回清晰结构化状态，前端未根据 `supports_recycle`（与软删支持态）禁用页签及隐藏恢复按钮。
+  - 修法：后端 `list_drive_trash()` 对不支持回收站的网盘稳定返回 `supported: false, source: "none"` 及对应网盘官方 App/网页端回收站引导提示；前端 `DriveFileTrashDialog.vue` 对不支持账号禁用「回收站」Tab（附 `title`/`aria-label` 提示）并隐藏「恢复选中」按钮。
+  - 验收：前端 `pnpm build` 通过，单测验证不支持网盘返回 `supported=False` 与非空中文引导文案。
+
+### C 块 · 天翼云盘软删除隔离区（新功能 · R2-152）
+- **R2-152（天翼等 `delete_semantics="permanent"` 网盘软删除 + 一键还原 + 到期自动彻底清理）**：
+  - 现象：天翼云盘原生删除接口直接永久删除、无法反悔，缺乏应用层安全缓冲。
+  - 根因：缺少软删除隔离目录移动、元数据落库表、还原接口与到期清理调度。
+  - 修法：① 新增 ORM 模型 `app/models/soft_delete_item.py`（表 `soft_delete_items`，含 `(account_id, purged_at)` 与 `(drive_type, purge_after)` 索引）及单一可逆迁移 `backend/alembic/versions/20260909_soft_delete_items.py`（SQLite/MySQL 8.0 双库幂等）；新增 `SOFT_DELETE_KEEP_DAYS`（默认 `30`）；② `app/services/drive_trash.py:354` `trash_drive_files()` 对 `delete_semantics=="permanent"` 且未传 `permanent=true` 的账号默认执行软删除：将选中 `fid` `move_files` 至 `/_回收/<YYYY-MM-DD>[/<原父目录末段>]/<原名>`（目标冲突自动追加 `__<fid[:8]>` 防覆盖），写入 `soft_delete_items`（`purge_after = now + keep_days`），返回 `soft_deleted: true, source: "soft_delete", dst_path`；显式传 `permanent: true` 时仍走原生 `delete()` 并遵循 R2-151 强警告；③ `GET /api/drive-accounts/{id}/trash` 返回 `source: "soft_delete", supported: true`，展示原路径、隔离路径、删除时间与剩余保留天数；④ `POST /api/drive-accounts/{id}/trash/restore` 按 `src_path` 自动补齐缺失父目录并反向 `move_files` 原路归位，写回 `restored_at`；⑤ 新增 `purge_expired_soft_delete_items()`（`drive_trash.py:1187`），既挂入 `task_scheduler.py:966` `run_daily_retention_cleanup()` 每日自动彻底清理到期条目（调原生 `adapter.delete()`、写 `purged_at` 与 `stage="soft_delete_purge"`），又提供手动触发接口 `POST /api/drive-accounts/trash/purge-expired`（`drive_accounts.py:1449`）；⑥ 夸克/UC/115 等 `delete_semantics="recycle"` 账号完整走原路径 `source="native"`，零回归；⑦ 前端弹窗对软删账号默认展示「移入软删除隔离区（保留 N 天可恢复）」及可选「跳过隔离区，直接永久删除」复选开关，回收站页签展示原路径/隔离路径/剩余天数并支持一键还原。
+  - 验收：`pytest tests/test_v2250_fixes.py -k r2_152` 全链路验证软删移入 `/_回收/...`、重名 `__fid` 去重、列表 `source="soft_delete"`、原路还原与 `restored_at`、到期清理调用 `delete()` 与 `purged_at`、夸克 `native` 不受影响以及 Alembic `20260909_soft_delete_items` 单 head 升级/降级/再升级闭环。
+
+### 验证基线
+- 全量后端 `pytest -q`：**501 passed, 8 skipped, 0 failed（509 collected，较 v2.24.0 增 +7 项，基线只增不减）**；
+- 三道静态门禁：`ERROR_CATALOG_OK (used=266, catalog=279, missing=0)`、`F823_STATIC_CHECK_OK (app)`、`SWALLOW_BASELINE_OK (baseline=351, current=351, new=0)`（总静默 except 净降 1 条）；
+- 前端构建：`gen-types`（327 paths）+ `vue-tsc -b` + `vite build` 零错误零警告通过；
+- Alembic 单一 Head：`20260909_soft_delete_items`（支持 `upgrade -> downgrade -> upgrade` 双库幂等）；OpenAPI 实测 **327 路径**。
+
+---
+
+## [v2.24.0] - 2026-11-29（R2-144 启动恢复扫描与工作流抢锁修复 + R2-145 监控源账号不存在/已停用区分提示，纯后端零迁移）
+
+> **交付范围**：严格聚焦 `v2.24.0` 交付单 2 项纯后端修复（R2-144 必修 + R2-145 排查文案优化）；**零数据库迁移、零新增表、零新增依赖、零前端改动**（单一 Alembic Head 保持 `20260908_identify_cache`，OpenAPI 保持 **326 路径**）。
+
+### 两项变更（现象 / 根因 / 修法 / 验收）
+- **R2-144（P2 · 重启后 60–90s 内触发工作流必失败：启动恢复扫描与工作流抢锁，等待上限写死 60s）**：
+  - 现象：容器启动后 `startup.recover_static_lsdir` 立即发起 targeted 扫描（耗时 88.5s）并全程持锁，同期触发工作流在第 2 步「刷新 lsdir 缓存」等锁 60s 后报英文异常 `drive account lsdir targeted scan busy account_id=8 ... waited=60.0`，整轮失败并把第 3 步「STRM 增量生成」掐掉。
+  - 根因：`app/services/drive_account_lsdir_scan.py:661` 同类异步刷新默认等待 `600.0s`，但 `app/services/workflows/modules.py:312` 写死 `max_wait_seconds=60.0` 且遇锁超时抛错返回 `ok=False`，导致 `engine.py:676` 触发 `on_failure=stop` 掐断后续步骤；同时 `engine.py:546` 步骤默认超时仅 `120.0s`。
+  - 修法：① 新增环境变量 `WORKFLOW_LSDIR_WAIT_MAX_SECONDS`（[settings.py](./backend/app/core/settings.py)）支持覆盖；`modules.py:_run_refresh_cache()` 默认等待上限对齐 `600.0s`（已知 `pending_dirs > 0` 时按 `min(600.0, max(180.0, pending_dirs * 2.0))` 动态计算），`engine.py:546` 同步将 `refresh_cache` 默认步骤超时对齐至 `660.0s`；② 新增 `DriveAccountLsdirScanBusyError`（[drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py)）携带 `account_id`/`savepath`/`pending_dirs`/`waited` 并输出中文上下文文案；③ `modules.py` 捕获锁超时后降级返回 `status="partial"` 与文案 `缓存刷新跳过（扫描进行中：account={id} pending_dirs={N}），STRM 使用现有缓存`（等待后成功时也附带 `pending_dirs` 说明），`engine.py:662` 新增 `partial` 步骤态（不计失败、不触发 `on_failure=stop`，继续执行第 3 步 STRM，整轮仍为 `success`）。
+  - 验收：`pytest tests/test_v2240_fixes.py -k r2_144` 验证中文上下文异常、`WORKFLOW_LSDIR_WAIT_MAX_SECONDS=0.1` 降级 `partial` 且 STRM 继续执行整轮 `success`、以及 600s/动态等待上限逻辑。
+- **R2-145（P3 · 监控源绑定不存在/已停用账号时误报「适配器登录失败」）**：
+  - 现象：新建监控源绑定不存在的 `account_name` 时返回 `400 MONITOR_ADAPTER_ERROR "取不到网盘账号适配器：xxx（适配器登录失败，稍后重试）"`，误导排查凭据/网络。
+  - 根因：`app/services/monitor_organize/runner.py:337` `get_source_adapter()` 未先按名称查 `drive_accounts` 表区分账号是否存在或已停用。
+  - 修法：① `app/core/error_catalog.py` 新增 `MONITOR_ACCOUNT_NOT_FOUND`（`retryable=False`）；② `MonitorOrganizeError` 支持携带错误码，`get_source_adapter()` 先查 `drive_accounts`：不存在抛 `MONITOR_ACCOUNT_NOT_FOUND`（「网盘账号不存在或已被删除：{name}」），`enabled=False` 抛 `DRIVE_ACCOUNT_INACTIVE`（「网盘账号已停用：{name}…」）；③ `app/api/routes/monitor_organize.py:267` 透传 `exc.code`。
+  - 验收：`pytest tests/test_v2240_fixes.py -k r2_145` 验证不存在账号返回 `400 MONITOR_ACCOUNT_NOT_FOUND`、停用账号返回 `400 DRIVE_ACCOUNT_INACTIVE`。
+
+### 验证基线
+- 全量后端 `pytest -q`：**全绿通过（502 collected / 0 failed，基线只增不减）**；
+- 三道静态门禁：`ERROR_CATALOG_OK (used=266, catalog=279, missing=0)`、`F823_STATIC_CHECK_OK (app)`、`SWALLOW_BASELINE_OK (baseline=352, current=352, new=0)`；
+- Alembic 单一 Head：`20260908_identify_cache`（零迁移）；前端零改动，OpenAPI 保持 **326 路径**。
+
+---
+
+## [v2.23.0] - 2026-11-29（R2-143 重启后监控链哑火修复 + F-145 识别测试走缓存 + F-146 `/api/dl2/stats` 冷未命中样本 + F-147 一键防错部署脚本，纯后端零迁移）
+
+> **交付范围**：严格聚焦 `v2.23.0` 交付单 4 项任务（R2-143 必修 + F-145 / F-146 优化 + F-147 部署防错）；**零数据库迁移、零新增表、零新增依赖、零前端改动**（单一 Alembic Head 保持 `20260908_identify_cache`，OpenAPI 保持 **326 路径**）。
+
+### 一、必修（1 条）
+- **R2-143（P1 · 重启后监控链哑火：`get_source_adapter()` 从不登录适配器）**：
+  - 现象：容器重启后，未先运行任何转存任务时直接调 `POST /api/monitor-organize/sources/{id}/scan` 恒返 `400 MONITOR_ADAPTER_ERROR`「取不到网盘账号适配器：夸克（适配器登录失败，稍后重试）」（0.0–0.2s 秒失败），工作流「待整理→整理→STRM」立即失败；但只要先跑一次任意转存任务即可恢复。
+  - 根因（五环链）：
+
+| # | 位置 | 关键代码/行为 |
+|---|---|---|
+| ① | `app/extensions/adapters/base_adapter.py:53` | 构造时 `self.is_active = False`，**构造函数不发登录请求** |
+| ② | `app/services/monitor_organize/runner.py:341` | `mgr = DatabaseAccountManager(db)`（`no_login` 默认 False）**且从不调用 `init_for_tasks()`** |
+| ③ | `app/extensions/adapters/adapter_factory.py:348` | 候选里 `"is_active": True if adapter.no_login else adapter.is_active` ⇒ `False` |
+| ④ | `app/services/account_selector.py:354-365` | `_inactive_reason()`：`is_active=False` ⇒ 返回 `"inactive"` |
+| ⑤ | `app/services/monitor_organize/runner.py:1116` | `get_adapter_for_task()` 返回 `None` ⇒ 抛 `MonitorOrganizeError` |
+
+  - 修法：在 `app/services/monitor_organize/runner.py:337-363` 的 `get_source_adapter()` 中，创建 `DatabaseAccountManager(db)` 后立即执行 `mgr.init_for_tasks([task_spec])`（与 `task_executor.py:763` 对齐）；当 `get_adapter_for_task(task_spec)` 仍为 `None` 时，优先读取 `mgr.get_last_init_error(task_spec)` / `raw_adapter.last_init_error` / `last_error`——存在具体登录错误（如 Cookie 失效）时直接抛出 `MonitorOrganizeError("取不到网盘账号适配器：{name}（{reason}）")` 透出真实原因，仅在无明确登录报错且账号未禁用时按 `allow_inactive=True` 兜底继续并打 warning 日志。
+  - 验收：`pytest tests/test_v2230_fixes.py -k r2_143` 覆盖冷态重启自动 `init_for_tasks`、Cookie 损坏透出具体原因与无错 `allow_inactive` 兜底；上线后重启容器直接调 `POST /api/monitor-organize/sources/1/scan`（200 且 `dirs_scanned > 0`）与 `POST /api/workflows/1/run`（success 3/3），人为改坏 Cookie 时报错明确包含具体失效原因。
+
+### 二、小优化（2 条）
+- **F-145（P3 · `POST /api/monitor-organize/identify/test` 走缓存并返回命中元信息）**：
+  - 现象：实测连测两次 `POST /api/monitor-organize/identify/test` 均耗时 1.6–1.8s，且 `/api/monitor-organize/identify/cache/stats` 的 `total` 不增长、`session_misses` 每次 +1。
+  - 根因：`app/api/routes/monitor_organize.py:1065-1077` 的 `identify_test()` 未在结束前 `db.commit()`，导致 `identify_cache.save_identify_cache()` 在请求内做的 `db.flush()` 随只读会话关闭被 SQLAlchemy 回滚；且 `IdentifyTestOut` 未透出缓存命中状态与来源。
+  - 修法：① `app/services/monitor_organize/identify_cache.py` 升级为进程内 LRU/TTL（1024 条，命中同步回写 DB `hits+1`）+ DB 双层缓存，`purge_identify_cache()` 同步清空内存层，返回 `IdentifyCacheHit(..., source="memory"|"db")`；② `app/services/monitor_organize/identify.py` 导出 `identify_with_cache` 并在 `IdentifyResult` 上记录 `cache_hit` / `cache_source`；③ `app/schemas/monitor_organize.py` 新增 `IdentifyCacheMetaOut` 挂入 `IdentifyTestOut.cache`；④ `app/api/routes/monitor_organize.py:1066` 切换 `identify.identify_with_cache()` 并在识别后执行 `db.commit()`。
+  - 验收：`pytest tests/test_v2230_fixes.py -k f145` 验证同一参数连测两次，第二次 `cache.hit=True`、`source="memory"`、0 新增 TMDB 请求且 `cache/stats.total` 不增长；清空内存模拟重启后第三次命中 `source="db"`。
+- **F-146（P3 · `/api/dl2/stats` 新增 `cold_miss_samples`）**：
+  - 现象：`/api/dl2/stats` 仅有聚合分位，无法直观区分冷启动未命中与热命中的分布样本。
+  - 根因：`app/services/dl2_redirect.py:308-428` 的 `_Dl2StatsCollector` 未单独保留冷 miss 明细样本。
+  - 修法：在 `_Dl2StatsCollector` 新增 `deque(maxlen=20)` 环形缓冲 `cold_miss_samples` 及 `record_cold_miss(path, resolve_ms, hop_ms)`（UTC `Z` 时间戳，纯进程内存不落库），在 `app/api/routes/dl2.py:80` 仅当 `cache_state == "miss"` 时追加 1 条，并随 `/api/dl2/stats` 返回。
+  - 验收：`pytest tests/test_v2230_fixes.py -k f146` 验证新文件首访追加 1 条、重复访问（`hit`）不新增、超 20 条自动环形淘汰。
+
+### 三、部署防错（1 条）
+- **F-147（P2 · 新增一键防错部署脚本 `scripts/deploy.sh`）**：
+  - 现象：手工分步构建与 `compose up -d --force-recreate` 多次出现未对齐目标 tag 或误启旧 `:latest` 镜像的问题。
+  - 根因：缺少把「构建指定 tag → 校验镜像内 `APP_VERSION` → 强制重建 compose → 轮询 `/api/health` 核验 `build_tag`」串成原子门禁的部署脚本。
+  - 修法：新增 `deploy/scripts/deploy.sh`（同步内置于 `fork-full/scripts/deploy.sh`，LF 换行 + `0755` 权限），依次执行构建、容器内 `grep APP_VERSION` 硬断言（不符立刻退出不重启容器）、同步 `:latest` 与 `compose up -d --force-recreate`、最长 120s 轮询 `build_tag == 目标版本`（失败打印容器 `ImageID` 与 `docker images`）。
+  - 验收：`pytest tests/test_v2230_fixes.py -k f147` 验证脚本完整性；宿主机用旧 tag 试跑在第 2 步直接退出并打印实际版本。
+
+### 验证基线
+- 全量后端 `pytest -q`：**全绿通过（498 collected / 0 failed，基线只增不减）**；
+- 三道静态门禁：`ERROR_CATALOG_OK (used=266, catalog=278, missing=0)`、`F823_STATIC_CHECK_OK (app)`、`SWALLOW_BASELINE_OK (baseline=352, current=352, new=0)`；
+- Alembic 单一 Head：`20260908_identify_cache`（零迁移）；前端零改动，OpenAPI 保持 **326 路径**。
+
+---
+
+## [v2.22.0] - 2026-11-29（A 块 F-062-UI 库内重整前端页 + B 块 F-046 AI 识别缓存与人工纠正抽屉 + C 块 7 项小缺陷批 + D 块 F-144 顶栏三档容器查询真自适应）
+
+> **交付范围**：按 A / B / C / D 四块落地 `v2.22.0` 交付单全部 10 项能力与修复；新增 **1 个单一 Alembic 迁移**（`20260908_identify_cache`，`down_revision="20260907_push_subscriptions"`，SQLite / MySQL 8.0 双库幂等可回滚），OpenAPI 路径数更新为 **326**（新增 `GET /api/monitor-organize/identify/cache/stats`、`POST /api/monitor-organize/identify/cache/purge`、`POST /api/monitor-organize/items/{item_id}/identify-override`）。
+
+### A 块 · F-062-UI 库内重整前端页（P0）
+- **F-062-UI（库内重整完整页面与工具入口）**：
+  - 现象：库内重整后端 6 条接口已齐备，但独立工具路由缺失，且原有监控整理页签内组件字段（`stats.scanned`/`fid`/旧回滚 URL）与真实契约不一致；同时 `library_repair/service.py:628` 固定截断 `items` 为 200 条，前端无法感知截断；
+  - 根因：`frontend/src/router/routes.ts` 与 `constants/navigation.ts` 缺少 `/tools/library-repair` 注册，`frontend/src/api/opsCenter.ts:971-1105` 类型与回滚路径漂移，`backend/app/services/library_repair/service.py:628` 写死 `flat_items[:200]` 且未返回 `item_total`；
+  - 修法：① 后端 `service.py:628` 放宽为 `flat_items[:max(200, capped_max)]` 并新增 `item_total`；② 重构 `frontend/src/components/business/tools/LibraryRepairSection.vue` 与独立页 `frontend/src/pages/LibraryRepairPage.vue`，注册 `/tools/library-repair` 及「整理」分组下「库内重整」导航（同步生效于顶栏/侧边栏/移动端导航），并接入 `MonitorOrganizePage.vue`；③ 实现 `GET /state` 互斥锁横幅、参数栏、`useLongJob` 进度条、6 Tab 计数（`same` 仅计数不渲染表格）、表头「显示 N / 共 M 行」截断提醒、安全全选（严格排除 `conflict`/`needs_confirm`，手勾危险项二次确认）、双阶段执行确认弹窗、红框前 5 条错误汇总、历史批次明细与一键回滚弹窗，390px 视口表格可横滑；
+  - 怎么验：访问 `/tools/library-repair` 预览默认参数得 `summary` 与 `plan_id>0`；改错单集名后预览见 `rename_only` 且默认勾选，单勾执行 `renamed=1` 后回滚恢复；确认 `conflict` 行无法被「全选」勾中且 390px 视口可横滑。
+
+### B 块 · F-046 AI/TMDB 识别缓存 + 待确认项人工纠正（P1）
+- **F-046 ① 识别缓存（`identify_cache` 表 + 统计/清理接口）**：
+  - 现象：同一作品反复扫描会重复触发 TMDB 多轮检索（含双语扩展最多 6 次请求），浪费配额并拉慢扫描；
+  - 根因：`backend/app/services/monitor_organize/identify.py:1008` 无跨次识别结果缓存表；
+  - 修法：① 新增 ORM `app/models/identify_cache.py` 与 Alembic 迁移 `20260908_identify_cache.py`（`cache_key` 唯一约束、无 `Text` 默认值、双库幂等可回滚）；② 新增 `app/services/monitor_organize/identify_cache.py`，按 `sha1(f"{归一标题}|{media_type}|{year or ''}|{season or ''}")` 构造键（归一复用 `identify._clean_tokens`），TTL 走 `IDENTIFY_CACHE_DAYS`（默认 90 天，`0` 关闭）；③ 仅当 `stage == "tmdb"` 且有 `tmdb_id` 时写缓存（绝不固化 AI/规则兜底结果），并保存 `details`/`candidates`/`no_year_ambiguous` 保证命中前后 `target_dir` 100% 一致；④ 新增 `GET /api/monitor-organize/identify/cache/stats` 与 `POST /api/monitor-organize/identify/cache/purge {older_than_days}`（幂等）；
+  - 怎么验：`pytest tests/test_v2220_features.py -k "f046"` 验证连扫两次命中缓存且 TMDB 请求数不增、`target_dir` 一致、AI/规则不写缓存、`purge` 幂等、Alembic 单 head `upgrade -> downgrade -> upgrade` 可逆。
+- **F-046 ② 待确认项人工纠正（接口 + 右侧 480px 抽屉）**：
+  - 现象：计划明细中的 `needs_confirm` 条目缺少一键回填与在线重检索入口；
+  - 根因：缺少单条目识别纠正接口与复用右侧 Sheet 抽屉的纠正交互；另外 `runner.py:794` 传 `None` 给 `classify.match_rule` 在无 TMDB 详情时存在 `AttributeError` 隐患；
+  - 修法：① 新增 `POST /api/monitor-organize/items/{item_id}/identify-override`（设置 `identify_stage="manual"`、重算 `target_dir`/`target_name`、清 `needs_confirm` 并写 `operation_logs(module="monitor_organize", action="identify_override")`），同时加固 `classify.py:287` 与 `runner.py:794` 的空 `details` 兜底；② 扩展 `components/ui/sheet/Sheet.vue` 支持 `side="right"` 与 `widthClass`；③ 新增 `components/business/monitor/IdentifyOverrideDrawer.vue`（480px 右侧抽屉，支持编辑标题/年份/类型/季集、点击「重新检索」调 `POST /api/monitor-organize/identify/test` 选候选并保存），挂载至 `OrganizeRunDrawer.vue` 与 `OrganizeBoardSection.vue` 的 `needs_confirm` 行；
+  - 怎么验：在运行详情或整理看板的 `needs_confirm` 行点击「纠正」，修改片名点「重新检索」选择候选并保存，确认状态转为 `planned`、`identify_stage="manual"`、`target_dir` 正确且 `/logs` 留下 `identify_override` 记录。
+
+### C 块 · 小缺陷批 7 项（P2/P3）
+- **R2-142（旁路 302 连接池未真正复用）**：
+  - 现象：v2.21 实测 `/dl2/189/` 二跳仍耗时 ~160ms，连接未回 keep-alive 池；
+  - 根因：`backend/app/services/dl2_redirect.py:550` 使用 `_HOP_SESSION.get(..., stream=True)` 后直接 `resp.close()`，未消费完响应体导致 urllib3 放弃复用连接；
+  - 修法：改为 `stream=False`（302 响应体为空，读完立即归还连接池），并更新单测断言 `stream is False`；
+  - 怎么验：`pytest tests/test_v2210_dl2_perf.py` + 实测 `/dl2/189/` 连续请求 `X-DL2-Hop-Ms` 由 ~160ms 降至 ~50ms。
+- **R2-119（plan 统计 `unmatched` 文案混淆）**：
+  - 现象：`planned=4` 且 `unmatched=4` 易被误读为「未识别」；
+  - 根因：`backend/app/services/monitor_organize/runner.py:924 / :1090` 与前端看板未显式区分「TMDB 未命中」；
+  - 修法：后端 `stats_json` 与 `build_run_board` 同时输出 `tmdb_unmatched` 与兼容别名 `unmatched`，前端 `OrganizeRunDrawer.vue`、`OrganizeBoardSection.vue` 统一展示「TMDB 未命中」；
+  - 怎么验：查看整理看板与运行详情筛选胶囊与计数卡文案为「TMDB 未命中」，API 返回同时含 `tmdb_unmatched` 与 `unmatched`。
+- **R2-120（网盘适配器初始化失败丢失底层原因）**：
+  - 现象：偶发登录失败仅抛「取不到网盘账号适配器：夸克」，无法定位 Cookie 过期还是网络超时；
+  - 根因：`backend/app/services/monitor_organize/runner.py:345 / :1109` 未拼接 `last_init_error` / `last_error`；
+  - 修法：从 `DatabaseAccountManager.get_last_init_error` / `adapter.last_init_error` / `last_error` 提取原因拼接至异常消息，缺失时回落「适配器登录失败，稍后重试」；
+  - 怎么验：`pytest tests/test_v2220_features.py -k r2_120`。
+- **R2-121（零链接首次搜源缺少绝对质量下限）**：
+  - 现象：无主链任务首次自动搜源曾自动采纳 2 文件 / 2.3 GB 低质量源；
+  - 根因：`backend/app/services/drama_share_autoupdate.py:422` 仅做 200 MiB 下限而未设文件数/总容量绝对门槛；
+  - 修法：在 `core/settings.py` 新增 `DRAMA_INITIAL_SEARCH_MIN_FILES=10` 与 `DRAMA_INITIAL_SEARCH_MIN_BYTES=5368709120`（5 GiB），仅当任务零主链首次搜源且同时低于两项门槛时返回 `(False, "needs_manual", diff)` 转人工确认；
+  - 怎么验：`pytest tests/test_v2220_features.py -k r2_121`。
+- **R2-123（首页「24h 异常」下钻与口径过滤）**：
+  - 现象：首页「24h 异常」将探针失败与预期 4xx 校验错混入计数，且 `/logs?hours=24` 未按 `hours` 过滤列表；
+  - 根因：`backend/app/services/operation_logs.py:394` 未排除 probe/4xx，`frontend/src/pages/OperationLogsPage.vue` 未透传 `route.query.hours` 至 `fetchOperationLogs`；
+  - 修法：后端新增 `_is_expected_failure_log()` 从 `by_status["failed"]` 与 `failed_new` 剔除 `probe`/`health_probe` 与预期 4xx（新增 `expected_failed_excluded` 与 `scope_detail` 字段）；前端 `opsCenter.ts` 与 `OperationLogsPage.vue` 支持并透传 `hours` 查询参数，首页异常卡点击直达 `/logs?status=failed&hours=24`；
+  - 怎么验：`pytest tests/test_v2220_features.py -k r2_123`，点击首页「24h 异常」跳转 `/logs?status=failed&hours=24` 并见列表仅拉近 24h 失败项。
+- **R2-124（任务卡 8 个纯图标按钮移动端可读性）**：
+  - 现象：移动端无 hover，任务卡 8 个纯图标按钮无法辨认功能；
+  - 根因：`frontend/src/components/business/drama/TaskCard.vue:293-350` 仅渲染图标，缺少 `aria-label` 与移动端短文字；
+  - 修法：为 8 个操作按钮补齐 `aria-label` + `title`，并在 `md:hidden` 下以 10px 中文短标签（预演/修复/换链/日志/暂停/恢复/编辑/删除）垂直排布在图标下方；
+  - 怎么验：390px 移动端视口查看追剧任务卡操作栏，每个按钮均显示清晰 10px 中文短标签。
+- **R2-137（复核 `SYNC_BROWSE_REQUIRES_SHARE` 提示）**：
+  - 现象：复核 `POST /api/sync-tasks/netdisk/browse` 无 `shareurl` 时的 400 提示；
+  - 根因与结果：确认 `backend/app/api/routes/sync_tasks.py` 与 `app/core/error_catalog.py` 已正确返回 `400 SYNC_BROWSE_REQUIRES_SHARE` 并明确指向 `GET /api/drive-accounts/{id}/files?path=`。
+
+### D 块 · F-144 顶栏三档容器查询真自适应（P1）
+- **F-144（`@container topbar` 三档密度真自适应，取代 F-143 横滑方案）**：
+  - 现象：中等宽度（~800–1024px）顶栏导航胶囊挤占右侧用户菜单或被横向滚动裁切下拉菜单；
+  - 根因：`Header.vue` 导航分组下拉绝对定位挂在 nav 内部，加 `overflow-x: auto` 会整块裁切下拉，且用户名 `sm:inline` 过早占用 78px；
+  - 修法：① `globals.css` 为 `.cinema-topbar` 启用 `container-type: inline-size; container-name: topbar`（严禁 `overflow: hidden/clip`），实现 full（`>1023px`）、compact（`<=1023px` 隐藏箭头、收紧 pill 40px/13px/14px 字、ghost 38px）、icons（`<=819px` 仅图标 + `title` 提示）三档容器查询，并附 `@supports not (container-type: inline-size)` 老浏览器降级块；② `Header.vue` 补齐 `<span class="nav-label">`、`nav-chevron`、`:title`/`:aria-label`、下拉边缘对齐（首项 `left-0`、末项 `right-0`、其余居中），用户名与 chevron 改为 `min-[1120px]:inline`；
+  - 怎么验：在 1440 / 1280 / 1106 / 1050 / 1024 / 950 / 900 / 860 / 820 / 800 / 768 / 390px 12 个宽度检查无横向滚动（`scrollWidth === clientWidth`）、头像完整、下拉不被裁、icons 档 `title` 正确。
+
+### 验证基线
+- 全量后端 `pytest -q`：**全绿通过（492 collected / 0 failed，基线只增不减）**；
+- 三道静态门禁：`ERROR_CATALOG_OK (used=266, catalog=278, missing=0)`、`F823_STATIC_CHECK_OK (app)`、`SWALLOW_BASELINE_OK (baseline=352, current=352, new=0)`；
+- Alembic 单一 Head：`20260908_identify_cache`（实测 `upgrade head -> downgrade -> upgrade head` 可逆通过）；
+- 前端 `corepack pnpm build`（`gen-types` 326 路径 + `vue-tsc -b` + `vite build`）：零报错零告警通过（`dist` 不入包）。
+
+---
+
+## [v2.21.0] - 2026-11-29（R2-141 错误码补齐与门禁 + R2-136 旁路 302 首播慢深度优化：连接池复用 / 1800s 长缓存 / Single-Flight / STRM 异步预热，纯后端零迁移）
+
+> **交付范围**：严格聚焦 `v2.21` 交付单 2 项纯后端任务（R2-141 错误码门禁、R2-136 旁路 302 首播优化）；**零数据库迁移、零新增表、零新增依赖、零前端改动**（单一 Alembic Head 保持 `20260907_push_subscriptions`，OpenAPI 保持 **323 路径**）。  
+> **三条死线不变**：不动 `/dl/`、不改 `.strm` 内容、`DL2_ENABLED=0` 仍一键 503 下线（默认仅支持 189，quark 继续 `501 DL2_DRIVE_NOT_REDIRECTABLE`）。
+
+### 两项变更（问题 / 根因 / 修法 / 影响面）
+- **R2-141（P2 · 业务错误码漏登记 + 新增 `check_error_catalog.py` 门禁）**：
+  - 问题：线上 `operation_logs` 出现 `module=system, action=unknown_error_code, summary="遇到未登记错误码 media_target_not_found"`，抬高首页「24h 异常」统计；
+  - 根因：`app/api/routes/media_targets.py:118 / :149 / :192` 使用了 `media_target_not_found` 与 `media_target_kind_invalid`，未登记在 `app/core/error_catalog.py:_KNOWN_CODES` 中；
+  - 修法：① 在 `app/core/error_catalog.py:_KNOWN_CODES` 按字母序补齐 `MEDIA_TARGET_KIND_INVALID`、`MEDIA_TARGET_NOT_FOUND`（配合已有 `_DOMAIN_LABELS` 项 `("MEDIA_TARGET", "媒体库目标")` 自动生成中文文案）；② 新增 AST 门禁脚本 `backend/scripts/check_error_catalog.py`（扫描 `app/**/*.py` 全部 `bad_request|unauthorized|forbidden|not_found|conflict|ApiError` 字面量错误码与 `CATALOG` 比对，输出 `ERROR_CATALOG_OK (used=265, catalog=278, missing=0)`）并接入 `scripts/run_tests.sh`；③ 新增 `backend/tests/test_error_catalog.py`；
+  - 影响面：`app/core/error_catalog.py`、`backend/scripts/check_error_catalog.py`、`scripts/run_tests.sh`、`backend/tests/test_error_catalog.py`。
+- **R2-136（P1 · 旁路 302 `/dl2/189/` 首播慢优化：连接复用 + 1800s 缓存 + Single-Flight + STRM 异步预热）**：
+  - 问题：v2.20.0 实测 `/dl2/189/` 首次访问达 `403 / 407 / 641 ms`（p95 `641 ms`），显著高于 `/dl/` 冷启 `190–210 ms`；
+  - 根因：`app/services/dl2_redirect.py:370-395` 的 `_resolve_189_final_cdn_url()` 使用裸 `requests.get()` 每次新建 TCP + TLS 连接（固定 ~146 ms 握手成本 + RTT）；且直链缓存仅 300s、缺少同文件并发去重与 `.strm` 生成后预热；
+  - 修法：① 在 `app/services/dl2_redirect.py` 建立模块级 `_HOP_SESSION = requests.Session()`（挂载 `HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=0)`），`_resolve_189_final_cdn_url()` 全走 `_HOP_SESSION.get(..., stream=True)` 并确保 `finally: resp.close()` 回池；② 最终 CDN 直链缓存升级为 **TTL 1800s + maxsize 4096**，key=`(account_id, clean_path, size)`，遇 403/412 自动驱逐适配器缓存并重解析一次；③ 新增 `_SingleFlight` 同 key 并发去重（同一文件并发 N 路仅触发 1 次上游解析）；④ 新增 `prewarm_dl2_urls_async()` 挂入 `services/dl302_strm.py` 的 `rebuild_dl302_strm()` 与 `sync_dl302_strm()` 写完 `.strm` 之后异步限速预热（并发 2、间隔 200ms、支持 `DL2_PREWARM_ENABLED` 默认 `true` 与 `DL2_PREWARM_LIMIT` 默认 `50`，失败仅 debug 日志）；⑤ 响应头新增 `X-DL2-Resolve-Ms` / `X-DL2-Hop-Ms` 与 `X-DL2-Cache: hit|miss|prewarm`，`/api/dl2/stats` 新增 `by_stage`（`resolve_p50_ms`/`resolve_p95_ms`/`hop_p50_ms`/`hop_p95_ms`）、`resolve_count`、`prewarm_hits`、`prewarm_populated` 与 `warm_hit_ratio`（纯进程内存，绝不落库）；
+  - 影响面：`app/core/settings.py`、`app/services/dl2_redirect.py`、`app/api/routes/dl2.py`、`app/services/dl302_strm.py`、`backend/tests/test_v2210_dl2_perf.py`。
+
+### 验证基线
+- 全量后端 `pytest -q`：**全绿通过（0 failed）**，含新增 `test_error_catalog.py` 与 `test_v2210_dl2_perf.py`（并同步修正历史用例 `test_r2_26_sync_netdisk_browse_rejects_disabled_account` 适配 `v2.20` `shareurl` 契约）；
+- 三道静态门禁：`F823_STATIC_CHECK_OK (app)`、`ERROR_CATALOG_OK (used=265, catalog=278, missing=0)`、`SWALLOW_BASELINE_OK (baseline=352, current=352, new=0)`；
+- 前端零改动，OpenAPI 保持 **323 路径**。
+
+---
+
+## [v2.20.0] - 2026-11-29（夸克可靠性 Q1~Q6 + S1 冷启动优化 R2-136 + API/重整/统计 4 项修复 + 日志右侧抽屉与文档目录可滚，零迁移/零新依赖）
+
+> **交付范围**：按 5 个阶段（A ~ E）一次性落地 `v2.20.0` 交付单全部 12 项代码改动（含 Q1–Q6、R2-131/136/137/138/139、F-140/F-141）；**零数据库迁移、零新增表、零新增依赖**（单一 Alembic Head 保持 `20260907_push_subscriptions`，OpenAPI 路径数更新为 **323**，新增 `GET /api/dl2/health` 预热探针）。  
+> **Q7 架构边界确认**：实测夸克 CDN 直链绑定登录会话（裸链 412），夸克不适合做纯 302 重定向，继续由 `/dl/quark/`（内置 `dl302` 服务端代理）承担；`/dl2/` 仅覆盖真 302 驱动（当前：天翼 `189`）。
+
+### 阶段 A：夸克请求可靠性与错误码体系（Q1 / Q2 / Q4 / Q6）
+- **Q1（P2 · 夸克请求无重试且异常伪装成 `request error`）**：
+  - 现象：`QuarkAdapter._send_request()` 网络超时或连接波动时无重试，并吞掉异常伪造 `HTTP 500 {"code": 1, "message": "request error"}`；
+  - 根因：`extensions/adapters/quark_adapter.py:695-707` 直接 `except Exception` 构造 `fake_response`；
+  - 修法：引入 3 次指数退避重试（`0.5s / 1.0s / 2.0s`），覆盖 `requests.RequestException`、HTTP `429/5xx` 与风控业务码 `410013`；确定性错误（`410031` / `31001` / `410048` / `410001` / `410004`）不重试；退避耗尽后原样抛出真实异常（如 `Timeout`），彻底移除伪造 `request error`；
+  - 验收：`pytest tests/test_v2200_fixes.py -k "q1"`（断网 mock `ls_dir` 经 3 次退避后直接抛 `requests.Timeout`；`410031` 仅请求 1 次；`410013` 自动退避重试成功）。
+- **Q6（P2 · 夸克 TV token 长任务中途 401 不自动续期）**：
+  - 现象：TV 扫码凭据仅在 `init()` 换一次 token，长任务中途过期返回 401 直接失败；
+  - 根因：`extensions/adapters/quark_adapter.py:_send_request()` 与 `init()` 未保存/续期 `access_token`；
+  - 修法：`init()` 保存 `self.access_token`；`_send_request()` 命中 HTTP `401` 或 TV 鉴权错误码且存在 TV 凭据时，自动调用一次 `_tv_exchange_token(is_refresh=True)` 更新 `access_token`/`refresh_token` 并重放原请求一次；若第二次仍 401 则置 `last_init_error="TV 令牌已失效，请重新扫码"` 抛出，绝不死循环；
+  - 验收：`pytest tests/test_v2200_fixes.py -k q6`。
+- **Q4（P3 · 夸克 HTTP 超时写死 15s）**：
+  - 现象：`ls_dir` 大目录与 `query_task` 轮询固定 15s 易误超时且无法调参；
+  - 根因：`extensions/adapters/quark_adapter.py:698` 硬编码 `timeout=15`；
+  - 修法：在 `core/settings.py` 新增 `QUARK_HTTP_TIMEOUT`（默认 `15`）与 `QUARK_HTTP_TIMEOUT_LS`（默认 `30`）；`ls_dir` 与 `query_task` 走 `long_op=True`（30s），其余走 15s；请求日志固定输出 `timeout=<值>`；
+  - 验收：`pytest tests/test_v2200_fixes.py -k q4`（设 `QUARK_HTTP_TIMEOUT_LS=5` 后日志打印 `timeout=5`）。
+- **Q2（P3 · 夸克业务码未翻译中文）**：
+  - 现象：上游英文/裸数字业务码透出到任务日志，无法直观排障；
+  - 根因：`extensions/adapters/quark_adapter.py:_clean_message()` 未建业务码映射表；
+  - 修法：新增 `QUARK_ERROR_CODE_MAP` 映射 `410004`（文件已存在，转存遇此码静默按成功处理）、`410031`（分享已取消或过期）、`410048`（文件名含非法字符，附带原名）、`31001`（空间不足）、`410013`（触发风控，请稍后重试）、`410001`（参数错误），其余未映射非 0 业务码保留上游文案并追加 `quark_code=<code>`；
+  - 验收：`pytest tests/test_v2200_fixes.py -k q2`。
+
+### 阶段 B：空间/配额降级与风控文件感知（Q3 / Q5）
+- **Q3（P3 · 转存前未校验剩余空间 & 命中 31001 未优雅降级）**：
+  - 现象：账号空间不足仍直接开跑，或中途命中 `31001` 整任务失败丢失已转进度；
+  - 根因：`services/task_transfer_plan.py` 缺少容量前置校验，`extensions/runtime/drama_executor.py` 遇 `31001` 直接抛错中断；
+  - 修法：① 预演阶段按 `transfer_bytes * 1.05 > remaining_bytes` 前置拦截，返回 `ok: false, reason: "insufficient_space"` 与「剩余 X、本次需要 Y（含 5% 余量）」；② 执行阶段任一批次命中 `31001` 或配额错误不再重试，保留已转存文件，任务置 `status="partial"`、`reason="quota_exhausted"` 并正常列出 `missing_episodes`；不做脆弱的每日转存次数猜测；
+  - 验收：`pytest tests/test_v2200_fixes.py -k q3`。
+- **Q5（P3 · `ls_dir` 请求了 `fetch_risk_file_name=1` 却未解析使用）**：
+  - 现象：响应中 `risk_file_name` 被丢弃，用户无从得知有风控文件被跳过；
+  - 根因：`extensions/adapters/quark_adapter.py:905` 未解析 `risk_file_name`，预演与执行链路也未汇总；
+  - 修法：`ls_dir` 与 `get_detail` 兼容解析字符串/列表格式的 `risk_file_name` 并挂载 `data["risk_file_count"]`；预演与执行命中 `> 0` 时在 `reason`/摘要追加「风控文件 N 个已跳过」，并写入 `module="monitor_organize", status="partial"` 的 `operation_log`；
+  - 验收：`pytest tests/test_v2200_fixes.py -k q5`。
+
+### 阶段 C：API 契约、库内重整与统计修复（R2-139 / R2-131 / R2-137 / R2-138）
+- **R2-139（P2 · `POST /api/credentials/cleanup-legacy` 的 `dry_run: true` 仍真改库）**：
+  - 现象：传 `{"dry_run": true}` 仍直接改写 `drive_accounts.config_json` 并落库；
+  - 根因：`api/routes/credentials.py:59-79` 与 `services/credentials_health.py:342` 未接收 `dry_run` 参数；
+  - 修法：新增 `CredentialCleanupLegacyIn(dry_run: bool = False)`，当 `dry_run=True` 时只读统计拟清理账号与字段、不修改 ORM 对象且不写库不落审计；
+  - 验收：`pytest tests/test_v2200_fixes.py -k r2139`（`dry_run: true` 前后 `config_json` 字节不变）。
+- **R2-131（P3 · `library-repair/apply` 的 `dry_run` 报 `planned: 0` / 未区分 `unchanged`）**：
+  - 现象：`action == "same"` 条目混入 `skipped`，缺少 `unchanged` 统计且 `dry_run` 越界/冲突计数与契约不一致；
+  - 根因：`services/library_repair/service.py:695-767` 未单独统计 `unchanged`；
+  - 修法：新增 `unchanged` 计数（`action == "same"`），`dry_run=True` 明确返回 `planned`（可执行 move/rename/merge 条数）、`unchanged`、`skipped`（真正因 invalid/越界/冲突跳过条数）、`failed`、`conflicts`；真跑语义不变；
+  - 验收：`pytest tests/test_v2200_fixes.py -k r2131`。
+- **R2-137（P3 · `POST /api/sync-tasks/netdisk/browse` 无 `shareurl` 时恒返回空）**：
+  - 现象：仅传 `dir_path` + `account_name` 时返回空列表，易与账号目录浏览混淆；
+  - 根因：`api/routes/sync_tasks.py:417` 未校验 `shareurl` 必填；
+  - 修法：无 `shareurl` 时直接返回 **400 `SYNC_BROWSE_REQUIRES_SHARE`**（指引改用 `GET /api/drive-accounts/{id}/files?path=`）并登记至 `core/error_catalog.py`；同步将前端同步任务创建页 `CreateSyncSheet.vue` 的网盘目录选择器切换至 `GET /api/drive-accounts/{id}/files`；
+  - 验收：`pytest tests/test_v2200_fixes.py -k r2137`。
+- **R2-138（P3 · `/api/dl2/stats` 的 `p50_ms` 恒 0）**：
+  - 现象：统计接口 `p50_ms` 常年显示 `0.0`；
+  - 根因：`api/routes/dl2.py:81` 用 `int(round(...))` 将亚毫秒缓存命中截断为 `0`，且 `services/dl2_redirect.py` 将 501/400 等瞬时错误响应也混入延迟样本；
+  - 修法：改为保留最近 200 条成功重定向浮点延迟样本（环形队列），`p50_ms` / `p95_ms` 共享同一份样本；样本 `= 0` 返回 `null`、样本 `< 2` 取该样本本身；
+  - 验收：`pytest tests/test_v2200_fixes.py -k r2138`。
+
+### 阶段 D：S1 旁路 302 冷启动优化（R2-136）
+- **R2-136（P2 · S1 天翼 189 冷启动比 `/dl/` 慢 80%）**：
+  - 现象：首次冷请求每次重建 189 适配器并重新登录，且返回的是 189 中转地址多一跳重定向；
+  - 根因：`services/dl2_redirect.py:_resolve_189_link()` 未缓存适配器实例、未预解析二跳最终 CDN `Location`，且默认 TTL 仅 60s；
+  - 修法：三项同步落地：① `_resolve_189_final_cdn_url()` 对换得的 URL 发一次非跟随 `GET(stream=True, timeout=5)` 提取最终 CDN `Location` 返回（失败安全退回原 URL）；② 新增进程内 `_AdapterTTLCache(maxsize=8, ttl=300)` 按 `account_id` 缓存 189 适配器实例，`init` 失败或命中 401/会话失效自动驱逐；③ `DL2_CACHE_TTL` 默认由 `60` 提升至 **`300`**，并新增 `GET /api/dl2/health` 预热受支持网盘的适配器缓存；
+  - 验收：`pytest tests/test_v2200_fixes.py -k r2136` + NAS 侧 `audit/04-dl2-ab.py --drives 189 --limit 20`。
+
+### 阶段 E：纯前端交互改进（F-140 / F-141）
+- **F-140（P3 · 运行日志明细改为右侧抽屉）**：
+  - 现象：`OperationLogsPage.vue` 点击「查看」后明细渲染在列表最底部，需长距离滚动查看；
+  - 根因：`frontend/src/pages/OperationLogsPage.vue:805-819` 采用页底内联卡片布局；
+  - 修法：改为 `Teleport to="body"` 右侧滑出抽屉（`max-w-2xl`、遮罩点击与 `ESC` 关闭、打开时锁 body 滚动、内部独立滚动、高亮当前选中行、支持整行点击打开、顶栏「上一条/下一条」快速切换与「一键复制 JSON」）；
+  - 验收：`pnpm build` 通过 + 页面点击任意日志行右侧滑出抽屉、ESC/遮罩关闭正常。
+- **F-141（P3 · 说明文档页左列目录超出视口无法滚动）**：
+  - 现象：目录项较多时，左列 `sticky` 目录被视口截断无法独立滚动；
+  - 根因：`frontend/src/pages/DocsPage.vue:269` 缺少高度约束与独立滚动类；
+  - 修法：在 `DocsPage.vue:269` 追加 `lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto lg:overscroll-contain`；
+  - 验收：`pnpm build` 通过 + 桌面端左侧目录可独立滚到底且不带动右侧正文滚动穿透。
+
+### 验证基线
+- 定向回归（`test_v2200_fixes.py` / `test_v2190_fixes.py` / `test_episode_dedup.py` / `test_v2180_features.py` / `test_v2181_selfcheck_fixes.py`）：**74 passed / 0 failed**；
+- 静态门禁：`check_static_f823.py app` 通过；`check_swallow.py --baseline` 通过且静默异常总数由 `353` 收紧至 **`352`（`new=0`）**；
+- 前端生产构建：`gen-types`（323 paths）+ `vue-tsc -b` + `vite build` 零报错。
+
+---
+
+## [v2.19.1] - 2026-11-29（v2.19.0 实测 4 条补丁 + 需求-032 S1 修订二收口：天翼真 302 修复 / 夸克 501 分流 / savepath 历史真清空 / 备份历史 include_secrets 自动收敛，零迁移/零新表）
+
+> **交付范围**：针对 `v2.19.0` 实测反馈的 4 条缺陷（R2-133 / R2-134 / R2-129 / R2-135）与需求-032 修订二（「只做真正的 302 驱动」）做精准收口；**零数据库迁移、零新增表、零新增依赖**（单一 Alembic Head 保持 `20260907_push_subscriptions`，OpenAPI 保持 **322 路径**）。  
+> **物理隔离不变**：`/dl/`、`dl302` 与 `.strm` 生成链路一字未动，`DL2_ENABLED=0` 仍可一键 503 下线。
+
+### 四条实测补丁（现象 / 根因行号 / 修法 / 自测方式）
+- **R2-133（P1 · S1 天翼 189 分支恒 502 `detail:"success"`）**：
+  - 现象：`/dl2/189/<path>` 恒返回 `502 DL2_UPSTREAM_FAILED` 且 `detail="success"`，同文件走 `/dl/189/` 正常 302；
+  - 根因：① `extensions/adapters/cloud189_adapter.py:2866` 写成了 `if int(listed.get("code", 1) or 1) != 0:`，在 `code=0` 时 `0 or 1 == 1` 恒判失败并抛出 `listed["message"]`（`"success"`）；② `cloud189_adapter.py:2741 / 2819 / 2913` 使用 `if j.get("errorCode") or ...`，当接口返回字符串 `"0"` 时被当成真值误判失败；③ `services/dl2_redirect.py:_resolve_189_link()` 未完整遍历全部 `_candidate_drive_paths()` 且未透出异常类型名；
+  - 修法：① 在 `cloud189_adapter.py` 新增 `_has_api_error()` 统一按 `str(x) not in ("", "0")` 判定 `errorCode`/`res_code`，修复 `ls_dir` 返回 `code` 判 0 逻辑，抽出 `get_download_url_by_fid()` 并在 `resolve_download_by_path()` 补齐返回 `fid`；② `dl2_redirect.py:_resolve_189_link()` 优先只读复用 `lsdir` 缓存 `fid` 快速换链（失败降级遍历），并完整遍历全部 `_candidate_drive_paths()` 后再汇总定 404/502；③ 异常 `detail` 透出 `type(exc).__name__: 原文`（同时保留 URL 脱敏）；
+  - 自测：`pytest tests/test_v2190_fixes.py -k "r2133 or dl2"`，实测 `GET /dl2/189/<path>` 返回 307 + `Range: bytes=0-1023` 跟随后 206 + MKV/MP4 魔数校验通过。
+- **R2-134（P1 · 需求-032 修订二：S1 仅保留真 302 驱动，夸克直接返 501）**：
+  - 现象：实测夸克 CDN 直链绑定登录会话，客户端带 4 种 UA + Referer 请求 307 裸链一律 412，dl302 对夸克实为带 Cookie 的服务端代理；
+  - 根因：夸克平台直链不可移植，属于平台限制而非实现缺陷；
+  - 修法：① `services/dl2_redirect.py` 将 `DL2_SUPPORTED` 收紧为 `{"189": "cloud189"}`，移除 `_resolve_quark_link()` / `_extract_quark_download_url()` 死代码；新增 `DL2_NON_REDIRECTABLE = {"quark": ...}` 与 `Dl2DriveNotRedirectableError`（HTTP 501 `DL2_DRIVE_NOT_REDIRECTABLE`，`message` 说明夸克直链绑定会话无法 302、`hint` 明确指回 `/dl/quark/`，与未实现驱动 `501 DL2_DRIVE_UNSUPPORTED` 清晰区分），并在 `core/error_catalog.py` 登记；② `GET /api/dl2/stats` 新增 `supported_drives: ["189"]` 与 `non_redirectable: ["quark"]`；③ `audit/04-dl2-ab.py` 新增 `--drives`（默认 `189`），`quark` 行标注 `SKIP(not_redirectable)` 不计入失败，按修订二判据校核 189 成功率 100% 且 `/dl2/189` p95 不高于 `/dl/189` p95；
+  - 自测：`pytest tests/test_v2190_fixes.py -k dl2`，以及 `python3 audit/04-dl2-ab.py --base http://127.0.0.1:5116 --strm-dir /vol2/1000/Media/strm/cloudautostrm --drives 189 --limit 20`。
+- **R2-129（P2 · 改 `savepath` 后重跑仍报「无可转存文件」且未建新目录）**：
+  - 现象：建任务 `savepath=/转存目录/r129a` 首跑落地后，`PATCH {"savepath":"/转存目录/r129b"}` 再 `run` 报 success 但 `tree_summary="无可转存文件"` 且 `/转存目录/r129b` 未创建（同刻 `plan-transfer` 仍报 11 个）；
+  - 根因：`services/tasks.py:328-335` 仅清理了 `addition_json["transferred_history"]`，漏清了真正存储已转存历史的数据库列 `Task.transferred_history_json`（`models/task.py:35`），导致重跑时被 `_is_history_transferred()` 全部跳过；同时 `library_episode_dedup.py:483` 读取 `DriveAccountLsdirCache` 时未排除 `/转存目录` 暂存路径；
+  - 修法：① `services/tasks.py:update_task()` 在 `savepath` 变更时将 `task.transferred_history_json = None`（同时清旧 `addition` 残渣与 `TaskSavepathSnapshot`）；② `services/library_episode_dedup.py` 收集 `DriveAccountLsdirCache` 时调用 `dl302_strm.is_staging_path(fp)` 排除 `/转存目录` 等暂存目录；③ `extensions/runtime/drama_executor.py` 执行前全清 `adapter.savepath_fid`（保留 `"/"`），且 `tree.size() <= 1` 且 `plan` 非空时文案统一为「落点目录不可写/未创建」；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2129`。
+- **R2-135（P3 · `include_secrets` 默认改 `false` 未覆盖历史记录）**：
+  - 现象：升级后 `GET /api/backup/schedule` 仍返回 `include_secrets: true`（`v2.18.x` 历史 `SystemConfig(backup_schedule)` 行保留旧默认值）；
+  - 根因：`services/backup_scheduler.py:load_backup_schedule_config()` 直接使用历史 JSON 中的 `include_secrets: true` 覆盖了新默认值；
+  - 修法：在 `services/backup_scheduler.py` 新增无 schema 一次性收敛函数 `migrate_legacy_backup_schedule_secrets()`（在 `main.py` 启动生命周期与 `GET /api/backup/schedule` 自动执行），将未显式标记 `_include_secrets_explicit` 的历史 `include_secrets: true` 自动收敛为 `false` 并输出 warning 日志；用户后续通过 `PUT /api/backup/schedule` 显式勾选 `true` 的保留其设置并在读取时持续打 warning 提醒；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2135`，以及升级后查询 `GET /api/backup/schedule` 确认 `include_secrets == false`。
+
+---
+
+## [v2.19.0] - 2026-11-29（25 条全阶段闭环发版：判重/真移动/缓存差集回收/多同步根目录/天翼契约/旁路 302 S1/凭据硬化，零迁移/零新表）
+
+> **交付范围**：按 7 个阶段（A ~ G）一次完成 `v2.19.0` 全部 **25 条**修复、小功能、凭据硬化与需求-032 S1 旁路 302 通道；**零数据库迁移、零新增表、零新增依赖**（单一 Alembic Head 保持 `20260907_push_subscriptions`，`lsdir_cache_path` 直接存进既有 JSON 字段 `drive_accounts.config_json`）。  
+> **OpenAPI 路由数**：**322 路径**（新增 `POST /api/drive-accounts/lsdir-cache/refresh`、`GET /api/dl2/stats`、`POST /api/credentials/cleanup-legacy`；根路径旁路路由 `GET|HEAD /dl2/{drive}/{path:path}` 不侵入 `/api` 与 `/dl/`）。  
+> **新增可选环境变量**：`DL2_ENABLED`（默认 `true`，设 `0` 立即 503 `DL2_DISABLED`）、`DL2_CACHE_TTL`（默认 `60` 秒）、`DL2_TIMEOUT`（默认 `15` 秒）；`BACKUP_INCLUDE_SECRETS` 默认值由 `true` 收紧为 **`false`**。
+
+### 阶段 A：判重与转存过滤（R2-106 / R2-125 / R2-108）
+- **R2-106（全角括号分片判重）**：
+  - 现象：`第4期（上）`、`第4期（上篇）` 与库内 `S01E04.上` 不相等导致重复转存；
+  - 根因：`services/library_episode_dedup.py:_PART_RE` 边界字符类与 `MonitorFileRecord` 查表列名不匹配（原代码误查不存在的 `target_path`/`title`/`season`/`episode` 被 `except` 吞掉）；
+  - 修法：补齐 `_PART_RE` 全角/半角括号与 `篇|部` 边界，并修复 `collect_library_existing_episodes()` 改为读取 `MonitorFileRecord` 真实列 `dest_path` / `identified_json` / `size`；
+  - 自测：`pytest tests/test_episode_dedup.py tests/test_v2190_fixes.py -k r2106`，以及 `POST /api/tasks/3/plan-transfer`。
+- **R2-125（电影三级退化判重）**：
+  - 现象：电影已入库（如沙丘 2 `.nfo` 含 `<tmdbid>693134</tmdbid>`），预演与运行仍判为库内 0 拟转存全片；
+  - 根因：`services/library_episode_dedup.py:extract_episode_signature()` 与 `should_skip_by_episode_dedup()` 仅处理含集号/期号的剧集，电影返回空签名 `()`；
+  - 修法：在 `library_episode_dedup.py` 实现电影三级退化判重（T1 本地 STRM 目录 `.nfo` `<tmdbid>` 与整理台账 `tmdb_id` → T2 双语标题+年份 → T3 文件体积 ±1% 且带同语种异名防误杀守卫），`task_transfer_plan.py`（预演）与 `task_executor.py` / `drama_executor.py`（执行）共用同一实现；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2125`，以及 `POST /api/tasks/1/plan-transfer` 验证 `skipped_library_count>=1, transfer_count=0`。
+- **R2-108（转存媒体扩展名白名单过滤）**：
+  - 现象：分享根无媒体文件触发自动递归时将 `.zip`/`.md`/说明图等非媒体文件一并转存；
+  - 根因：`library_episode_dedup.py:is_transfer_junk()` 原采用黑名单而非媒体白名单；
+  - 修法：改为视频 + 字幕扩展名白名单（`_VIDEO_EXTS | _SUBTITLE_EXTS`），压缩包（未开 `allow_archives`）、文档、图片及无扩展名说明文件（如 `README`）一律在预演与根/子目录递归转存中记 `skipped_junk` 并跳过；
+  - 自测：`pytest tests/test_v2151_fixes.py tests/test_v2190_fixes.py -k r2108`。
+
+### 阶段 B：移动能力与能力位（R2-128）
+- **R2-128（基类假成功根除 + 天翼真实 MOVE + 能力位守门）**：
+  - 现象：天翼整理任务 `apply` 报 `success` 但目标目录为空、文件仅在原目录改名；所有未实现 `move_files` 的驱动（123/百度/迅雷/光鸭/移动）均谎报成功；
+  - 根因：`extensions/adapters/base_adapter.py:436-445` 默认 `move_files()` 直接返回 `{"code": 0, "message": "success"}`，且 `cloud189_adapter.py` 未覆写；
+  - 修法：① `BaseCloudDriveAdapter` 新增 `supports_move: bool = False`，默认 `move_files()` 改为抛 `NotImplementedError`；`QuarkAdapter` / `Cloud115Adapter` / `UCAdapter` / `AliyunAdapter` / `Cloud189Adapter` / `LocalAdapter` 显式置 `supports_move = True`，其余驱动保持 `False`；② `Cloud189Adapter.move_files()` 复用 `_open_batch_create_task("MOVE", task_infos, target_folder_id=...)` + `_open_batch_check_task()` 轮询 `taskStatus==4`，失败兜底单文件 `POST /api/open/file/moveFile.action`；③ `applier.py` 在 `rename` 之前先校验 `supports_move` 并捕获 `NotImplementedError` 落 `status="unsupported"`（提示「该网盘不支持移动，请改用转存直落」）；④ `monitor_organize.py` 在 `POST/PATCH /tasks` 创建或修改 `action_type="move"` 任务时直接拦截不支持移动的驱动返回 400 `DRIVE_MOVE_UNSUPPORTED`；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2128`；线上用 123/百度建整理任务应被拒，用天翼真移动核对源空目标有文件。
+
+### 阶段 C：缓存差集回收 + 每账号多同步根目录（R2-130 / F-110）
+- **R2-130（定向扫描差集回收 + STRM 孤儿真实收敛）**：
+  - 现象：云盘删除目录后 `drive_account_lsdir_cache` 残留多行，`strm sync --prune` 报 `pruned=0` 且磁盘留死链 `.strm`；
+  - 根因：`drive_account_lsdir_cache.py:upsert_drive_account_lsdir_items` 仅比对直接子项，对缺失目录行的孤儿后代或空父目录后代未清理；`dl302_strm.py:run_strm_sync` 在独立 Session 刷新缓存后未调用 `db.expire_all()` 且全量 prune 未合并磁盘脱管 `.strm`；
+  - 修法：升级 `upsert_drive_account_lsdir_items()` 按扫描父目录的第一级子路径做全子树差集回收（含空目录后代清理），新增 `POST /api/drive-accounts/lsdir-cache/refresh` 支持按 `paths` 定向刷新；`run_strm_sync()` 刷新全根目录后执行 `db.expire_all()` 且全量 `prune_orphans=True` 合并磁盘实际 `.strm` 清单彻底清理死链；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2130`；删云盘测试目录后调用 `/api/drive-accounts/lsdir-cache/refresh` 与 `/api/dl302/strm/sync`（`prune_orphans=true, refresh_first=true`）核对 `pruned >= 2`。
+- **F-110（每账号多同步根目录，零迁移）**：
+  - 现象：单账号仅支持单一 `lsdir_cache_path`，无法同时纳入 `/媒体库` 与 `/转存目录`；
+  - 根因：`dl302_settings.py:extract_dl302_cache_base_path()` 仅取单值，前端为单行输入；
+  - 修法：零迁移复用 `config_json`，新增 `extract_dl302_cache_base_paths()` 与 `validate_non_overlapping_sync_roots()` 支持数组/换行/逗号多值；严格落地 3 条死线：① 父子重叠根目录直接拒绝 400 `DRIVE_SYNC_ROOTS_OVERLAP`；② `dl302_strm.py` 新增 `include_staging=False` 开关默认排除 `/转存目录` 等暂存目录不生成 `.strm`；③ 根目录变更或清空时触发该账号缓存全量清空重建；前端 `DriveAccountSheet.vue` 将根目录字段改为多行输入并保存为数组；
+  - 自测：`pytest tests/test_v2190_fixes.py -k f110`；多根配置后核对暂存目录不生成 `.strm`、清空根目录后缓存归零。
+
+### 阶段 D：转存/天翼契约（R2-126 / R2-129）
+- **R2-126（分享预览独立 `passcode`/`pwd` 字段）**：
+  - 现象：单独传 `passcode` 调用 `/api/tasks/share/preview` 被 Pydantic 丢弃导致天翼报「提取码不能为空」；
+  - 根因：`schemas/task_browse.py:SharePreviewIn` 未定义 `passcode`/`pwd`；
+  - 修法：`SharePreviewIn` 新增 `passcode` / `pwd`，`tasks.py:_merge_shareurl_passcode()` 自动去重拼接 `?pwd=`/`&pwd=` 并透传至 `get_stoken()`；前端 `SharePreviewDialog.vue` 新增访问码输入框；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2126`；传 `{shareurl, passcode}` 预览带码天翼分享返回 200。
+- **R2-129（`PATCH savepath` 后 `run` 重解析落点）**：
+  - 现象：修改任务 `savepath` 后 `run` 报「无可转存文件」而 `plan-transfer` 仍报可转存；
+  - 根因：`services/tasks.py:update_task()` 未清理旧目录的 `transferred_history` 与 `TaskSavepathSnapshot`，且 `DramaExecutor.execute()` 复用适配器残留 `savepath_fid`、空树时文案未区分 `plan` 非空；
+  - 修法：`savepath` 变更时清理 `transferred_history` 与快照；`DramaExecutor.execute()` 执行前清除对应 `savepath_fid` 缓存并实时解析；空树且 `plan` 非空时输出「落点已存在或解析失败，请检查 savepath」；
+  - 自测：`pytest tests/test_v2190_fixes.py -k r2129`。
+
+### 阶段 E：状态口径、默认值与文案（13 条：R2-112 / F-086 / F-093 / R2-118 ~ R2-124 / R2-127 / R2-131 / R2-132）
+- **R2-112 / F-086**：确认电影 `Released` 完结判定（`tasks.py:_derive_is_ended`）与 `post_actions` 默认 `["strm", "nfo"]`（`schemas/monitor_organize.py:158`）全链生效。
+- **F-093**：`notifications/sender.py` 新增 `find_unknown_template_vars()` 告警未知变量并安全回退，`PUT /api/notifications/templates` 显式返回 `warnings` 列表。
+- **R2-118**：`scripts/check_static_f823.py` 新增 `--f823-only` 参数，`selfcheck/checks.py:check_static_f823()` 仅输出 `F823_STATIC_CHECK_OK`，不再与 `SWALLOW_BASELINE_OK` 互串。
+- **R2-119**：`monitor_organize/runner.py` 与 `OrganizePlanStatsOut` 在保留 `unmatched` 基础上补齐 `tmdb_unmatched` 与 `unmatched_label="TMDB 未匹配"`。
+- **R2-120**：`adapter_factory.py` / `account_manager.py` 新增 `get_last_init_error()`，`task_executor.py` 与 `task_transfer_plan.py` 适配器不可用时透传具体 `last_init_error`。
+- **R2-121**：`drama_share_autoupdate.py` 为零链接首次搜源增加绝对质量下限（拦截 `<200 MiB` 或单文件虚标高集号占位源）与覆盖率优先排序，全集高容量源不再输给残缺 2 文件源。
+- **R2-122**：`core/error_catalog.py` 全量登记所有业务错误码（含 `DRIVE_MOVE_UNSUPPORTED` / `DRIVE_SYNC_ROOTS_OVERLAP` / `DL302_CAS_INVALID_ARGUMENT` / `INVALID_MEDIA_TYPE` 及 6 个 `DL2_*` 码），全仓 0 个未登记错误码。
+- **R2-123**：`HomePage.vue` 首页「24h 异常」徽章支持点击直接下钻 `/logs?status=failed&hours=24`。
+- **R2-124**：`TaskCard.vue` 为任务卡全部 8 个操作按钮补充简短中文文字标签（搜源/预演/运行/暂停/克隆/模板/编辑/删除），手机端清晰可辨。
+- **R2-127**：`cloud189_adapter.py:get_stoken()` 区分失效/无权限分享与缺提取码，失效链接统一返回 404「分享已失效或无权限」。
+- **R2-131**：`library_repair/service.py` 在 `dry_run=True` 时单列 `planned` 计数与记录，不再把可执行项全计入 `skipped`。
+- **R2-132**：`drama_executor.py` 对确定性分享失效/提取码错立即熔断不退避重试，并在子目录递归中接入单次执行截止预算与连错 10 次熔断，确保 `run` 不挂起且必落 `TaskExecution` 失败记录。
+
+### 阶段 F：需求-032 S1 旁路 302 通道（第 25 条）
+- **完全物理隔离**：新增 `services/dl2_redirect.py`、`api/routes/dl2.py`、`audit/04-dl2-ab.py`，在 `main.py` 挂载根路径 `GET|HEAD /dl2/{drive}/{path:path}`、在 `api_router` 挂载 `GET /api/dl2/stats`，在 Nginx `default` 仅新增 `location ^~ /dl2/` 转发至 `127.0.0.1:8000`；现有 `location ^~ /dl/` 与 `.strm` 生成链路一字未改。
+- **严格契约与零持久化**：S1 仅支持 `quark` / `189` 返回 307 + CDN `Location` + `X-DL2-{Drive,Fid,Cache,Elapsed-Ms,Account}`（中文账号名自动 Latin-1 安全编码防头异常），其余驱动返回 501 `DL2_DRIVE_UNSUPPORTED`，路径穿越返回 400 `DL2_INVALID_PATH`，不存在/目录返回 404 `DL2_PATH_NOT_FOUND`，`DL2_ENABLED=0` 立即返回 503 `DL2_DISABLED`；进程内 `TTLCache(maxsize=2048, ttl=60s)` 与内存统计不建表不落盘。
+- **自测**：`pytest tests/test_v2190_fixes.py -k stage_f`；NAS 侧运行 `python3 audit/04-dl2-ab.py --base http://127.0.0.1:5116 --strm-dir <strm目录> --limit 20`。
+
+### 阶段 G：凭据硬化（第 22 / 23 / 24 条）
+- **第 22 条（600/700 权限与 `umask 077`）**：新增 `docker-entrypoint.sh`（设 `umask 077` 并将 `data/`、`data/backups/` 收紧为 `700`，`app.db`/`dl302.db`/`secrets.json`/`backups/*.zip` 收紧为 `600` 后 `exec supervisord`），更新 `Dockerfile` 使用该入口，并在 `backup_restore.py` 中对新建备份目录/压缩包自动落 `700`/`600` 权限。
+- **第 23 条（备份默认不含凭据）**：`settings.backup_include_secrets`、`BackupCreateIn.include_secrets`、`backup_scheduler.py` 及 `create_backup_snapshot()` 默认全部改为 `False`；`include_secrets=False` 时不打 `secrets.json`，并对备份临时 SQLite 副本执行脱敏与 `VACUUM`（清除 `drive_accounts.cookie`、敏感配置键、`media_targets.token` 与通知密钥，保留根目录等非密配置以便恢复整理/STRM）。
+- **第 24 条（清理 `config_json` 历史明文与掩码残渣）**：新增 `sanitize_drive_config_legacy_secrets()` 与 `POST /api/credentials/cleanup-legacy`，登录刷新拿到有效 token 后自动清空残留明文 `password` 及 `xxxx****yyyy` 掩码残渣，一次性清理动作完整落库 `operation_logs`。
+
+### 验证基线
+- **四道门禁全绿**：
+  - 独立临时 `APP_DATA_DIR` + `alembic upgrade head`（单一 Head `20260907_push_subscriptions`）+ 全量 `pytest -q`：**461 passed / 8 skipped / 0 failed**（含新增 `tests/test_v2190_fixes.py` 9 项全阶段验收）；
+  - `python scripts/check_static_f823.py app`：`F823_STATIC_CHECK_OK`；
+  - `python scripts/check_swallow.py --baseline`：`SWALLOW_BASELINE_OK (baseline=353, current=353, new=0)`（基线由 358 进一步收紧至 353）；
+  - `corepack pnpm build`（`gen-types` 322 路径 + `vue-tsc -b` + `vite build`）：0 错误通过。
+
+---
+
+## [v2.18.1] - 2026-11-29（T5 一键自检四处缺陷 + 时区语义补丁：R2-113 ~ R2-117，零迁移/零新表）
+
+> **交付范围**：本版为 `v2.18.0` 线上验收修复补丁，**零数据库迁移、零新增表**（保持单一 Alembic Head `20260907_push_subscriptions`），仅将 `httpx==0.28.1` 从测试依赖提升为运行依赖，使 `POST /api/selfcheck/run` 能端到端跑完全部 9 项检查并输出自洽结论。
+
+### 依赖变动与接口说明
+- **运行依赖调整**：`httpx==0.28.1` 由 `backend/requirements-dev.txt` 提升至 `backend/requirements.txt`（运行镜像内建 `TestClient` 依赖，镜像体积增量约 1.5 MB），移除 `requirements-dev.txt` 重复声明。
+- **OpenAPI 路由数**：保持 **319 路径**不变；无新增/破坏性接口变更。
+
+### 缺陷修复明细（R2-113 ~ R2-117）
+- **R2-113（P1，自检三方对账崩在 5/9）**：修复 `selfcheck/checks.py` `check_data_three_way_reconcile()` 向 `build_three_way_reconcile()` 误传不存在的 `include_drive_scan` 关键字参数导致的崩溃；保留 `build_three_way_reconcile` 既有签名不变，自检统一走同步快速路径（`sample_limit=200`），当 `include_drive_scan=True` 时仅合并最近一次实时扫描缓存（`get_latest_drive_scan_report()`），绝不在自检中触发实时网盘列举，并在 `evidence` 与 Markdown 报告中显式标注 `drive_scan_source`（`cached` / `skipped_no_cache` / `not_requested`）；同步修复 `check_data_library_health` 计数读取与 `check_resources_db_integrity` 计数 SQL 语法缺陷，并更新前端 `SelfcheckCard.vue` 复选框文案。
+- **R2-114（P1，全量接口 GET 冒烟缺少 `httpx`）**：将 `httpx==0.28.1` 提升至生产运行依赖；`api.openapi_get_smoke` `evidence` 明确暴露 `tested` / `skipped` / `server_errors` 字段；并顺带修复端到端冒烟实测暴露的 3 处隐藏 5xx/502 边界（`checks.py` 冒烟虚拟用户补 `email="selfcheck@local"` 修复 `/api/auth/me` 500、`media_discovery.py` 非法 `media_type` 改抛 400 `INVALID_MEDIA_TYPE` 而非 500、`dl302_cas.py` 将 gRPC `NOT_FOUND` 映射为 404 `DL302_CAS_TASK_NOT_FOUND` 并消除 3 处静默 `except`）。
+- **R2-115（P3，自检异常中断时状态与结论自相矛盾）**：`selfcheck/runner.py` 异常分支补记 `runner.error`（`status="fail"`）检查项并统一重算 `summary`（保证 `summary.fail >= 1`）与 `recommendations`，`progress.stage` 标记为 `aborted`（区别于完整跑完的 `done`）并保留实际 `done/total`；`render_selfcheck_markdown()` 在 `status != "completed"` 时强制输出「**自检未完成**（执行中断：…），以下结果不完整」，杜绝假健康结论；全部通过时输出「全部通过」。
+- **R2-116（P3，`POST /api/push/test` 无订阅假成功）**：无活跃 Web Push 订阅（`total == 0`）时保持 HTTP 200 并返回 `ok: false` 与中文引导文案（`当前没有已订阅的浏览器（Web Push）：请在支持通知的浏览器打开本站并点『开启通知』`），不改动订阅/退订语义；前端 `WebPushCard.vue` 同步透出后端提示。
+- **R2-117（P3，定时备份计划时区显式标注）**：`GET/PUT /api/backup/schedule` 响应新增 `"timezone": "Asia/Shanghai"`，接口文档字符串写明 `hour/minute 为 Asia/Shanghai 本地时间（北京时间）`。
+
+### 验证基线
+- **四道门禁全绿**：
+  - 独立临时 `APP_DATA_DIR` + `alembic upgrade head` + `pytest -q`：**452 passed / 8 skipped / 0 failed**（含新增 `tests/test_v2181_selfcheck_fixes.py` 6 项专项验收，涵盖端到端 9/9 自检与 137 条 GET 路由 0 个 5xx 冒烟）；
+  - `python scripts/check_static_f823.py app`：`F823_STATIC_CHECK_OK`；
+  - `python scripts/check_swallow.py --baseline`：`SWALLOW_BASELINE_OK (baseline=358, current=355, new=0)`；
+  - `corepack pnpm build`（`gen-types` + `vue-tsc -b` + `vite build`）：0 错误通过。
+
+---
+
+## [v2.18.0] - 2026-11-28（第二次功能与运维闭环发版：T5~T12 + T16/T17 + R2-112 + T19~T21，新增单一迁移 `20260907_push_subscriptions`）
+
+> **交付范围**：本版在 `v2.17.0` 加固基线上完成第二次全部功能交付与现网运维配套，包含：
+> - 阶段 ④ 前端工具链与模板（**T12 / T11 / T10**）
+> - 阶段 ⑤ 观察与体检（**T5 / T6 / T7 / T8**）
+> - 阶段 ⑥ 浏览器推送（**T9**）
+> - 验收收尾与运维配套（**T16 / T17 / R2-112 / T19 / T20 / T21**）
+
+### 数据库迁移、新增依赖与环境变量变更
+- **新增 1 个 Alembic 迁移（单一 Head）**：`20260907_push_subscriptions`（基于 `20260906_item_templates`），新增 `push_subscriptions` 表（SQLite / MySQL 8.0 双库兼容，幂等升降级，`endpoint` 唯一约束 `VARCHAR(512)`）。
+- **新增 2 个依赖**：
+  - 后端生产依赖：`pywebpush==2.0.3`（T9 Web Push，复用已装 `cryptography` 与 `requests`）；
+  - 前端开发依赖：`openapi-typescript@7.6.1`（T12 离线从静态 `openapi.json` 生成 TypeScript 类型，不进入运行镜像）。
+  - 后端测试依赖文件：`backend/requirements-dev.txt`（`pytest==8.4.1` / `pytest-asyncio==1.2.0` / `httpx==0.28.1`，仅用于 `Dockerfile` 的 `--target test` 阶段，默认运行镜像体积不变）。
+- **新增可选环境变量（全部有默认值）**：
+  - T20 定时备份：`BACKUP_SCHEDULE_ENABLED=true`、`BACKUP_CRON_HOUR=4`、`BACKUP_CRON_MINUTE=50`、`BACKUP_KEEP=7`、`BACKUP_INCLUDE_SECRETS=true`；
+  - T21 保留策略：`OPERATION_LOGS_RETENTION_DAYS=90`、`MONITOR_FILE_RECORDS_RETENTION_DAYS=180`、`PLAYBACK_RECORDS_RETENTION_DAYS=90`。
+- **新增接口（OpenAPI 303 → 319 路径）**：
+  - T5 一键体检：`POST /api/selfcheck/run`（202）、`GET /api/selfcheck/jobs`、`GET /api/selfcheck/jobs/{job_id}`、`GET /api/selfcheck/report/{job_id}.md`；
+  - T6 调度日历：`GET /api/system/scheduler-calendar`；
+  - T7 播放质量：`GET /api/playback/quality-summary`、`GET /api/playback/quality/top`；
+  - T8 凭据健康：`GET /api/credentials/health`、`POST /api/credentials/rotate/{key}`；
+  - T9 Web Push：`GET /api/push/vapid-public-key`、`GET /api/push/subscriptions`、`POST /api/push/subscribe`、`POST /api/push/unsubscribe`、`POST /api/push/test`；
+  - T20/T21 运维配套：`GET /api/backup/schedule`、`PUT /api/backup/schedule`、`GET /api/system/retention`。
+
+### 阶段 ④：前端工具链与内置模板（T12 / T11 / T10）
+- **T12（前端类型从 OpenAPI 生成）**：新增 `backend/scripts/export_openapi.py` 导出静态 `frontend/openapi.json`（319 路径）与 `frontend/scripts/gen-types.mjs` 生成 `frontend/src/types/api.gen.ts`，纳入 `pnpm gen:types` 与 `pnpm build` 前置步骤；率先锚定 `opsCenter.ts`、`tasks.ts`、`dl302.ts` 与 `v218Ops.ts`。
+- **T11（长请求可见与进度条）**：新增 `composables/useLongJob.ts` 与 `components/common/LongJobProgressBar.vue`（阶段 + `done/total` + 已用秒数 + ETA + 超 30s 提示「仍在运行，可切走，完成后通知」+ `sessionStorage` 切页恢复 + 接入 T14 人话错误），已接入 STRM 同步/孤儿对账与系统全量体检；`@long_task` 同步补写 `elapsed_ms` 与 `stage`。
+- **T10（5 个内置官方模板）**：`item_templates.py` 幂等初始化 5 个内置模板（`电影单片` / `剧集追更` / `综艺` / `离线磁力（115）` / `本地目录入库`，通过 `payload_json.__meta__.is_builtin=true` 标识，零新增列）；支持 `GET /api/templates?builtin=true`、按 `id` 或 `uid` 实例化（如 `builtin-drama-follow`）与只读删除保护（DELETE 返回 400 `TEMPLATE_BUILTIN_READONLY`）。
+
+### 阶段 ⑤：观察与体检（T5 / T6 / T7 / T8）
+- **T5（一键全量自检）**：新增 `app/services/selfcheck/`（静态检查 / 319 路径 GET 冒烟 / 账号凭据+STRM+三方对账+库健康 / DB 完整性+WAL+备份清单），180s 硬超时自动 `timeout` 不挂死，产出按 `▶ P1/P2/P3` 排序的 Markdown 报告；前端运行日志「系统探针与指标」页签新增 `SelfcheckCard`。
+- **T6（调度日历与错峰）**：新增 `app/services/scheduler_calendar.py` 与 `GET /api/system/scheduler-calendar?hours=24`（聚合 APScheduler + 工作流 Cron + 三项调度器配置 + oplog 耗时/失败数，同分钟 ≥3 任务标红冲突）；内置任务统一错峰（`2-59/5` / `4-59/5` / `3-59/10` / `4-59/15` + 0~30s jitter）；新增独立页面 `pages/SchedulerPage.vue`（`/scheduler`，已注册至路由与桌面/移动端导航）。
+- **T7（播放质量回流看板）**：新增 `GET /api/playback/quality-summary?hours=24|7d` 与 `GET /api/playback/quality/top?kind=error|slow&limit=20`；新增 `PlaybackQualityTab.vue` 挂载于「302 代理 → 质量」与「订阅与播放 → 播放质量」页签，每行支持「去换链」直开 `ResourceSearchDialog`。
+- **T8（凭据健康与安全轮换）**：新增 `app/services/credentials_health.py` 与 `/api/credentials/{health,rotate/{key}}`；严禁轮换 `credential_encryption_key`（返回 400 `CREDENTIAL_KEY_ROTATION_FORBIDDEN`）；仅允许轮换 `jwt_secret_key` / `refresh_token_pepper` / `internal_runtime_notify_token`，轮换前强制执行 `include_secrets=True` 安全备份并立即热更新内存密钥；前端挂载于「设置 → 安全与凭据」及「运行日志 → 备份、配置与安全」。
+
+### 阶段 ⑥：Web Push（T9）
+- **T9（PWA Web Push 浏览器推送）**：新增 `push_subscriptions` 表与迁移 `20260907_push_subscriptions`、`services/webpush.py`（VAPID 自动生成与持久化、410/404 自动禁用订阅不报错）与 `/api/push/*` 路由；`sender.py` 增加 `webpush` 渠道自动遵循夜间静默与聚合队列；`sw.js` 升级 `CACHE_NAME='cloudautostrm-shell-v2.18.0'` 并监听 `push` / `notificationclick`；前端「设置 → 通知配置」新增 `WebPushCard` 开关与测试按钮。
+
+### 验收收尾与运维配套（T16 / T17 / R2-112 / T19 / T20 / T21）
+- **T16（T3 收尾：单次 fetch 硬超时 + 进度严格递增）**：`_search_candidates` 新增 `fetch_timeout_s=12.0`（支持 `extra.auto_search.fetch_timeout_s` 覆盖），单次 fetch 超时不中断整轮并记 `fetch_timeout=true`、oplog 含「单次检索超时」；fetch 返回后立刻补 emit，候选预览逐个 emit `preview:{share_id[:8]}`（`校验候选 k/n`），保持 T4 `skip_downgrade` 守门零回退。
+- **T17（测试可跑性 G1/G2）**：`Dockerfile` 新增 `FROM backend-builder AS test` 安装 `requirements-dev.txt`（默认最终 `runtime` 镜像体积不变）；`scripts/run_tests.sh` 与 `settings.py` 支持独立 `APP_DATA_DIR=$(mktemp -d)` + `alembic upgrade head` 干净目录一键跑通；`conftest.py` 补充测试库自动初始化兜底。
+- **R2-112（电影完结判定与集数语义）**：`tasks.py` 新增共用 `_derive_is_ended(media_type, tmdb_status)`（电影 `Released` 为完结，`Post Production`/`In Production`/`Planned`/`Rumored` 仍为未完结，电视剧保持 `Ended`/`Canceled` 且完整保留原有 snapshot 分支）；电影 `saved_episodes` 归 `0`、保留 `saved_files_count`；`TasksPage.vue` 电影完结徽标显示「已入库」且显示「单片 · N 个文件」（无集数进度条）。
+- **T19（通知可用性）**：`/api/system/overview` 增加 `notifications: {configured, enabled_count}`，首页 `HomePage.vue` 在未配置通知渠道时展示可关闭横幅（`localStorage['notifyBannerDismissed']='1'`）并直达通知设置；首次配置渠道时 `PATCH /api/notifications/config` 自动启用 4 个关键事件并返回 `auto_enabled_events`；`POST /api/notifications/test` 无论成功失败均脱敏留痕 `operation_logs(module="notify", action="test")`；`GET /api/operation-logs` 支持 `action` 筛选并返回 `message` 字段。
+- **T20（内置定时备份）**：新增 `services/backup_scheduler.py`、`GET/PUT /api/backup/schedule` 与每日 `04:50`（`jitter=60`，错开 04:17 与 04:30）`daily_backup` 定时任务；复用 `create_backup_snapshot(tag="auto")`，按 `backup_keep` 仅清理历史 `auto` 备份（永不删 `pre-restore` 与手动备份），失败时触发新增事件 `backup_failed` 告警。
+- **T21（保留策略补全）**：`run_retention_cleanup` 与 `daily_retention_cleanup` 改为读取环境变量可配保留天数，新增 `playback_records` 90 天清理（绝不动 `monitor_redundant_items` / `task_savepath_snapshots` / `.strm`），写入三项清理数量摘要，并新增 `GET /api/system/retention`（同步展示于 `/api/system/db-size`）。
+
+---
+
+## [v2.17.0] - 2026-11-28（第一次加固发版：T1 测试进仓 + T2 统一写门 + T3 可中断预算/结构化进度 + T4 R2-111 换链守门 + T13 长任务装饰器 + T14 错误目录 + T15 时间统一，零迁移/零新依赖）
+
+> **明确范围说明**：按双批次方案，本版（**v2.17.0**）交付全部 7 项内部加固与硬伤修复（阶段 ①②③：**T1 / T2 / T3 / T4 / T13 / T14 / T15**），**零新增数据库迁移、零新增 Python/npm 依赖**。**T5~T12**（一键自检 / 调度日历 / 播放质量回流 / 凭据健康 / Web Push / 官方模板 / 长请求可见 / 前端 OpenAPI 类型生成）按计划留至 **v2.18.0**（第二次交付）。
+
+### 数据库迁移、环境变量与接口变更
+- **无新增数据库迁移**：Alembic Head 保持 `20260906_item_templates`（75 表）。
+- **无新增生产依赖 / 无强制新环境变量**：新增可选调试环境变量 `WRITE_GATE_STRICT_IO=1`（默认关，用于检测写门内误发 HTTP 请求）。
+- **新增接口（OpenAPI 301 → 303 路径）**：
+  - `POST /api/tasks/{task_id}/shareurl/rollback`：一键回滚追剧任务主链接至上次换链前的旧主链；
+  - `GET /api/errors/catalog`：公开只读返回全站错误码人话文案、建议动作与可重试标记。
+
+### 阶段 ①：地基（T1 测试进仓 + T2 统一写门）
+- **T1（测试进仓与发布四道门禁）**：
+  - 移除 `.dockerignore` 与打包脚本中对 `backend/tests`、`scripts/` 的过滤，正式将全量回归测试与 `backend/pytest.ini`、`scripts/run_tests.sh` 纳入构建包；
+  - 新增 5 套参数化核心回归用例：`test_identify_cases.py`（40 例，顺带修复 `identify.py` 中 `_RE_MMDD` 误吞 `S01E03-04` 的缺陷）、`test_episode_dedup.py`（36 例，含 R2-106 括号分片边界）、`test_rbac_matrix.py`（12 例）、`test_query_robustness.py`（10 例）、`test_write_gate.py`（3 例）。
+- **T2（统一写门 `write_gate`）**：
+  - 新增 `app/services/write_gate.py`（`write_gate` / `run_in_write_gate`）与 `app/core/errors.py` `DBBusyError`（固定映射 HTTP 503 `DB_BUSY` + `Retry-After: 3`）；
+  - 统一收敛心跳、持锁者追踪（`overview.queue.writer_holder`）、撞锁 rollback 退避与退出回滚保护；接入 `app/core/http.py` 的 `WRITE_GATE_STRICT_IO=1` 事务内 I/O 警告检测；
+  - 首批迁移调用点：`workflows/engine.py`、`dl302_strm.py`、`library_repair/service.py`、`drive_account_lsdir_scan.py`。
+
+### 阶段 ②：修掉两个硬伤与 P1 事故（T3 + T4）
+- **T3（R2-81 / R2-84 结构化 progress + 可中断预算）**：
+  - 新增 `app/core/deadline.py`（`run_with_deadline` 基于单工作线程 + `future.result(timeout)` 立即中断阻塞调用）；
+  - `drama_share_autoupdate.py` 将单次 `fetch_task_suggestions` 纳入 `run_with_deadline`，`preview_current` 阶段加 8s 上限、端到端默认预算收口至 22s（支持 `extra.search_budget_s` 覆盖），超时必在 ≤25s 内返回并落 `operation_logs(status="partial")`（含「检索超预算」）；
+  - `share_preview_batch.py` 候选预检增加开始/结束双向 `_emit`；`task_heartbeat.py` 与 `/api/operation-logs/running` 的 `progress` 升级为结构化对象 `{stage, done, total, message}`（保留 `progress_text` 兼容），前端 `OperationLogsPage.vue` 同步渲染可视化进度条；新增 `tests/test_deadline.py`。
+- **T4（R2-111 换链质量守门 + 一键回滚）**：
+  - `share_preview_batch.py` 扩展返回 `video_count` / `total_bytes` / `max_file_size` / `sample_names`，并优先走 `extract_episode_signature()` 解析集号；
+  - `drama_share_autoupdate.py` 修复 `_resolve_current_progress()`（识别「沉浸版第N期」等前缀）及 `title_match.py` 对 `更新至第N期` 的支持；新增多维质量守门 `evaluate_share_candidate_upgrade()`（覆盖集数 / 总容量 / 单集大小 / 4K 分辨率），文件数或总容量低于当前 50% 或覆盖缩水一律判定 `skip_downgrade` 拦截并落 `operation_logs(module="drama_auto_search", action="skip_downgrade")`；`allow_downgrade` 默认 `false`；
+  - 正常换链落结构化 `diff` 至 `operation_logs.detail` 与 `task.extra_json.auto_search.last_switch_diff`，并新增 `POST /api/tasks/{id}/shareurl/rollback` 一键回滚；新增 `tests/test_share_scoring.py`（6 例，含 `c9a1e7d398af` vs `8a68b43411ea` 真实数据复现）。
+
+### 阶段 ③：收口（T13 + T14 + T15）
+- **T13（长任务装饰器 `@long_task`）**：新增 `app/api/deps/long_task.py`，将 S5 扫描的 6 条长任务路由（`sync_tasks.post_run_sync_task`、`dl302_settings.patch_dl302_config` / `post_dl302_strm_generate` / `post_dl302_strm_reconcile`、`library_repair.post_preview` / `post_apply`）统一纳入心跳、持锁者追踪、503 `DB_BUSY` 兜底与 oplog 留痕，响应结构 100% 兼容。
+- **T14（统一错误目录）**：新增 `app/core/error_catalog.py`（覆盖全仓 100% 既有错误码）与 `GET /api/errors/catalog`，`exception_handlers.py` 统一附带 `hint` / `retryable` / `rid` 且未知错误码安全回退「服务内部错误（code=XXX）」绝不 500；前端新增 `lib/errorCatalog.ts` 并升级 `Toast.vue` / `http.ts` 展示建议动作与「复制诊断」按钮。
+- **T15（时间统一收尾）**：逐条审计前端 39 处 `new Date(`，将 11 处解析服务端时间串的调用点（`CreateTaskSheet` / `DramaCalendar` / `DramaDashboard` / `ShareLinkCachePanel` / `TmdbCachePanel` / `DriveAccountsSection`）统一迁移至 `parseServerDate()`；在 `scripts/check_static_f823.py` 新增路由层裸 `str(datetime)` AST 静态门禁（0 违规）。
+
+---
+
+## [v2.16.0] - 2026-11-28（A1~A3 性能与稳定性 + B1 PWA + B2 多账号负载均衡/Failover + C1/C2 代码门禁，零迁移）
+
+> **明确范围说明**：本版交付 **A1（F-093）/ A2（R2-81）/ A3（R2-84）/ B1（F-052）/ B2（F-044）/ C1（BUG-008）/ C2（BUG-019）** 共 7 项，**零新增数据库迁移、零新增 Python/npm 依赖**。**B3（F-046 AI 增强）** 与 **B4（F-056 123/139/光雅扫码登录）** 延后至 `v2.16.1`；**F-048 / F-054 / R2-103** 因需 Go `/app/dl302` 源码继续冻结。
+
+### 数据库迁移、环境变量与接口变更
+- **无新增数据库迁移**：Alembic Head 保持 `20260906_item_templates`（75 表），OpenAPI 路径数保持 **301**。
+- **无新增环境变量**：沿用既有配置（支持在任务 `extra.search_budget_s` 按任务覆盖单次搜源总预算，默认 `45` 秒）。
+- **接口增量字段**：
+  - `GET /api/system/overview`（`accounts.items[*]`）与 `GET /api/drive-accounts` 新增 `inflight`（当前并发任务数）、`cooldown_until`（冷却截止 ISO 时间）、`free_ratio`（可用空间占比）；
+  - `task_heartbeat.snapshot_active_tasks()` 新增结构化 `progress_done` / `progress_total` / `progress_detail`（兼容既有 `progress` 文本字段）；
+  - `operation_logs` 新增 `account_select`（「账号调度」）模块，记录指定账号异常/冷却回落事件。
+
+### 核心改动明细（A1 / A2 / A3 / B1 / B2 / C1 / C2）
+- **A1（F-093，通知模板渲染失败回退默认文案）**：
+  - `services/notifications/sender.py` 中 `_safe_render_template()` 渲染遇到未知变量或格式异常时记 `debug` 并返回空串，由 `render_event_message()` 回退调用方传入的 `default_title` / `default_content`，不再向推送渠道暴露原始 `{xxx}` 占位符。
+- **A2（R2-81，自动搜源真实采集进度与结构化心跳）**：
+  - `services/task_heartbeat.py` 扩展 `beat(stage, progress=..., done=..., total=...)` 并透出结构化 `progress_done` / `progress_total` / `progress_detail`；
+  - `services/drama_share_autoupdate.py` 在 `fetch_task_suggestions` 返回后立即上报真实已采集条数与关键词/候选校验 `done/total` 进度。
+- **A3（R2-84，候选预览并发 + 单项超时 + 总预算 + TTL 缓存）**：
+  - `services/share_preview_batch.py` 与 `services/drama_share_autoupdate.py` 升级候选链接预览为 `ThreadPoolExecutor(max_workers=6)` 保序并发，新增单候选超时 `per_item_timeout_s=5.0`、总搜源预算 `total_budget_s=45.0`（支持任务 `extra.search_budget_s` 覆盖）与既有 300s 内存 TTL 缓存，单链接卡死不再拖垮整体搜源。
+- **B1（F-052，纯前端手写 PWA，零新增依赖）**：
+  - 新增 `frontend/public/manifest.webmanifest`（复用现有 `icon-192x192.png` / `icon-512x512.png`，`display: standalone`、`#0b0b0f` / `#d4af6a`）、`frontend/public/offline.html` 与 `frontend/public/sw.js`（<80 行，同源静态资源 network-first + 5s 超时回退缓存、导航离线回退 `/offline.html`，**严禁缓存 `/api/**`**）；
+  - 更新 `frontend/index.html`、`frontend/src/main.ts`（注册 SW 并监听 `controllerchange`）、`frontend/src/layouts/AppLayout.vue`（「有新版本，点此刷新」轻提示条）与 `fork-full/default`（Nginx 精确 MIME 与 `/sw.js` `no-cache` 响应头）。
+- **B2（F-044，多账号负载均衡、自动冷却与失败切换 Failover）**：
+  - 新增 `services/account_selector.py`：提供 `select_for_task()`、`record_outcome()`、`acquire_inflight()` 与账号级错误识别（401/403/429/空间不足/登录失效/限流）；同类型多账号按 `(priority, inflight, -free_ratio, is_default, id)` 选优，并发任务均衡分摊；账号级失败首次冷却 5 分钟、连续失败 ≥3 次冷却 30 分钟、成功后清零；
+  - 接线至 `AccountManager.get_adapter_for_task()`、`DatabaseAccountManager` 与 `TaskExecutor`（失败自动排除故障号重试一次备用账号；指定账号处于 `inactive`/冷却期时自动回落同类型健康账号并记 `operation_logs(module="account_select", action="fallback")`）；单账号场景行为与 `v2.15.4` 完全一致；
+  - 前端 `DriveAccountsSection.vue` 账号卡片展示「冷却中（至 HH:MM）」与实时「并发 N」状态徽标。
+- **C1（BUG-008，静默 `except` 增量基线门禁）**：
+  - 升级 `backend/scripts/check_swallow.py` 支持 `--update-baseline` 与 `--baseline` 模式，生成当前仓基线快照 `backend/scripts/swallow_baseline.json`（不改历史存量，只拦截基线之外新增的静默 `except` 并 `exit 1`），并接入 `backend/scripts/check_static_f823.py` 联跑。
+- **C2（BUG-019，动态/用户正则全量走 `safe_compile_regex` 防 ReDoS）**：
+  - 统一 `services/extended_subscriptions.py`、`extensions/runtime/magic_rename.py`、`extensions/runtime/guessit_fallback.py`、`api/routes/tasks.py`、`services/task_transfer_plan.py` 全部用户/动态正则编译点走 `safe_compile_regex(..., max_length=2048)`，非法或灾难回溯正则（如 `(a+)+$`）记 `warning` 并安全跳过或返回 400。
+
+### 验证与交付
+- 单一 Alembic head：`20260906_item_templates (head)`；`scripts/check_static_f823.py app` + `scripts/check_swallow.py --baseline` 均通过；
+- 后端回归：`tests/test_v21*_fixes.py`（含新增 `tests/test_v2160_fixes.py`）全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误，构建产物含 `manifest.webmanifest` / `sw.js` / `offline.html`；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.16.0`。
+
+---
+
+## [v2.15.4] - 2026-11-28（F-088 新做 + F-045 / F-042 / F-071 精准补洞，零迁移）
+
+> 说明：本次 **F-045 / F-042 / F-071 均为基于既有主体的精准补洞（非重写）**，F-088 为新增配置项与截断可见性。
+
+### 数据库迁移、环境变量与接口变更
+- **无新增数据库迁移**：Alembic Head 保持 `20260906_item_templates`（75 表），OpenAPI 路径数保持 **301**。
+- **新增环境变量**（`app/core/settings.py`）：
+  - `MONITOR_MAX_WALK_DIRS`（默认 `2000`）：监控整理本地/网盘目录扫描上限；
+  - `NOTIFY_DEDUP_TTL_S`（默认 `120`）：通知内容去重时间窗（秒）。
+
+### 核心改动明细（F-088 / F-045 / F-042 / F-071）
+- **F-088（本地/网盘监控源目录上限可配置 + 截断显式可见）**：
+  - `services/monitor_organize/scanner.py` 删除硬编码 `MAX_WALK_DIRS = 2000`，改为从 `MONITOR_MAX_WALK_DIRS` 读取；`ScanOutcome` 与 `ScanPreviewOut` 新增 `truncated: bool`、`max_walk_dirs: int` 字段并透出给扫描接口。
+  - 前端 `MonitorSourcesSection.vue` 在 local 源目录输入框下补充「建议指向具体分类目录（如 `/media/电视剧`），整根 `/media` 容易触发目录上限」提示，扫描结果 `truncated=true` 时弹出告警提示并在结果弹窗置顶黄色警示条。
+- **F-045（追剧进度视图数据源补洞 + 缺集与版本明细）**：
+  - `services/drama_update_progress.py` 与 `GET /api/tasks/progress-summary` 不再用 `TaskSavepathSnapshot` 行数充当已入库集数，改为复用 `library_episode_dedup.extract_episode_signature()` 扫描 `drive_account_lsdir_cache` 真实媒体库文件：输出正片去重集数 `saved_episodes`、`saved_episode_numbers`、`variant_counts`（按版本词去重统计，如沉浸版/加更版/抢鲜版）、TMDB 权威 `total_episodes` + `total_source`（`tmdb`/`extra`/`unknown`/`movie`）、`missing_episodes`（上限 200）及电影/剧集区分（`is_series=false` 或 `total_episodes=0` 时 `progress_percent=null`）。
+  - 前端 `TasksPage.vue` 追剧进度卡片将电影任务单独分组展示（「电影 · 已入库 N 部」），剧集卡片补充「缺 E05/E06」提示与版本计数标签。
+- **F-042（事件通知模板正式接入发信链路）**：
+  - `services/notifications/sender.py` 抽离统一 `load_notify_templates()` 与 `render_event_message()`，在 `send_runtime(..., event_key=..., ctx=...)` 中按事件渲染标题与正文（支持 `{task_name}/{episode}/{count}/{status}/{reason}/{time}/{account}`，未知变量记 `debug` 并回退原串绝不抛错；禁用事件跳过发送并落 `operation_logs(module="notify", status="skipped")`）。
+  - 已在工作流失败（`workflow_failed`）、监控整理完成/失败（`organize_done`/`organize_failed`）、追剧任务完成/异常（`task_done`/`task_partial`）、库健康周报（`library_health_weekly`）、三方对账异常（`reconcile_partial`）全链路补齐 `event_key`；`POST /api/notifications/test` 新增可选 `event_key`，前端 `NotificationsSection.vue` 为每个事件行补充可用变量说明与「发送本事件测试」按钮。
+- **F-071（静默聚合窗口实装，内存零迁移方案）**：
+  - `services/notifications/sender.py` 新增 `_PENDING` 内存队列（上限 50 条）与 `flush_pending_notifications()`：静默时段内且 `aggregate_window_s > 0` 时暂存通知，离开静默窗口后合并为单条「夜间合并通知（N 条）」发出（`task_scheduler.py` 每 5 分钟定时巡检 + `send_runtime` 顺手触发）；`aggregate_window_s = 0` 保持原行为直接跳过；去重 TTL 接入 `NOTIFY_DEDUP_TTL_S`。
+
+### 验证与交付
+- 单一 Alembic head：`20260906_item_templates (head)`；全仓 F823 静态检查：`F823_STATIC_CHECK_OK (app)`；
+- 后端回归：`tests/test_v21*_fixes.py`（含新增 `tests/test_v2154_fixes.py`）全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.15.4`。
+
+---
+
+## [v2.15.3] - 2026-11-28（v2.15.2 验收补丁 4 项全闭环：F-089 + F-090 + F-091 + F-092，零迁移）
+
+### 数据库迁移与接口变更
+- **无新增数据库迁移**：Alembic Head 保持 `20260906_item_templates`（75 表），OpenAPI 路径数保持 **301**。
+
+### 核心修复明细（F-089 / F-090 / F-091 / F-092）
+- **F-089（P1，修复三方对账网盘实时扫描第三腿 + 防假绿）**：
+  - `services/three_way_reconcile.py` 将不存在的 `AdapterFactory.create(...)` 改为真实方法 `AdapterFactory.create_adapter(drive_type, runtime_cookie, config=spec["runtime_config"], account_name=acc_name)` 并保留 `is_active` 检查后再 `init()`。
+  - 新增防假绿收口：当 `drive_scan.enabled=True` 且 `account_count == 0` 或存在 `skipped_accounts` 时，显式返回 `ok: false` 与非空 `warnings`（运行日志记 `failed`/`partial`），前端 [ThreeWayReconcileCard.vue](./frontend/src/components/business/settings/ThreeWayReconcileCard.vue) 同步展示告警条。
+- **F-090（P2，消除库健康「无字幕」全量假阳性）**：
+  - `services/library_health.py` 将缺少 mediainfo（`mi is None`）且无外挂字幕的条目拆分为独立 `unknown_subtitle` 分桶，不再混入 `no_subtitle`；运行摘要、周报推送通知（含 mediainfo 补齐提示）、CSV 导出与前端「库健康周报」页签（六类汇总卡 + 趋势表）同步适配，并向后兼容历史日志行。
+- **F-091（P2，修复电影命名规范误报）**：
+  - `services/library_health.py` 将 `_MOVIE_NAMING_RE` 调整为 `^.*\.(?:19|20)\d{2}(\..*)?\.(mkv|mp4)$`，合规文件名如 `沙丘2.2024.mkv` / `末世行者.2026.mkv` / `惊声尖叫7.2026.mkv` 不再误判，无年份或年份前无点分隔仍准确拦截，综艺/剧集继续走 `_TV_NAMING_RE`。
+- **F-092（P3，模板占位符提示与未知变量告警）**：
+  - `services/item_templates.py` 在 `instantiate_template()` 检测 `name_pattern` / 目录覆盖串中不在 `{template}/{idx}/{date}/{src}` 集合内的占位符，不阻断实例化但在响应中返回 `warnings`；前端 `ItemTemplatesSection.vue` 在名称模板输入框下方常驻显示可用变量说明并展示 `warnings`。
+
+### 验证与交付
+- 单一 Alembic head：`20260906_item_templates (head)`；全仓 F823 静态检查：`F823_STATIC_CHECK_OK (app)`；
+- 后端回归：`tests/test_v21*_fixes.py`（含新增 `tests/test_v2153_fixes.py`）全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.15.3`。
+
+---
+
+## [v2.15.2] - 2026-11-28（运维提效三大核心功能：F-069 任务套装模板 + F-070 含网盘实时三方对账 + F-072 媒体库健康周报）
+
+### 数据库迁移与接口变更
+- **新增单一 Alembic head 迁移**：`20260906_item_templates`（`down_revision = 20260905_audit_actor_orphan`），新增 `item_templates` 表存储声明式任务套装模板（仅存配置、不存凭据，SQLite & MySQL 8.0 双库兼容，支持幂等升降级）。
+- **OpenAPI 路径数**：由 292 增至 **301**（新增 `/api/templates*`、`/api/dl302/reconcile/jobs/{job_id}`、`/api/dl302/reconcile/export`、`/api/library-health/*`）。
+
+### 核心功能明细（F-069 / F-070 / F-072 / F-085）
+- **F-069（任务套装模板：一键克隆「源 + 整理任务 + 工作流 / 追剧任务」N 份）**：
+  - 后端新增 `models/item_template.py`、`services/item_templates.py` 与 `api/routes/templates.py`（全部鉴权 `TASK_WRITE`）：支持 `GET /api/templates`、`GET /api/templates/{id}`、`POST /api/templates`（支持传 `from_task_id` / `from_source_id` / `from_organize_task_id` / `from_workflow_id` 自动反推整套关联配置并剥离密钥）、`POST /api/templates/{id}/instantiate`（1~20 份顺序独立 `db.commit()`、单条失败记 `skipped` 不整批回滚、`{template}/{idx}/{date}/{src}` 替换与重名自动 `-2` 后缀、默认 `enabled=False`、追剧任务 `force=True` 绕过同链接守卫、工作流 Cron 自动避开整点且互不重叠、写 `operation_logs(module="template", action="instantiate")`）与 `DELETE /api/templates/{id}`（不影响已生成对象）。
+  - 前端在「追剧任务」「监控源」「整理任务」「工作流」均补充「另存为模板」按钮，并在「监控整理 → 任务模板」页签提供模板管理与「新建 N 份」批量实例化弹窗及结果表。
+- **F-070（三方对账报告：数据库缓存 ↔ 网盘实时清单 ↔ `.strm`）**：
+  - 扩展 `services/three_way_reconcile.py` 与 `/api/dl302/reconcile/three-way`：默认调用保持原有同步行为与字段（<1s）；传入 `include_drive_scan=true` 时立即 **HTTP 202** 返回 `job_id`，后台任务挂 `task_heartbeat(module="reconcile")` 在事务外只读列举启用网盘账号（绝不修改缓存/网盘/STRM），产出 `drive_scan`、`drive_missing`、`drive_extra`、`size_mismatch` 真实差集并落运行日志；新增 `GET /api/dl302/reconcile/jobs/{job_id}` 与 `GET /api/dl302/reconcile/export?format=csv|json`（UTF-8 BOM CSV）。
+  - 前端「302 代理 → STRM 运维 → 三方差集对账」升级为 5 项差集概览卡 + 50 条分页明细表 +「含网盘实时扫描」202 轮询开关 +「导出 CSV」。
+- **F-072（媒体库健康周报：重复 / 低码率 / 无字幕 / 无封面 / 命名不规范）**：
+  - 新增只读服务 `services/library_health.py` 与接口 `GET /api/library-health/latest`、`POST /api/library-health/scan`（**HTTP 202**，持 `heavy_write_slot()` 且全程短只读会话不阻塞前台写请求）、`GET /api/library-health/jobs/{job_id}`、`GET /api/library-health/export?format=csv|json`；不新增表，历史周报落 `operation_logs(module="library_health")`。
+  - 调度器 `task_scheduler.py` 注册 `library_health_weekly`（每周一 **08:07** Asia/Shanghai，避开整点 `:00` + `jitter=25`），扫描完成后通过 `send_runtime()` 推送「媒体库健康周报 Wxx」汇总及前 3 条样本（无通知渠道或发送失败仅记 warning，不影响任务成功）。
+  - 前端「媒体库目标」页新增「库健康周报」页签：五类汇总卡、样本明细表、「立即扫描」、「导出 CSV」与最近 8 次扫描趋势表。
+- **F-085（本地媒体卷说明）**：`deploy/cloudautostrm.compose.yaml` 已预置 `${MEDIA_DIR:-/vol2/1000/Media}:/media:ro` 只读挂载示例，NAS 侧启用后重建容器即可令 `local` 监控源扫到宿主机媒体文件。
+
+### 验证与交付
+- 单一 Alembic head：`20260906_item_templates (head)`（含独立 SQLite 升级/降级/再升级往返验证）；
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` → `F823_STATIC_CHECK_OK (app)`；
+- 定向后端回归：`tests/test_v2152_fixes.py` + `tests/test_v2151_fixes.py` + `tests/test_v2150_fixes.py` + `tests/test_v2140_fixes.py` 全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.15.2`。
+
+---
+
+## [v2.15.1] - 2026-11-28（v2.15.0 验收补丁 4 项全闭环：R2-108 + R2-109 + R2-107 + R2-110）
+
+### 数据库迁移与接口变更
+- **新增单一 Alembic head 迁移**：`20260905_audit_actor_orphan`（`down_revision = 20260904_fk_orphan_cleanup`），补齐 `audit_logs.actor_user_id`（`SET NULL` 保留历史审计行）及全部 74 张表的外键动态兜底清理（SQLite & MySQL 8.0 双库兼容，支持幂等升降级）。
+- **OpenAPI 路径数**：保持 **292**。
+
+### 核心修复明细（R2-108 / R2-109 / R2-107 / R2-110）
+- **R2-108（P1，判重支持归档文件名 + 递归转存过滤归档/垃圾文件 + 0 新增不建空目录）**：
+  - `services/library_episode_dedup.py` 新增公共过滤函数 `is_transfer_junk(name, allow_archives=False)`，默认跳过 `.zip`/`.rar`/`.7z`/`.tar`/`.gz`/`.bz2`/`.xz`/`.part`/`.tmp`/`.td`/`.!qb`/`.!ut`/`.aria2`/`.torrent`/`.md`/`.txt`/`.url`/`.lnk`/`.exe`/`.apk`；`_strip_video_ext()` 与 `should_skip_by_episode_dedup()` 同步支持归档后缀（`2026.10.29-第3期下.zip` → `('se','1','3','下','')`），避免将来允许转存归档时重复转存。
+  - `extensions/runtime/drama_executor.py` 移除 `VIDEO_EXTENSIONS` 中的 `.zip`，在根文件规划 `_plan_transfer()` 与子目录递归 `_sync_share_dir()` 中均接入 `is_transfer_junk()`，取消无条件整目录兜底转存，并将保存根目录与子目录改为「真有文件需转存时才按需创建」，避免 0 新增时留下空目录。
+  - `services/task_transfer_plan.py` 同步接入 `is_transfer_junk()` 与 4 层子目录遍历，新增 `skipped_junk_count` 字段，保证预演结果与真实执行一致。
+- **R2-109（P2，修复 F-087 转存预演 500 报错）**：
+  - `services/task_transfer_plan.py` 移除不存在的 `mgr.get_adapter_for_shareurl()` 调用，改为遵循事务隔离红线的 `DatabaseAccountManager(db, no_login=True)` → 释放事务 → `mgr.init_for_tasks()` → `mgr.get_adapter_for_task({"shareurl": ..., "account_name": ...})`。
+- **R2-107（P2，清理 `audit_logs` 及全库残余外键孤儿行）**：
+  - 新增迁移 `20260905_audit_actor_orphan`，先将 `audit_logs.actor_user_id` 等所有 `SET NULL` 外键悬空引用置为 `NULL`（完整保留历史审计记录），再清理 `20260904` 遗漏的子表外键并做 3 轮全表动态外键巡检，确保开启 `PRAGMA foreign_keys=ON` 后 `PRAGMA foreign_key_check` 严格返回 0 行。
+- **R2-110（P3，还原预演文案对齐 8 类声明式配置）**：
+  - `services/backup_restore.py` 抽取 `_DECLARATIVE_CONFIG_SECTIONS`（8 类配置键），`available_modes[].scope`、`warning` 与恢复日志/返回文案均由常量自动拼装，与 `config_diff` 8 项键集合完全一致。
+
+### 验证与交付
+- 单一 Alembic head：`20260905_audit_actor_orphan (head)`；含 `audit_logs.actor_user_id=0` 孤儿行测试库升级后 `PRAGMA foreign_key_check == []` 且历史审计行完整保留；
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` → `F823_STATIC_CHECK_OK (app)`；
+- 定向后端回归：`tests/test_v2151_fixes.py` + `tests/test_v2150_fixes.py` + `tests/test_v2140_fixes.py` 全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.15.1`。
+
+---
+
+## [v2.15.0] - 2026-11-28（交接单 14 项源码修复全闭环：R2-106 + R2-93~R2-102 + R2-104~R2-105 + F-087 + F-085）
+
+### 数据库迁移与接口变更
+- **新增单一 Alembic head 迁移**：`20260904_fk_orphan_cleanup`（`down_revision = 20260903_ui_ack_state`），幂等清理全部 22 张子表历史孤儿外键行并将 `task_savepath_snapshots.drive_account_id` 孤儿引用置空（SQLite & MySQL 8.0 双库兼容，支持幂等升降级）。
+- **OpenAPI 路径数**：由 291 增至 **292**（新增只读转存预演接口 `POST /api/tasks/{id}/plan-transfer`）。
+
+### P1 阻断修复与数据库/时间一致性（R2-106 / R2-95 / R2-93）
+- **R2-106（P1，综艺括号分片判重防 120 GiB 重复转存）**：
+  - `services/library_episode_dedup.py` `_PART_RE` 扩展支持全角/半角括号分片标注（`（上）（下）`、`(上)(下)`、`[上]`、`【上】`），修复分享名 `第4期（上）` 无法匹配库内 `S01E04.上.mp4` 导致重复转存的问题。
+- **R2-95（P2，SQLite 正式开启外键约束并清理历史孤儿行）**：
+  - `db/drivers/sqlite.py` `configure_engine()` 连接事件显式执行 `PRAGMA foreign_keys=ON`；配套迁移 `20260904_fk_orphan_cleanup` 升级前先清理 `task_savepath_snapshots` 等子表历史孤儿行，确保开启后 `PRAGMA foreign_key_check` 为空。
+- **R2-93（P2，全后端时间统一 UTC 基准）**：
+  - 全仓批量统一约 97 处本地 naive `datetime.now()` 至 UTC（保留文件名 `strftime`、`.date()` 与 CST 显式适配调用，JWT `core/security.py` 保持时区感知 UTC 计算 epoch），彻底消除 `audit_logs`、`operation_logs` 与 `/api/health.time` 之间 8 小时漂移。
+
+### 搜源、备份还原与监控识别精度修复（R2-94 / R2-96 / R2-97 / R2-98~R2-101）
+- **R2-94（P2，自动搜源关键词去噪与自定义词）**：
+  - `services/drama_share_autoupdate.py` 新增 `_clean_search_keyword()` 剥离任务名中的括号备注与「订阅/追更/合集」后缀（如 `后会友期（综艺·订阅）` → `后会友期`），并支持通过 `extra.search_keywords` 显式覆盖搜源关键词。
+- **R2-96 & R2-97（P3，备份清单对齐与声明式配置完整还原）**：
+  - `services/backup_restore.py` `create_backup_snapshot()` 与 `list_backup_snapshots()` 统一在 `files` 中包含 `manifest.json`（与 ZIP 实有 4 文件一致）；
+  - `import_declarative_config()` 从 4 类补齐至 8 类完整还原：新增 `monitor_organize_tasks`、`category_rules`、`media_targets`（脱敏 `***` 自动保留既有密钥）与 `notification_channels`（恢复 `__channel_enabled` 开关）。
+- **R2-98 / R2-99 / R2-100 / R2-101（P2/P3，监控识别引擎四大边界修复）**：
+  - **R2-98**：日期型综艺文件名（如 `11.26上.mp4`）不再误拼为 `S01E1126`，保持 `episode=None` 并标记 `needs_confirm=True`；非 `SxxExx` 且非 8 位日期的集号上限约束为 `<= 500`。
+  - **R2-99**：电影分卷标记（`CD1`/`CD2`）保留电影类型，不再清空 `media_type`。
+  - **R2-100**：识别新增 `_RE_EXTRA_OR_TRAILER` 与 `is_extra` 标记，预告片/花絮/制作特辑降权（`confidence=0.1, needs_confirm=True, episode=None`）不再冒充正片；`schemas/monitor_organize.py` 为 `account`/`local` 监控源补齐默认排除词（含预告/花絮/特辑等）。
+  - **R2-101**：无年份电影文件名（如 `经典老片 BluRay 1080p.mkv`）在无季集信息时依据画质/压制/来源标签兜底判定为 `movie`。
+
+### 并发保护、通知诊断与转存预演（R2-102 / R2-104 / R2-105 / F-087 / F-085）
+- **R2-102（P3，库内重整 `preview` 补齐同目录并发互斥锁）**：
+  - `services/library_repair/service.py` `preview_library_repair()` 与 `apply` 共享 `_ACTIVE_ROOTS` 互斥锁，同 `root` 并发请求返回 `409 LIBRARY_REPAIR_BUSY`。
+- **R2-104 & R2-105（P2/P3，通知渠道 ID 统一、未知渠道 400 与错误脱敏重试）**：
+  - `GET /api/notifications/channels` 新增 `test_id` 字段与测试接口对齐；`services/notifications/legacy_notify.py` 支持大写渠道码（如 `WEBHOOK`/`TG_BOT`/`QYWX_KEY`）与别名大小写无关映射；`POST /api/notifications/test` 传入全部未知渠道时返回 `400 CHANNEL_ID_UNKNOWN` 并附 `available` 列表；
+  - `services/notifications/sender.py` `send_test()` 失败自动重试 1 次（共 2 次），报错统一转人话并脱敏内网 IP/端口/Webhook URL，原始脱敏调试串放 `detail_debug`。
+- **F-087（P3，追剧任务只读转存预演）**：
+  - 新增 `services/task_transfer_plan.py` 与 `POST /api/tasks/{id}/plan-transfer`，不落盘、不建目录、不调用 `save_file`，返回拟转存文件数/总体积与库内判重/目标已存在/正则过滤跳过明细；前端 `TaskCard.vue` 新增「转存预演」图标按钮与结果预览弹窗。
+- **F-085 / F-083 补齐**：
+  - `deploy/cloudautostrm.compose.yaml` 补充 `local` 监控源按需只读挂载 `/media:ro` 注释说明；`PluginsSection.vue` 补齐 `loading: '加载中'` 中文状态映射。
+
+### 架构边界与运维提示（如实说明）
+- **R2-103（302 上游偶发 502 自动重试）**：302 直链转发与反代由预编译 Go 二进制 `/app/dl302`（`dl302-master-linux-amd64` / `arm64`）承载，当前仓库无 Go 源码，该项无法在 Python 侧改写上游 502 重试行为。
+- **跨机整库还原提示**：使用 `mode="full_database"` 跨机还原备份包时，会同步覆盖目标机 `data/secrets.json`（含 Fernet 加密密钥与 JWT 密钥）以保证数据库密文可解密，还原后原登录会话将失效并需重新登录。
+
+### 验证与交付
+- 单一 Alembic head：`20260904_fk_orphan_cleanup (head)`，孤儿行清理 + `PRAGMA foreign_key_check` 空结果 + 升降级往返实测通过；
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` → `F823_STATIC_CHECK_OK (app)`；
+- 定向后端回归：`tests/test_v2150_fixes.py` + `tests/test_v2140_fixes.py` + `tests/test_v2130_fixes.py` 23/23 全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.15.0`。
+
+---
+
+## [v2.14.0] - 2026-11-28（交接单 14 项全闭环：R2-84~R2-92 + DQ-01 + F-080~F-083）
+
+### 数据库迁移与接口变更
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260903_ui_ack_state`（SQLite & MySQL 8.0 平滑升级）；OpenAPI 路径数由 290 增至 **291**（新增 `POST /api/dl302/strm/backfill-nfo`）。
+
+### 时间、元数据与备份核心修复（R2-91 / R2-90 / R2-92）
+- **R2-91（P2，全站时间早 8 小时彻底根治）**：
+  - 后端新增 `app/core/json_utc.py`（`UTCJSONResponse`）并注册为 `FastAPI(default_response_class=UTCJSONResponse)`，自动将所有响应中的无时区 naive UTC ISO-8601 字符串补齐 `Z` 后缀；
+  - 前端新增公共时间解析工具 `src/lib/datetime.ts`（`parseServerDate`）并全面接入 `monitorOrganize.ts`、`capacity.ts`、`TaskCard.vue`、`AuditLogSection.vue`、`SyncTaskCard.vue`、`SharePreviewDialog.vue`、`SyncPage.vue`，消除浏览器将无时区 UTC 按本地时间解析导致的 8 小时偏差。
+- **R2-90（P2，`.strm` 库自动补齐本地 NFO 与海报封面）**：
+  - `services/media_post/nfo.py` 图片下载自动挂载 `tmdb` 出站代理（`core.outbound.build_proxies`）；`write_nfo_for_items()` 默认开启 `download_images=True`，且剧集 `tvshow.nfo` / `poster.jpg` / `fanart.jpg` 自动落盘至剧集根目录（`Season XX` 自动上移一级）；`media_post/pipeline.py` 启用图片下载，新建整理任务默认 `post_actions=["strm", "nfo"]`；
+  - 新增 `backfill_strm_nfo_and_artwork()` 与 `POST /api/dl302/strm/backfill-nfo` 一键补齐存量 `.strm` 目录的 NFO 与海报；`rebuild_dl302_strm()` 写入新增/变更 `.strm` 时后台异步补齐缺失的 NFO 与封面（防重入、零阻塞写锁）。
+- **R2-92（P2，备份还原语义透明化 + 真正整库快照恢复）**：
+  - `services/backup_restore.py` 与 `POST /api/backup/{filename}/restore` 显式区分 `mode="config_only"`（仅恢复 4 类声明式配置）与 `mode="full_database"`（完整还原包内 `database.sqlite3` 及 `secrets.json`，须 `confirm=true`、先 `PRAGMA integrity_check` + 自动创建 `pre-restore` 快照 + SQLite 在线 `backup()` 原子覆盖）；
+  - 预检（`dry_run=true`）明确返回 `has_database_snapshot`、`available_modes` 中文范围说明与 SQLite 核心表行数摘要；前端运行日志「备份、配置与安全」页签同步展示「含整库快照 / 仅配置」徽标、预检对比卡片与「仅恢复配置 / 整库还原（二次确认）」操作。
+
+### 搜源性能、稳定性、安全与数据质量修复（R2-84 ~ R2-89 / DQ-01）
+- **R2-84（P2，任务级搜源并发预检提速 + 真实进度文案）**：
+  - `services/drama_share_autoupdate.py` 将采集条数汇报后移至 `fetch_task_suggestions()` 返回后，彻底消除全程停在「已采集 0 条」的误导文案，并在预检阶段按 `preview:{done}/{total}` 实时更新心跳；
+  - `services/share_preview_batch.py` `preview_share_batch()` 改为 `ThreadPoolExecutor(max_workers=4)` 并发预检（保持输入顺序与账号 adapter 安全预热），候选预检上限收敛至前 10 条，显著压缩单关键词耗时。
+- **R2-87（P2，CloudSaver & fnv 补全显式超时）**：
+  - `services/resource_search_providers.py` `CloudSaverClient.login()` 与 `search()` 统一显式设置 `timeout=(3.05, 8.0)`，超时归类 `error_class="timeout"` 并输出人话「请求超时」文案；`extensions/plugins/fnv.py` 请求同步补 `timeout=(5.0, 15.0)`。
+- **R2-86（P3，回收站删除拦截路径穿越）**：
+  - `services/drive_trash.py` 在 `normpath` 折叠前新增 `_validate_trash_path()`，传入含 `..` 或空字节的路径（如 `/媒体库/../../etc`）直接返回 `400 DRIVE_TRASH_INVALID_PATH`。
+- **R2-85（P3，无参副作用写接口禁止空 body 误触）**：
+  - `POST /api/backup/create` 与 `POST /api/tasks/{id}/auto-search` 强制要求显式传入 `{"confirm": true}`（空 body 或 `confirm=false` 返回 `400`），前端 `opsCenter.ts` 同步适配。
+- **DQ-01（P3，任务分享链接剥离网页 SPA 片段）**：
+  - `services/task_share_links.py` 新增 `sanitize_shareurl()` 并接入 `services/tasks.py` 创建/更新及多链接规范化路径，自动剥离 `#/list/share/...` 等网页路由片段，同时保留天翼 `#/t/...`、磁力链与纯提取码 `#abcd`。
+- **R2-88（P3，`/api/metrics` 补齐权限鉴权）**：
+  - `api/routes/metrics.py` `GET /api/metrics` 补齐 `require_permissions(TASK_READ)` 鉴权（与 `/api/metrics/prometheus` 对齐），匿名请求返回 `401`。
+- **R2-89（P3，`/api/setup/admin` 防局域网初始化窗口抢注）**：
+  - `api/routes/setup.py` 未配置 `SETUP_TOKEN` 时仅放行本机回环（或显式 `ALLOW_OPEN_SETUP=1`），远程初始化自动生成持久化至 `data/.setup_token`（`0600`）并在容器日志打印的一次性令牌，初始化完成后立即销毁；`GET /api/setup/status` 返回 `setup_token_required`，前端 `SetupPage.vue` 自动展示令牌输入框并透传 `X-Setup-Token`。
+
+### 移动端与前端 UI 精细化修复（F-080 ~ F-083）
+- **F-081（P2，全仓 30 张移动端表格响应式适配）**：`styles/globals.css` 新增 `.mp-table`（`min-width: 700px`）、`.mp-table-lg`（`min-width: 900px`）与表头 `white-space: nowrap`，覆盖媒体库目标、运行日志、302 设置、监控整理全套组件、刮削、缓存、同步、订阅中心与用户页全部 30 张数据表并确保外层 `overflow-x-auto`。
+- **F-080（P2，手机端 FAB 层级、主视觉眉标与底栏浮层网格修复）**：首页 FAB 降为 `z-30 md:z-50`、`MobileNav.vue` 遮罩/浮层提升至 `z-40`/`z-50` 彻底杜绝 FAB 压住导航按钮；`HomePage.vue` 眉标中文段 `whitespace-nowrap` 不断行；`MobileNav.vue` 奇数子菜单末项自动 `col-span-2` 消除右下角空白格。
+- **F-082（P3，手机端页签条统一换行防裁切）**：`SettingsPage.vue` 与 `OperationLogsPage.vue` 页签条统一改为 `flex-wrap`，不再横向裁切末项页签。
+- **F-083（P3，插件运行状态徽标中文化）**：`PluginsSection.vue` 新增 `statusLabel()`，将 `active` / `inactive` / `error` / `disabled` 渲染为「运行中 / 未激活 / 异常 / 已停用」。
+
+### 验证与交付
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` → `F823_STATIC_CHECK_OK (app)`；
+- 定向后端回归：`tests/test_v2140_fixes.py` + `tests/test_v2130_fixes.py` 全部通过；
+- 前端：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.14.0`。
+
+---
+
+## [v2.13.0] - 2026-11-28（R2-79~R2-83 五项修复 + F-079 手机端导航去重 + 首页右下角纯图标圆玻璃悬浮钮）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260903_ui_ack_state`（SQLite & MySQL 8.0 平滑升级）；OpenAPI 路径数保持 **290**。
+
+### 缺陷修复与体验优化（R2-79 ~ R2-83）
+- **R2-79（P2，TMDB 探针代理预算自适应）**：
+  - `thirdparty/tmdb_client.py` `probe_connectivity()` 在检测到已启用出站代理时自动将探活预算由 4s 放宽至 **10s**（主用单次预算 `>= 6.5s`），`api/routes/health.py` 移除硬编码 `3.0s` 限制，解决经出站代理访问 TMDB 正常却在探针面板误报红的问题。
+- **R2-80（P2，「立即搜源」接口改为后台异步 + 202）**：
+  - `api/routes/tasks.py` `POST /api/tasks/{id}/auto-search` 改为调用 `trigger_async_auto_search_for_task()` 后台线程并立即返回 **HTTP 202**（附 `queued`/`already_running`/`task_id` 与防重入锁），避免同步深搜 >120s 导致请求/网关超时；前端 `TaskCard.vue` 适配异步提交即时提示。
+- **R2-81（P3，自动搜源快速优先 + 分阶段心跳进度）**：
+  - `services/drama_share_autoupdate.py` `_search_candidates()` 与 `resolve_drama_shareurl_update()` 接入 `on_progress` 回调，在 `prepare` / `preview_current` / `search:<keyword>` / `filter` / `preview_candidates` 逐阶段刷新 `hb.beat(stage, progress=...)`；默认先走 `deep=0` 快速通道（复用 300s 内存缓存），无候选再自动补一次 `deep=1` 深度搜源，显著缩短常规搜源耗时。
+- **R2-82（P3，回收站还原核验真实还原条数，杜绝假成功）**：
+  - `services/drive_trash.py` `restore_drive_trash()` 在还原前先拉取 `recycle_list` 校验 `record_id` 存在性、还原后复查回收站差集计算真实移出条数；传入不存在 ID 或未生效时如实返回 `ok=False, restored_count=0, not_found_ids=[...]` 并记 `failed`/`partial` 运行日志。
+- **R2-83（P2，RSS 订阅与追剧任务保存即校验 ReDoS + 同步兜底）**：
+  - `services/extended_subscriptions.py` `_validate_safe_regex()` 接入 `core.net_safety.validate_safe_regex()`，创建/编辑提交危险正则（如 `(a+)+$`）直接返回 400 `REGEX_UNSAFE`；`sync_rss_subscription()` 内将 `safe_compile_regex()` 纳入 `try/except` 兜底记录 `last_error` 与 `operation_logs`；`services/tasks.py` 同步对 `pattern` / `update_subdir` 保存入口增加 ReDoS 校验（豁免 `$TV$` 等魔法变量占位符）。
+
+### 前端交互升级（F-079 + 首页悬浮图标预设 A）
+- **F-079（P1，手机端主导航去重 · 方案 A）**：
+  - `layouts/AppLayout.vue` 删除冗余移动端左侧抽屉（`Sheet`/`Sidebar`/`mobileDrawerOpen`），`components/layout/Header.vue` 删除左上角汉堡按钮与 `onMenuClick` prop，底栏 `MobileNav.vue` 成为手机端唯一主导航，顶栏再省 42px 空间；全仓零残留引用。
+- **首页右下角自定义按钮升级为纯图标圆玻璃悬浮钮（预设 A）**：
+  - `pages/HomePage.vue` 将右下角「自定义首页」长胶囊精简为 `44×44px` 正圆毛玻璃纯图标按钮（无常驻文字、悬停左侧轻气泡提示、展开面板时反色并切为关闭 `×`、可视化编辑模式下右上角亮起微光绿点）。
+
+### 验证与交付
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` → `F823_STATIC_CHECK_OK (app)`；
+- 定向后端回归：`tests/test_v2130_fixes.py` + `tests/test_v2120_r278_bug019_f078_f073_f064.py` 全部通过；
+- 前端：`F079_LEFTOVER_COUNT: 0`，`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误；
+- 交付包：`deploy/cloudautostrm-build-context.tar.gz` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新至 `v2.13.0`。
+
+---
+
+## [v2.12.0] - 2026-11-28（R2-78 长任务运行态可见 + BUG-019 正则防 ReDoS + F-078 按集判重与网盘回收站 + F-073 零链接建任务 + F-064 任务即订阅）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260903_ui_ack_state`（SQLite & MySQL 8.0 平滑升级）；OpenAPI 路径数由 286 增至 **290**（新增 `GET /api/drive-accounts/{id}/files`、`POST/GET /api/drive-accounts/{id}/trash`、`POST /api/drive-accounts/{id}/trash/restore`、`POST /api/tasks/{id}/auto-search`）。
+
+### 缺陷修复与安全加固（R2-78 / BUG-019）
+- **R2-78（P3，HTTP 同步长任务纳入运行中实时聚合）**：
+  - `services/dl302_strm.py`（`run_strm_sync` 与 `rebuild_dl302_strm`）、`services/three_way_reconcile.py`（`repair_three_way_reconcile`）与 `services/library_repair/service.py`（`preview_library_repair` / `apply_library_repair`）全部接入 `task_heartbeat.start_task()`（并分阶段上报 `hb.beat(stage, progress=...)`），HTTP 同步长任务运行期间可在 `GET /api/operation-logs/running` 与运行日志页「运行中 N」胶囊实时查看阶段与进度；
+  - `services/operation_logs.py` 补齐 `drive_trash`（「网盘回收站」）模块中文标签。
+- **BUG-019（P2，全仓用户自定义正则 ReDoS 护栏）**：
+  - `core/net_safety.py` 增强 `validate_safe_regex()`（新增拦截嵌套量词、高危重复分支、重复反向引用、连续通配与超长模式），新增 `safe_compile_regex()` 与 `safe_regex_search()`（限制单次匹配文本长度上限 `4096`）；
+  - 全量接入 `services/extended_subscriptions.py`（RSS `include/exclude/title_template`）、`extensions/runtime/magic_rename.py`、`extensions/runtime/guessit_fallback.py` 与 `extensions/runtime/drama_executor.py` 的正则编译点。
+
+### 新功能交付（F-078 / F-073 / F-064）
+- **F-078（P2，订阅按集/期判重防重复转存 + 可审计网盘回收站）**：
+  - 新增 `services/library_episode_dedup.py` 并接入 `task_executor.py` 与 `drama_executor.py`（根目录与子目录转存双路径生效）：从目标网盘 `drive_account_lsdir_cache` 与已应用 `monitor_file_records` 收集作品已入库的 `SxxExx` / 期号签名，转存前自动跳过目标媒体库已重命名入库的旧集（同时保留综艺多版本「沉浸版/加更版/抢鲜版/上/下」区分不误跳），并支持 `extra.only_after_episode` / `extra.dedup_library_episodes` 参数与前端表单配置；
+  - 新增 `services/drive_trash.py`、`base_adapter.py` / `quark_adapter.py` / `uc_adapter.py` 回收站还原方法与 4 条接口：`GET /api/drive-accounts/{id}/files`、`POST /api/drive-accounts/{id}/trash`（默认 `dry_run=true`、真实删除强制 `confirm=true`、单批上限 50 项、禁止删除 `/` `/媒体库` `/转存目录` `/冗余` 等受保护根目录、成功后同步清 lsdir 缓存并落 `operation_logs(module="drive_trash")`）、`GET /api/drive-accounts/{id}/trash` 与 `POST /api/drive-accounts/{id}/trash/restore`；
+  - 前端新增 `DriveFileTrashDialog.vue` 并在网盘账号卡片（`DriveAccountsSection.vue`）新增「文件/回收站」入口，支持目录浏览、单选/批量移入回收站（强制预览 + 二次勾选确认）及回收站列表一键还原。
+- **F-073（P2，零链接建追剧任务）**：
+  - `schemas/task.py` 与 `services/tasks.py` 放开追剧任务 `shareurl` 可选（允许空字符串），保存时自动开启 `extra.auto_search` 并在 `POST /api/tasks` 提交后启动后台异步初始搜源线程（带 `task_heartbeat` 登记）自动回填分享链接；执行零链接任务时自动即时搜源，暂未命中则优雅跳过而不标封禁；
+  - 前端 `CreateTaskSheet.vue` 移除 `shareurl` 硬拦截，新增零链接提示条，支持「只填任务名 + 保存路径」直接创建追剧任务。
+- **F-064（P1/P2，任务即订阅全网盘闭环）**：
+  - `services/drama_share_autoupdate.py` 完善非 115 全网盘自动搜源解析（未指定账号时自动按优先级回落全部已启用账号驱动），支持 `when_outdated` 触发模式；新增 `POST /api/tasks/{id}/auto-search` 立即触发接口；
+  - 前端 `TaskCard.vue` 为开启自动搜源或零链接任务展示「自动搜源」标签与一键「立即搜源」操作按钮，`CreateTaskSheet.vue` 补齐 `when_outdated` 触发选项。
+
+### 验证基线
+- 全仓 F823 静态检查：`scripts/check_static_f823.py app` 通过；
+- 定向回归测试：`tests/test_v2120_r278_bug019_f078_f073_f064.py` + `tests/test_v2110_fixes_and_features.py` 全量通过；
+- 前端构建：`corepack pnpm build`（`vue-tsc -b && vite build`）0 错误通过；
+- 同步更新 `deploy/CHANGELOG.md`、`deploy/DEPLOYMENT.md`、`fork-full/README.md` 与 `deploy/build-image.sh` 默认 `IMAGE_TAG=v2.12.0`。
+
+---
+
+## [v2.11.0] - 2026-11-28（写锁五件套根治 + R2-77 TMDB 脱敏真探活 + F-076 运行中任务可见 + F-077 移动端顶栏适配 + 5 项体验修复）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260903_ui_ack_state`（SQLite & MySQL 8.0 平滑升级）；OpenAPI 路径数由 285 增至 **286**（新增 `GET /api/operation-logs/running`）。
+
+### 写锁五件套与可观测加固（R2-74 / R2-69 / R2-70 / R2-76 / R2-71）
+- **R2-74（P1，短事务与统一 `with_db_retry` 防撞锁毒化会话）**：
+  - `db/session.py` 新增统一 `with_db_retry()` 封装（捕获 `OperationalError`/`PendingRollbackError`/锁错误自动 `db.rollback()` + 退避重试 3 次），同步扩展 `is_lock_error()` 穿透 `__cause__`/`__context__`/`orig`；
+  - `services/dl302_cas.py` 与 `api/routes/dl302_settings.py` 在发起 gRPC 网络 I/O 前提前提交释放事务，CAS 提交审计与落库接入 `with_db_retry`，操作日志改用独立短会话（支持重试）并补写失败日志，撞锁统一映射为 `503 DB_BUSY`；
+  - `services/tmdb_cache.py` 在获取行级刷新锁后立即提交释放 SQLite 写锁，彻底杜绝 TMDB 网络请求重试期间长占写锁；`services/operation_logs.py` 写入撞锁自动回滚并切换独立短会话重试。
+- **R2-69（P1，工作流撞锁回滚与僵尸运行自动回收）**：
+  - `services/workflows/engine.py` 步骤异常立即 `db.rollback()` 并保留原始根因（`数据库繁忙，已回滚重试`）；终态（`WorkflowRun`、`Workflow.last_run_at/last_status`、`operation_logs`）与锁释放统一改用全新独立 Session + `with_db_retry` 持久化，杜绝 run 永久卡 `running` 掩盖失败；
+  - 新增 `recover_zombie_workflow_runs(max_run_seconds=600)` 并接入 `is_workflow_running()` 与周期巡检任务，超时僵尸 run 自动标 `stopped` 并释放锁，彻底消除定时工作流永久停摆隐患。
+- **R2-70（P1，定时任务错峰与重任务串行）**：
+  - `extensions/runtime/task_scheduler.py` 与 `workflows/engine.py` 全部 Cron 任务错开 `:00` 整点（`poll_offline_downloads` 改 `1-59/5`、`sync_execution_recovery` 改 `3-59/10`、`subscriptions_auto_sync` 改 `6,21,36,51`）并叠加 `20–30s` 随机 `jitter`；
+  - `task_heartbeat.py` 新增进程内可重入重任务串行锁 `heavy_write_slot()`，串行化工作流步骤与 STRM 自动重建；慢调度任务接入心跳登记。
+- **R2-76（P2，写锁持有者可见与 503 日志溯源）**：
+  - `GET /api/system/overview` 的 `queue` 新增 `db.writer_holder` 与 `writer_holder`（暴露持锁 `module/action/rid/started_at/elapsed_seconds`），`running_tasks` 联动计入内存活跃心跳；
+  - `core/exception_handlers.py` 的 `503 DB_BUSY` 告警日志补齐 `rid`、`method`、`path` 与当前 `writer_holder`。
+- **R2-71（P3，访问日志状态码与真实响应一致）**：
+  - `middlewares/timing.py` 在异常捕获分支识别数据库锁冲突并按 `status=503`（WARNING）记账，与外层 `http_error_handler` 返回的 `503` 完全一致；同步将 `rid` 注入 `scope["state"]`。
+
+### 安全与探针升级（R2-77）
+- **R2-77（P2，TMDB 日志脱敏与 3s 真实连通性探活）**：
+  - `core/net_safety.py` 新增 `mask_secrets()` 对 `api_key/token/passcode/pwd/secret/key` 值统一打码为 `***`，`thirdparty/tmdb_client.py` 全部异常日志脱敏且自动挂载 `tmdb` 作用域出站代理；
+  - `GET /api/health/probes` 的 TMDB 探针升级为解密 API Key + **3s 超时真实连通性探活**（按 Key 摘要 5 分钟内存缓存，支持 `?refresh=true` 强制复测与改 Key 即时失效），断网/失败明确提示「API Key 已配置但连接失败」。
+
+### 新增功能与移动端适配（F-076 / F-077 / R2-73）
+- **F-076（P2，运行日志「进行中」实时聚合视图，零写库）**：
+  - 新增 `GET /api/operation-logs/running`，零写库实时聚合 5 个运行态来源（`task_heartbeat` 内存心跳 / `monitor_organize_runs` / `workflow_runs` / `library_repair` 活跃批次 / APScheduler 作业）；
+  - `OperationLogsPage.vue` 新增页头「运行中 N」状态胶囊、状态下拉补齐「进行中」与「部分成功」（**R2-73**），选中「进行中」自动开启 5 秒轮询展示已运行时长/阶段/疑似卡滞标记，汇总第 4 卡口径对齐「部分/跳过/停止」。
+- **F-077（P1，手机端顶栏响应式适配）**：
+  - 修复 `Header.vue` 品牌文字 `md:hidden` 反向显示缺陷（改为 `hidden min-w-0 sm:block` + `truncate`）、`<=360px` 隐藏图标、右段 `min-w-0 shrink` 紧凑间距、手机隐藏 `ChevronDown` 与下拉菜单视口防溢出；`globals.css` 补齐 `<640px` `60px` 顶栏高度、`38px` 图标与 `env(safe-area-inset-*)` 安全区，390/360/320px 零横向溢出。
+
+### 专项细节修复（R2-72 / R2-75 / R2-43 / R2-42）
+- **R2-72（P3，sidecar 联动清理）**：`.strm` 孤儿删除联动清理同名 `<stem>-mediainfo.json` / `<stem>.nfo` 及仅剩 `tvshow.nfo`/`season.nfo` 的空目录；`library_repair` 清理搬空源目录启用 `clean_sidecar_only=True`，同步清理网盘残留元数据空目录。
+- **R2-75（P3，`library-repair/preview` `scope` 归一化）**：统一兼容 `"/媒体库/电视剧/综艺"`、`"媒体库/电视剧/综艺"`、`"电视剧/综艺"` 三种 `scope` 写法，同时保留越界路径拦截。
+- **R2-43（P3，后置 STRM 统计口径统一）**：`media_post/strm.py` 与 `library_repair` 统一返回实际写入统计 `added/updated/removed/unchanged` 及 `added_files/updated_files/removed_files/unchanged_files/total_files`。
+- **R2-42（P3，缺 302 令牌 prewarm 节流与统计）**：`dl302_grpc_client.reload_dl302` 与 `drive_accounts._reload_dl302_if_needed` 按账号/错误类 1 小时节流降级 debug 日志；`overview.accounts` 新增 `token_missing_302` 计数。
+
+### 验证基线
+- 单一 Alembic head：`20260903_ui_ack_state`；实测 OpenAPI 路径数：**286**；全仓 `check_static_f823.py` 0 告警；定向后端回归测试（`test_v2110_fixes_and_features.py` + `test_v2101_r267_r268.py` + `test_v2100_r265_r266_f074.py`）全部通过；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.10.1] - 2026-11-28（R2-67 工作流运行 UnboundLocalError 修复 + F823 静态门禁 + R2-68 TMDB 系统探针解密修复）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260903_ui_ack_state`（SQLite & MySQL 8.0 平滑升级）。
+
+### 缺陷修复（R2-67 / R2-68）
+- **R2-67（P0，工作流运行必崩 `UnboundLocalError: operation_logs`）**：
+  - 删除 `services/workflows/engine.py:517` 超时分支内多余的局部 `from app.services import operation_logs`（模块级 `:23` 已有），消除未走超时分支时在末尾写运行日志处触发 `UnboundLocalError` 的缺陷；同步清理 `api/routes/tasks.py:1346` 冗余局部 import；
+  - 新增零依赖全仓 AST 静态检查脚本 `backend/scripts/check_static_f823.py`（等价于 `ruff F823`，全仓 `backend/app` 零告警），并接入 `deploy/build-image.sh` 源码构建门禁与自动化单测防回归。
+- **R2-68（P2，系统探针把已配置 TMDB 误报为未配置）**：
+  - `api/routes/health.py` 的 `GET /api/health/probes` 改为调用 `tmdb_settings.load_tmdb_config(tmdb_row).get("has_api_key")`（解密读取加密 `config_json`），与 `/api/media/search` 口径完全一致；已配置时提示「已配置 API Key（未做连通性验证）」，修改配置后无需重启立即生效。
+
+### 验证基线
+- 单一 Alembic head：`20260903_ui_ack_state`；实测 OpenAPI 路径数：**285**；全仓 `check_static_f823.py` 0 告警；定向后端回归测试（`test_v2101_r267_r268.py` + `test_v2100_r265_r266_f074.py`）**8/8 通过**；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.10.0] - 2026-11-28（R2-65 长任务写锁拆事务与 503 DB_BUSY + R2-66 卡死可观测与步骤超时自愈 + F-074 异常日志服务端已读水位）
+
+### 数据库迁移（单 head，SQLite & MySQL 8.0 双库幂等）
+- 新增迁移：`20260903_ui_ack_state`（`down_revision = "20260902_drive_account_priority"`），幂等创建 `ui_ack_state` 表（`id`, `key` `String(64)` 唯一, `until_id` `Integer` 默认 `0`, `until_at`, `updated_at`），已验证升降级幂等。
+
+### 稳定性与可观测性修复（R2-65 / R2-66）
+- **R2-65（P1，彻底根治长任务占 SQLite 写锁导致前台保存 30s 超时 500）**：
+  - `drive_account_lsdir_scan.py`：拆离 `_post_scan_commit()` 事务，先在短事务内写入 `lsdir_cache` 运行日志并立即 `db.commit()`，随后在独立会话中触发 `maybe_auto_generate_dl302_strm()`，绝不再把 18–27s 的 STRM 全量重建塞进写事务；
+  - `dl302_strm.py`：`rebuild_dl302_strm()` 在 `.strm` 落盘 I/O 前提交释放事务；`maybe_auto_generate_dl302_strm()` 新增单实例互斥锁并与手动同步互斥，防止后台自动重建堆叠放大写锁；
+  - `library_repair/service.py`：`preview_library_repair()` 在初始化分类规则后及每条 `identify_file()` 写 TMDB 缓存后立即提交释放写锁，消除扫描识别期间长达 4–5s 的写锁占用；
+  - `db/drivers/sqlite.py` & `core/exception_handlers.py`：SQLite 默认 `busy_timeout` 从 30s 降至 **8s**（支持 `SQLITE_BUSY_TIMEOUT_MS` 覆盖）；全局异常处理器识别 `is_lock_error` 后快速返回 **HTTP 503 `DB_BUSY`**（「系统正在整理/刷新，请稍后重试」，带 `Retry-After: 3`），前端 `api/http.ts` 对写请求明确弹出「未保存：…」失败提示，不再静默。
+- **R2-66（P1，卡死请求与工作流步骤可观测及超时自愈）**：
+  - `middlewares/timing.py`：所有 `/api/` 请求（除 `/api/health`）进入时立即输出 `rid=... start method=... path=...` 日志，超过 5 秒的慢请求自动追加 `WARNING slow` 日志；
+  - 新增 `services/task_heartbeat.py` 轻量内存心跳注册表，`GET /api/system/overview` 的 `queue` 新增 `active_tasks` 与 `longest_unbeaten_task`；
+  - `services/workflows/engine.py`：每个工作流步骤接入步骤级超时（`timeout_seconds`，默认 `120s`，支持步骤级覆盖）与独立子会话守护执行；超时自动标记步骤与运行 `failed`、写入 `operation_logs(module="workflow", action="timeout", status="failed")` 并立即释放工作流锁，避免卡死 5 分钟以上拖垮整站。
+
+### 新增核心功能（F-074）
+- **F-074（P2，异常运行日志「已读水位」机制，看完不再重复提醒）**：
+  - 新增 `models/ui_ack_state.py`、`services/ui_ack.py` 及路由 `POST /api/operation-logs/ack`（`TASK_WRITE`）、`GET /api/operation-logs/ack-state`（`TASK_READ`）；水位只按 `status='failed'` 日志单调推进（`max()` 幂等），不受日志保留清理影响；
+  - `GET /api/operation-logs/summary` 与 `GET /api/system/overview` 的 `oplogs` 扩展返回 `failed_new`、`acked_until_id`、`acked_at`（保留全部旧字段兼容）；
+  - 前端 `HomePage.vue` 提醒条改为仅当 `failed_new > 0` 渲染（「24h 异常日志 N 条 · 新增 M」），新增「标记已读」勾按钮、X 按钮持久化至 `sessionStorage`；`HeaderLogButton.vue` 红点改用 `failed_new`；`OperationLogsPage.vue` 访问 `?ack=1` 时静默标记已读并清理 URL 参数，三处通过事件实时联动。
+
+### 验证基线
+- 单一 Alembic head：`20260903_ui_ack_state`（已实测 `downgrade -> upgrade` 幂等）；实测 OpenAPI 路径数：**285**；定向后端回归测试（`test_v2100_r265_r266_f074.py` + `test_v292_fixes.py` + `test_v291_fixes.py`）**12/12 通过**；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.9.2] - 2026-11-28（R2-64 库内重整综艺保护与双端重名冲突防护 + R2-61 内置聚合裸数组兼容 + R2-62 搜索异常脱敏控长）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260902_drive_account_priority`（SQLite & MySQL 8.0 平滑升级）。
+
+### 缺陷修复（R2-64 / R2-61 / R2-62）
+- **R2-64（P0，F-062 全库预览综艺多版本撞车与防丢数据双端护栏）**：
+  - **双端重名冲突防护（`preview` + `apply`）**：`preview_library_repair` 新增全计划目标路径聚合校验，凡同一 `dst_path` 被 ≥2 个源文件占用，全部可执行项自动降级为 `conflict`（`selected=false`）并写明 `目标名冲突：N 个源文件指向同一目标`；`apply_library_repair` 执行前再次按批次预检重名与 `claimed_dst_paths` 去重，命中冲突一律拦截跳过（计入 `conflicts`/`failed`），结构性杜绝覆盖丢数据。
+  - **默认排除综艺分类（`include_variety=false`）**：`POST /api/library-repair/preview` 新增 `include_variety: bool = False`（默认跳过综艺分类并返回 `skipped_variety` 统计），防止误重整含「沉浸版/加更版/抢鲜版/上下期」的综艺目录；
+  - **显式放行综艺保留原文件名**：`include_variety=true` 时仅整理目录并保留原文件名（普通剧集/电影亦透传 `suffix_tags`），且仍受双端重名冲突护栏保护。
+- **R2-61（P1，内置聚合 `net` 源兼容裸 JSON 数组与透明过滤计数）**：
+  - `resource_search_providers.py` 新增 `extract_net_search_items()`，兼容上游真实返回形状：裸 JSON 数组 `[{taskname, shareurl, type, verify}, ...]`、顶层 `dict`（`data`/`items`/`result`/`list`）及嵌套 `code/data` 包装；同步将 `type` 归一化（如 `baidupan` → `baidu`、`yidong`/`mobile` → `cloud139`）用于高效预过滤；
+  - `GET /api/resource-search/health` 同步复用该解析器，健康时返回 `ok: true`、`item_count` 与 `连接正常（N 条）`；
+  - `fetch_task_suggestions` 对缺少对应网盘账号而被过滤的条目在 `message` 中明确输出 `已过滤 N 条（无对应网盘账号）`，不再静默消失。
+- **R2-62（P2，搜索异常严禁泄露上游响应体 / URL / 提取码）**：
+  - 新增 `_sanitize_provider_error()` 与 `ProviderResult.error_class` / `detail_debug`：用户可见 `error` / `message` 仅返回干净人话短句（剥离任何 URL、`?pwd=` 与 JSON 片段），原始响应片段与 `rid` 仅写入 `logger.debug`；多源失败按来源归并去重并控长。
+- **构建脚本默认值同步**：`deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新为 `v2.9.2`。
+
+### 验证基线
+- 单一 Alembic head：`20260902_drive_account_priority`；实测 OpenAPI 路径数：**283**；定向后端回归测试（`test_v292_fixes.py` + `test_v291_fixes.py` + `test_v290_features.py` + `test_v280_fixes_and_features.py`）**27/27 通过**；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.9.1] - 2026-11-28（R2-60 库内重整/回滚后 STRM 自动重建 + R2-59 残渣标题跳过语义 + R2-28 季目录清洗与乱序归并）
+
+### 数据库迁移
+- 本版本零 DDL、零迁移，沿用单一 Alembic head：`20260902_drive_account_priority`（SQLite & MySQL 8.0 平滑升级）。
+
+### 缺陷修复（R2-60 / R2-59 / R2-28）
+- **R2-60（P1，F-062 库内重整与回滚后 STRM 重建必失败）**：
+  - 修复 `library_repair/service.py` 中 `apply_library_repair` 与 `rollback_library_repair` 按旧签名传入 `full=True, prune_orphans=True` 导致 `TypeError` 的问题，统一改为 `rebuild_dl302_strm(db, trigger="library_repair")` 与 `rebuild_dl302_strm(db, trigger="library_repair_rollback")`（内部 `_write_strm_files` 默认开启 `prune_orphans=True`）；
+  - 事务提交后、调用 `rebuild_dl302_strm` 前，真实网盘账号自动先同步刷新目标 `root` 的 `lsdir` 缓存（`trigger_strm=False` + `db.expire_all()`），确保重整/回滚后 `.strm` 路径即时生效、无需手工补全量同步；
+  - `rebuild_dl302_strm` 返回体补齐 `total_files` 字段（与 `generated_files` 一致）。
+- **R2-59（P3，`needs_confirm` 残渣标题误报「TMDB 未配置」）**：
+  - `monitor_organize/identify.py` 中 `_search_candidates()` 区分 `"skipped_invalid"`（标题无效/残渣，无可用检索词）与 `"unconfigured"`（TMDB API Key 未配置）；空 query 时不再误报「TMDB 未配置」，输出明确文案 `标题无效（残留 \`xxx\`），已跳过 TMDB 检索`，真实未配置 TMDB 时仍准确返回「TMDB 未配置」。
+- **R2-28（带画质/音轨后缀季目录防残渣 + 库内重整两遍聚类乱序归并）**：
+  - `identify.py` 扩展 `_TECH_TOKENS` / `_TECH_TOKEN_RE`（补齐 `dl`、`blu`、`ray`、`ma`、`hd`、`dovi`、`sdr`、`10bit` 等）并移除 `work_title_from_parent()` 含声道残渣的危险回退分支，先去装饰/声道/画质标签再判结构目录，彻底杜绝 `5 1`、`MA`、`Blu Ray` 等残渣；
+  - `library_repair/service.py` 组级归一升级为两遍聚类（先聚正常作品组，再将残渣目录在同级唯一非残渣剧集组且无集号冲突时归并），彻底消除按目录名排序扫描时 `5 1` 排在 `夜曲 (2026)` 之前导致无法自动归并的顺序依赖缺陷。
+- **构建脚本默认值同步**：`deploy/build-image.sh` 默认 `IMAGE_TAG` 同步更新为 `v2.9.1`。
+
+### 验证基线
+- 单一 Alembic head：`20260902_drive_account_priority`；实测 OpenAPI 路径数：**283**；定向后端回归测试（`test_v291_fixes.py` + `test_v290_features.py` + `test_v270_fixes_and_features.py` + `test_monitor_organize_grouping.py`）**32/32 通过**；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.9.0] - 2026-11-28（v2.8.0 实测缺陷 R2-56~R2-58 闭环 + 配置一键克隆 + 三方差集对账 + 115 磁力离线闭环 + F-071 通知重试去重）
+
+### 数据库迁移
+- 本版本无需新增数据库表或列，沿用单一 Alembic head：`20260902_drive_account_priority`（SQLite & MySQL 8.0 零变更平滑升级）。
+
+### v2.8.0 实测缺陷全闭环（R2-56 / R2-57 / R2-58）
+- **R2-56（P0，库内重整预览/执行 500）**：修复 `library_repair/service.py` 对 `operation_logs.write_operation_log()` 返回的 `int` 主键误读 `.id` 引发 `AttributeError`（同步修复 `preview_library_repair` 与 `apply_library_repair` 两处），彻底解锁 F-062 库内重整。
+- **R2-57（P3，维护清理参数语义安全）**：`POST /api/system/maintenance/cleanup` 升级为同时兼容 Query 参数与 JSON Body（`MaintenanceCleanupIn`），任一处传入 `dry_run=true` 均安全走预览模式，杜绝传 JSON body `{"dry_run":true}` 被忽略导致误删。
+- **R2-58（P2，天翼 302 令牌短信推进入口）**：
+  - `Cloud189Adapter` 新增隔离会话 `start_open_token_auth()` 并在 `send_sms()`/`submit_sms()` 接入 `stage="open_token"` 独立短信二次校验 → `getSessionForPC.action` 换取 `refresh_token` 闭环（绝不破坏已登录 SSON，同时修复 `submit_captcha`/`submit_sms` 缩进缺陷）；
+  - 新增 `POST /api/drive-accounts/{id}/auth/open-token/start` 接口与前端网盘账号卡「获取 302 令牌」一键入口（遇二次校验自动弹出短信验证码弹窗）。
+
+### 新增核心功能
+- **配置一键克隆（追剧任务 / 监控整理任务 / 工作流）**：
+  - 后端新增 `POST /api/tasks/{id}/clone`、`POST /api/monitor-organize/tasks/{id}/clone` 与 `POST /api/workflows/{id}/clone`，自动附加「`- 副本`」后缀、默认 `enabled=false` 防止误跑（追剧克隆自动绕过 shareurl 防重守卫，工作流克隆自动生成新 `uid` 与独立 Webhook 密钥）；
+  - 前端在 [TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue)、[OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue) 与 [WorkflowsPage.vue](./frontend/src/pages/WorkflowsPage.vue) 均新增一键克隆入口。
+- **「网盘目录缓存 ↔ 本地 STRM ↔ 外部媒体库」三方差集对账与一键修复**：
+  - 新增 `services/three_way_reconcile.py` 与 `GET /api/dl302/reconcile/three-way`、`POST /api/dl302/reconcile/repair`，一次性对比网盘缓存应有 STRM（A）、磁盘实有 STRM（B）及已启用 Emby/Plex/飞牛刷新水位（C），精准定位「缺 STRM」「孤儿 STRM」「待刷新外部媒体库」三类差集；
+  - 前端「302/STRM 运维」新增第 5 分栏 **「三方差集对账」**（`ThreeWayReconcileCard.vue`），支持一键增量补生成缺失 STRM、孤儿安全移入 `.trash/` 与触发全部外部媒体库刷新。
+- **F-067 磁力离线下载完整闭环（115 实调对接 + 定时轮询 + 完成后自动唤醒整理）**：
+  - 修复并升级 `Cloud115Adapter` 离线提交/查询/列表接口（统一改用 `self.auth_session` 与 `DEFAULT_HTTP_TIMEOUT`，自动获取 `uid`/`sign`/`time` 对接 `115.com/web/lixian/`）；
+  - 新增 `services/offline_downloads.py` 与 `/api/offline-tasks`（列表、创建并提交、手动重试提交、手动轮询、删除），接入后台调度器每 5 分钟自动轮询进度（`poll_offline_downloads`），离线完成后自动匹配同账号/同目录离线监控源并唤醒关联整理任务，`operation_logs` 新增 `offline_download` 模块留痕；
+  - 前端「追剧任务」页顶栏新增 **「追剧转存任务 | 磁力离线下载（115）」** 双模式切换与 `OfflineTasksSection.vue` 离线管理面板。
+- **F-071 通知发送增强（失败渠道 3 次退避重试 + 120s 同事件去重 + 夜间静默窗口）**：`services/notifications/sender.py` 仅对失败渠道执行指数退避重试（不重复推送已成功渠道），自动过滤 120 秒内相同内容通知并遵守已配置的夜间免打扰时段。
+
+### 验证基线
+- 单一 Alembic head：`20260902_drive_account_priority`；实测 OpenAPI 路径数：**283**；定向回归测试 `tests/test_v290_features.py`（7 项全覆盖）全部通过；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.8.0] - 2026-11-28（R2-40~R2-55 全量缺陷修复 + A+C 融合①自定义首页大改版 + F-065/066/067/068/064c-2 新功能）
+
+### 数据库迁移（单 head，SQLite & MySQL 8.0 双库幂等）
+- 新增迁移 `20260902_drive_account_priority`（`down_revision = "20260901_keyword_rss_tmdb_subs"`）：
+  - `drive_accounts` 新增 `priority` 列（`Integer NOT NULL DEFAULT 100`，1–999 越小越优先，用于 F-066 多网盘账号优先级与跨网盘搜源择优）；
+  - 严守 MySQL 8.0 DDL 红线（`Text` 无 `server_default`、索引 `String <= 512`、空库升降级幂等通过）。
+
+### 实测缺陷与隐患全量闭环（R2-40 ~ R2-55）
+- **P0 / P1 核心功能与天翼认证彻底修复（R2-40 / R2-44 / R2-46 / R2-47 / R2-48 / R2-49）**：
+  - **R2-40（P0）**：修复 `library_repair/service.py:_scan_remote_video_files` 调用 `scanner.is_video_name(name)` 漏传 `exts` 引发 `TypeError` 导致「库内重整」预览必败；
+  - **R2-44 & R2-48（P1）**：`Cloud189Adapter` 拦截掩码占位 Cookie 避免阻断密码登录、加固 `_check_cookie_login_ok` 校验 `res_code` 与有效 `userId`、统一 `init()`/`submit_captcha()`/`submit_sms()` 返回布尔值；扫码有效 SSON 后先获取用户信息再用隔离会话补换 open token，杜绝二次校验失败清空已登录主会话；
+  - **R2-46（P1）**：修复 `_normalize_account_payload` 局部更新丢失未提交键（如 `username`/`password`），未提交字段继承原值、显式空串清空、`****` 保留原密钥；
+  - **R2-47（P1）**：打通天翼短信验证码透传至 `_open_token_login_submit`，新增 `token_pending` 状态提示与 `auth_sms_submit`/`auto_disable` 运行日志埋点；
+  - **R2-49（P1）**：新增 `GET /api/drive-accounts/{id}/references` 引用统计；账号改名同事务级联更新监控源/追剧任务/豆瓣订阅/MoviePilot 订阅并返回 `refs_updated`；删除被引用账号默认返回 `409 DRIVE_ACCOUNT_IN_USE`，仅在前端二次确认 `force=true` 时安全停用关联配置并清理目录缓存（绝不误删业务任务与网盘文件）。
+- **P2 / P3 稳定性、缓存熔断与数据治理（R2-41 ~ R2-43 / R2-50 ~ R2-55）**：
+  - **R2-41**：`NetSearchProvider` 搜索与健康探测严格校验真实 JSON 与 `data` 列表并附 200 字符摘要，消除 HTTP 200 非 JSON 假绿；
+  - **R2-42**：天翼缺 `refresh_token` 时跳过 `dl302` 重载并按小时节流调试日志，消除重复告警噪声；
+  - **R2-43**：整理后刷新目录缓存改为 `trigger_strm=False` 交由 `generate_strm` 统一执行，消除二次生成将新增文件计为 `unchanged` 导致计数归零；
+  - **R2-50**：创建任务新增 `(shareurl, task_type)` 防重复守卫（冲突返 `409 TASK_DUPLICATE_SHAREURL`，`force=true` 显式放行）；
+  - **R2-51**：资源搜索新增 300 秒内存缓存（含优先级签名，`refresh=1`/`deep=1` 绕过）与源级熔断器（连续失败 3 次跳过 10 分钟）；
+  - **R2-52**：新增 `POST /api/dl302/strm/reconcile` 与每日 `04:17` 自动孤儿 `.strm` 对账，将孤儿文件安全移入 `<strm_root>/.trash/<ts>/` 绝不硬删；
+  - **R2-53**：新增 `GET /api/system/db-size`、`POST /api/system/maintenance/cleanup` 与每日 `04:30` 自动保留期清理（90 天 `operation_logs` / 180 天非 `planned` `monitor_file_records`）；
+  - **R2-54 & R2-55**：新增 `backend/scripts/check_swallow.py` 静默异常静态巡检工具；新增 `app/core/http.py` 统一超时常量 `(3.05, 15.0)`，全仓 24 处缺失 `timeout` 的 `requests.*` 调用清零（AST 回归校验 = 0）。
+
+### 核心新功能与首页交互大改版
+- **A+C 融合① 自定义首页（`HomePage.vue` + `DramaCalendar.vue` + `DramaDashboard.vue` + `useHomeLayout.ts`）**：
+  - 锁定 `1520px` 流体自适应画布（与悬浮顶栏同步）与紧致三卡影院 Hero + 实时 5 KPI 丝带、7 列正在热播海报墙、紧致 **7 列横排苹果周历**（`20×27` 迷你封套 + 底部进度条 + 点击 `+N 部更多` 原地展开 + 周/月分段切换 + **点击剧集卡弹出进度/网盘/最近执行速览与「立即执行一次 / 跳转任务配置」快捷操作**）、智能并排可拖拽分割线的「最近转存动态」时间轴与「存储空间分布」；
+  - 接入 F-068 `/api/system/overview` **零占位条件式系统健康提醒条**（全健康时自动隐藏，仅在存在后台运行任务、启用网盘异常、STRM 前缀不匹配或 24h 失败日志时顶部浮现并一键直达处理页）；
+  - 新增右下角悬浮「自定义首页」按钮与 99% 高清向上弹出面板：支持任意勾选显隐、**120fps GPU `translate3d` 长按丝滑拖拽重排**（弹窗行与首页卡片双向支持）、每块独立快捷 `S/M/L` 拉伸比例与左右分栏拖动，配置持久化至 `cloudautostrm_home_layout_v1`。
+- **孤儿 STRM 对账与数据库维护可视化面板**：
+  - 「302/STRM 运维 → 死链巡检与自愈」新增 **孤儿 STRM 对账与安全回收** 卡片（支持 Dry-Run 预览孤儿清单与一键安全移入 `.trash/` 回收区）；
+  - 「系统设置 → 缓存管理 → 数据库维护」新增 **核心表体量观测与保留期清理** 面板（实时展示 6 张高频表行数、可调保留天数、Dry-Run 预览与一键清理并永久保护 `planned` 记录）。
+- **F-065（网盘品牌图标与居中卡片式添加弹窗）**：新增全 10 大网盘 + 磁力专属渐变图标 `DriveIcon.vue`；`DriveAccountSheet.vue` 升级为居中 `900px` 弹窗，第一步提供可搜索网盘卡片网格与能力标签，第二步为账号凭据表单（含优先级与改名引用预警）。
+- **F-066（多网盘账号优先级、跨网盘同内容聚合与跨网盘备用链接）**：全链按 `(priority, is_default, id)` 统一选号；新增 `services/resource_grouping.py` 自动剥离季集与画质噪声聚合跨网盘同内容资源并展示「同资源其他网盘」快捷切换；放开任务备用链接跨网盘限制。
+- **F-067（磁力离线下载阶段二骨架）**：`BaseCloudDriveAdapter` 抽象离线原语并落地 115 骨架实现；`AdapterRegistry` 识别 `magnet:?xt=urn:btih:`；任务支持 `task_type="offline"`，搜源存在支持离线账号时保留磁力条目并标「需离线下载」。
+- **F-068（首页聚合系统总览接口）**：新增 `GET /api/system/overview`（15 秒内存缓存、零重网络探活），一次聚合健康、账号、监控源、整理、工作流、24h 运行日志、STRM、搜索源快照、存储与运行队列。
+- **F-064c-2（TMDB 影视发现多维筛选）**：`GET /api/media/tmdb/discover` 与 `MediaDiscover.vue` 新增年份区间、原产语言、多选类型片（OR/AND 切换）、最低评分筛选与 URL 持久化（即将上映自动标注不适用项）。
+
+### 验证基线
+- 单一 Alembic head：`20260902_drive_account_priority`；实测 OpenAPI 路径数：**273**；全量后端回归测试 **240 passed, 8 skipped, 0 failed**；发版前自审脚本 88 条无参 GET 冒烟 0 个 5xx、19/19 识别对抗矩阵通过、SSRF 静态扫描 0 风险、全仓无 `timeout` HTTP 请求 0 处；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.7.0] - 2026-11-28（全量缺陷 R2-24~R2-39 闭环 + F-057b/F-062/F-063/F-064 系列新功能 + 苹果液态玻璃 44px 暖金轻奢视觉终稿）
+
+### 数据库迁移（单 head，SQLite & MySQL 8.0 双库幂等）
+- 新增迁移 `20260901_keyword_rss_tmdb_subs`（`down_revision = "20260831_strm_sync_redundant_settle"`）：
+  - 新建 `keyword_subscriptions`（F-064a 关键词定时搜源订阅）、`rss_subscriptions` 与 `rss_items`（F-064b RSS/Atom 片单发现订阅与去重明细）、`tmdb_subscriptions`（F-064c TMDB 榜单/公开片单/人物作品集订阅）；
+  - 严守 MySQL 8.0 DDL 红线（`Text` 无 `server_default`、索引 `String <= 512`、空库升降级幂等通过）。
+
+### 实测缺陷全量修复（R2-24 ~ R2-39）
+- **整理、冗余区与网盘浏览（R2-24 ~ R2-29）**：
+  - **R2-24 & R2-25**：`_move_to_redundant` 改为将 `.dup-<fid前8>` 置于扩展名之前（`stem.dup-xxxx.ext`）并返回真实文件 `dest_fid` 写入台账 `dst_fid`；冗余区还原/清理增加 `resolve_fid_by_lsdir` 兜底，清理仅在拿到有效 `fid` 且 `adapter.delete` 确认成功后才标 `purged=True`，根治假成功；
+  - **R2-26**：`POST /api/sync-tasks/netdisk/browse` 对禁用/离线账号明确返回 `400` 并透出真实原因，对越出 `base_path` 的路径返回 `400 SYNC_NETDISK_OUTSIDE_BASE` 而非静默回退；
+  - **R2-27 / R2-28 / R2-29**：季目录识别升级支持带画质/音轨后缀（如 `第 1 季 - 2160p WEB-DL HDR DV H265 DDP 5.1`）自动上爬作品目录并屏蔽声道残渣（`5 1`/`7 1`），同时保护 `1917`/`2012` 纯数字片名；TMDB 检索支持双语标题拆分与年份 `±1` / `multi` 二次检索；`runner` 引入 `_normalize_prepared_groups` 组级标题/TMDB/分类归一，消除同剧同季分裂多目录。
+- **网盘账号稳定性、安全与噪声治理（R2-30 ~ R2-36）**：
+  - **R2-30 & R2-34**：`BaseCloudDriveAdapter.sanitize_cookie_header_pairs` 统一过滤非凭据路径键（`static_lsdir_cache_path`/`cas_root_dir` 等）并自动 URL 编码非 ASCII Cookie 值，消除 `latin-1` 崩溃，前端 Cookie 框同步实时中文告警；
+  - **R2-31 & R2-35**：新增 `humanize_adapter_error` 将原始 `HTTPError` / 超时 / 编码异常转为中文指引并剥离内部接口路径，`Cloud189Adapter` 透传 `last_init_error`；
+  - **R2-33**：`merge_preserved_secrets` 加固对任意含 `****` 脱敏占位符均保留原凭据，补齐 `ssoncookie`/`cookiejar`/`SSON`/`accessToken`/`refreshToken` 等密钥键；
+  - **R2-36**：禁用账号不再触发 `dl302` 重载与预热噪声日志。
+- **搜索源与订阅静默失败治理（R2-37 / R2-38 / R2-39）**：
+  - `NetSearchProvider` 默认禁用并更名为「内置聚合」，全搜索源异常均通过 `ProviderResult.error` 与 `message` 显式透传；新增 `GET /api/resource-search/health` 健康检查接口与弹窗顶部实时状态条；`GET /api/tasks/suggestions` 异常诚实返回 `success=False`；`subscription_task_linker` 搜源失败显式记录 `search_error`。
+
+### 新增核心功能（F-057b / F-062 / F-063 / F-064 / F-064a-c / F-064c-1）
+- **F-057b（STRM 运维首屏整合与播放地址迁移向导）**：`Dl302Section.vue` 移至首屏「STRM 运维」四分栏（播放地址迁移 / 全量与增量同步 / STRM 生成与设置 / 死链巡检与自愈），清除界面内部编号，新增 3 步安全迁移向导（协议校验、禁子路径校验、`5226` 反代端口提醒、迁移后自动轻量巡检与一键回滚）。
+- **F-062（库内重整）**：新增 `services/library_repair` 与 `/api/library-repair/{state,preview,apply,runs,runs/{id}/rollback}`，支持扫描已入库目录预览分裂合并、勾选应用移动（含可选空目录清理与增量 STRM 同步）及历史一键回滚；前端「监控整理 → 库内重整」Tab 已接入。
+- **F-063（网盘账号可观测性与诊断日志）**：`operation_logs` 新增 `drive_account` 模块，自动记录账号增删改/探测/扫码异常（`scrub_sensitive_text` 零明文凭据泄露），网盘账号卡片新增「查看原因」诊断日志弹窗。
+- **F-064（全网盘任务级自动搜源追更 + 显眼三选一来源入口）**：`drama_share_autoupdate` 泛化至全网盘（`extra.auto_search`）并接入定时调度与 `drama_auto_search` 运行日志；新建追剧抽屉顶部新增「从资源源搜索 / 粘贴分享链接 / 开启自动搜源」三选一快捷入口。
+- **F-064a / F-064b / F-064c（关键词 / RSS / TMDB 三类扩展订阅）**：新增 `/api/subscriptions/{keyword,rss,tmdb}` 全套 CRUD、手动同步与 `*/15` 自动调度；RSS 订阅明确标注「仅用于影视发现并走网盘搜源转存，不支持 BT/PT 种子直下」；前端「订阅与播放中心」新增 3 个独立 Tab。
+- **F-064c-1（影视发现页 TMDB 榜单直览）**：新增 `GET /api/media/tmdb/discover`，前端 `MediaDiscover.vue` 升级为「豆瓣榜单 / TMDB 榜单」双主 Tab（移除无搜索词禁用），内置「热门电影 / 热门剧集 / 高分榜 / 即将上映」快捷榜。
+
+### 苹果液态玻璃 × 暖金轻奢视觉终稿（锁定 44px 宽大顶栏尺度，零新增外部依赖）
+- **日间暖白丝缎（`#F5F3EE`）× 夜间暗房香槟金（`#09090B` / `#E6BF73`）**：重构 `styles/globals.css`，保留 `cas-x-theme` 本地存储键；
+- **悬浮通透液态玻璃顶栏（`Header.vue` + `HeaderLogButton.vue`）**：`72px` 悬浮毛玻璃胶囊栏与 `1360px` 内容区像素级左右对齐，居中 44px 无边框悬浮导航胶囊（`15px` 字号），主功能下拉浮层升级为 **97% 高不透明度丝缎层** 彻底杜绝底层文字透出；
+- **双栏平衡影院 Hero 与 Apple TV+ 无边框海报墙（`HomePage.vue`）**：左侧 Apple Spotlight 一体化搜索胶囊，右侧三张叠层真实海报舞台 + 液态玻璃实时运行状态胶囊；
+- **Apple Health / macOS Bento 概览大盘（`DramaDashboard.vue`）**：5 张 KPI 卡片内置微图表（7 日节奏条、暖金面积曲线、环形存储进度表、14 段健康柱条、分布柱条），最近动态升级微缩剧集封套，存储容量升级 macOS 多段彩色占比条。
+
+### 验证基线
+- 单一 Alembic head：`20260901_keyword_rss_tmdb_subs`；实测 OpenAPI 路径数：**268**；全量后端回归测试 **227 passed, 8 skipped**，发版前自审脚本 86 条无参 GET 冒烟 0 个 5xx、19/19 识别对抗矩阵通过、SSRF 静态扫描 0 风险；前端 `vue-tsc -b && vite build` 零报错通过。
+
+---
+
+## [v2.6.0] - 2026-11-27（P0 锁冲突与天翼扫码止血 + 6 大已拍板功能 F-055/057/058/059/060/061 + 实用 P3 F-041/042/045）
+
+### 数据库迁移（单 head，SQLite & MySQL 8.0 双库幂等）
+- 新增迁移 `20260831_strm_sync_redundant_settle`（`down_revision = "20260830_ops_logs_sessions_backup"`）：
+  - 新建 `strm_sync_state` 表（F-060 STRM 全量/增量同步状态与时间游标，含 `(account_id, root_dir)` 唯一约束）；
+  - `monitor_sources` 新增 `settle_scans`（`Integer NOT NULL DEFAULT 0`，离线磁力源默认 `2`）；
+  - `monitor_file_records` 新增 `stable_scans`（`Integer NOT NULL DEFAULT 0`，连续指纹停稳计数）；
+  - `monitor_organize_tasks` 新增 `redundant_config`（`Text NULL`，无 `server_default`）；
+  - 严守 MySQL 8.0 DDL 红线，空库升降级幂等通过。
+
+### P0 止血修复（R2-21 / R2-22 / R2-23 + F-037 补埋点）
+- **R2-21（彻底解决 SQLite 长事务写锁冲突 `database is locked`，同步闭环 R2-16 / R2-18 / BUG-033 / R2-17）**：
+  - `monitor_organize/runner.py` 在执行 `run_post_actions` 前落库统计/日志并 `db.commit()` 释放 SQLite 写锁；
+  - `media_post/strm.py:_refresh_target_lsdir_cache_if_needed()` 与 `workflows/modules.py`（`_run_refresh_cache`/`_run_strm_generate`）入口主动提交释放上层事务；
+  - `workflows/engine.py` 在每个工作流步骤进入 handler 前与结束后均执行 `db.commit()`；
+  - `drive_account_lsdir_scan.py` 为所有 `SessionLocal()` 缓存写入增加 `is_lock_error()` 退避重试，修复早期失败分支 `target_specs` 未初始化导致的 `UnboundLocalError`，并补齐 **F-037 附录 B.3** `module="lsdir_cache", status="failed"` 失败运行日志埋点。
+- **R2-22（天翼云盘扫码必过期一行修复）**：`cloud189_adapter.py:start_qrcode_auth` 请求 `image.do` 时由误传 `encode_uuid` 改为传 `getUUID.do` 返回的完整 `qr_uuid`，不再返回「已失效」占位图。
+- **R2-23（pnpm 9 构建零手工补丁）**：`frontend/pnpm-workspace.yaml` 补齐 `packages: ['.']`，国内源 Docker 构建一步通过。
+
+### 6 大已拍板新功能（F-055 / F-057 / F-058 / F-059 / F-060 / F-061 阶段一）
+- **F-055（L1 出站代理）**：新增 `core/outbound.py` 与 `/api/outbound/{proxy,proxy/test,egress}`，支持 `http/https/socks5/socks5h`、按作用域（`drive_api/tmdb/ai/notify/subreq`）生效、内网 CIDR/主机 `no_proxy` 自动直连放行、密码脱敏（`***`）与加密落库、SSRF 元数据/危险端口校验、出口公网 IP 与延迟实测；前端「系统设置 → 出站代理」已接入。
+- **F-057（`.strm` 播放地址原地批量替换）**：新增 `dl302_strm.audit_strm_prefixes()` / `rewrite_strm_prefix()`、`GET /api/dl302/strm/prefix-audit`、`POST /api/dl302/strm/rewrite-prefix` 与 CLI 兜底脚本 `python -m app.scripts.rewrite_strm_prefix`；原地替换首行 `scheme://host[:port]`（保留中文与 `%20` 路径、不读缓存、不动 manifest、幂等、支持 dry-run 预览与 ZIP 自动备份）；前端 302 页 STRM 面板新增不匹配告警条与批量替换卡片。
+- **F-058（首页顶栏右上角运行日志快捷按钮）**：抽出公共权限函数 `lib/permission.ts`，新增 `HeaderLogButton.vue`（24h 失败数红点徽标 `9+`、`document.hidden` 自动暂停轮询、`Alt+L` 快捷键、点击深链 `/logs?status=failed`），`OperationLogsPage.vue` 支持从 URL query 初始化筛选状态。
+- **F-059（网盘冗余区 `/冗余`）**：`conflict_policy` 新增 `"redundant"`（默认同级 `/冗余` 目录，强制校验禁止与源/目标目录重叠嵌套）；同名同大小（±1%）重复文件自动移入 `/冗余/YYYY-MM/.../*.dup-<fid前8>`（绝不删除源文件），同名不同大小自动标 `needs_confirm` 防误移 4K/1080p；新增 `/api/monitor-organize/redundant/{stats,items,{id}/restore,purge}` 台账/还原/清理接口与前端「监控整理 → 冗余区」Tab。
+- **F-060（STRM 显式全量/增量同步）**：新增 `run_strm_sync()`、`POST /api/dl302/strm/sync` 与 `GET /api/dl302/strm/sync/state`；全量同步默认 `prune_orphans=false`（不删旧文件，勾选才清理并先自动备份 manifest），增量同步前置刷新缓存（失败明确报 `cache_refresh_failed`）并合并 manifest 绝不删，支持并发互斥锁；前端 302 页 STRM 面板新增「全量同步」「增量同步」双按钮与上次同步时间展示。
+- **F-061（离线磁力目录监控·阶段一）**：监控源新增 `"offline"` 类型（默认 `settle_scans=2` 与 `.td/.!qb/.part/...` 未完成后缀黑名单 + `sample/` 杂文件与 0 字节过滤）；扫描器按文件指纹递增/清零 `stable_scans`，整理引擎按 `stable_scans >= settle_scans` 做停稳判定并统计 `waiting_settle`；前端「监控源」弹窗支持离线磁力模式与常用目录快捷预设。
+
+### 实用 P3 功能补齐（F-041 / F-042 / F-045）
+- **F-041（整理看板与人工复核前端）**：监控整理页新增「整理看板」Tab（`OrganizeBoardSection.vue`），直连后端 `board` / `override` / `batch-override` 接口，按作品→季→分集可视化审阅、仅看人工复核队列、单条锁定改绑与批量跳过/恢复。
+- **F-042（通知中心升级）**：新增 `GET /api/notifications/channels`（零密钥渠道状态摘要）与 `GET/PUT /api/notifications/templates`（事件开关矩阵、标题/正文模板变量、夜间免打扰与聚合窗口），前端「设置 → 通知配置」底部直接可配。
+- **F-045（追剧进度视图）**：新增 `GET /api/tasks/progress-summary`，前端「追剧任务」页新增可一键展开的「追剧进度视图」（总任务/追更中/已完结/累计入库与单剧进度条）。
+
+### 发版前自审额外修齐
+- 发现并修复 `drive_account_lsdir_scan.py` 两处早期失败分支访问未初始化 `target_specs` 的 `UnboundLocalError`；
+- 发现并修复 `dl302_strm.py` 备份路径属性 `settings.resolved_app_data_dir` 与 `tasks.py /progress-summary` 的 `TaskSavepathSnapshot.task_uid` 关联键；
+- 同步修复 `OrganizeBoardSection.vue` 预检字段类型对齐（`precheck.total` / `precheck.override_count`）。
+
+---
+
+## [v2.5.0] - 2026-11-27（平台与可观测性大版本：F-037 运行日志中心 + F-038 调度配额 + F-005 跨进程锁 + F-047 探针指标 + F-043/F-050 备份配置 + F-048 会话安全 + F-053/F-054 播放会话与加速 + F-039 STRM 自愈）
+
+### 数据库迁移（单 head，SQLite & MySQL 8.0 双库幂等）
+- 新增迁移 `20260830_ops_logs_sessions_backup`（`down_revision = "20260829_monitor_locks_and_crypto"`）：
+  - 新建 `operation_logs` 与 `operation_log_entries`（F-037 统一运行日志主表与明细表）；
+  - 新建 `workflow_task_locks`（F-005 工作流跨进程数据库互斥与停止信号表）；
+  - 为 `playback_records` 增量补齐 `session_id`、`method`、`bytes_sent`（`BigInteger`）、`resolve_ok`、`resolve_reason`（F-053 / L4 播放会话聚合字段）；
+  - 严格遵守 MySQL 8.0 DDL 红线（`Text` 列无 `server_default`、索引 `String <= 512`、`BigInteger` 字节计数、升降级全幂等）。
+
+### 第一波：可观测性与调度底座（F-037 / F-038 / F-005 / F-047）
+- **F-037（统一运行日志中心）**：新增 `services/operation_logs.py` 与 `/api/operation-logs`（列表筛选、24h 汇总、明细与日志条、按保留期清理），接入工作流、STRM 生成、CAS 提交、NFO 刮削、目录缓存刷新、消息通知、MoviePilot 订阅同步、HDHive 签到、播放日志采集、备份恢复、STRM 死链巡检等核心模块；前端新增 `/logs`「运行日志与运维」独立页面（挂入系统分组，保持一级 6 组导航）。
+- **F-038（全局调度与配额中心）**：新增 `services/quota_scheduler.py` 与 `/api/scheduler-quota/{status,config,pause,resume}`，提供全局调度一键暂停/恢复、全局并发闸门、单账号并发上限与 QPS 令牌桶限流，定时工作流自动感知全局暂停态。
+- **F-005（工作流跨进程 DB 锁与启动回收）**：`workflows/engine.py` 升级为 `WorkflowTaskLock` 数据库跨进程互斥与停止标记，并在 `main.py` lifespan 启动阶段执行 `release_all_workflow_locks_on_startup()`，防止多 worker 或异常重启残留死锁。
+- **F-047（Prometheus 指标与依赖连通性探针）**：`/api/metrics` 保留 JSON 默认返回，同时支持 `?format=prometheus`、`Accept: text/plain` 与独立 `/api/metrics/prometheus` 导出标准 Prometheus 文本指标（含 `cloudautostrm_up`、账号数、24h 日志、302 播放延迟/命中率、STRM 索引与配额状态）；新增 `GET /api/health/probes` 汇总数据库、内置 `dl302`（:9000/:9001）、网盘账号、TMDB、AI 识别与外部媒体库目标状态（零密钥泄露）。
+
+### 第二波：运维备份、配置即代码与安全会话（F-043 / F-050 / F-048）
+- **F-043（一键备份与恢复）**：新增 `services/backup_restore.py` 与 `/api/backup/{list,create,{filename}/download,{filename}/restore,{filename}}`，在线打包 SQLite 快照、`secrets.json`、脱敏配置快照与 `manifest.json`（SHA256 校验清单），恢复支持 `dry_run` 预检并强制在落盘前自动创建 `pre-restore` 安全快照；严格校验文件名防路径穿越。
+- **F-050（配置即代码）**：新增 `GET /api/backup/config-export`（自动脱敏密钥）与 `POST /api/backup/config-import`（支持 `dry_run=true` 差异预览与幂等应用 `system_configs`、`quota_scheduler`、`monitor_sources`、`workflows`）。
+- **F-048（安全状态与活跃会话管理）**：新增 `GET /api/backup/security-status`、`GET /api/auth/sessions`、`DELETE /api/auth/sessions/{token_id}` 与 `POST /api/auth/sessions/revoke-others`，展示 Fernet 加密与会话态势，支持踢下线指定设备或一键注销其他全部设备（严禁泄露 `token_hash`）。
+
+### 第三波：播放日志会话化、播放加速配置与 STRM 自愈（F-053+L4 / F-054 路线 D / F-039）
+- **F-053 + L4（STRM 播放申请日志会话化）**：`playback_collector.py` 与 `playback_records.py` 按 `(client_ip, file_path, 10 分钟窗口)` 生成 `session_id` 并落库 `method` / `bytes_sent` / `resolve_ok` / `resolve_reason`，新增 `GET /api/playback/sessions` 将播放器多段 Range/探针请求折叠为「1 次播放 = 1 行」；302 代理页新增「播放日志」Tab。
+- **F-054 路线 D（片头首段 LRU 缓存与加速配置，无 Go `dl302` 源码边界）**：在 `v2.4.0` 路线 C（Nginx `/dl/` 零缓冲直通 + `upstream keepalive 32`）基础上新增 `services/playback_accel.py` 与 `/api/playback/{accel-config,stream-cache-stats,stream-cache/clear}`，提供片头首段磁盘 LRU 缓存引擎与参数可视化管理（明确不修改预编译 Go 二进制 `/app/dl302`）。
+- **F-039（STRM 死链巡检与一键自愈）**：新增 `services/strm_health.py` 与 `POST /api/dl302/strm/health-check`，扫描空 `.strm`、非法 URL、lsdir 缓存缺失及可选 HTTP 探测（内置 SSRF 校验），支持 `auto_heal=true` 一键触发 `rebuild_dl302_strm` 重建修复；302 代理页 STRM 面板已接入扫描与一键自愈按钮。
+
+### 发版前自审额外修齐
+- 修复 `backup_restore.py` 中 `is_encrypted` 导入名与 `RefreshToken.revoked_at` 列名，补齐 `SystemConfig.config_key` / `config_json` 列名对齐；
+- 修复 `strm_health.py` 调用 `rebuild_dl302_strm(trigger=...)` 参数名，并为 `probe_http=True` 补齐 `validate_outbound_url` SSRF 边界防护；
+- 修复 `OperationLogsPage.vue` 备份下载改走带 JWT 鉴权的 Blob 下载，消除无 Token 直链 401 问题。
+
+---
+
+## [v2.4.0] - 2026-11-27（无人值守全链路 P0 闭环：R2-16~R2-20 + BUG-033 + L1/L2/L3 播放日志修复 + F-054 路线 C 代理加速）
+
+### 无人值守核心链路 P0 闭环（R2-16 ~ R2-20 + BUG-033/F-013）
+- **R2-19（子目录分享免配正则自动转存）**：`DramaTaskExecutor.execute()` 检测分享根目录无视频文件且包含子目录（主流夸克/115/阿里文件夹分享或仅夹带 `.txt`/`.jpg` 广告图）而未配置 `update_subdir` 时，自动启用默认递归子目录转存（不再静默转存 0 个文件却报 `success`）；若子目录转存全部失败（`transfer_count == 0` 且有失败计数）明确抛错落 `failed`。
+- **R2-20（`task_type=generic` 真实转存与默认类型对齐）**：`TaskCreateIn`（`schemas/task.py`）默认 `task_type` 由 `"generic"` 改为 `"drama"`；`TaskExecutor` 对存量或 API 创建的 `generic` 任务同样走真实转存与后置钩子，不再落入仅 `get_detail()` 建树的空转分支；工作流 `_run_drama_tasks` 同步兼容 `drama`/`generic` 任务。
+- **R2-17（工作流 `strm_generate` 修复）**：修复 `workflows/modules.py:_run_strm_generate` 调用不存在的 `run_strm_for_items` 导致 `AttributeError` 必失败问题，改调 `media_post.strm.generate_strm()` 并在 `media_post/strm.py` 提供 `run_strm_for_items` 向后兼容别名，真实透传 `ok`/`message`/`reason`/日志明细。
+- **R2-16 + R2-18 + BUG-033/F-013（静态缓存子树定向刷新 + 0 目录拒假成功）**：
+  - 修复 `drive_account_lsdir_scan.py:_build_requested_target_specs()`：当 `allow_static_path_rescan=True` 时精确扫描目标子路径（不再被 `continue` 丢弃，也不覆盖整个 `static_base_path` 的全扫状态标记）；
+  - `media_post/strm.py` 在整理 `apply` 后前置刷新缓存必传 `allow_static_path_rescan=True`（并修复自审发现的 `task.action_type` 字段名），若 `scanned_dirs == 0` 明确记错误日志并触发 `reason: "cache_stale"`；
+  - `workflows/modules.py:_run_refresh_cache` 改为同步执行 `refresh_drive_account_lsdir_paths(..., allow_static_path_rescan=True)` 并消费上游 `monitor_organize` 产出的 `organize_targets`，确保「整理 → 刷缓存 → 生成 STRM」3 步工作流顺序落盘且 `scanned_dirs == 0` 时步骤必报 `failed`。
+
+### 播放遥测修复与流媒体直通加速（L1 / L2 / L3 + F-054 路线 C）
+- **L1（补齐成对播放请求丢失的 User-Agent）**：`playback_collector.py` 归一化 `"-"` 为 `None`，并对同批次/15 秒窗口内同 `(client_ip, file_path)` 成对请求的空 UA 自动回填（如 Emby/Lavf 后续分片请求），消除一半记录归入 `unknown` 的失真。
+- **L2（严格拆分换链首包耗时 `link_ms` 与流式传输耗时 `stream_ms`）**：Nginx `dl302_json` 新增 `$upstream_header_time`、`method`、`range` 字段；`playback_collector.py` 用 `upstream_header_time - upstream_connect_time` 计 `link_ms`、剩余媒体流发送时间计 `stream_ms`（并兼容旧日志大包回落），`playback_records.py` 热点/趋势平均耗时按首包换链口径统计，彻底消除 1 GB 传输拉歪 `avg_ms` 的问题。
+- **L3（播放日志秒级可见）**：`task_scheduler.py` 采集频率由 60 秒提升至 **10 秒**（`IntervalTrigger(seconds=10)`），同时 `GET /api/playback/{records,stats,analytics}` 接入 2 秒节流按需触发采集，刚播完即可在界面/API 立即查到。
+- **F-054 路线 C（Nginx `/dl/` 零缓冲直通 + 长连接复用）**：`fork-full/default` 新增 `upstream dl302_backend`（`keepalive 32`）并在 `location ^~ /dl/` 启用 `proxy_buffering off`、`proxy_request_buffering off`、`proxy_max_temp_file_size 0`、`sendfile on`、`tcp_nopush on`、`tcp_nodelay on`，消除 Nginx 缓冲层吞吐损耗。
+
+---
+
+## [v2.3.2] - 2026-11-27（BUG-037 二维码 v7+ 修复 + 第二轮全功能检测 16 项全闭环 + 发版前自审加固）
+
+### P0 核心修复（BUG-037 二维码编码器与扫码体验）
+- **BUG-037（二维码 Version ≥ 7 对齐图形漏画修复）**：修复 `backend/app/utils/qrcode_svg.py` `_place_function_patterns()` 用 `is_func[r][c]` 跳过对齐图形导致定时图形第 6 行/列上的对齐图形在 Version 7–15 漏画 40/82 格、手机扫码无反应的根因（改为仅跳过三个定位角 `{(6, 6), (6, size - 7), (size - 7, 6)}`）；新增 `tests/test_qrcode_svg.py` 逐版本校验 ISO/IEC 18004 容量与对齐图形矩阵（覆盖 Version 1–15 及 196 字节真实夸克登录 URL，并附带 `zxingcpp` 独立解码回读用例），同步惠及夸克 / 115 / 天翼 / 阿里云盘 4 套离线扫码。
+- **二维码轮询口径统一与 300s 倒计时**：账号级 `POST /api/drive-accounts/auth/{session_id}/qrcode/poll` 与预建 `POST /api/drive-accounts/auth/qrcode/{session_id}/poll` 统一为「未确认 → `200 {confirmed:false, status:"WAITING"}`，确认 → `200 {confirmed:true}`，会话失效/过期 → `410`」；`QUARK_WEB_QR_TTL` 默认由 180 秒提升至 **300 秒**，前端 `DriveAccountAuthDialog.vue` 与 `DriveAccountSheet.vue` 同步新增实时 `MM:SS` 有效期倒计时与过期提示。
+
+### 识别引擎全面升级（BUG-R2-01 ~ BUG-R2-09 + 自审补强）
+- **BUG-R2-01 & BUG-R2-08（结构目录/挂载路径污染根治）**：`work_title_from_parent()` 遇到库/分类/挂载目录（如 `电影`/`外语电影`/`电视剧`/`转存目录`/`下载`/`data`）立即停止向上攀爬；`parse_media_name()` 与 `/identify/test` 统一走 `work_title_from_parent` 并在终态断言禁止 `/` 路径或目录继承结构词充当作品名。
+- **BUG-R2-02 & BUG-R2-03（TMDB 误命中防护 + 纯数字片名支持）**：`1917.2019.1080p.mkv` / `2012.2009` / `1984.1984` / `Blade.Runner.2049.2017` 保留片名数字并交由 TMDB 校验（未过 TMDB 维持待确认）；`_search_candidates` 增加结构/泛词黑名单；`_apply_tmdb_stage` 启用分层阈值（`>= 0.75` 直接采用，`0.55–0.75` 仅年份精确匹配时采用，无年份非精确命中或多高分候选一律 `needs_confirm=True` 并保留候选列表）。
+- **BUG-R2-04 ~ BUG-R2-07 & BUG-R2-09（格式覆盖与歧义保护）**：支持动画 `Title - 07 [1080p]` 横杠集号、日期命名综艺 `披荆斩棘 2024-08-15`（`period_no=20240815`）、剥离发布组尾缀 `-GROUP` 与分盘/分段标记 `CD1`/`上/中/下` 并标待确认、检测多集区间（`S01E02E03` / `S03E01-E08` / `第1-3集`）输出 `episode_range` 并标待确认（前端 `IdentifyTestSection.vue` 同步展示）、路径先验纠正类型冲突（如电影落入 `/电视剧`）强制 `needs_confirm=True`；自审同步修复 `_RE_MMDD` 误吞 `第1-3集` 问题。
+
+### 安全面与接口一致性闭环（BUG-R2-10 ~ BUG-R2-15 + 自审补强）
+- **BUG-R2-10 & 自审 SSRF 补强**：`media_targets`（建/改/测试/刷新/远端库列表）、`subscriptions`（MoviePilot `pull`）及 `hdhive`（建/改/签到/解锁）全部接入 `validate_outbound_url` 并禁 302 自动重定向，阻断 `127.0.0.1` 回环与 `ftp://` 等非 HTTP(S) 协议。
+- **BUG-R2-11 ~ BUG-R2-15 & 自审接口加固**：新增 `GET /api/monitor-organize/sources/{id}`（返回 200/404，不再 405）；`GET /api/monitor-organize/tasks/{id}/runs` 与 `GET /api/infra/task-executions/{id}/files` 对不存在父资源统一返回 404；工作流 `steps` 强制 `min_length=1`（空步骤返回 422）；工作流 Webhook 区分无密钥 `401` 与错密钥 `403`；全站分页与聚合参数（`audit-logs`、`strm-scrape`、`subreq`、`playback/stats|analytics`、`media-targets/logs`、`monitor-organize/runs`、`workflows/runs`、`infra`、`sync-tasks`）统一加上下界校验（越界返回 422）；新增 `_NormalizeApiTrailingSlashMiddleware` 与 Nginx `Host $http_host` + `location = /api` 规则，彻底消除 `/api/xxx/` 尾斜杠返回 307 丢端口或 SPA HTML 问题。
+
+---
+
+## [v2.3.1] - 2026-11-27（恢复 MoviePilot V2 午夜紫蓝玻璃视觉风格与配色，保留 v2.3.0 全部功能与修复）
+
+### 视觉风格回退与统一
+- **恢复 MoviePilot V2 双主题视觉系统**：完整恢复 `globals.css`、`useTheme.ts`、基础 UI 原语（`Button` / `Card` / `Input` / `SettingCard`）、壳层组件（`AppLayout` / `Sidebar` / `Header` / `MobileNav`）、核心门面页面（`HomePage` / `DramaDashboard` / `LoginPage` / `SetupPage`）及引导卡片（`OnboardingTour.vue`）至 `v2.2.1` 的 **深邃午夜紫蓝玻璃（Midnight Violet Glass，默认深色）** 与 **柔雾浅紫瓷白玻璃（Porcelain Violet Glass，可一键切换）** 风格与配色方案。
+- **保留全部 v2.3.0 与 v2.2.1 核心功能**：完整保留 **F-036（夸克网页扫码自动获取 Cookie）**、**BUG-034（探测失败透传真实原因）**、**BUG-035（登录能力清晰标注）**、**BUG-036（302 / CAS / STRM 严格过滤无 Cookie TV 账号）**、全新原创非云朵品牌图标及与新导航完全对齐的 `OnboardingTour.vue` 引导步骤。
+
+---
+
+## [v2.3.0] - 2026-11-27（苹果简约高级风全视觉大改版 + F-036 夸克网页扫码自动获取 Cookie + BUG-034/035/036 闭环）
+
+### 全站视觉系统重构（苹果简约高级风 · Apple Minimalist Premium）
+- **双主题苹果设计语言**：重构 `frontend/src/styles/globals.css` 与 `composables/useTheme.ts` —— 打造 **苹果瓷白浅色（默认：`#F5F5F7` 画布 + `#FFFFFF` 纯净卡片 + `#0071E3` Apple System Blue）** 与 **苹果深空黑（Space Black：`#0A0A0C` 画布 + `#1C1C1E` 石墨卡片 + `#0A84FF` Dark Blue）** 双主题；引入 SF Pro / PingFang SC 排版、克制的 1px 建筑级细边框与微投影、去除高饱和霓虹紫渐变与光晕噪声。
+- **macOS / iOS 原生质感交互升级**：
+  - **侧栏 & 顶栏**：升级为 macOS Finder / System Settings 风格半透明磨砂侧栏（`saturate(180%) blur(28px)` + 柔蓝选中态）、Apple Spotlight 胶囊全局搜索栏（`/` 快捷键聚焦）与极简工具栏；
+  - **分段控制与筛选胶囊**：全站 `.mp-tabs` 升级为 iOS / macOS 分段控制器（白/石墨浮起滑块），`.filter-pill--active` 升级为 Apple Store 标志性黑白极简反色胶囊；
+  - **页面与向导**：极简居中 iCloud 风格登录/初始化页、编辑画廊风首页 Hero 与 Apple TV+ 风格海报墙、Apple 系统色徽章 KPI 卡片、Apple Tips 风格磨砂引导卡片（`OnboardingTour.vue`）。
+
+### 新功能与实测闭环（F-036 / BUG-034 / BUG-035 / BUG-036）
+- **F-036（夸克网页扫码自动获取 Cookie，告别手动 F12）**：`QuarkAdapter` 新增 `start_qrcode_auth` / `poll_qrcode_auth`（接入 `uop.quark.cn/cas/ajax` 与 `su.quark.cn/4_eMHBJ`，全参数支持环境变量覆盖），扫码确认后服务端自动以 `service_ticket` 换取 `pan.quark.cn` + `drive-pc.quark.cn` 完整网页 Cookie（含 `__puus` / `__pus`）并脱敏写入账号，支持容量查询、目录浏览、监控整理与 302/STRM；同时保留「手动粘贴 Cookie」作为兜底。
+- **BUG-034（探测失败透传具体原因）**：`QuarkAdapter`、`UCAdapter` 与 `services/drive_accounts.py` 将 Cookie 失效（401/31001）、TV 令牌换取失败、接口异常等具体错误写入 `last_error`，前端在「异常」与「离线」状态均展示真实原因，不再笼统提示「驱动初始化失败」。
+- **BUG-035（夸克/UC 登录能力清晰区分与文档对齐）**：前端添加/编辑抽屉与账号卡片明确标注夸克「扫码登录（自动获取网页 Cookie，推荐）」与 UC「TV 扫码不含网页 Cookie，整理/302 需手动粘贴 Cookie」，并同步更新 `README.md` 网盘支持矩阵与能力边界注释。
+- **BUG-036（302 / CAS / STRM 链严格过滤无网页 Cookie 账号）**：
+  - 新增 `inspect_dl302_account_capability()` 与 `account_supports_strm_302()`，将缺失网页 Cookie 的夸克/UC TV 账号从 `list_strm_source_accounts` 排除，避免生成无法换出直链的无效 `.strm`；
+  - `GET /api/dl302/drivers` 新增 `credential_mode`（`cookie` / `tv_only` / `missing`）、`supports_302`、`supports_cas`、`unsupported_reason`；
+  - `strm_summary` 新增 `unsupported_account_count` 与 `cookie_missing_accounts`；`POST /api/dl302/strm/generate` 与 `media_post/strm.py` 明确返回 `reason: "tv_only_no_cookie"` 与跳过账号明细；`POST /api/dl302/cas/accounts/{id}/tasks` 拒绝无 Cookie TV 账号（`400 DRIVE_ACCOUNT_COOKIE_MISSING`）；
+  - 前端 302 页（`Dl302Section.vue`）对 TV 账号显示琥珀色提示卡与一键「去补 Cookie」跳转，STRM 管理页新增跳过账号提醒横幅。
+
+---
+
+## [v2.2.1] - 2026-11-27（整理→STRM 自动刷新缓存 + 扁平 STRM 目录 + 全原创图标 + 使用引导对齐 WebUI + BUG-030~033 闭环）
+
+### 新功能与体验升级
+- **F-014（STRM 目录结构可配置 `strm_layout`）**：独立 STRM 模式新增 `strm_layout`（`account` 含账号目录 / `flat` 扁平目录），配置持久化于 `dl302_settings`（KV 键 `StrmLayout`）；`flat` 模式下直接落盘 `/strm/电影/…`，多账号同名相对路径冲突自动退回 `<账号名>/…` 避免覆盖并记录 `collisions`；切换布局沿用同一 manifest 自动清理旧路径 `.strm` 零孤儿残留；`PATCH /api/dl302/config` 修改 `strm_layout` 后立即自动重建；前端 `Dl302Section.vue` 同步提供「含账号目录 / 扁平目录」切换。
+- **F-013 + BUG-033（整理后自动刷新定向 lsdir 缓存再生成 STRM）**：`media_post/strm.py` 在云盘整理 `apply` 成功后，先调用 `refresh_drive_account_lsdir_paths` 同步刷新本次落盘目标目录的 `lsdir` 缓存，再重建 `.strm`，打通「转存目录 → 云端归档 → 即时生成 `.strm`」全链路；返回结构新增 `cache_refreshed` / `cache_scanned_dirs`，若缓存刷新失败或新落盘后未产出文件则显式标注 `reason: "cache_stale"`（不再静默报 0）。
+- **全新原创品牌图标（与上游 0% 相似）**：彻底摒弃蓝白云朵+播放键造型，重绘暗夜黑曜石底 + 电光紫蓝青光学折带流光环全套图标资产（`icon-512x512.png`、`icon-192x192.png`、`logo.png`、`favicon.ico`、`favicon.svg`、`img/icon.png`）。
+- **使用引导对齐新 WebUI**：重构 `OnboardingTour.vue` 与 `Sidebar.vue` 联动 —— 引导步骤全面匹配当前 MoviePilot V2 界面（顶栏 `/` 全局搜索 + 6 大一级分组 + 监控整理 AI 兜底 + 302/STRM 扁平目录 + 工作流编排 + 网盘账号），高亮子菜单前自动展开对应折叠分组与侧栏，并升级为 MoviePilot 紫蓝毛玻璃聚光灯卡片。
+
+### 缺陷修复（BUG-030 ~ BUG-033）
+- **BUG-030（夸克 / UC 缺 Cookie 明确报错）**：`drive_browse.py`、`monitor_organize/runner.py` 与 `api/routes/monitor_organize.py` 检测到夸克/UC 账号仅有 TV 扫码凭据（`cookie` 为空）或接口返回 `31001/401` 时，立即返回 `400 DRIVE_ACCOUNT_COOKIE_MISSING` 明确提示补填网页 Cookie，不再误报空目录或「监控目录不存在」。
+- **BUG-031（通知测试无渠道不再假成功）**：`POST /api/notifications/test` 无启用渠道时返回 `{"ok": false, "message": "没有启用的通知渠道…", "results": []}`。
+- **BUG-032（STRM 未启用时手动生成不再假成功）**：`POST /api/dl302/strm/generate` 在 `strm_enabled=false` 时直接返回 `ok: false` 与提示文案，前端 `Dl302Section.vue` 同步改为错误提示。
+
+---
+
+## [v2.2.0] - 2026-11-27（MoviePilot V2 风格全站视觉大改版）
+
+### 全站视觉系统重构（MoviePilot V2 风格）
+- **双主题设计 Token 体系**：重构 `frontend/src/styles/globals.css` 与 `composables/useTheme.ts` —— 打造 MoviePilot V2 标志性的 **深邃午夜紫蓝玻璃（Midnight Violet Glass，默认深色）** 与 **柔雾浅紫瓷白玻璃（Porcelain Violet Glass，可一键切换）** 双主题；全站引入柔和环境光晕背景 `.mp-app-bg`、靛紫到电光蓝主渐变（`--mp-gradient`）、精细滚动条与玻璃折射高光边。
+- **基础 UI 原语全量焕新**：升级 `Button`（主按钮紫蓝渐变微光投影与按压反馈）、`Card`（`rounded-2xl` 毛玻璃质感）、`Input`（圆角聚焦光晕）、`Badge`、`SettingCard`（图标渐变徽章抬头）、`ToggleSwitch`、`Sheet`、`Toast`、`AlertDialogContent`，并新增统一页面抬头组件 `components/ui/page-header/PageHeader.vue`。
+- **应用壳层重塑**：
+  - `Sidebar.vue`：半透明磨砂侧栏、发光品牌徽章 + `Media Hub` 字标、一级 6 分组 + 二级子菜单保留 `F-011` 与 `data-tour` 不变、当前激活项采用 MoviePilot 标志性 **靛紫渐变药丸按钮**、底部重构为紧凑工具栏与用户头像版本卡；
+  - `Header.vue`：悬浮磨砂玻璃顶栏，新增 MoviePilot 招牌 **全局影视快速搜索框**（支持 `/` 快捷键一键聚焦、回车直达 `/discover?q=...`）及快捷追剧/发现/亮暗主题切换/设置按钮；
+  - `MobileNav.vue`：移动端升级为悬浮毛玻璃圆角底栏 + 激活渐变图标徽章 + 毛玻璃二级抽屉。
+- **核心门面与影院海报墙重设计**：
+  - `LoginPage.vue` & `SetupPage.vue`：动态呼吸感极光光球背景 + 顶部紫蓝流光条玻璃卡片 + 右上角主题切换；
+  - `HomePage.vue`：顶部影院氛围 Hero Banner（融合快捷入口与聚合搜索）+ 大尺寸 `2:3` 横向海报墙（左上角黑透毛玻璃评分星标、右上角已追剧翠绿勾标、悬停缩放与渐变一键追剧遮罩）；
+  - `DramaDashboard.vue`：移除旧版 Emoji 堆砌，升级为 5 宫格彩色玻璃图标徽章 KPI 卡、最近转存动态与即将播出卡、渐变分段网盘存储容量进度条；
+  - `DiscoverPage.vue` & `MediaDiscover.vue`：升级为 MoviePilot 风格影院海报墙与胶囊分段筛选；
+  - 全站其余功能页（`TasksPage` / `SyncPage` / `MonitorOrganizePage` / `MediaTargetsPage` / `StrmScrapePage` / `SubscriptionsHubPage` / `WorkflowsPage` / `DrivesPage` / `Dl302Page` / `UsersPage` / `SettingsPage`）统一接入 `PageHeader` 与 `.mp-tabs` 胶囊分段条，全站风格零割裂。
+- **版本与验证基线**：版本升级为 `v2.2.0`（保留 `localStorage` key 与零新增前端依赖，离线 `pnpm` 构建无障碍）；数据库无新增迁移（维持单一 head `20260829_monitor_locks_and_crypto`），OpenAPI 维持 **210** 条路径。
+
+### 实测问题闭环（BUG-027 / BUG-028 / BUG-029）
+- **BUG-027（安全：`/api/docs` / `/api/redoc` 默认关闭 + `/api/openapi.json` 需鉴权）**：`settings.expose_api_docs` 默认改为 `False`，未登录访问 `/api/docs` 与 `/api/redoc` 返回 `404`；保留受 `user:read` 鉴权保护的 `GET /api/openapi.json`（未登录 `401`、管理员令牌 `200`），需要公开 Swagger UI 时可通过 `EXPOSE_API_DOCS=1` 显式开启。
+- **BUG-028（识别口径：补齐中文容器目录跳过表）**：`identify._LIBRARY_DIR_NAMES` 补充 `下载 / 临时 / 待整理 / 新文件 / 转存 / 保存 / 默认 / 网盘 / 云盘 / 资源 / 合集` 等中英文容器目录别名，修复 `parent_dir="/下载"` 下 `影片A.2020.1080p.mkv` 被误判为 `下载 (2020)`。
+- **BUG-029（夸克 / UC TV 扫码账号探测不再静默成功）**：`QuarkAdapter` 与 `UCAdapter` 在仅有 TV 凭据（无网页 Cookie）时明确返回 `capacity_supported=False`、`capacity_reason` 与 `raw.tv_only=True`；前端账号卡片改为展示琥珀色「TV 扫码模式：不支持查询容量」提示与一键「补填 Cookie」入口，点击「探测」给出明确原因 Toast，并在添加抽屉中补充浏览器 F12 获取 Cookie 的简明指引。
+
+---
+
+## [v2.1.0] - 2026-11-27（安全审计全量加固 + 前后端契约闭环 + 导航二级分组 + Dockerfile 内置国内源）
+
+### 安全审计加固（覆盖 `AUDIT-security.md` H1–H5 & M1–M12 核心风险）
+- **H1 / BUG-013（网盘凭据出参脱敏）**：`GET /api/drive-accounts` 及详情接口不再明文回显 cookie / refresh_token / 密码 / client_secret（统一通过 `mask_drive_account_config` 脱敏）；编辑更新提交脱敏占位符时自动保留库中原凭据，不破坏现有编辑表单。
+- **H2 / BUG-016（阻断 RBAC 提权链）**：`POST /api/users/{id}/roles` 与批量分配角色改为同时校验 `USER_WRITE` + `ROLE_WRITE` 且校验目标角色权限集 `⊆` 操作者自身权限集；内置 `admin` 角色禁止修改/删除/改权；禁止非管理员修改管理员账号；保护最后一个启用管理员不可停用、降权或删除。
+- **H3 / BUG-015（AI 配置 SSRF 与密钥外送阻断）**：新增公共网络边界模块 `app/core/net_safety.py`，`validate_outbound_url` 阻断云元数据（`169.254.169.254` 等）、本机回环（`127.0.0.1`/`localhost`，可按需 `OUTBOUND_ALLOW_LOOPBACK=1` 放行）与高危管理端口（`2375`/`6379`/`3306` 等），默认保留局域网 NAS 网段（`OUTBOUND_ALLOW_PRIVATE_NETWORKS=1`）；所有 AI/通知/媒体库请求关闭自动 302 重定向；`GET /api/monitor-organize/ai-models` 禁止通过 query `base_url` 覆盖目标主机；`POST /ai-config/test` 与 `POST /ai-config/models` 更换 host 时拒绝外送已保存 API Key 且不再回显任意远端错误响应体。
+- **H4 / BUG-017（本地整理目录白名单与越权防护）**：新增 `MONITOR_LOCAL_ALLOWED_ROOTS`（默认 `/media,/downloads,/strm`），永久拦截 `/etc`、`/proc`、`/sys`、`/app/backend/data` 等系统与应用密钥目录；`LocalAdapter` 所有读写原语执行 `Path.resolve()` 边界校验且 `ls_dir` 跳过符号链接；`applier._path_inside` 升级为 `realpath` 校验（L10）；`POST /api/monitor-organize/tasks/{id}/apply` 提权至 `TASK_WRITE`。
+- **H5 / BUG-025（通知与插件配置加密落库 + 出参脱敏）**：`PluginConfig.config_json` 与 `SyncPluginConfig.config_json` 升级为 `EncryptedText`（Fernet 加密落库，向下兼容旧明文，无需新增迁移）；通知与插件出参统一脱敏，PATCH 提交脱敏占位符自动保留原密钥；同时校验插件配置中的 URL 与 `strm_save_dir` 路径边界（M5）。
+- **M1–M12 / L6–L9 纵深防御**：
+  - **M3 / BUG-019**：`naming.py` 与 `magic_regex.py` 静态拦截超长（>200 字符）及含嵌套量词的 ReDoS 正则表达式（如 `(a+)+$`）；
+  - **M4 / L9**：登录接口新增滑动窗口限流（10 次/5 分钟/账号+IP → 429），Nginx 对 `/api/auth/login` 增加 `limit_req`；恢复 `auth.refresh` 审计日志；
+  - **M6**：`dl302_strm.py` 彻底剥离 `..`/`.` 路径段并在写入前校验 `is_path_within` 防路径穿越；
+  - **M7**：新增 `TRUSTED_PROXIES`（默认 `127.0.0.1/32,::1/128`）可信代理判断，修复审计 IP 恒为 `127.0.0.1` 与 XFF 伪造问题；`TimingMiddleware` 对 access log 中 `token/secret/key/password` 等 query 参数统一打码；
+  - **M9 / M10 / M11 / M12 / L6 / L8 / BUG-026**：支持可选 `SETUP_TOKEN` 首启令牌；修复 `/api/media/proxy-image` 域名校验（拒绝 `evildouban.com`）；批量播放记录接口增加 `max_length=1000` 与 `page_size <= 200` 上限；422 参数校验错误不再回显原始输入值（防密码/密钥外泄）；`GET /api/dl302/config` 改为纯只读不写库；Uvicorn 在容器内仅监听 `127.0.0.1:8000`（消除绕过 Nginx 直连 8000 端口）；Nginx 补充 `Permissions-Policy` 安全头。
+
+### 正确性与前后端契约修复（覆盖 `AUDIT-contract.md` R1–R5 & `BUG-011`–`BUG-026`）
+- **BUG-011（Dockerfile 内置国内镜像源，支持构建参数覆盖）**：`fork-full/Dockerfile` 默认启用清华 `APK_MIRROR`、`PIP_INDEX_URL` 与淘宝 `NPM_REGISTRY`（`npm install -g pnpm@9.15.9` 替代 `corepack` 联网拉取 `registry.npmjs.org`），断外网环境构建一次成功。
+- **BUG-012（P0 修复 plan 在 apply 任务上真落盘自锁）**：`runner._run_in_thread()` 显式透传 `mode=run.mode` 且 `run_task()` 优先遵循 `run.mode`，确保 `POST /plan` 在 `mode=apply` 任务上严格以 `dry_run` 执行并正确解锁后续 `apply`；同步修正工作流模块 `_run_monitor_organize` 传 `"dry_run"` 而非 `"plan"`。
+- **BUG-014（P0 修复 TMDB 短词模糊误命中）**：重设计 `identify._score_candidate()`，取消包含关系盲给 `0.85`，按长度比例缩放并识别序号/字母后缀差异（如 `影片A.2020.mkv` 不再误命中 `影片 (2021)`），非精确标题遇到年份差异扣分。
+- **BUG-018 / R1（补齐「执行全部」追剧任务后端接口）**：新增 `POST /api/tasks/run-all` 与 `POST /api/tasks/run-all/stream`（SSE 逐任务输出阶段与日志），彻底修复任务页「执行全部」按钮 404 问题。
+- **BUG-020（修复工作流通知「假成功」）**：`_run_notify` 检查 `send_runtime` 实际渠道结果，未配置任何启用渠道时返回 `skipped: true` 与清晰提示，不再误报发送成功。
+- **BUG-021（RBAC 写接口拒绝未知字段）**：`schemas/user.py` 与 `schemas/role.py` 全部输入模型开启 `extra="forbid"`，传入非法字段立即返回 422。
+- **BUG-022（支持删除用户）**：新增 `DELETE /api/users/{user_id}`（防自删、防删最后管理员、清理 RefreshToken 并记审计）及前端 `UsersPage.vue` 删除操作按钮。
+- **BUG-023 / R2**：`DL302CASTaskItemOut` 补齐 `error_class: str = ""`，CAS 失败分类徽标恢复正常显示。
+- **BUG-024 / R5 & R3 & R4**：`GET /api/tasks` 新增可选 `page`/`page_size`/`q`/`enabled`/`executions_limit`（上限 20）参数；清理 `frontend/src/api/tasks.ts` 重复的缺参 `fetchTaskSuggestions`；播放遥测页补齐分页控件与「清理 30 天前」按钮（对接 `DELETE /api/playback/records/purge`）。
+
+### 新功能与架构演进（F-011 + F-012 B-1）
+- **F-011（左侧导航与移动端一级 6 项 + 二级分组）**：重构 `constants/navigation.ts`、`Sidebar.vue` 与 `MobileNav.vue`，14 个功能页收纳进 6 大一级目录（首页 / 追剧 / 整理 / 播放与 302 / 自动化 / 系统），保留全部原路由 `path` 与 `data-tour` 零破坏；桌面端支持折叠展开与 `localStorage("nav.expanded")` 记忆、当前路由自动展开高亮；移动端底部固定 6 格无横向滚动，点击分组弹出二级底部抽屉。
+- **F-012 B-1（OpenAPI 契约正式对外暴露）**：`app/main.py` 将 OpenAPI 移至 `GET /api/openapi.json`（及 `/api/docs`、`/api/redoc`，可通过 `EXPOSE_API_DOCS=0` 关闭），经 Nginx 5115 直接可读，为后续前端客户端代码生成与解耦重构铺平道路。
+
+### 验证基线（v2.1.0）
+- **后端全量测试**：`pytest tests -q` **166 passed, 0 failed**（含新增 `test_v210_security_and_contract.py`）。
+- **数据库与迁移**：保持单一 Alembic head（`20260829_monitor_locks_and_crypto`，无新增迁移，支持旧库原地平滑升级），实测 OpenAPI 路径数 **210**。
+- **前端构建**：`corepack pnpm build`（`vue-tsc -b && vite build`）**0 报错通过**。
+
+---
+
+## [v2.0.2] - 2026-11-27（AI 兜底识别 Web 配置管理 + 扫码凭据保存修复 + 专属品牌图标与独立版本定义）
+
+### 新增功能：AI 兜底识别 Web 配置管理（DB > env > 默认）
+- **后端持久化与 API**：
+  - `app/models/system_config.py`：`SystemConfig.config_json` 升级为 `EncryptedText`（Fernet 透明加密落库，向下兼容存量明文 `save_rules`）；
+  - `app/services/monitor_organize/ai_provider.py` 与 `identify.py`：配置读取优先级反转为 **`DB (system_configs["ai_provider"]) > env > 默认值`**，保存后立即生效无需重启容器；`base_url` 强校验 `http(s)://` 并自动容错尾随 `/chat/completions`，`api_key` 传空串或 `"***"` 保持原值；
+  - `app/api/routes/monitor_organize.py` 新增接口：`GET /api/monitor-organize/ai-config`、`PUT /api/monitor-organize/ai-config`（及 `PATCH` 兼容）、`POST /api/monitor-organize/ai-config/test`（`{"ping":1}` 轻量探活，失败仍返回 HTTP 200 + `ok:false` + 可读 `error`）、`GET /api/monitor-organize/ai-models`（代理 `{base_url}/models`）与 `POST /api/monitor-organize/ai-config/models`；审计日志 `monitor_organize.ai_config.update` 仅记变更字段名，严禁写入明文 Key；
+  - `deploy/cloudautostrm.compose.yaml` 与 `deploy/cloudautostrm-mysql.compose.yaml` 将 `MONITOR_AI_*` 改为默认空值，避免容器环境变量遮蔽网页配置。
+- **前端可视化配置与测试界面**：
+  - 新增 `AiConfigSection.vue`，同时接入 **「监控整理 → AI 兜底」Tab**（`/tasks/monitor-organize?tab=ai`）与 **「设置 → AI 识别配置」分区**（`/settings?section=ai`），并在「识别测试」与「整理任务」表单提供状态提示与一键跳转入口；
+  - 内置 9 套 OpenAI 兼容服务商预设，支持手动填写地址/Key/模型、拉取模型列表、清空已保存 Key、配置超时/最低置信度（`0~1`）/最大候选数/附加提示词，以及保存前一键测试连通性。
+
+### 实测缺陷修复（v3 需求单 & 缺陷报表 BUG-001 ~ BUG-010 全量闭环）
+- **修复扫码登录凭据保存失败（BUG-003）**：`base_adapter.py` 与 `adapter_registry.py` 在 `CONFIG_FORMAT = "raw"` 模式下，当主字段（`cookie`）为空但存在其它有效凭据（如夸克/UC TV 扫码回写的 `refresh_token`/`device_id`/`query_token`）时自动回退为 kv 序列化并支持反序列化回环，彻底解决「请填写驱动账号登录参数」400 报错；空表单/仅路径表单仍严格返回 400；`QuarkAdapter.init()` 与 `UCAdapter.init()` 同步支持 TV `refresh_token` 探活并返回 `active`。
+- **完善 8 位日期期号后缀（BUG-001 补充）**：`identify.py` 对显式 `第YYYYMMDD期`（如 `披荆斩棘 第20240815期.mp4`）同步写入 `period_no = 20240815`，开启 `period_tag` 时同时保留 `E20240815` 与「第20240815期」后缀。
+- **P2 项全量收敛（BUG-006 ~ BUG-010 + F-007）**：
+  - `BUG-006`：`runner.py` 后处理结果改以结构化 dict 存入 `stats_json["post_actions"]`，运行日志仅输出可读摘要行（不再打印原始 Python dict 字面量）；
+  - `BUG-007`：`GET /api/infra/task-executions/{execution_id}/files` 新增 `limit`（默认 50，上限 500）、`offset` 分页与 `X-Total-Count` 响应头；
+  - `BUG-008`：清除 `backend/app/` 全部 3 处裸 `except:`（`aliyun_adapter.py`），改为捕获 `Exception` 并记录日志；
+  - `BUG-009`：`scripts/migrate_sqlite_to_mysql.py` 统计每表跳过明细，存在跳过行或行数不一致时打印 `[FAILED]` 并以非 0 退出码终止（可选 `--allow-skips` 放行），`--dry-run` 同步展示源/目标表行数；
+  - `BUG-010` + `F-007`：新增统一导航源 `frontend/src/constants/navigation.ts`，桌面端 `Sidebar.vue` 与移动端 `MobileNav.vue` 同源渲染，移动端同步补齐 `/docs`「说明文档」入口。
+
+### 品牌图标重塑与独立版本定义
+- **全新原创 `cloudautostrm` 品牌图标**：设计并替换全部应用图标（`favicon.svg`、多分辨率 `favicon.ico`、`icon-192x192.png`、`icon-512x512.png`、`logo.png` 与 `img/icon.png`），同步覆盖浏览器标签页、桌面侧栏、移动端顶栏/抽屉、登录页与初始化向导。
+- **自定义版本号体系并移除首页/侧栏 GitHub 跳转**：
+  - 新增 `app/core/version.py` 统一定义 `APP_BRAND = "cloudautostrm"` 与 `APP_VERSION = "v2.0.2"`，`/api/health`、`Dockerfile` 与 `deploy/build-image.sh` 默认输出自定义版本号；
+  - `Sidebar.vue` 彻底移除对上游 GitHub Releases 的版本轮询请求与外链跳转，改为纯静态本地版本展示。
+
+---
+
+## [v2.0.1] - 2026-11-27（监控整理跨进程锁与启动回收 + 业务凭据透明落库加密）
+
+### 可靠性与并发加固
+- **监控整理升级为数据库级跨进程锁（`monitor_organize_task_locks`）**：`services/monitor_organize/runner.py` 的占锁、状态探测与协同停止全面接入数据库锁表（保留进程内 `threading.Event` 作为快速镜像），支持多进程/多 worker 互斥、锁超时接管与跨进程 `stop_requested` 停止信号。
+- **服务重启自动回收残留 `running` 态**：`app/main.py` 启动生命周期新增调用 `recover_running_monitor_organize_runs_on_startup`、`release_all_monitor_organize_locks_on_startup` 与 `recover_running_workflow_runs_on_startup`，容器崩溃或重启后自动将遗留在 `running` 的监控整理运行记录与工作流运行/步骤记录回收为 `stopped` 并清空残留锁。
+- **修复工作流调用监控整理时的锁参数 bug**：修正 `services/workflows/modules.py` 中误调用单参 `acquire_task_lock(task.id)` 的问题，改为由 `run_task` 内部统一管理数据库锁。
+- **修复监控整理显式集号/日期期号被组内序号覆盖**：`identify.py` 新增 `has_explicit_episode` 标记，在 `runner.py` 中严格保留显式 `SxxExx` / `第N集` / `EPxx` / `第N期` / `第YYYYMMDD期`（如 `S04E05`、`第20240815期`），仅当文件完全无显式集号与期号（如 `11.26上.mp4` 纯日期碎片）时才回落至组内稳定序号 `episode_seq`。
+- **修复散落文件标题被 `scan_root` 目录名劫持**：仅当文件位于 `scan_root` 内的真实作品子目录时才以目录名作为强作品名；散落文件（直接位于 `scan_root` 或 `电影/`、`电视剧/` 等分类目录下）优先取文件名去噪标题并按作品独立分组，仅在文件名无标题时才回落到 `scan_root` 末级目录名（并补充跳过 `in`/`downloads`/`_selftest` 等暂存目录名）。
+
+### 业务凭据透明落库加密（Fernet AES-128-CBC + HMAC-SHA256）
+- 新增 `app/core/crypto.py`（`EncryptedText` SQLAlchemy `TypeDecorator`）与主密钥管理（自动生成 `credential_encryption_key` 存于 `0600` 权限的 `backend/data/secrets.json`，支持通过 `CREDENTIAL_ENCRYPTION_KEY` 环境变量覆盖）。
+- **默认全量落库加密（`enc:v1:` 前缀，读时透明解密并向下兼容存量明文）**：
+  - `external_media_targets`（`token` / `password` / `secret` / `api_key`）
+  - `hdhive_accounts`（`app_secret` / `access_token` / `refresh_token`）
+  - `subreq_channel_states`（`config_json`）
+  - `workflows`（`webhook_token`，同步扩宽为 `Text` 以容纳密文）
+  - `tmdb_settings`（`config_json`）、`notification_settings`（`config_json`）、`openlist_settings`（`token`）
+  - `drive_accounts`（`cookie` / `config_json`）：**非 `dl302` 网盘（`aliyun` / `baidu` / `123pan` / `xunlei`）默认加密落库**。
+- **架构边界说明**：容器内置闭源 Go 二进制 `/app/dl302` 会直接读取数据库中 6 种 302 驱动（`115` / `cloud189` / `cloud139` / `quark` / `uc` / `guangya`）的 `drive_accounts` 凭据；为避免破坏 302/CAS/STRM/秒传，这 6 类驱动默认保持明文兼容，如不使用 `dl302` 或需强制全网盘加密，可设置环境变量 `DRIVE_CREDENTIALS_ENCRYPT_ALL=1`。
+
+### 新增数据库迁移
+- `20260829_monitor_locks_and_crypto`（单一 Head）：新增 `monitor_organize_task_locks` 表，并将 `workflows.webhook_token` 调整为 `Text`（SQLite / MySQL 8.0 双兼容）。
+
+---
+
+## [v2.0.0] - 2026-11-27（`cloudautostrm` 全功能正式版）
+
+### 品牌与工程更名
+- 项目统一更名为 **`cloudautostrm`**（前端包名、网页标题、侧栏/顶栏/登录页/初始化向导/引导页、后端 OpenAPI 标题 `cloudautostrm-api`、`README.md` 及 Docker Compose 配置）。
+- 保留上游归属说明 `ORIGIN.md` / `LICENSE`、默认数据库名与浏览器 `localStorage` 键名不变，确保老用户平滑升级不丢失本地状态。
+
+---
+
+### 新增功能与核心升级
+
+#### 1. 云盘二维码扫码登录全面扩展 & 离线二维码渲染
+- **新增 115 网盘扫码登录**：接入 `qrcodeapi.115.com`，支持选择 **8 种登录端型**（Web / Android / iOS / TV / 支付宝小程序 / 微信小程序 / 115 管理 / 鸿蒙，避免互踢下线），扫码确认后自动获取并写入完整 Cookie。
+- **新增天翼云盘扫码登录**：接入 `open.e.189.cn` 官方 App 扫码协议，免输入账密/图形验证码，确认后自动写入 `ssoncookie` 与完整 `cookiejar`。
+- **离线纯 Python 二维码编码器**：新增 `app/utils/qrcode_svg.py`（ISO/IEC 18004 Byte 模式，离线生成 `data:image/svg+xml;base64,...`），移除阿里云盘对外部 `api.qrserver.com` 的依赖。
+- **「添加/编辑账号」抽屉一步扫码**：新增免预建账号预扫码接口（`POST /api/drive-accounts/auth/qrcode/start` & `/poll`），在添加或编辑账号面板内即可直接生成二维码、扫码自动回填凭据（覆盖 `115` / `天翼` / `阿里云盘` / `夸克 TV` / `UC TV`）。
+
+#### 2. 云盘 / 本地监控整理闭环补强（`monitor_organize`）
+- **交互式人工校对看板**：执行详情抽屉支持 **作品 → 季 → 分集** 三级视图，可对单条识别结果执行手动重绑 TMDB、修正季集号、跳过与锁定覆盖（`monitor_organize_overrides`），后续重新 `plan` 时自动保留人工覆盖。
+- **质量预检门禁**：新增 `mismatch` / `ambiguous` / `unmatched` 质量标记与前置校验，`apply` 前强校验需先完成一次成功的 `dry_run`。
+- **伴随字幕联动（Sidecar）**：整理移动/重命名视频时自动同步移动并按目标视频名重命名同目录 `.srt` / `.ass` / `.ssa` / `.sub` / `.vtt` 等外挂字幕。
+- **并发安全与协同停止**：新增按整理任务粒度的并发互斥锁与协同停止信号；修复 Windows 本地路径整理兼容性。
+
+#### 3. 外部媒体库目标与独立 STRM NFO 刮削器（`media_targets` & `strm_scrape`）
+- **飞牛影视完整协议（`fnv_refresh_v2`）**：支持账密自动登录签名、远端媒体库列表拉取、多库/整库/局部路径刷新。
+- **Emby / Plex 增强**：支持 Emby 远端库列表拉取与多库刷新；定时自动清理过期 `media_refresh_logs`。
+- **完整 NFO 与图片落盘**：NFO 补全演员、导演、制片商、简介与评级字段，支持下载海报（`poster.jpg`）、背景图（`fanart.jpg`）及分集缩略图，并与 STRM 账号目录结构对齐。
+- **独立 STRM NFO 刮削器（`/tools/strm-scrape`）**：支持扫盘建索引（`strm_scrape_items`）、按目录/仅补缺失/全量覆盖三种刮削模式、手动重匹配并锁定、以及基于元数据白名单的孤立文件安全清理。
+
+#### 4. 302 / CAS / STRM 播放遥测与趋势热点分析（`playback_records`）
+- **Nginx `/dl/` 零侵入采集**：`default` Nginx 配置对 `/dl/` 启用 `dl302_json` 日志格式写入 `/app/backend/data/dl302_access.log`，后台定时任务 `playback_collector` 增量解析入库 `playback_records`（无须修改 Go 二进制）。
+- **趋势、热点与分布分析**：`/api/playback/stats` 与 `/api/playback/analytics` 提供 24h（按小时）/ 7d·30d（按天补齐空桶）**播放趋势图**、**热点影片 Top 10 排行榜**、播放器客户端分布、网盘分布与阶段延迟统计，并在前端「订阅与播放中心」可视化展示。
+
+#### 5. 多源订阅、HDHive 与求片审批通道（`/tools/subscriptions-hub`）
+- **豆瓣多源订阅**：除原有豆瓣分类榜单外，新增 **豆瓣用户想看 / 在看 / 看过**（优先官方 `interests` RSS，自动降级 Rexxar 接口）与 **豆瓣公开片单 / 豆列**（优先 Rexxar 接口，自动降级豆列 HTML 解析，支持直接粘贴链接），支持 TMDB 补全与自动派生追剧任务。
+- **MoviePilot 订阅对接**：支持主动拉取与 Webhook 同步 `moviepilot_subscriptions`，一键或自动转为追剧任务。
+- **HDHive 账号管理**：支持多账号积分/解锁上限配置、每日自动签到与状态留痕（`hdhive_accounts`）。
+- **求片审批与 Bot Webhook**：支持人工/自动审批、通道开关管理，以及 Telegram / 企业微信 / 通用入站 Webhook（`POST /api/subreq/webhook/{channel}`，恒定时间密钥校验）。
+
+#### 6. 可视化工作流编排引擎（`/workflows`）
+- **9 大可执行模块**：`drama_tasks`、`sync_tasks`、`monitor_organize`（监控整理）、`refresh_cache`、`cas_generate`、`strm_generate`、`strm_scrape`（STRM 刮削）、`media_refresh`、`notify`，上下游自动透传 `changed_dirs`。
+- **4 种触发方式**：`cron`（定时）、`drama_hook`（追剧完成后触发，支持仅新增文件时触发）、`webhook`（一次性轮换密钥 + 列表脱敏）、`manual`（手动），并已接入 `TaskSchedulerManager`。
+- **可视化流水线编辑器**：提供流程图画布与 **9 大模块专属结构化配置表单**（无需手写 JSON，保留可选「高级 JSON」切换）及一键推荐流水线模板。
+- **6 层静态 + 运行时循环防呆**：拦截 `drama_hook` 包含 `drama_tasks`、连续重复步骤、含网盘步骤 `< 5 分钟` 高频 Cron、非法模块参数、通知回调自身 Webhook，以及运行时重入循环与嵌套深度熔断（`depth <= 3`）。
+
+#### 7. 基础设施增强（Logs v2 / 缓存 / 跨进程锁 / RBAC）
+- **执行日志拆表 v2**：`task_execution_files`、`task_execution_log_entries`、`sync_execution_log_entries` 接入 `TaskExecutor`、`SyncExecutor`、`Dl302SyncExecutor` 实时双写，并提供 `/api/infra/*` 查询接口。
+- **TMDB 搜索持久缓存**：`tmdb_search_cache` 接入 `media_discovery` 链路减少重复 API 请求。
+- **跨进程网盘令牌锁**：`drive_account_token_locks` 接入 `adapter_credential_store`，高并发刷新网盘 Token 时串行落库避免相互覆盖。
+- **多角色 RBAC 权限补全**：核对并补齐新模块对应的 `role_permissions` / `user_roles` 权限种子，启动时自动幂等同步。
+
+#### 8. 容器化部署与运维交付
+- 加固 `Dockerfile`（默认 `TARGETARCH=amd64`、OCI 标签、`/api/health` 健康检查）与 `.dockerignore`（剔除 `.venv`/测试/历史产物）。
+- 提供两套生产编排：`deploy/cloudautostrm.compose.yaml`（SQLite 单容器）、`deploy/cloudautostrm-mysql.compose.yaml`（MySQL 8.0 高并发版）、`deploy/.env.example`、`deploy/build-image.sh` 与精简构建包 `deploy/cloudautostrm-build-context.tar.gz`。
+
+---
+
+### 数据库迁移与新增表清单（SQLite & MySQL 8.0 双兼容）
+
+单一 Alembic Head：**`20260828_workflows`**（容器启动默认 `RUN_MIGRATIONS=1` 自动升级，无需手工执行 SQL）：
+
+| 迁移版本 | 主要变更表 |
+|---|---|
+| `20260824_organize_loop` | 新增 `monitor_organize_overrides`；整理明细新增 `is_override`、`quality_flag` 与伴随字幕字段 |
+| `20260825_media_post_and_scrape` | 新增 `strm_scrape_items`；`external_media_targets` 扩展飞牛账密凭据字段 |
+| `20260826_playback_subs_subreq` | 新增 `playback_records`、`douban_subscriptions`、`douban_subscription_items`、`moviepilot_subscriptions`、`hdhive_accounts`、`subreq_requests`、`subreq_channel_states` |
+| `20260827_logs_v2_cache_locks` | 新增 `task_execution_files`、`task_execution_log_entries`、`sync_execution_log_entries`、`tmdb_search_cache`、`drive_account_token_locks` |
+| `20260828_workflows` | 新增 `workflows`、`workflow_runs`、`workflow_run_steps` |
+
+---
+
+### 安全与稳定性审计修复
+1. **阻断任意本地路径读取**：`POST /api/playback/ingest` 禁止通过请求体覆盖 `log_path`（返回 `403 PLAYBACK_LOG_PATH_FORBIDDEN`），仅允许服务端环境变量 `DL302_PLAYBACK_LOG_PATH`。
+2. **MySQL 8.0 DDL 全量兼容修复**：移除 `TEXT` 字段默认值、索引列 `VARCHAR` 长度统一 `<= 512`（适配 `utf8mb4` 3072 字节上限）、文件大小列改为 `BigInteger`、移除重复唯一索引。
+3. **Webhook 密钥脱敏与恒定时间验签**：`GET /api/subreq/channels` 与工作流列表脱敏展示 `***`，更新时保留原密钥；入站验签统一使用 `hmac.compare_digest`。
+4. **孤立元数据白名单防误删**：`strm_scrape.clean_orphans` 仅允许清理 `movie.nfo` / `tvshow.nfo` / `poster.jpg` / `fanart.jpg` / `*.nfo` / `*-thumb.jpg` 且拒绝符号链接，绝不触碰 `.strm` 与视频文件。
+5. **并发与事务健壮性**：`strm_scrape` 增加原子运行锁；`drive_token_lock` 改用 `begin_nested()` 保存点避免误回滚外层事务；`adapter_credential_store` 获取令牌锁超时时 fail-closed 不覆盖凭证；同步日志回填补齐 404 检查与事务提交。
+
+---
+
+### 升级与架构说明
+- **零手工迁移升级**：替换镜像重启容器即可自动执行 `alembic upgrade head` 与 RBAC 权限种子同步；升级前建议先备份 `./data/app.db`、`./data/dl302.db`、`./data/secrets.json`（或执行 `mysqldump`）。
+- **秒传能力边界说明**：多网盘跨盘秒传、CAS 与 302 反代由容器内置的 Go 二进制 `/app/dl302`（镜像内按架构自动选入 `amd64` / `arm64`）提供。
+- **验证基线（已更新至 `v2.28.0`）**：当前后端全量 `pytest -q` **573 passed, 8 skipped, 0 failed（581 collected；`v2.0.0` 初版归档基线为 147 passed）**；三道静态门禁（`check_static_f823` / `check_swallow --baseline` 351/351 / `check_error_catalog` 285/298）全绿；Alembic 单一 Head `20260910_task_variety_mode` 双库幂等；前端 `gen-types && vue-tsc -b && vite build` 零报错。

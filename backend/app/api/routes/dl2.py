@@ -1,0 +1,281 @@
+"""v2.31.1: 自研多网盘 302 / 流式代理通道路由（`GET|HEAD /dl2/{drive}/{path:path}` + `GET /api/dl2/stats` + `GET /api/dl2/health` + `POST /api/dl2/resolve`）。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import time
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import RedirectResponse, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.deps import require_permissions
+from app.core.errors import ApiError
+from app.core.permissions import TASK_READ, TASK_WRITE
+from app.db.session import SessionLocal, get_db
+from app.services import dl2_reverse_proxy
+from app.services.dl2_redirect import (
+    DL2_DRIVE_SPECS,
+    Dl2DisabledError,
+    Dl2Error,
+    dl2_adapter_cache,
+    dl2_link_cache,
+    dl2_stats,
+    get_dl2_cache_ttl,
+    is_dl2_enabled,
+    normalize_dl2_path,
+    probe_redirect_head_meta,
+    resolve_for_redirect,
+    schedule_next_episode_prewarm,
+    warmup_dl2_adapters,
+)
+from app.services.dl2_stream_proxy import proxy_stream_response
+
+# 挂在根路径：GET|HEAD /dl2/{drive}/{path:path}（不纳入 /api 前缀与 OpenAPI 冒烟）
+router = APIRouter()
+
+# 挂在 api_router（/api/dl2/stats & /api/dl2/health & /api/dl2/resolve）
+stats_router = APIRouter()
+
+
+class Dl2ResolveIn(BaseModel):
+    drive: str = Field(min_length=1, max_length=32)
+    path: str = Field(min_length=1, max_length=2048)
+    user_agent: str = Field(default="", max_length=512)
+    nocache: bool = False
+
+
+def _safe_header_value(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        text.encode("latin-1")
+        return text
+    except UnicodeEncodeError:
+        return quote(text, safe="-_.")
+
+
+@router.api_route("/dl2/{drive}/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+@router.api_route("/dl/{drive}/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def dl2_redirect_endpoint(
+    drive: str,
+    path: str,
+    request: Request,
+    nocache: int = Query(default=0),
+    v: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    _ = v
+    started = time.monotonic()
+    drive_key = str(drive or "").strip().lower()
+    is_head = str(getattr(request, "method", "GET") or "GET").upper() == "HEAD"
+    try:
+        if not is_dl2_enabled():
+            raise Dl2DisabledError()
+        cache_ttl = get_dl2_cache_ttl()
+        ua = str(request.headers.get("user-agent") or "")
+        clean_path = normalize_dl2_path(path)
+        overrides = getattr(request.app, "dependency_overrides", None) or {}
+        if get_db in overrides:
+            link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
+                db,
+                drive_key,
+                clean_path,
+                user_agent=ua,
+                nocache=(int(nocache or 0) == 1),
+                is_head=is_head,
+            )
+        else:
+            def _resolve_in_thread():
+                with SessionLocal() as thread_db:
+                    return resolve_for_redirect(
+                        thread_db,
+                        drive_key,
+                        clean_path,
+                        user_agent=ua,
+                        nocache=(int(nocache or 0) == 1),
+                        is_head=is_head,
+                    )
+
+            link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
+
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        dl2_stats.record_success(
+            drive=drive_key,
+            cache_hit=(cache_state in ("hit", "prewarm")),
+            elapsed_ms=elapsed_ms,
+            cache_state=cache_state,
+            count_prewarm_hit=(not is_head),
+        )
+        if cache_state == "miss":
+            dl2_stats.record_cold_miss(
+                path=f"/{drive_key}/{clean_path}",
+                resolve_ms=resolve_ms,
+                hop_ms=hop_ms,
+            )
+        if not is_head and link.account_id > 0:
+            schedule_next_episode_prewarm(
+                drive_key=drive_key,
+                clean_path=clean_path,
+                account_id=link.account_id,
+                user_agent=ua,
+            )
+        headers = {
+            "Cache-Control": f"private, max-age={cache_ttl}",
+            "X-DL2-Drive": drive_key,
+            "X-DL2-Mode": link.mode,
+            "X-DL2-Fid": _safe_header_value(link.fid),
+            "X-DL2-Cache": cache_state,
+            "X-DL2-Elapsed-Ms": f"{elapsed_ms:.2f}",
+            "X-DL2-Resolve-Ms": f"{resolve_ms:.2f}",
+            "X-DL2-Hop-Ms": f"{hop_ms:.2f}",
+            "X-DL2-Account-Id": str(int(link.account_id or 0)),
+        }
+        if link.mode == "proxy":
+            from app.services.dl2_redirect import record_dl2_auth_failure
+
+            def _evict_on_auth() -> None:
+                if link.account_id > 0:
+                    dl2_adapter_cache.pop(link.account_id)
+                    record_dl2_auth_failure(
+                        link.account_id,
+                        link.account_name,
+                        drive_key,
+                        "upstream_proxy_401_403",
+                    )
+                dl2_link_cache.clear()
+
+            def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
+                with SessionLocal() as fresh_db:
+                    refreshed, _, _, _ = resolve_for_redirect(
+                        fresh_db,
+                        drive_key,
+                        clean_path,
+                        user_agent=ua,
+                        nocache=True,
+                        is_head=False,
+                    )
+                    return refreshed.url, refreshed.upstream_headers
+
+            return await proxy_stream_response(
+                request,
+                drive_key=drive_key,
+                clean_path=clean_path,
+                fid=link.fid,
+                upstream_url=link.url,
+                upstream_headers=link.upstream_headers,
+                extra_headers=headers,
+                is_head=is_head,
+                on_auth_error=_evict_on_auth,
+                refresh_upstream=_refresh_upstream,
+            )
+        if is_head:
+            total_size, content_type = await asyncio.to_thread(
+                probe_redirect_head_meta,
+                link.url,
+                cached_size=link.size,
+                clean_path=clean_path,
+                user_agent=ua,
+            )
+            head_headers = dict(headers)
+            head_headers["Accept-Ranges"] = "bytes"
+            head_headers["Content-Type"] = content_type
+            if total_size is not None and total_size > 0:
+                head_headers["Content-Length"] = str(total_size)
+            return Response(status_code=200, headers=head_headers)
+        return RedirectResponse(url=link.url, status_code=307, headers=headers)
+    except Dl2Error as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        dl2_stats.record_error(drive=drive_key, code=exc.code, elapsed_ms=elapsed_ms)
+        raise ApiError(
+            code=exc.code,
+            message=exc.message,
+            http_status=exc.http_status,
+            detail=exc.detail,
+        ) from exc
+
+
+@stats_router.get("/stats", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl2_stats() -> dict[str, Any]:
+    """自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓与 warm_hit_ratio）。"""
+    return dl2_stats.snapshot()
+
+
+@stats_router.get("/health")
+def get_dl2_health(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """自研 /dl2/ 通道健康探针并预热已配置网盘的适配器实例缓存。"""
+    return warmup_dl2_adapters(db)
+
+
+@stats_router.get("/reverse-proxy/status", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl2_reverse_proxy_status() -> dict[str, Any]:
+    """v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（默认关闭零开销）。"""
+    return dl2_reverse_proxy.get_reverse_proxy_status()
+
+
+@stats_router.post("/reverse-proxy/reload", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl2_reverse_proxy_reload() -> dict[str, Any]:
+    """v2.33.0: 热重载可选纯 Python 反代 302 插件监听器。"""
+    return dl2_reverse_proxy.reload_reverse_proxy()
+
+
+@stats_router.post("/resolve", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl2_resolve(
+    payload: Dl2ResolveIn,
+    include_account: int = Query(default=0, ge=0, le=1),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """v2.31.1: 标准直链解析 API（默认不暴露账号名，附带 expires_in / expires_at，绝不透出上游 Cookie）。"""
+    drive_key = str(payload.drive or "").strip().lower()
+    try:
+        if not is_dl2_enabled():
+            raise Dl2DisabledError()
+        clean_path = normalize_dl2_path(payload.path)
+        link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
+            db,
+            drive_key,
+            clean_path,
+            user_agent=str(payload.user_agent or ""),
+            nocache=bool(payload.nocache),
+            is_head=False,
+        )
+        encoded_path = "/".join(quote(seg, safe="-._~") for seg in clean_path.split("/"))
+        proxy_url = f"/dl2/{drive_key}/{encoded_path}"
+        now_ts = time.time()
+        spec = DL2_DRIVE_SPECS.get(drive_key)
+        fallback_ttl = min(get_dl2_cache_ttl(), spec.default_ttl if spec else 600)
+        exp_ts = float(link.expires_at or 0.0)
+        if exp_ts <= now_ts:
+            exp_ts = now_ts + fallback_ttl
+        expires_in = max(1, int(exp_ts - now_ts))
+        expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body: dict[str, Any] = {
+            "ok": True,
+            "drive": drive_key,
+            "mode": link.mode,
+            "url": link.url if link.mode == "redirect" else proxy_url,
+            "proxy_url": proxy_url,
+            "headers_required": link.mode == "proxy",
+            "fid": link.fid,
+            "account_id": int(link.account_id or 0),
+            "expires_in": expires_in,
+            "expires_at": expires_at,
+            "cache_state": cache_state,
+            "resolve_ms": resolve_ms,
+            "hop_ms": hop_ms,
+        }
+        if int(include_account or 0) == 1:
+            body["account_name"] = link.account_name
+        return body
+    except Dl2Error as exc:
+        raise ApiError(
+            code=exc.code,
+            message=exc.message,
+            http_status=exc.http_status,
+            detail=exc.detail,
+        ) from exc

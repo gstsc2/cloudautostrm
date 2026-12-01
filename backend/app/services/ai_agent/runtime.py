@@ -1,0 +1,751 @@
+"""v2.29.0 AI 智能体（Agent）ReAct 执行引擎、会话管理与三档分级审批闭环。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import logging
+import re
+import time
+import uuid
+from typing import Any
+
+import requests
+from sqlalchemy import delete, desc, select
+from sqlalchemy.orm import Session
+
+from app.core.deps import CurrentUser
+from app.core.errors import bad_request, not_found
+from app.models.ai_agent import AgentActionApproval, AgentMessage, AgentSession
+from app.services import audit
+from app.services.ai_agent.config import AgentConfig, load_agent_config
+from app.services.ai_agent.tools import (
+    TOOL_MAP,
+    execute_tool,
+    get_openai_tools_for_user,
+    truncate_tool_output,
+)
+
+logger = logging.getLogger(__name__)
+
+_MAX_HISTORY_MESSAGES = 30
+_JSON_TOOL_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+def _utc_iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except Exception as exc:
+        logger.debug("解析 Agent JSON 字段失败，回退默认值: %s", exc)
+        return fallback
+
+
+def _serialize_session(row: AgentSession, *, pending_count: int = 0) -> dict[str, Any]:
+    return {
+        "id": int(row.id),
+        "title": str(row.title or "新对话"),
+        "pending_approvals": int(pending_count),
+        "created_at": _utc_iso(row.created_at),
+        "updated_at": _utc_iso(row.updated_at),
+    }
+
+
+def _serialize_message(row: AgentMessage) -> dict[str, Any]:
+    return {
+        "id": int(row.id),
+        "session_id": int(row.session_id),
+        "role": str(row.role),
+        "content": row.content or "",
+        "tool_calls": _safe_json_loads(row.tool_calls_json, None),
+        "tool_name": row.tool_name,
+        "tool_call_id": row.tool_call_id,
+        "meta": _safe_json_loads(row.meta_json, None),
+        "created_at": _utc_iso(row.created_at),
+    }
+
+
+def _serialize_approval(row: AgentActionApproval) -> dict[str, Any]:
+    return {
+        "id": int(row.id),
+        "session_id": int(row.session_id),
+        "tool_call_id": str(row.tool_call_id),
+        "tool_name": str(row.tool_name),
+        "risk_level": str(row.risk_level),
+        "title": str(row.title),
+        "summary": row.summary or "",
+        "arguments": _safe_json_loads(row.arguments_json, {}),
+        "status": str(row.status),
+        "result": _safe_json_loads(row.result_json, None),
+        "decided_at": _utc_iso(row.decided_at),
+        "created_at": _utc_iso(row.created_at),
+    }
+
+
+# =============================================================================
+# 会话 CRUD
+# =============================================================================
+
+
+def list_sessions(db: Session, current: CurrentUser, *, limit: int = 40) -> list[dict[str, Any]]:
+    uid = int(current.user.id)
+    rows = (
+        db.execute(
+            select(AgentSession)
+            .where(AgentSession.user_id == uid)
+            .order_by(desc(AgentSession.updated_at), desc(AgentSession.id))
+            .limit(max(1, min(100, int(limit))))
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return []
+    session_ids = [int(r.id) for r in rows]
+    pending_rows = (
+        db.execute(
+            select(AgentActionApproval.session_id).where(
+                AgentActionApproval.session_id.in_(session_ids),
+                AgentActionApproval.status == "pending",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    pending_map: dict[int, int] = {}
+    for sid in pending_rows:
+        pending_map[int(sid)] = pending_map.get(int(sid), 0) + 1
+    return [_serialize_session(r, pending_count=pending_map.get(int(r.id), 0)) for r in rows]
+
+
+def create_session(db: Session, current: CurrentUser, *, title: str | None = None) -> dict[str, Any]:
+    clean_title = str(title or "").strip()[:180] or "新对话"
+    row = AgentSession(user_id=int(current.user.id), title=clean_title)
+    db.add(row)
+    db.flush()
+    db.commit()
+    db.refresh(row)
+    return _serialize_session(row, pending_count=0)
+
+
+def _get_owned_session(db: Session, current: CurrentUser, session_id: int) -> AgentSession:
+    row = db.get(AgentSession, int(session_id))
+    if row is None or int(row.user_id) != int(current.user.id):
+        raise not_found("AI_AGENT_SESSION_NOT_FOUND", f"智能体会话 #{session_id} 不存在")
+    return row
+
+
+def get_session_detail(db: Session, current: CurrentUser, session_id: int) -> dict[str, Any]:
+    sess = _get_owned_session(db, current, session_id)
+    msgs = (
+        db.execute(
+            select(AgentMessage)
+            .where(AgentMessage.session_id == int(sess.id))
+            .order_by(AgentMessage.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    approvals = (
+        db.execute(
+            select(AgentActionApproval)
+            .where(AgentActionApproval.session_id == int(sess.id))
+            .order_by(AgentActionApproval.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    pending_count = sum(1 for a in approvals if a.status == "pending")
+    return {
+        "session": _serialize_session(sess, pending_count=pending_count),
+        "messages": [_serialize_message(m) for m in msgs],
+        "approvals": [_serialize_approval(a) for a in approvals],
+    }
+
+
+def delete_session(db: Session, current: CurrentUser, session_id: int) -> dict[str, Any]:
+    sess = _get_owned_session(db, current, session_id)
+    sid = int(sess.id)
+    db.execute(delete(AgentActionApproval).where(AgentActionApproval.session_id == sid))
+    db.execute(delete(AgentMessage).where(AgentMessage.session_id == sid))
+    db.delete(sess)
+    db.commit()
+    return {"ok": True, "deleted_session_id": sid}
+
+
+# =============================================================================
+# LLM 调用与 ReAct 编排
+# =============================================================================
+
+
+def _build_system_prompt(cfg: AgentConfig, *, fallback_json_mode: bool = False, tools_schema: list[dict[str, Any]] | None = None) -> str:
+    base = (
+        "你是 cloudautostrm 的内置 AI 运维与媒体库智能体助手，可以通过调用系统工具直接帮助用户管理与操作整个项目。\n"
+        "核心行为准则：\n"
+        "1. 严禁编造网盘路径、任务 ID、账号名或检查结果；不确定时先调用只读查询工具核实。\n"
+        "2. 对于重命名（library_repair / renumber）、整理（monitor_organize）、跨盘搬运（migrate）或删除（delete_library_media），优先先执行 dry_run=true / preview 预览给用户看清楚影响范围，再在用户确认后执行真实变更。\n"
+        "3. 系统内置三档安全闸门：只读工具会自动执行；中危/高危工具在需要确认时会被系统自动挂起并弹出确认卡片，此时请简洁明了地提示用户核对卡片并点击「批准执行」。\n"
+        "4. 用简洁、结构化的中文回复，重点数据（文件数、体积、状态、耗时、报错原因）清晰列出。"
+    )
+    if cfg.system_prompt_extra:
+        base += f"\n\n用户补充偏好：\n{cfg.system_prompt_extra}"
+    if fallback_json_mode and tools_schema:
+        tool_briefs = [
+            f"- {t['function']['name']}: {t['function']['description']} | params={json.dumps(t['function']['parameters'], ensure_ascii=False)}"
+            for t in tools_schema
+        ]
+        base += (
+            "\n\n【工具调用兼容协议】当前模型网关不支持原生 Function Calling。若需调用工具，请只输出一个 ```json 代码块，格式为："
+            '{"tool_call": {"name": "工具名", "arguments": {}}}\n'
+            "可用工具列表：\n" + "\n".join(tool_briefs)
+        )
+    return base
+
+
+def _build_openai_messages(db: Session, session_id: int, system_prompt: str, *, include_tool_roles: bool = True) -> list[dict[str, Any]]:
+    rows = (
+        db.execute(
+            select(AgentMessage)
+            .where(AgentMessage.session_id == int(session_id))
+            .order_by(AgentMessage.id.desc())
+            .limit(_MAX_HISTORY_MESSAGES)
+        )
+        .scalars()
+        .all()
+    )
+    rows.reverse()
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for row in rows:
+        role = str(row.role)
+        meta = _safe_json_loads(row.meta_json, {}) or {}
+        if role == "assistant" and isinstance(meta, dict) and meta.get("awaiting_approval"):
+            # UI 提示气泡不送入 LLM 上下文，保证 tool 消息严格紧跟带 tool_calls 的 assistant 消息
+            continue
+        if role == "user":
+            messages.append({"role": "user", "content": row.content or ""})
+        elif role == "assistant":
+            tc = _safe_json_loads(row.tool_calls_json, None)
+            if include_tool_roles and isinstance(tc, list) and tc:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": row.content or "",
+                        "tool_calls": tc,
+                    }
+                )
+            else:
+                messages.append({"role": "assistant", "content": row.content or ""})
+        elif role == "tool":
+            if include_tool_roles and row.tool_call_id:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(row.tool_call_id),
+                        "name": str(row.tool_name or "tool"),
+                        "content": row.content or "{}",
+                    }
+                )
+            else:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"[工具 `{row.tool_name or 'tool'}` 执行结果]\n{row.content or '{}'}",
+                    }
+                )
+    # 防止截断窗口开头落到孤立的 tool 消息导致 OpenAI 报 400
+    while len(messages) > 1 and messages[1].get("role") == "tool":
+        messages.pop(1)
+    return messages
+
+
+def _extract_fallback_tool_call(text: str) -> list[dict[str, Any]]:
+    if not text:
+        return []
+    m = _JSON_TOOL_BLOCK_RE.search(text)
+    raw = m.group(1) if m else text.strip()
+    if not raw.startswith("{"):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:
+        logger.debug("JSON 兼容模式未解析出 tool_call: %s", exc)
+        return []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("tool_call"), dict):
+        return []
+    tc = parsed["tool_call"]
+    name = str(tc.get("name") or "").strip()
+    args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+    if not name or name not in TOOL_MAP:
+        return []
+    return [
+        {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        }
+    ]
+
+
+def _call_llm_completion(
+    cfg: AgentConfig,
+    *,
+    messages: list[dict[str, Any]],
+    tools_schema: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], dict[str, Any], bool]:
+    """调用 OpenAI 兼容 `/chat/completions`，返回 (content, tool_calls, usage_meta, used_fallback)。"""
+    endpoint = f"{cfg.effective_base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {cfg.effective_api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": cfg.effective_model,
+        "messages": messages,
+        "temperature": cfg.temperature,
+    }
+    if tools_schema:
+        payload["tools"] = tools_schema
+        payload["tool_choice"] = "auto"
+
+    started = time.monotonic()
+    resp = requests.post(endpoint, headers=headers, json=payload, timeout=cfg.timeout)
+    used_fallback = False
+    if resp.status_code == 400 and tools_schema and "tool" in resp.text.lower():
+        # 自动降级到纯文本 JSON 工具调用兼容模式
+        logger.warning("AI Agent 网关不支持原生 tools 字段，降级为 JSON 工具调用兼容模式")
+        used_fallback = True
+        fb_msgs = [dict(m) for m in messages]
+        if fb_msgs and fb_msgs[0].get("role") == "system":
+            fb_msgs[0]["content"] = _build_system_prompt(cfg, fallback_json_mode=True, tools_schema=tools_schema)
+        fb_payload = {
+            "model": cfg.effective_model,
+            "messages": fb_msgs,
+            "temperature": cfg.temperature,
+        }
+        resp = requests.post(endpoint, headers=headers, json=fb_payload, timeout=cfg.timeout)
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code >= 400:
+        raise bad_request(
+            "AI_AGENT_UPSTREAM_ERROR",
+            f"大模型接口返回 HTTP {resp.status_code}：{resp.text[:300]}",
+        )
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise bad_request("AI_AGENT_UPSTREAM_ERROR", "大模型返回结果缺少 choices")
+    msg = choices[0].get("message") or {}
+    content = str(msg.get("content") or "").strip()
+    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+    if used_fallback and not tool_calls:
+        tool_calls = _extract_fallback_tool_call(content)
+        if tool_calls:
+            content = ""
+    meta = {
+        "model": str(data.get("model") or cfg.effective_model),
+        "latency_ms": elapsed_ms,
+        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else None,
+        "fallback_json_mode": used_fallback,
+    }
+    return content, tool_calls, meta, used_fallback
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    text = str(raw_args or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        logger.warning("解析模型工具调用参数 JSON 失败: %s", exc)
+        return {}
+
+
+def _run_agent_loop(
+    db: Session,
+    current: CurrentUser,
+    sess: AgentSession,
+    cfg: AgentConfig,
+) -> dict[str, Any]:
+    tools_schema = get_openai_tools_for_user(current)
+    system_prompt = _build_system_prompt(cfg)
+    created_messages: list[AgentMessage] = []
+    created_approvals: list[AgentActionApproval] = []
+    steps_used = 0
+    fallback_mode = False
+
+    while steps_used < cfg.max_tool_steps:
+        steps_used += 1
+        messages = _build_openai_messages(
+            db,
+            int(sess.id),
+            _build_system_prompt(cfg, fallback_json_mode=fallback_mode, tools_schema=tools_schema),
+            include_tool_roles=not fallback_mode,
+        )
+        # 写锁红线：发起 LLM HTTP 网络调用前提交并释放数据库事务
+        db.commit()
+        content, tool_calls, meta, used_fb = _call_llm_completion(
+            cfg,
+            messages=messages,
+            tools_schema=[] if fallback_mode else tools_schema,
+        )
+        if used_fb:
+            fallback_mode = True
+
+        if not tool_calls:
+            assistant_msg = AgentMessage(
+                session_id=int(sess.id),
+                role="assistant",
+                content=content or "已完成操作。",
+                meta_json=json.dumps(meta, ensure_ascii=False),
+            )
+            db.add(assistant_msg)
+            sess.updated_at = datetime.utcnow()
+            db.commit()
+            db.refresh(assistant_msg)
+            created_messages.append(assistant_msg)
+            break
+
+        # 规范化 tool_calls 并落库 assistant 消息
+        normalized_calls: list[dict[str, Any]] = []
+        for tc in tool_calls:
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+            name = str(fn.get("name") or "").strip()
+            args_str = fn.get("arguments")
+            if not isinstance(args_str, str):
+                args_str = json.dumps(args_str or {}, ensure_ascii=False)
+            normalized_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                }
+            )
+
+        assistant_msg = AgentMessage(
+            session_id=int(sess.id),
+            role="assistant",
+            content=content,
+            tool_calls_json=json.dumps(normalized_calls, ensure_ascii=False),
+            meta_json=json.dumps(meta, ensure_ascii=False),
+        )
+        db.add(assistant_msg)
+        db.flush()
+        created_messages.append(assistant_msg)
+
+        pending_in_this_turn: list[AgentActionApproval] = []
+        for tc in normalized_calls:
+            call_id = tc["id"]
+            tool_name = tc["function"]["name"]
+            args = _parse_tool_arguments(tc["function"]["arguments"])
+            spec = TOOL_MAP.get(tool_name)
+            if spec is None:
+                out_str = truncate_tool_output({"ok": False, "error": f"未知工具：{tool_name}"})
+                tmsg = AgentMessage(
+                    session_id=int(sess.id),
+                    role="tool",
+                    tool_name=tool_name,
+                    tool_call_id=call_id,
+                    content=out_str,
+                    meta_json=json.dumps({"risk_level": "read", "ok": False}, ensure_ascii=False),
+                )
+                db.add(tmsg)
+                db.flush()
+                created_messages.append(tmsg)
+                continue
+
+            risk = spec.resolve_risk(args)
+            needs_approval = (risk == "high") or (risk == "medium" and not cfg.auto_execute_medium)
+            if needs_approval:
+                title, summary = spec.build_approval_text(args)
+                approval = AgentActionApproval(
+                    session_id=int(sess.id),
+                    user_id=int(current.user.id),
+                    tool_call_id=call_id,
+                    tool_name=tool_name,
+                    risk_level=risk,
+                    title=title[:255],
+                    summary=summary,
+                    arguments_json=json.dumps(args, ensure_ascii=False),
+                    status="pending",
+                )
+                db.add(approval)
+                db.flush()
+                pending_in_this_turn.append(approval)
+                created_approvals.append(approval)
+            else:
+                t0 = time.monotonic()
+                db.commit()
+                result = execute_tool(db, current, tool_name, args)
+                cost_ms = int((time.monotonic() - t0) * 1000)
+                out_str = truncate_tool_output(result)
+                tmsg = AgentMessage(
+                    session_id=int(sess.id),
+                    role="tool",
+                    tool_name=tool_name,
+                    tool_call_id=call_id,
+                    content=out_str,
+                    meta_json=json.dumps(
+                        {"risk_level": risk, "latency_ms": cost_ms, "ok": bool(result.get("ok", True))},
+                        ensure_ascii=False,
+                    ),
+                )
+                db.add(tmsg)
+                db.flush()
+                created_messages.append(tmsg)
+
+        sess.updated_at = datetime.utcnow()
+        db.commit()
+
+        if pending_in_this_turn:
+            # 挂起等待用户点击「批准执行 / 拒绝」，向用户输出清晰汇总提示
+            lines = ["以下操作涉及写入或高危变更，已暂停等待你的确认："]
+            for ap in pending_in_this_turn:
+                badge = "高危" if ap.risk_level == "high" else "中危"
+                lines.append(f"- **[{badge}] {ap.title}**：{ap.summary}")
+            lines.append("\n请核对下方确认卡片，点击 **「批准执行」** 后我将继续完成，或点击 **「拒绝」** 取消。")
+            wait_msg = AgentMessage(
+                session_id=int(sess.id),
+                role="assistant",
+                content="\n".join(lines),
+                meta_json=json.dumps({"awaiting_approval": True, "approval_ids": [int(a.id) for a in pending_in_this_turn]}, ensure_ascii=False),
+            )
+            db.add(wait_msg)
+            sess.updated_at = datetime.utcnow()
+            db.commit()
+            db.refresh(wait_msg)
+            created_messages.append(wait_msg)
+            break
+    else:
+        limit_msg = AgentMessage(
+            session_id=int(sess.id),
+            role="assistant",
+            content=f"已达到单轮最大工具调用步数上限（{cfg.max_tool_steps} 步），为避免死循环已暂停。如需继续请直接告诉我。",
+            meta_json=json.dumps({"max_steps_reached": True}, ensure_ascii=False),
+        )
+        db.add(limit_msg)
+        sess.updated_at = datetime.utcnow()
+        db.commit()
+        db.refresh(limit_msg)
+        created_messages.append(limit_msg)
+
+    detail = get_session_detail(db, current, int(sess.id))
+    return {
+        "ok": True,
+        "session": detail["session"],
+        "new_messages": [_serialize_message(m) for m in created_messages],
+        "new_approvals": [_serialize_approval(a) for a in created_approvals],
+        "messages": detail["messages"],
+        "approvals": detail["approvals"],
+    }
+
+
+def send_chat_message(
+    db: Session,
+    current: CurrentUser,
+    *,
+    session_id: int,
+    content: str,
+) -> dict[str, Any]:
+    text = str(content or "").strip()
+    if not text:
+        raise bad_request("AI_AGENT_EMPTY_MESSAGE", "消息内容不能为空")
+    cfg = load_agent_config(db)
+    if not cfg.enabled:
+        raise bad_request("AI_AGENT_DISABLED", "AI 智能体功能未启用，请先在智能体设置中开启")
+    if not cfg.available:
+        raise bad_request(
+            "AI_AGENT_NOT_CONFIGURED",
+            "尚未配置可用的大模型 API（请先在「设置 → AI 识别」配置，或在智能体设置中填写独立 API）",
+        )
+
+    sess = _get_owned_session(db, current, session_id)
+    # 如有未决审批卡片，提醒用户先处理（避免 tool_call_id 悬挂导致 OpenAI 400）
+    pending = (
+        db.execute(
+            select(AgentActionApproval).where(
+                AgentActionApproval.session_id == int(sess.id),
+                AgentActionApproval.status == "pending",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if pending:
+        raise bad_request(
+            "AI_AGENT_APPROVAL_PENDING",
+            f"当前会话还有 {len(pending)} 项待确认操作，请先点击「批准执行」或「拒绝」后再继续对话",
+        )
+
+    if sess.title == "新对话":
+        sess.title = text.replace("\n", " ")[:40]
+    user_msg = AgentMessage(
+        session_id=int(sess.id),
+        role="user",
+        content=text,
+    )
+    db.add(user_msg)
+    sess.updated_at = datetime.utcnow()
+    db.commit()
+    return _run_agent_loop(db, current, sess, cfg)
+
+
+def approve_action(
+    db: Session,
+    current: CurrentUser,
+    *,
+    approval_id: int,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> dict[str, Any]:
+    ap = db.get(AgentActionApproval, int(approval_id))
+    if ap is None or int(ap.user_id) != int(current.user.id):
+        raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
+    if ap.status != "pending":
+        raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", f"该操作已处理（当前状态：{ap.status}）")
+
+    sess = _get_owned_session(db, current, int(ap.session_id))
+    args = _safe_json_loads(ap.arguments_json, {})
+    ap.status = "approved"
+    ap.decided_by = int(current.user.id)
+    ap.decided_at = datetime.utcnow()
+    db.commit()
+
+    t0 = time.monotonic()
+    result = execute_tool(db, current, str(ap.tool_name), args)
+    cost_ms = int((time.monotonic() - t0) * 1000)
+    ok_flag = bool(result.get("ok", True))
+
+    ap = db.get(AgentActionApproval, int(approval_id))
+    if ap is not None:
+        ap.status = "executed" if ok_flag else "failed"
+        ap.result_json = truncate_tool_output(result)
+
+    audit.write_audit_log(
+        db,
+        actor_user_id=int(current.user.id),
+        action=f"ai_agent.approve.{ap.tool_name if ap else 'tool'}",
+        target_type="ai_agent_approval",
+        target_id=str(approval_id),
+        ip=ip,
+        user_agent=user_agent,
+        success=ok_flag,
+        detail=f"session_id={sess.id} latency_ms={cost_ms}",
+    )
+
+    tmsg = AgentMessage(
+        session_id=int(sess.id),
+        role="tool",
+        tool_name=str(ap.tool_name if ap else "tool"),
+        tool_call_id=str(ap.tool_call_id if ap else ""),
+        content=truncate_tool_output(result),
+        meta_json=json.dumps(
+            {"risk_level": str(ap.risk_level if ap else "medium"), "approved": True, "latency_ms": cost_ms, "ok": ok_flag},
+            ensure_ascii=False,
+        ),
+    )
+    db.add(tmsg)
+    sess.updated_at = datetime.utcnow()
+    db.commit()
+
+    # 若同会话没有其它待审批项且 LLM 可用，自动让智能体总结执行结果
+    still_pending = (
+        db.execute(
+            select(AgentActionApproval).where(
+                AgentActionApproval.session_id == int(sess.id),
+                AgentActionApproval.status == "pending",
+            )
+        )
+        .scalars()
+        .first()
+    )
+    cfg = load_agent_config(db)
+    if still_pending is None and cfg.available:
+        return _run_agent_loop(db, current, sess, cfg)
+
+    detail = get_session_detail(db, current, int(sess.id))
+    return {
+        "ok": True,
+        "session": detail["session"],
+        "new_messages": [_serialize_message(tmsg)],
+        "new_approvals": [],
+        "messages": detail["messages"],
+        "approvals": detail["approvals"],
+    }
+
+
+def reject_action(
+    db: Session,
+    current: CurrentUser,
+    *,
+    approval_id: int,
+    reason: str | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> dict[str, Any]:
+    ap = db.get(AgentActionApproval, int(approval_id))
+    if ap is None or int(ap.user_id) != int(current.user.id):
+        raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
+    if ap.status != "pending":
+        raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", f"该操作已处理（当前状态：{ap.status}）")
+
+    sess = _get_owned_session(db, current, int(ap.session_id))
+    clean_reason = str(reason or "").strip() or "用户拒绝执行该操作"
+    ap.status = "rejected"
+    ap.decided_by = int(current.user.id)
+    ap.decided_at = datetime.utcnow()
+    ap.result_json = json.dumps({"ok": False, "rejected": True, "reason": clean_reason}, ensure_ascii=False)
+
+    audit.write_audit_log(
+        db,
+        actor_user_id=int(current.user.id),
+        action=f"ai_agent.reject.{ap.tool_name}",
+        target_type="ai_agent_approval",
+        target_id=str(approval_id),
+        ip=ip,
+        user_agent=user_agent,
+        success=True,
+        detail=clean_reason[:200],
+    )
+
+    tmsg = AgentMessage(
+        session_id=int(sess.id),
+        role="tool",
+        tool_name=str(ap.tool_name),
+        tool_call_id=str(ap.tool_call_id),
+        content=json.dumps({"ok": False, "rejected_by_user": True, "reason": clean_reason}, ensure_ascii=False),
+        meta_json=json.dumps({"risk_level": str(ap.risk_level), "rejected": True, "ok": False}, ensure_ascii=False),
+    )
+    reply_msg = AgentMessage(
+        session_id=int(sess.id),
+        role="assistant",
+        content=f"已按你的决定取消执行「{ap.title}」（未产生任何变更）。如需调整参数或换一种方案，随时告诉我。",
+        meta_json=json.dumps({"rejected_approval_id": int(ap.id)}, ensure_ascii=False),
+    )
+    db.add(tmsg)
+    db.add(reply_msg)
+    sess.updated_at = datetime.utcnow()
+    db.commit()
+
+    detail = get_session_detail(db, current, int(sess.id))
+    return {
+        "ok": True,
+        "session": detail["session"],
+        "new_messages": [_serialize_message(tmsg), _serialize_message(reply_msg)],
+        "new_approvals": [],
+        "messages": detail["messages"],
+        "approvals": detail["approvals"],
+    }

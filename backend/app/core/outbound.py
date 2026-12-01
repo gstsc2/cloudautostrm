@@ -1,0 +1,382 @@
+"""F-055: 出站代理配置、作用域匹配、内网直连放行与连通性测试。"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import threading
+import time
+from typing import Any
+from urllib.parse import quote, urlparse, urlunparse
+
+import requests
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.net_safety import is_masked_secret_placeholder, mask_secret_value, validate_outbound_url
+from app.models.system_config import SystemConfig
+
+logger = logging.getLogger(__name__)
+
+OUTBOUND_PROXY_CONFIG_KEY = "outbound_proxy"
+
+ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "subreq", "juying", "re0")
+
+DEFAULT_NO_PROXY: list[str] = [
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "172.17.0.1",
+    "host.docker.internal",
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    ".local",
+]
+
+DEFAULT_OUTBOUND_PROXY_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "url": "",
+    "username": "",
+    "password": "",
+    "scope": ["drive_api", "tmdb", "subreq"],
+    "no_proxy": list(DEFAULT_NO_PROXY),
+    "timeout_s": 15.0,
+}
+
+_cache_lock = threading.Lock()
+_cached_config: dict[str, Any] | None = None
+_last_egress_probe: dict[str, Any] = {}
+
+
+def _normalize_proxy_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError("代理协议仅支持 http://、https://、socks5://、socks5h://")
+    if not parsed.hostname:
+        raise ValueError("代理地址缺少主机名")
+    # 复用 SSRF 校验（封禁云元数据 IP、Docker API 端口等危险目标，允许局域网代理如 OpenClash）
+    check_url = url
+    if scheme in {"socks5", "socks5h"}:
+        check_url = urlunparse(parsed._replace(scheme="http"))
+    validate_outbound_url(check_url)
+    return url
+
+
+def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    data = dict(DEFAULT_OUTBOUND_PROXY_CONFIG)
+    if isinstance(raw, dict):
+        data["enabled"] = bool(raw.get("enabled", False))
+        data["url"] = str(raw.get("url") or "").strip()
+        data["username"] = str(raw.get("username") or "").strip()
+        data["password"] = str(raw.get("password") or "")
+        scopes = raw.get("scope")
+        if isinstance(scopes, list):
+            cleaned_scopes = [str(s).strip() for s in scopes if str(s).strip() in ALLOWED_SCOPES]
+            data["scope"] = cleaned_scopes
+        no_proxy = raw.get("no_proxy")
+        if isinstance(no_proxy, list):
+            cleaned_np = [str(x).strip() for x in no_proxy if str(x).strip()]
+            data["no_proxy"] = cleaned_np or list(DEFAULT_NO_PROXY)
+        try:
+            timeout_s = float(raw.get("timeout_s", 15.0))
+        except (TypeError, ValueError):
+            timeout_s = 15.0
+        data["timeout_s"] = max(2.0, min(60.0, timeout_s))
+    return data
+
+
+def load_outbound_proxy_config(db: Session | None = None) -> dict[str, Any]:
+    global _cached_config
+    if db is None:
+        with _cache_lock:
+            if _cached_config is not None:
+                return dict(_cached_config)
+        return dict(DEFAULT_OUTBOUND_PROXY_CONFIG)
+
+    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == OUTBOUND_PROXY_CONFIG_KEY)).scalars().first()
+    raw: dict[str, Any] | None = None
+    if row and row.config_json:
+        try:
+            parsed = json.loads(row.config_json)
+            if isinstance(parsed, dict):
+                raw = parsed
+        except Exception:
+            logger.warning("解析 outbound_proxy 配置失败", exc_info=True)
+    cfg = _normalize_config(raw)
+    with _cache_lock:
+        _cached_config = dict(cfg)
+    return cfg
+
+
+def mask_outbound_proxy_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    out = dict(cfg)
+    pwd = str(out.get("password") or "")
+    out["has_password"] = bool(pwd)
+    out["password"] = "***" if pwd else ""
+    out["allowed_scopes"] = list(ALLOWED_SCOPES)
+    return out
+
+
+def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    global _cached_config
+    existing = load_outbound_proxy_config(db)
+    merged = dict(existing)
+
+    if "enabled" in payload and payload["enabled"] is not None:
+        merged["enabled"] = bool(payload["enabled"])
+    if "url" in payload and payload["url"] is not None:
+        url = str(payload["url"]).strip()
+        merged["url"] = _normalize_proxy_url(url) if url else ""
+    if "username" in payload and payload["username"] is not None:
+        merged["username"] = str(payload["username"]).strip()
+    if "password" in payload and payload["password"] is not None:
+        raw_pwd = str(payload["password"])
+        if is_masked_secret_placeholder(raw_pwd):
+            merged["password"] = existing.get("password", "")
+        else:
+            merged["password"] = raw_pwd
+    if "scope" in payload and isinstance(payload["scope"], list):
+        merged["scope"] = [str(s).strip() for s in payload["scope"] if str(s).strip() in ALLOWED_SCOPES]
+    if "no_proxy" in payload and isinstance(payload["no_proxy"], list):
+        merged["no_proxy"] = [str(x).strip() for x in payload["no_proxy"] if str(x).strip()] or list(DEFAULT_NO_PROXY)
+    if "timeout_s" in payload and payload["timeout_s"] is not None:
+        merged["timeout_s"] = max(2.0, min(60.0, float(payload["timeout_s"])))
+
+    if merged["enabled"] and not merged["url"]:
+        raise ValueError("启用出站代理时必须填写有效的代理地址")
+    if merged["url"]:
+        merged["url"] = _normalize_proxy_url(merged["url"])
+
+    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == OUTBOUND_PROXY_CONFIG_KEY)).scalars().first()
+    serialized = json.dumps(merged, ensure_ascii=False)
+    if row is None:
+        row = SystemConfig(config_key=OUTBOUND_PROXY_CONFIG_KEY, config_json=serialized)
+        db.add(row)
+    else:
+        row.config_json = serialized
+    db.flush()
+
+    with _cache_lock:
+        _cached_config = dict(merged)
+    return merged
+
+
+def _inject_auth_into_proxy_url(url: str, username: str, password: str) -> str:
+    if not username and not password:
+        return url
+    parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        return url
+    userinfo = quote(username, safe="")
+    if password:
+        userinfo = f"{userinfo}:{quote(password, safe='')}"
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{userinfo}@{host}"
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+def is_no_proxy_target(target_url: str | None, no_proxy_entries: list[str] | None) -> bool:
+    if not target_url:
+        return False
+    parsed = urlparse(str(target_url))
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    entries = no_proxy_entries or DEFAULT_NO_PROXY
+    ip_obj = None
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    for raw_rule in entries:
+        rule = str(raw_rule or "").strip().lower()
+        if not rule:
+            continue
+        if rule == "*":
+            return True
+        if "/" in rule and ip_obj is not None:
+            try:
+                if ip_obj in ipaddress.ip_network(rule, strict=False):
+                    return True
+            except ValueError:
+                continue
+            continue
+        if host == rule:
+            return True
+        if rule.startswith(".") and (host.endswith(rule) or host == rule.lstrip(".")):
+            return True
+        if not rule.startswith(".") and host.endswith(f".{rule}"):
+            return True
+    return False
+
+
+def build_proxies(
+    scope: str,
+    *,
+    target_url: str | None = None,
+    db: Session | None = None,
+    override_cfg: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
+    cfg = _normalize_config(override_cfg) if override_cfg is not None else load_outbound_proxy_config(db)
+    if not cfg.get("enabled") or not cfg.get("url"):
+        return None
+    if scope and scope not in (cfg.get("scope") or []):
+        return None
+    if target_url and is_no_proxy_target(target_url, cfg.get("no_proxy")):
+        return None
+    eff_url = _inject_auth_into_proxy_url(
+        str(cfg["url"]),
+        str(cfg.get("username") or ""),
+        str(cfg.get("password") or ""),
+    )
+    return {"http": eff_url, "https": eff_url}
+
+
+def apply_outbound_proxies(
+    session: requests.Session,
+    scope: str,
+    *,
+    target_url: str | None = None,
+    db: Session | None = None,
+) -> bool:
+    proxies = build_proxies(scope, target_url=target_url, db=db)
+    if not proxies:
+        return False
+    session.proxies.update(proxies)
+    return True
+
+
+def test_outbound_proxy(
+    db: Session,
+    *,
+    override: dict[str, Any] | None = None,
+    test_url: str | None = None,
+) -> dict[str, Any]:
+    """测试当前或临时代理配置连通性并返回出口公网 IP 与耗时。"""
+    global _last_egress_probe
+    base_cfg = load_outbound_proxy_config(db)
+    eff_cfg = dict(base_cfg)
+    if isinstance(override, dict):
+        if "enabled" in override and override["enabled"] is not None:
+            eff_cfg["enabled"] = bool(override["enabled"])
+        if "url" in override and override["url"] is not None:
+            u = str(override["url"]).strip()
+            eff_cfg["url"] = _normalize_proxy_url(u) if u else ""
+        if "username" in override and override["username"] is not None:
+            eff_cfg["username"] = str(override["username"]).strip()
+        if "password" in override and override["password"] is not None:
+            p = str(override["password"])
+            if not is_masked_secret_placeholder(p):
+                eff_cfg["password"] = p
+        if "timeout_s" in override and override["timeout_s"] is not None:
+            eff_cfg["timeout_s"] = max(2.0, min(30.0, float(override["timeout_s"])))
+
+    probe_urls = [str(test_url).strip()] if test_url else [
+        "https://api.ipify.org?format=json",
+        "https://ifconfig.me/ip",
+    ]
+    for candidate in probe_urls:
+        validate_outbound_url(candidate)
+
+    use_proxy = bool(eff_cfg.get("enabled") and eff_cfg.get("url"))
+    proxies = None
+    if use_proxy:
+        proxy_url = _inject_auth_into_proxy_url(
+            str(eff_cfg["url"]),
+            str(eff_cfg.get("username") or ""),
+            str(eff_cfg.get("password") or ""),
+        )
+        proxies = {"http": proxy_url, "https": proxy_url}
+
+    timeout_s = min(float(eff_cfg.get("timeout_s") or 10.0), 15.0)
+    started = time.monotonic()
+    last_err = ""
+    error_code = ""
+    egress_ip = ""
+
+    for candidate in probe_urls:
+        try:
+            resp = requests.get(
+                candidate,
+                proxies=proxies,
+                timeout=timeout_s,
+                headers={"User-Agent": "cloudautostrm/2.6.0"},
+            )
+            resp.raise_for_status()
+            text = (resp.text or "").strip()
+            if text.startswith("{"):
+                parsed = resp.json()
+                egress_ip = str(parsed.get("ip") or parsed.get("origin") or "").strip()
+            else:
+                egress_ip = text.splitlines()[0].strip()[:64]
+            latency_ms = int((time.monotonic() - started) * 1000)
+            result = {
+                "ok": True,
+                "mode": "proxy" if use_proxy else "direct",
+                "proxy_url_masked": mask_secret_value(eff_cfg["url"]) if use_proxy else "",
+                "egress_ip": egress_ip,
+                "latency_ms": latency_ms,
+                "probe_url": candidate,
+                "message": f"{'代理' if use_proxy else '直连'}测试成功，出口 IP：{egress_ip or '未知'}（{latency_ms} ms）",
+            }
+            _last_egress_probe = dict(result)
+            return result
+        except requests.exceptions.ProxyError as exc:
+            error_code = "OUTBOUND_PROXY_UNREACHABLE"
+            last_err = f"出站代理不可达：{exc}"
+            break
+        except requests.exceptions.RequestException as exc:
+            error_code = "OUTBOUND_PROXY_UNREACHABLE" if use_proxy else "OUTBOUND_DIRECT_FAILED"
+            last_err = str(exc)
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    result = {
+        "ok": False,
+        "mode": "proxy" if use_proxy else "direct",
+        "proxy_url_masked": mask_secret_value(eff_cfg["url"]) if use_proxy else "",
+        "egress_ip": "",
+        "latency_ms": latency_ms,
+        "error_code": error_code or "OUTBOUND_TEST_FAILED",
+        "error": last_err[:500],
+        "message": f"{'代理' if use_proxy else '直连'}测试失败：{last_err[:200]}",
+    }
+    _last_egress_probe = dict(result)
+    return result
+
+
+def get_egress_status(db: Session) -> dict[str, Any]:
+    cfg = load_outbound_proxy_config(db)
+    return {
+        "mode": "proxy" if (cfg.get("enabled") and cfg.get("url")) else "direct",
+        "enabled": bool(cfg.get("enabled")),
+        "url": cfg.get("url") or "",
+        "scope": cfg.get("scope") or [],
+        "no_proxy": cfg.get("no_proxy") or [],
+        "timeout_s": cfg.get("timeout_s", 15.0),
+        "last_probe": dict(_last_egress_probe) if _last_egress_probe else None,
+    }
+
+
+__all__ = [
+    "ALLOWED_SCOPES",
+    "DEFAULT_NO_PROXY",
+    "apply_outbound_proxies",
+    "build_proxies",
+    "get_egress_status",
+    "is_no_proxy_target",
+    "load_outbound_proxy_config",
+    "mask_outbound_proxy_config",
+    "save_outbound_proxy_config",
+    "test_outbound_proxy",
+]

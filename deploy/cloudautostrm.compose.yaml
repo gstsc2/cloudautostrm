@@ -1,0 +1,92 @@
+# =============================================================================
+# cloudautostrm 全功能单容器部署（SQLite 默认模式）
+#
+# 包含能力：
+#   - 网盘追剧转存 / 多网盘同步 / 目录缓存 / 跨进程令牌锁 / 执行日志 v2
+#   - 云盘 & 本地监控整理（人工校对看板 / 质量预检 / 伴随字幕 / 洗版 / 后处理链）
+#   - 独立 STRM NFO 刮削器 / 外部媒体库目标（Emby / Plex / 飞牛完整协议）
+#   - 内置 dl302（302 直链 / CAS / STRM）+ Nginx /dl/ 播放遥测采集
+#   - 多源订阅（豆瓣 / MoviePilot）/ HDHive / 求片审批与 Bot Webhook
+#   - 工作流编排引擎（9 大模块 / Cron / 追剧钩子 / Webhook）与多角色 RBAC
+#
+# 快速启动：
+#   1. 准备镜像（二选一）：
+#        ./build-image.sh                                  # 从源码或构建包构建 cloudautostrm:latest
+#        # 或直接管道构建：docker build -t cloudautostrm:latest - < cloudautostrm-build-context.tar.gz
+#   2. 启动服务：
+#        mkdir -p data strm
+#        docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
+#   3. 查看状态与日志：
+#        docker compose -f cloudautostrm.compose.yaml -p cloudautostrm ps
+#        docker compose -f cloudautostrm.compose.yaml -p cloudautostrm logs -f
+#   4. 停止服务：
+#        docker compose -f cloudautostrm.compose.yaml -p cloudautostrm down
+#
+# 提示：可通过同目录 .env 文件覆盖端口与路径（参考 .env.example）。
+# =============================================================================
+
+services:
+  cloudautostrm:
+    image: ${CLOUDAUTOSTRM_IMAGE:-cloudautostrm:latest}
+    # 若在包含 .. 源码目录的环境直接本地构建，可取消下面 build 注释后执行 up -d --build
+    # build:
+    #   context: ..
+    #   dockerfile: Dockerfile
+    #   args:
+    #     TARGETARCH: amd64
+    #     BUILD_TAG: latest
+    container_name: cloudautostrm
+    restart: unless-stopped
+    ports:
+      # 管理后台 + API + 302 直链（/dl/）；默认宿主 5116 防冲突，独立部署可在 .env 改为 5115
+      - "${WEB_PORT:-5116}:5115"
+      # dl302 播放器反代端口（STRM 走反代模式时使用）
+      - "${PROXY_PORT:-5226}:5225"
+    extra_hosts:
+      # 方便容器内通过 host.docker.internal 访问宿主机上的 Emby / MoviePilot / AI 网关
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-1}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+
+      # 数据库（SQLite 默认落盘至 /app/backend/data/app.db 与 dl302.db）
+      DB_DRIVER: sqlite
+
+      # 追剧与扫描防风控限流
+      DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS: "${DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS:-30}"
+      DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS: "${DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS:-300}"
+      DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS: "${DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS:-0}"
+      DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "${DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND:-1.0}"
+
+      # 302 播放遥测（Nginx /dl/ 自动写 JSON 访问日志，后台定时增量写入 playback_records）
+      DL302_PLAYBACK_LOG_PATH: ${DL302_PLAYBACK_LOG_PATH:-/app/backend/data/dl302_access.log}
+
+      # AI 兜底：默认留空不注入，推荐直接在网页「监控整理 → AI 兜底」或「设置 → AI 识别配置」里配；仍可用以下变量做首启引导
+      MONITOR_AI_ENABLED: "${MONITOR_AI_ENABLED:-}"
+      MONITOR_AI_BASE_URL: "${MONITOR_AI_BASE_URL:-}"
+      MONITOR_AI_MODEL: "${MONITOR_AI_MODEL:-}"
+      MONITOR_AI_API_KEY: "${MONITOR_AI_API_KEY:-}"
+      MONITOR_AI_TIMEOUT: "${MONITOR_AI_TIMEOUT:-}"
+      MONITOR_AI_MIN_CONFIDENCE: "${MONITOR_AI_MIN_CONFIDENCE:-}"
+      MONITOR_AI_MAX_CANDIDATES: "${MONITOR_AI_MAX_CANDIDATES:-}"
+    volumes:
+      # 持久化数据目录（务必独立挂载，勿与其它旧实例共享同一 data 目录）
+      - ${DATA_DIR:-./data}:/app/backend/data
+      # STRM 文件 + NFO / 海报 / 背景图落地目录（dl302 默认 StrmRootDir=/strm）
+      # ⚠️ 若宿主机同时运行旧实例，切勿将两个实例同时挂载到同一宿主机 STRM 目录写盘
+      - ${STRM_DIR:-./strm}:/strm
+      # 可选：本地媒体目录挂载（F-085：启用「本地目录监控整理 local 源」时取消注释，建议只读 :ro；容器内默认指向 /media）
+      # - ${MEDIA_DIR:-/vol2/1000/Media}:/media:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

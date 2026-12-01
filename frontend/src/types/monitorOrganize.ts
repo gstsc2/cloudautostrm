@@ -1,0 +1,495 @@
+/**
+ * 监控整理（云盘目录监控 → 识别 → 分类 → 重命名 → 入库）的前端类型。
+ *
+ * 字段以后端为准：
+ * - backend/app/schemas/monitor_organize.py
+ * - backend/app/api/routes/monitor_organize.py
+ * - backend/app/services/monitor_organize/classify.py（分类规则 match 语义）
+ */
+
+/** 运行模式：dry_run 只出计划表，apply 才真动网盘 */
+export type MonitorOrganizeRunMode = 'dry_run' | 'apply'
+
+/** 冲突策略：skip 跳过 / replace 覆盖 / coexist 共存 / redundant 移入冗余区 */
+export type MonitorConflictPolicy = 'skip' | 'replace' | 'coexist' | 'redundant'
+
+/** 媒体类型：auto 自动判断 / movie 强制电影 / tv 强制剧集 */
+export type MonitorTaskMediaType = 'auto' | 'movie' | 'tv'
+
+/** 动作类型：move 移动+改名 / rename 原地改名（不改目录） */
+export type MonitorTaskActionType = 'move' | 'rename'
+
+/**
+ * 目录布局：
+ * auto 自动（分类/作品/季）/ flat 平铺（作品直接放目标库）/ source 沿用源目录结构 / keep_category 保留源分类一层
+ */
+export type MonitorDirLayout = 'auto' | 'flat' | 'source' | 'keep_category'
+
+/** 洗版去重策略：off 不处理 / keep_best 只留最优版本 */
+export type MonitorDedupePolicy = 'off' | 'keep_best'
+
+/** 执行后动作：生成 STRM / 生成 NFO / 刷新媒体库 / 发送通知 */
+export type MonitorPostAction = 'strm' | 'nfo' | 'refresh' | 'notify'
+
+/** 监控源类型：account 网盘账号 / local 本地目录（容器内路径） / offline 离线磁力目录 */
+export type MonitorSourceType = 'account' | 'local' | 'offline'
+
+/** 分类规则所属媒体类型 */
+export type CategoryMediaType = 'movie' | 'tv'
+
+// ---------------------------------------------------------------- 监控源
+
+export type MonitorSourceItem = {
+  id: number
+  name: string
+  /** account 网盘账号 / local 本地目录 */
+  source_type: string
+  account_name: string | null
+  dir_path: string
+  recursive: boolean
+  poll_seconds: number
+  settle_scans?: number
+  video_exts: string | null
+  exclude_keywords: string | null
+  enabled: boolean
+  last_scan_at: string | null
+  last_scan_summary: string | null
+  last_error: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type MonitorSourcePayload = {
+  name: string
+  source_type: MonitorSourceType
+  /** 仅 source_type=account 时提交 */
+  account_name?: string
+  dir_path: string
+  recursive: boolean
+  poll_seconds: number
+  settle_scans?: number
+  video_exts: string | null
+  exclude_keywords: string | null
+  enabled: boolean
+}
+
+export type MonitorSourceCreatePayload = MonitorSourcePayload
+
+export type MonitorSourceUpdatePayload = Partial<MonitorSourcePayload>
+
+/** 立即扫描返回的单个文件 */
+export type ScanPreviewFile = {
+  fid: string
+  name: string
+  rel_path: string
+  size: number
+  status: string
+}
+
+/** POST /monitor-organize/sources/{id}/scan 的返回 */
+export type ScanPreviewResult = {
+  source_id: number
+  scanned_files: number
+  dirs_scanned: number
+  truncated?: boolean
+  max_walk_dirs?: number
+  new_files: ScanPreviewFile[]
+  changed_files: ScanPreviewFile[]
+  unchanged: number
+  errors: string[]
+}
+
+// ---------------------------------------------------------------- 整理任务
+
+export type OrganizeTaskItem = {
+  id: number
+  name: string
+  source_id: number
+  target_root: string
+  mode: string
+  conflict_policy: string
+  action_type: string
+  media_type: string
+  dir_layout: string
+  clean_empty_dirs: boolean
+  dedupe_policy: string
+  move_sidecars: boolean
+  sidecar_exts: string | null
+  /** 执行后动作，后端返回为空时是 null */
+  post_actions: string[] | null
+  redundant_config?: Record<string, any> | null
+  no_new_dirs: boolean
+  use_tmdb: boolean
+  max_works_per_run: number
+  movie_dir_template: string | null
+  tv_dir_template: string | null
+  season_folder_template: string | null
+  movie_rename_template: string | null
+  tv_rename_template: string | null
+  ai_enabled: boolean
+  period_tag: boolean
+  words_replace: string | null
+  refresh_config: string | null
+  enabled: boolean
+  last_run_at: string | null
+  last_error: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type OrganizeTaskPayload = {
+  name: string
+  source_id: number
+  target_root: string
+  mode: MonitorOrganizeRunMode
+  conflict_policy: MonitorConflictPolicy
+  action_type: MonitorTaskActionType
+  media_type: MonitorTaskMediaType
+  dir_layout: MonitorDirLayout
+  clean_empty_dirs: boolean
+  dedupe_policy: MonitorDedupePolicy
+  move_sidecars: boolean
+  sidecar_exts: string | null
+  post_actions: MonitorPostAction[]
+  redundant_config?: Record<string, any> | null
+  no_new_dirs: boolean
+  use_tmdb: boolean
+  max_works_per_run: number
+  movie_dir_template: string | null
+  tv_dir_template: string | null
+  season_folder_template: string | null
+  movie_rename_template: string | null
+  tv_rename_template: string | null
+  ai_enabled: boolean
+  period_tag: boolean
+  words_replace: string | null
+  /**
+   * 刷库钩子配置（JSON 字符串）。页面暂不提供编辑入口，且刻意不随保存提交：
+   * 后端 PATCH 用 exclude_unset，不传就保持原值，避免在页面里把它清空。
+   */
+  refresh_config?: string | null
+  enabled: boolean
+}
+
+export type OrganizeTaskCreatePayload = OrganizeTaskPayload
+
+export type OrganizeTaskUpdatePayload = Partial<OrganizeTaskPayload>
+
+// ---------------------------------------------------------------- 运行与计划
+
+/** 计划表明细（RunDetailOut.items） */
+export type OrganizePlanItem = {
+  id: number
+  run_id: number
+  file_record_id: number | null
+  fid: string
+  origin_name: string
+  origin_path: string | null
+  action: string
+  status: string
+  media_type: string | null
+  title: string | null
+  year: number | null
+  season: number | null
+  episode: number | null
+  episode_range?: string | null
+  tmdb_id: number | null
+  category: string | null
+  target_dir: string | null
+  target_name: string | null
+  identify_stage: string | null
+  is_override?: boolean
+  quality_flag?: string | null
+  reason: string | null
+  error: string | null
+}
+
+export type PlanItemOverridePayload = {
+  media_type?: MonitorTaskMediaType
+  title?: string | null
+  year?: number | null
+  season?: number | null
+  episode?: number | null
+  tmdb_id?: number | null
+  category?: string | null
+  skip?: boolean
+  locked?: boolean
+  note?: string | null
+}
+
+export type BatchOverridePayload = {
+  item_ids: number[]
+  media_type?: MonitorTaskMediaType
+  title?: string | null
+  year?: number | null
+  season?: number | null
+  tmdb_id?: number | null
+  category?: string | null
+  skip?: boolean
+  locked?: boolean
+  note?: string | null
+}
+
+export type MonitorOverrideItem = {
+  id: number
+  task_id: number
+  file_record_id: number | null
+  fid: string
+  origin_name: string | null
+  media_type: string | null
+  title: string | null
+  year: number | null
+  season: number | null
+  episode: number | null
+  episode_range?: string | null
+  tmdb_id: number | null
+  category: string | null
+  skip: boolean
+  locked: boolean
+  note: string | null
+  updated_at: string | null
+}
+
+export type BoardSeason = {
+  season: number
+  items: OrganizePlanItem[]
+}
+
+export type BoardWork = {
+  work_key: string
+  media_type: string
+  title: string
+  year: number | null
+  tmdb_id: number | null
+  category: string | null
+  file_count: number
+  needs_confirm: number
+  override_count: number
+  quality_flags: string[]
+  seasons: BoardSeason[]
+}
+
+export type BoardPrecheck = {
+  total: number
+  planned: number
+  needs_confirm: number
+  skipped: number
+  override_count: number
+  unmatched: number
+  tmdb_unmatched?: number
+  unmatched_label?: string
+  ambiguous: number
+  mismatch: number
+  warnings: string[]
+}
+
+export type IdentifyOverridePayload = {
+  title: string
+  year?: number | null
+  tmdb_id?: number | null
+  media_type?: 'movie' | 'tv'
+  season?: number | null
+  episode?: number | null
+}
+
+export type IdentifyCacheStats = {
+  total: number
+  total_hits: number
+  hit_rate: number
+  oldest_at: string | null
+  ttl_days: number
+  session_hits?: number
+  session_misses?: number
+}
+
+export type IdentifyCachePurgeResult = {
+  deleted: number
+  remaining: number
+  older_than_days: number
+}
+
+export type RunBoardResult = {
+  run_id: number
+  task_id: number
+  status: string
+  mode: string
+  works: BoardWork[]
+  precheck: BoardPrecheck
+}
+
+export type StopTaskResult = {
+  task_id: number
+  stopped: boolean
+  run_id: number | null
+  message: string
+}
+
+/** 运行记录（列表项） */
+export type OrganizeRunItem = {
+  id: number
+  task_id: number
+  source_id: number | null
+  mode: string
+  status: string
+  trigger: string | null
+  message: string | null
+  stats_json: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+/** 单次运行详情（含日志与计划明细） */
+export type OrganizeRunDetail = OrganizeRunItem & {
+  log_text: string | null
+  items: OrganizePlanItem[]
+}
+
+/** stats_json 解析后的结构（见 services/monitor_organize/runner.py 初始化处） */
+export type OrganizeRunStats = {
+  scanned_files?: number
+  new_files?: number
+  changed_files?: number
+  movies?: number
+  tv?: number
+  planned?: number
+  needs_confirm?: number
+  applied?: number
+  skipped?: number
+  failed?: number
+  dirs_scanned?: number
+  works?: number
+  errors?: string[]
+}
+
+// ---------------------------------------------------------------- 分类规则
+
+/**
+ * 规则命中条件：三个键都可选，键与键是「与」，列表内部是「或」；
+ * match 为空表示兜底规则（必然命中），每种 media_type 的最后一条应当是兜底规则。
+ */
+export type CategoryRuleMatch = {
+  genre_ids?: number[]
+  original_language?: string[]
+  origin_country?: string[]
+  [key: string]: unknown
+}
+
+export type CategoryRuleItem = {
+  name: string
+  target: string
+  match: CategoryRuleMatch | null
+}
+
+/** GET/PUT /monitor-organize/category-rules 的结构 */
+export type CategoryRules = {
+  movie: CategoryRuleItem[]
+  tv: CategoryRuleItem[]
+}
+
+/** PUT 可只传其中一组 */
+export type CategoryRulesPayload = {
+  movie?: CategoryRuleItem[]
+  tv?: CategoryRuleItem[]
+}
+
+// ---------------------------------------------------------------- 识别测试
+
+export type IdentifyTestPayload = {
+  filename: string
+  parent_dir?: string
+  media_type?: MonitorTaskMediaType
+  use_tmdb?: boolean
+  ai_enabled?: boolean
+}
+
+export type IdentifyCandidate = Record<string, unknown>
+
+export type IdentifyTestResult = {
+  filename: string
+  cleaned_name: string
+  title: string | null
+  title_alt: string | null
+  /** "movie" | "episode"，识别不出类型时为空串 */
+  type: string
+  year: number | null
+  season: number | null
+  episode: number | null
+  episode_range?: string | null
+  screen_size: string | null
+  media_type: string | null
+  tmdb_id: string | null
+  /** rule / tmdb / ai / none */
+  stage: string | null
+  confidence: number
+  needs_confirm: boolean
+  is_pack: boolean
+  reason: string
+  folder_name: string
+  file_name: string
+  candidates: IdentifyCandidate[]
+}
+
+// ---------------------------------------------------------------- AI 兜底识别配置
+
+export type AIConfigItem = {
+  enabled: boolean
+  available: boolean
+  source: 'db' | 'env' | 'default' | string
+  provider_preset: string
+  base_url: string
+  model: string
+  has_api_key: boolean
+  api_key_masked: string
+  api_key_source: 'db' | 'env' | 'none' | string
+  timeout: number
+  min_confidence: number
+  max_candidates: number
+  extra_prompt: string
+  updated_at?: string | null
+  updated_by?: string | null
+}
+
+export type AIConfigUpdatePayload = {
+  enabled?: boolean
+  provider_preset?: string
+  base_url?: string
+  model?: string
+  api_key?: string
+  clear_api_key?: boolean
+  timeout?: number
+  min_confidence?: number
+  max_candidates?: number
+  extra_prompt?: string
+}
+
+export type AIConfigTestPayload = {
+  base_url?: string
+  model?: string
+  api_key?: string
+  timeout?: number
+  extra_prompt?: string
+}
+
+export type AIConfigTestResult = {
+  ok: boolean
+  latency_ms: number
+  model: string
+  sample?: string
+  error?: string | null
+  message: string
+  raw_reply: string
+  parsed: Record<string, unknown> | null
+}
+
+export type AIModelsFetchPayload = {
+  base_url?: string
+  api_key?: string
+  timeout?: number
+}
+
+export type AIModelsFetchResult = {
+  ok: boolean
+  models: string[]
+  error?: string | null
+  message: string
+}

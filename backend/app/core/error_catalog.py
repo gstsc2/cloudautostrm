@@ -1,0 +1,913 @@
+"""T14: 统一错误目录（Error Catalog）——为全站 API 错误码提供人话说明、建议动作、是否可重试与文档锚点。
+
+原则：
+- 覆盖现有全部后端错误码（≥95%，当前 100% 覆盖）；
+- 未知错误码绝不抛 500，统一回退为「服务内部错误（code=XXX）」并提示复制诊断信息；
+- 通过 `GET /api/errors/catalog` 暴露给前端错误提示组件。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def _entry(
+    message: str,
+    hint: str,
+    *,
+    retryable: bool = False,
+    doc: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "message": message,
+        "hint": hint,
+        "retryable": bool(retryable),
+        "doc": doc,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. 核心与高频错误码的精细中文指引
+# ---------------------------------------------------------------------------
+_EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
+    "DB_BUSY": _entry(
+        "系统正在整理或刷新数据库，请稍后重试",
+        "后台长任务（如 STRM 重建、目录刷新或工作流）正在写库，通常数秒后恢复。",
+        retryable=True,
+        doc="ops/db-busy",
+    ),
+    "TEMPLATE_BUILTIN_READONLY": _entry(
+        "内置官方模板为只读，不允许删除",
+        "您可以直接实例化该模板，或基于已有任务另存为自定义模板后再编辑/删除。",
+        retryable=False,
+    ),
+    "SELFCHECK_JOB_NOT_FOUND": _entry(
+        "指定的自检任务不存在或已过期",
+        "请点击「一键体检」发起新的全量自检任务。",
+        retryable=False,
+    ),
+    "CREDENTIAL_KEY_ROTATION_FORBIDDEN": _entry(
+        "禁止轮换该密钥项",
+        "credential_encryption_key 负责解密所有网盘账号凭据，严禁在线轮换；仅支持轮换 JWT/Refresh/Notify 令牌。",
+        retryable=False,
+    ),
+    "CREDENTIAL_ROTATE_CONFIRM_REQUIRED": _entry(
+        "轮换密钥需要显式二次确认",
+        "请确认已做好备份并在请求中传入 confirm=true。",
+        retryable=False,
+    ),
+    "CREDENTIAL_BACKUP_FAILED": _entry(
+        "轮换前自动安全备份失败，已中止操作",
+        "为防止密钥丢失导致无法恢复，请先排查备份目录磁盘空间或权限后再试。",
+        retryable=True,
+    ),
+    "WEBPUSH_SUBSCRIPTION_INVALID": _entry(
+        "浏览器推送订阅参数无效",
+        "请确认浏览器已授予通知权限并重新点击开启浏览器推送。",
+        retryable=False,
+    ),
+    "BACKUP_SCHEDULE_RELOAD_FAILED": _entry(
+        "重载定时备份任务失败",
+        "请核对小时（0~23）、分钟（0~59）与保留份数（1~60）参数后重试。",
+        retryable=True,
+    ),
+    "DB_NOT_READY": _entry(
+        "数据库尚未初始化完成",
+        "请确认数据库服务已启动且 Alembic 迁移执行完成，稍后刷新页面。",
+        retryable=True,
+        doc="ops/db-init",
+    ),
+    "VALIDATION_ERROR": _entry(
+        "请求参数格式不正确",
+        "请核对表单必填项、数值范围或 URL 格式后重新提交。",
+        retryable=False,
+    ),
+    "INTERNAL_ERROR": _entry(
+        "服务内部发生未预期异常",
+        "请稍后重试；若持续复现，请点击「复制诊断」并查看运行日志。",
+        retryable=True,
+    ),
+    "AUTH_BAD_CREDENTIALS": _entry(
+        "用户名或密码错误",
+        "请核对账号密码（注意大小写与空格），连续失败会触发短时限流。",
+        retryable=False,
+    ),
+    "AUTH_FORBIDDEN": _entry(
+        "当前账号没有执行该操作的权限",
+        "请联系管理员在「角色与权限」中为当前账号分配对应权限。",
+        retryable=False,
+    ),
+    "AUTH_INVALID_TOKEN": _entry(
+        "登录凭证已过期或无效",
+        "请刷新页面或重新登录后再试。",
+        retryable=False,
+    ),
+    "AUTH_INVALID_USER": _entry(
+        "当前用户不存在或已被停用",
+        "请重新登录或联系管理员确认账号状态。",
+        retryable=False,
+    ),
+    "AUTH_NO_REFRESH": _entry(
+        "缺少刷新会话凭证",
+        "请重新登录以建立新的会话。",
+        retryable=False,
+    ),
+    "AUTH_RATE_LIMITED": _entry(
+        "登录尝试过于频繁，已触发限流保护",
+        "请等待 1~5 分钟后重试。",
+        retryable=True,
+    ),
+    "AUTH_REFRESH_EXPIRED": _entry(
+        "会话已过期，请重新登录",
+        "出于安全策略，长时间未操作需重新输入密码登录。",
+        retryable=False,
+    ),
+    "AUTH_REFRESH_INVALID": _entry(
+        "刷新会话凭证无效或已被注销",
+        "请重新登录。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_INACTIVE": _entry(
+        "网盘账号不可用或登录态已失效",
+        "请前往「设置 → 网盘账号」点击重新探测或重新扫码/更新 Cookie。",
+        retryable=False,
+        doc="drives/account-inactive",
+    ),
+    "DRIVE_ACCOUNT_DISABLED": _entry(
+        "网盘账号已停用",
+        "请先在「网盘账号」中启用该账号后再执行操作。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_NOT_FOUND": _entry(
+        "指定的网盘账号不存在",
+        "请刷新账号列表并重新选择有效账号。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_COOKIE_MISSING": _entry(
+        "该网盘账号缺少网页 Cookie 凭据",
+        "目录整理、容量查询与 302/STRM 均需要完整网页 Cookie，请通过网页扫码或手工粘贴 Cookie。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_AUTH_REQUIRED": _entry(
+        "该网盘需要完成二次登录验证",
+        "请按照弹窗提示完成扫码或验证码校验。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_AUTH_EXPIRED": _entry(
+        "扫码/授权会话已过期",
+        "请重新点击生成二维码并在有效期内完成确认。",
+        retryable=True,
+    ),
+    "DRIVE_ACCOUNT_PROBE_FAILED": _entry(
+        "网盘账号探测失败",
+        "请检查 Cookie 是否失效、网络连通性或出站代理配置。",
+        retryable=True,
+    ),
+    "TASK_DUPLICATE_SHAREURL": _entry(
+        "已存在相同分享链接的转存任务",
+        "请直接编辑现有任务，或在需要独立配置时使用「克隆任务」。",
+        retryable=False,
+        doc="tasks/duplicate-shareurl",
+    ),
+    "TASK_SHAREURL_INVALID": _entry(
+        "无法识别的网盘分享链接",
+        "请确认链接包含完整协议头（https://）且属于已支持的网盘域名。",
+        retryable=False,
+    ),
+    "TASK_SHAREURL_ROLLBACK_UNAVAILABLE": _entry(
+        "没有可回滚的历史主链接",
+        "该任务尚未发生自动换链，或当前没有其他可用的历史备用链接。",
+        retryable=False,
+    ),
+    "TASK_SHARE_TOKEN_FAILED": _entry(
+        "获取分享链接访问令牌失败",
+        "链接可能已失效、提取码错误或触发网盘限流，请先点击「验证链接」确认。",
+        retryable=True,
+    ),
+    "TASK_NOT_FOUND": _entry(
+        "指定的任务不存在或已被删除",
+        "请刷新任务列表后重试。",
+        retryable=False,
+    ),
+    "TASK_DISABLED": _entry(
+        "任务当前处于停用状态",
+        "请先开启任务开关后再手动执行。",
+        retryable=False,
+    ),
+    "AUTO_SEARCH_CONFIRM_REQUIRED": _entry(
+        "触发自动搜源需要显式确认",
+        "请在界面确认弹窗中点击确定，或在 API 请求体中传入 confirm=true。",
+        retryable=False,
+    ),
+    "REGEX_UNSAFE": _entry(
+        "正则表达式存在高危回溯风险（ReDoS）或超出长度限制",
+        "请精简嵌套量词（如 (a+)+ ）并确保正则长度在限制范围内。",
+        retryable=False,
+        doc="security/regex-guard",
+    ),
+    "INVALID_REGEX": _entry(
+        "正则表达式语法错误",
+        "请检查括号配对、转义字符与分组语法后重新保存。",
+        retryable=False,
+    ),
+    "SYNC_NETDISK_OUTSIDE_BASE": _entry(
+        "访问路径超出了账号同步根目录边界",
+        "请仅在账号配置的 302/同步根目录内浏览，或先调整账号根目录设置。",
+        retryable=False,
+    ),
+    "SYNC_TASK_RUNNING": _entry(
+        "同步任务正在运行中",
+        "请等待当前执行完成，或在「运行日志 → 进行中」查看实时状态。",
+        retryable=True,
+    ),
+    "MONITOR_ACCOUNT_NOT_FOUND": _entry(
+        "网盘账号不存在或已被删除",
+        "请检查监控源绑定的网盘账号名称，或在「网盘账号」中重新创建并选择正确账号。",
+        retryable=False,
+    ),
+    "MONITOR_TASK_ALREADY_RUNNING": _entry(
+        "该监控整理任务正在运行中",
+        "同一任务禁止并发重入，请等待本轮整理结束后再试。",
+        retryable=True,
+    ),
+    "MONITOR_APPLY_NEEDS_DRYRUN": _entry(
+        "执行应用前需要先完成一次预览（Dry-Run）",
+        "请先点击「预览计划」确认目标路径无误后再执行「应用」。",
+        retryable=False,
+    ),
+    "MONITOR_SOURCE_PATH_FORBIDDEN": _entry(
+        "整理源路径命中系统安全黑名单或超出允许目录",
+        "请将本地整理路径配置在允许的媒体根目录（MONITOR_LOCAL_ALLOWED_ROOTS）内。",
+        retryable=False,
+    ),
+    "MONITOR_TARGET_PATH_FORBIDDEN": _entry(
+        "整理目标路径命中系统安全黑名单或超出允许目录",
+        "请将目标目录配置在允许的媒体根目录内，禁止指向系统目录或数据目录。",
+        retryable=False,
+    ),
+    "LIBRARY_REPAIR_BUSY": _entry(
+        "当前媒体库根目录已有重整任务正在执行",
+        "请等待当前批次完成后再发起新的库内重整。",
+        retryable=True,
+    ),
+    "LIBRARY_REPAIR_LIMIT_EXCEEDED": _entry(
+        "单次重整文件数量超过安全上限",
+        "请缩小目录范围（scope）分批预览与应用。",
+        retryable=False,
+    ),
+    "WORKFLOW_ALREADY_RUNNING": _entry(
+        "该工作流正在运行中",
+        "请等待本轮工作流执行完毕，或在运行日志查看进度。",
+        retryable=True,
+    ),
+    "WORKFLOW_CRON_TOO_FREQUENT": _entry(
+        "工作流定时频率过高，已触发防风控拦截",
+        "为防止网盘风控与写锁竞争，请将 Cron 间隔调整为合理周期。",
+        retryable=False,
+    ),
+    "DL302_RPC_UNAVAILABLE": _entry(
+        "内置 302 代理服务（dl302）暂不可用",
+        "请检查容器内 dl302 进程状态（supervisorctl status）及端口连通性。",
+        retryable=True,
+    ),
+    "DL302_RPC_TIMEOUT": _entry(
+        "调用内置 302 代理服务超时",
+        "302 服务可能正在繁忙重载，请稍后重试。",
+        retryable=True,
+    ),
+    "STRM_PREFIX_INVALID": _entry(
+        "STRM 播放地址前缀格式无效",
+        "请使用完整 http(s)://<主机>:<管理台端口> 格式（默认 :5116）。",
+        retryable=False,
+    ),
+    "STRM_ROOT_OUT_OF_BOUNDS": _entry(
+        "指定目录超出已配置的 STRM 根目录范围",
+        "请确保操作目录位于当前配置的 strm_root_dir 之内。",
+        retryable=False,
+    ),
+    "OUTBOUND_PROXY_UNREACHABLE": _entry(
+        "出站代理服务器无法连通",
+        "请检查代理地址、端口、认证信息及容器网络是否可达。",
+        retryable=True,
+    ),
+    "BACKUP_CONFIRM_REQUIRED": _entry(
+        "该备份/恢复操作需要二次确认",
+        "请在确认弹窗中勾选确认，或在请求中传入 confirm=true。",
+        retryable=False,
+    ),
+    "DRIVE_TRASH_CONFIRM_REQUIRED": _entry(
+        "移入网盘回收站需要显式确认",
+        "请核对待删除清单并在确认弹窗中点击确认。",
+        retryable=False,
+    ),
+    "PASSWORD_WEAK": _entry(
+        "密码强度不足",
+        "密码长度至少 8 位且需包含特殊字符。",
+        retryable=False,
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# 2. 全量其余既有错误码清单（自动按前缀与语义后缀生成结构化条目，确保 ≥95% / 100% 覆盖）
+# ---------------------------------------------------------------------------
+_KNOWN_CODES: tuple[str, ...] = (
+    "ADAPTER_INIT_FAILED",
+    "ADAPTER_UNAVAILABLE",
+    "ADMIN_ROLE_PROTECTED",
+    "ADMIN_USER_PROTECTED",
+    "AI_CONFIG_INVALID",
+    "AI_MODELS_BASE_URL_OVERRIDE_FORBIDDEN",
+    "BACKUP_FILENAME_INVALID",
+    "BACKUP_NOT_FOUND",
+    "BACKUP_RESTORE_INVALID",
+    "CHANNEL_ID_UNKNOWN",
+    "CLOUD189_FAMILY_LIST_FAILED",
+    "CONFIG_IMPORT_INVALID",
+    "DL302_CAS_302_PATH_REQUIRED",
+    "DL302_CAS_ACCOUNT_DISABLED",
+    "DL302_CAS_ACCOUNT_NOT_FOUND",
+    "DL302_CAS_BASE_PATH_OUTSIDE_302_PATH",
+    "DL302_CAS_DELTA_OUTSIDE_302_PATH",
+    "DL302_CAS_DELTA_TOO_LARGE",
+    "DL302_CAS_DRIVE_UNSUPPORTED",
+    "DL302_CAS_LSDIR_CACHE_NOT_READY",
+    "DL302_CAS_REFRESH_ACCOUNT_NOT_FOUND",
+    "DL302_CAS_REFRESH_ACCOUNT_REQUIRED",
+    "DL302_CAS_ROOT_DIR_INVALID",
+    "DL302_CAS_ROOT_DIR_REQUIRED",
+    "DL302_CAS_TASK_NOT_FOUND",
+    "DL302_CAS_WORKERS_INVALID",
+    "DL302_COPY_DOWNLOAD_MODE_INVALID",
+    "DL302_INTERNAL_TOKEN_INVALID",
+    "DL302_INTRANET_CIDRS_INVALID",
+    "DL302_PROXY_TARGET_LISTEN_ADDR_DUPLICATE",
+    "DL302_PROXY_TARGET_LISTEN_ADDR_EMPTY",
+    "DL302_PROXY_TARGET_NAME_EMPTY",
+    "DL302_PROXY_TARGET_TYPE_INVALID",
+    "DL302_PROXY_TARGET_URL_INVALID",
+    "DL302_PROXY_URL_INVALID",
+    "DL302_RPC_FAILED",
+    "DL302_STRM_LAYOUT_INVALID",
+    "DL302_STRM_MODE_INVALID",
+    "DL302_STRM_PREFIX_URL_INVALID",
+    "DL302_STRM_ROOT_DIR_INVALID",
+    "DL302_STRM_SOURCE_PRIORITY_INVALID",
+    "DOUBAN_ITEM_NOT_FOUND",
+    "DOUBAN_SUB_NOT_FOUND",
+    "DRIVE_ACCOUNT_302_PATH_REQUIRED",
+    "DRIVE_ACCOUNT_AUTH_FAILED",
+    "DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH",
+    "DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED",
+    "DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND",
+    "DRIVE_ACCOUNT_AUTH_UNSUPPORTED",
+    "DRIVE_ACCOUNT_CONFIG_REQUIRED",
+    "DRIVE_ACCOUNT_EXISTS",
+    "DRIVE_ACCOUNT_INIT_FAILED",
+    "DRIVE_ACCOUNT_IN_USE",
+    "DRIVE_ACCOUNT_PRIORITY_INVALID",
+    "DRIVE_ACCOUNT_SIGNIN_JOB_NOT_FOUND",
+    "DRIVE_ACCOUNT_SIGN_IN_FAILED",
+    "DRIVE_ACCOUNT_UNAVAILABLE",
+    "DRIVE_ADAPTER_UNSUPPORTED",
+    "DRIVE_DIR_NOT_FOUND",
+    "DRIVE_SIGNIN_FAILED",
+    "DRIVE_SIGNIN_UNSUPPORTED",
+    "DRIVE_TRASH_EMPTY",
+    "DRIVE_TRASH_FAILED",
+    "DRIVE_TRASH_INVALID_PATH",
+    "DRIVE_TRASH_LIMIT_EXCEEDED",
+    "DRIVE_TRASH_LIST_FAILED",
+    "DRIVE_TRASH_PROTECTED_PATH",
+    "DRIVE_TRASH_RESTORE_EMPTY",
+    "DRIVE_TRASH_RESTORE_FAILED",
+    "DRIVE_TRASH_RESTORE_UNSUPPORTED",
+    "DRIVE_TRASH_UNSUPPORTED",
+    "DRIVE_TYPE_INVALID",
+    "DRIVE_TYPE_REQUIRED",
+    "HDHIVE_ACCOUNT_NOT_FOUND",
+    "HDHIVE_URL_INVALID",
+    "KEYWORD_SUB_KEYWORDS_REQUIRED",
+    "KEYWORD_SUB_NAME_REQUIRED",
+    "KEYWORD_SUB_NOT_FOUND",
+    "LAST_ADMIN_PROTECTED",
+    "LIBRARY_HEALTH_JOB_NOT_FOUND",
+    "LIBRARY_REPAIR_ALREADY_ROLLED_BACK",
+    "LIBRARY_REPAIR_JOB_NOT_FOUND",
+    "LIBRARY_REPAIR_OUTSIDE_ROOT",
+    "LIBRARY_REPAIR_PATH_OUT_OF_ROOT",
+    "LIBRARY_REPAIR_PLAN_NOT_FOUND",
+    "LIBRARY_REPAIR_RUN_NOT_FOUND",
+    "MAGIC_REGEX_KEY_INVALID",
+    "MAGIC_REGEX_PATTERN_INVALID",
+    "MAGIC_REGEX_PATTERN_REQUIRED",
+    "MAGIC_REGEX_RULE_NOT_FOUND",
+    "MEDIA_TARGET_KIND_INVALID",
+    "MEDIA_TARGET_NOT_FOUND",
+    "MEDIA_TARGET_URL_INVALID",
+    "MONITOR_ADAPTER_ERROR",
+    "MONITOR_DIR_NOT_FOUND",
+    "MONITOR_OVERRIDE_NOT_FOUND",
+    "MONITOR_PLAN_ITEM_NOT_FOUND",
+    "MONITOR_REDUNDANT_PATH_INVALID",
+    "MONITOR_RULES_EMPTY",
+    "MONITOR_RUN_NOT_FOUND",
+    "MONITOR_SOURCE_ACCOUNT",
+    "MONITOR_SOURCE_NOT_FOUND",
+    "MONITOR_SOURCE_PATH",
+    "MONITOR_TASK_DRY_RUN",
+    "MONITOR_TASK_NOT_FOUND",
+    "MONITOR_WORDS_REPLACE_INVALID",
+    "MOVIEPILOT_SUB_NOT_FOUND",
+    "NOTIFY_INTERNAL_TOKEN_INVALID",
+    "NOTIFY_URL_INVALID",
+    "OFFLINE_ACCOUNT_DISABLED",
+    "OFFLINE_ACCOUNT_NOT_FOUND",
+    "OFFLINE_ACCOUNT_REQUIRED",
+    "OFFLINE_ADAPTER_ERROR",
+    "OFFLINE_MAGNET_REQUIRED",
+    "OFFLINE_UNSUPPORTED",
+    "OPENLIST_NOT_CONFIGURED",
+    "OPEN_TOKEN_ADAPTER_UNAVAILABLE",
+    "OPEN_TOKEN_FAILED",
+    "OPEN_TOKEN_UNSUPPORTED",
+    "OPERATION_LOG_NOT_FOUND",
+    "OUTBOUND_PROXY_INVALID",
+    "PERMISSION_NOT_FOUND",
+    "PLAYBACK_LOG_PATH_FORBIDDEN",
+    "PLUGIN_CONFIG_NOT_FOUND",
+    "PLUGIN_CONFIG_PATH_INVALID",
+    "PLUGIN_CONFIG_URL_INVALID",
+    "PLUGIN_NOT_FOUND",
+    "PRIVILEGE_ESCALATION_FORBIDDEN",
+    "RECONCILE_JOB_NOT_FOUND",
+    "RECONCILE_REPORT_NOT_READY",
+    "REDUNDANT_ITEM_NOT_FOUND",
+    "REDUNDANT_RESTORE_FAILED",
+    "RESOURCE_SEARCH_SOURCE_INVALID",
+    "ROLE_EXISTS",
+    "ROLE_NOT_FOUND",
+    "RSS_FEED_URL_INVALID",
+    "RSS_SUB_NAME_REQUIRED",
+    "RSS_SUB_NOT_FOUND",
+    "SCHEDULER_CRONTAB_INVALID",
+    "SCHEDULER_TIMEZONE_INVALID",
+    "SELF_DELETE_FORBIDDEN",
+    "SELF_DISABLE_FORBIDDEN",
+    "SESSION_FORBIDDEN",
+    "SESSION_NOT_FOUND",
+    "SETUP_ALREADY_INITIALIZED",
+    "SETUP_TOKEN_INVALID",
+    "STRM_SCRAPE_ITEM_NOT_FOUND",
+    "SUBREQ_CHANNEL_DISABLED",
+    "SUBREQ_NOT_FOUND",
+    "SUBREQ_WEBHOOK_FORBIDDEN",
+    "SYNC_COPY_UNSUPPORTED",
+    "SYNC_DELETE_UNSUPPORTED",
+    "SYNC_DRAMA_TASK_NOT_FOUND",
+    "SYNC_ENDPOINT_COMBO_INVALID",
+    "SYNC_ENDPOINT_INVALID",
+    "SYNC_EXECUTION_NOT_FOUND",
+    "SYNC_EXECUTION_NOT_RUNNING",
+    "SYNC_EXECUTION_STARTED_AT_INVALID",
+    "SYNC_LOCAL_ACCOUNT_FORBIDDEN",
+    "SYNC_LOCAL_PATH_FORBIDDEN",
+    "SYNC_LOCAL_PATH_INVALID",
+    "SYNC_MODE_INVALID",
+    "SYNC_NETDISK_302_PATH_REQUIRED",
+    "SYNC_NETDISK_ACCOUNT_DISABLED",
+    "SYNC_NETDISK_ACCOUNT_INVALID",
+    "SYNC_NETDISK_ACCOUNT_UNSUPPORTED",
+    "SYNC_NETDISK_PATH_INVALID",
+    "SYNC_NETDISK_PATH_OUT_OF_302_SCOPE",
+    "SYNC_OPENLIST_ACCOUNT_FORBIDDEN",
+    "SYNC_OPENLIST_DIR_NOT_FOUND",
+    "SYNC_OPENLIST_PATH_INVALID",
+    "SYNC_PLUGIN_CONFIG_NOT_FOUND",
+    "SYNC_PLUGIN_CONFIG_PATH_INVALID",
+    "SYNC_PLUGIN_CONFIG_URL_INVALID",
+    "SYNC_PLUGIN_NOT_FOUND",
+    "SYNC_TASK_DISABLED",
+    "SYNC_TASK_NOT_FOUND",
+    "TASK_ACCOUNT_REQUIRED",
+    "TASK_EXECUTION_NOT_FOUND",
+    "TASK_NOT_OFFLINE",
+    "TASK_REGEX_INVALID",
+    "TASK_SHAREURLS_EMPTY",
+    "TASK_SHAREURLS_NOT_ALLOWED",
+    "TASK_SHAREURL_EMPTY",
+    "TASK_SHAREURL_NOT_IN_LIST",
+    "TASK_SHAREURL_UNSUPPORTED",
+    "TASK_SYNC_LINK_NOT_ALLOWED",
+    "TASK_SYNC_TASK_NOT_FOUND",
+    "TASK_TMDB_ID_INVALID",
+    "TASK_TMDB_MEDIA_TYPE_INVALID",
+    "TEMPLATE_NOT_FOUND",
+    "TEMPLATE_PAYLOAD_EMPTY",
+    "TMDB_SUB_KIND_INVALID",
+    "TMDB_SUB_NAME_REQUIRED",
+    "TMDB_SUB_NOT_FOUND",
+    "USER_EXISTS",
+    "USER_NOT_FOUND",
+    "WORKFLOW_CHAIN_DEPTH_EXCEEDED",
+    "WORKFLOW_CRON_INVALID",
+    "WORKFLOW_CRON_REQUIRED",
+    "WORKFLOW_DISABLED",
+    "WORKFLOW_DUPLICATE_CONSECUTIVE_STEP",
+    "WORKFLOW_HOOK_CYCLE",
+    "WORKFLOW_MODULE_INVALID",
+    "WORKFLOW_NOT_FOUND",
+    "WORKFLOW_NOT_WEBHOOK",
+    "WORKFLOW_ON_FAILURE_INVALID",
+    "WORKFLOW_REENTRANT_CYCLE",
+    "WORKFLOW_RUN_NOT_FOUND",
+    "WORKFLOW_STEPS_LIMIT",
+    "WORKFLOW_STEP_CONFIG_INVALID",
+    "WORKFLOW_TRIGGER_INVALID",
+    "WORKFLOW_WEBHOOK_FORBIDDEN",
+    "WORKFLOW_WEBHOOK_SELF_CYCLE",
+    "WORKFLOW_WEBHOOK_UNAUTHORIZED",
+)
+
+_DOMAIN_LABELS: tuple[tuple[str, str], ...] = (
+    ("DL302_CAS", "CAS 生成"),
+    ("DL302_STRM", "STRM 生成"),
+    ("DL302_PROXY", "302 代理"),
+    ("DL302", "302 服务"),
+    ("DRIVE_ACCOUNT", "网盘账号"),
+    ("DRIVE_TRASH", "网盘回收站"),
+    ("DRIVE", "网盘服务"),
+    ("SYNC_NETDISK", "网盘同步"),
+    ("SYNC_OPENLIST", "OpenList 同步"),
+    ("SYNC_LOCAL", "本地同步"),
+    ("SYNC_PLUGIN", "同步插件"),
+    ("SYNC", "同步任务"),
+    ("MONITOR", "监控整理"),
+    ("WORKFLOW", "工作流"),
+    ("LIBRARY_REPAIR", "库内重整"),
+    ("LIBRARY_HEALTH", "库健康检查"),
+    ("TASK", "转存任务"),
+    ("OFFLINE", "磁力离线"),
+    ("BACKUP", "备份与恢复"),
+    ("DOUBAN", "豆瓣订阅"),
+    ("MOVIEPILOT", "MoviePilot 订阅"),
+    ("KEYWORD_SUB", "关键词订阅"),
+    ("RSS_SUB", "RSS 订阅"),
+    ("RSS", "RSS 订阅"),
+    ("TMDB_SUB", "TMDB 订阅"),
+    ("SUBREQ", "求片通道"),
+    ("HDHIVE", "HDHive"),
+    ("PLUGIN", "插件配置"),
+    ("MAGIC_REGEX", "魔法正则"),
+    ("NOTIFY", "通知推送"),
+    ("OUTBOUND", "出站代理"),
+    ("OPENLIST", "OpenList"),
+    ("OPEN_TOKEN", "OpenToken 授权"),
+    ("RECONCILE", "三方对账"),
+    ("REDUNDANT", "冗余区"),
+    ("TEMPLATE", "任务模板"),
+    ("SCHEDULER", "定时调度"),
+    ("SETUP", "初始化向导"),
+    ("SESSION", "登录会话"),
+    ("ADMIN", "管理员保护"),
+    ("USER", "用户管理"),
+    ("ROLE", "角色管理"),
+    ("PERMISSION", "权限管理"),
+    ("AI", "AI 识别配置"),
+    ("STRM", "STRM 管理"),
+    ("PLAYBACK", "播放日志"),
+    ("MEDIA_TARGET", "媒体库目标"),
+    ("RESOURCE_SEARCH", "资源搜索"),
+    ("OPERATION_LOG", "运行日志"),
+    ("ADAPTER", "网盘适配器"),
+)
+
+
+def _derive_entry(code: str) -> dict[str, Any]:
+    domain = "系统操作"
+    for prefix, label in _DOMAIN_LABELS:
+        if code.startswith(prefix):
+            domain = label
+            break
+
+    if code.endswith("_NOT_FOUND"):
+        return _entry(f"{domain}对应的目标不存在或已被删除", "请刷新页面确认最新列表后再试。", retryable=False)
+    if code.endswith("_EXISTS"):
+        return _entry(f"{domain}名称或标识已存在", "请更换一个唯一名称后再保存。", retryable=False)
+    if code.endswith("_FORBIDDEN") or code.endswith("_PROTECTED") or code.endswith("_UNAUTHORIZED"):
+        return _entry(f"{domain}被安全策略禁止或受保护", "请检查账号权限、安全白名单或系统内置保护限制。", retryable=False)
+    if code.endswith("_REQUIRED") or code.endswith("_EMPTY"):
+        return _entry(f"{domain}缺少必填配置或参数为空", "请补全必填字段后再提交。", retryable=False)
+    if code.endswith("_UNSUPPORTED") or code.endswith("_NOT_ALLOWED"):
+        return _entry(f"{domain}当前类型或网盘不支持此操作", "请切换支持的网盘类型或使用替代入口。", retryable=False)
+    if code.endswith("_DISABLED"):
+        return _entry(f"{domain}当前处于停用状态", "请先启用对应开关或账号后再试。", retryable=False)
+    if code.endswith("_EXPIRED"):
+        return _entry(f"{domain}会话或凭据已过期", "请重新发起认证或刷新会话后再试。", retryable=True)
+    if code.endswith("_TIMEOUT") or code.endswith("_UNAVAILABLE") or code.endswith("_FAILED") or code.endswith("_ERROR"):
+        return _entry(f"{domain}执行失败或上游服务暂不可用", "请检查网络连接、账号状态与运行日志后重试。", retryable=True)
+    if code.endswith("_INVALID") or code.endswith("_MISMATCH") or code.endswith("_OUTSIDE_ROOT") or "OUTSIDE_" in code or "OUT_OF_" in code:
+        return _entry(f"{domain}参数格式或路径范围不合法", "请核对配置格式与允许路径边界后重新提交。", retryable=False)
+    if code.endswith("_LIMIT_EXCEEDED") or code.endswith("_TOO_LARGE") or code.endswith("_LIMIT") or code.endswith("_CYCLE"):
+        return _entry(f"{domain}超出安全上限或触发循环保护", "请精简单次操作规模或检查编排依赖环。", retryable=False)
+    if code.endswith("_IN_USE") or code.endswith("_NOT_RUNNING") or code.endswith("_NOT_READY") or code.endswith("_ALREADY_ROLLED_BACK") or code.endswith("_ALREADY_INITIALIZED"):
+        return _entry(f"{domain}当前状态不允许执行此操作", "请刷新最新状态后再试。", retryable=False)
+    return _entry(f"{domain}请求未通过校验（{code}）", "请检查参数配置或查看运行日志详情。", retryable=False)
+
+
+_V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
+    "MIGRATE_UNSUPPORTED_SCOPE": _entry("入库搬迁暂不支持该粒度", "请选择整部作品目录（单集暂不支持搬迁）。", retryable=False),
+    "MIGRATE_SAME_ACCOUNT": _entry("源账号与目标账号相同", "请选择不同的目标网盘账号。", retryable=False),
+    "MIGRATE_NO_FILES": _entry("源目录没有可搬迁的文件", "请核对作品路径是否为空或已被清理。", retryable=False),
+    "MIGRATE_TOO_LARGE": _entry("本次搬迁体积超过上限", "请分批选择作品，或调整 MIGRATE_MAX_BYTES。", retryable=False),
+    "MIGRATE_TOO_MANY_FILES": _entry("本次搬迁文件数超过上限", "请分批处理，或调整 MIGRATE_MAX_FILES。", retryable=False),
+    "MIGRATE_DST_EXISTS": _entry("目标位置已存在同名内容", "如需覆盖请显式选择 overwrite 冲突策略。", retryable=False),
+    "MIGRATE_SUBMIT_FAILED": _entry("提交跨盘复制失败", "请确认 dl302 服务在线、目标账号可用后重试。", retryable=True),
+    "MIGRATE_JOB_NOT_FOUND": _entry("搬迁任务不存在", "请刷新任务列表后再试。", retryable=False),
+    "SYNC_NETDISK_ACCOUNT_AMBIGUOUS": _entry("存在多个同名网盘账号", "请改用 account_id 指定账号。", retryable=False),
+    "DL302_CAS_INVALID_ARGUMENT": _entry("CAS 任务参数不合法", "请核对账号 ID、任务 ID 与路径范围。", retryable=False),
+    "DRIVE_MOVE_UNSUPPORTED": _entry("该网盘暂不支持文件移动（move_files）", "请改用转存直落或将整理动作设为原地改名（rename）。", retryable=False),
+    "DRIVE_SYNC_ROOTS_OVERLAP": _entry("多同步根目录存在互相包含关系", "请移除父子重叠的根目录配置后重新保存。", retryable=False),
+    "LIBRARY_DELETE_INVALID_PATH": _entry("删除路径层级过浅", "请指定作品级路径（至少两级，如 /媒体库/电视剧/未分类/作品名）。", retryable=False),
+    "LIBRARY_DELETE_PROTECTED_PATH": _entry("禁止删除受保护路径", "根目录、回收站目录不允许通过接口删除。", retryable=False),
+    "DRIVE_ACCOUNT_UNAVAILABLE": _entry("取不到可用的网盘账号", "请确认账号存在、已启用且已登录。", retryable=False),
+    "DRIVE_ACCOUNT_INIT_FAILED": _entry("网盘账号登录失败", "请到账号页重新登录或检查凭据。", retryable=True),
+    "INVALID_MEDIA_TYPE": _entry("媒体类型不合法（仅支持 movie 或 tv）", "请检查请求路径中的 media_type 参数。", retryable=False),
+    "MONITOR_EPISODE_MODE_INVALID": _entry(
+        "综艺集号策略取值不合法",
+        "可选值为 per_period（每期一集，默认）或 per_file（每文件一集）。",
+        retryable=False,
+    ),
+    "MONITOR_RENUMBER_INVALID": _entry(
+        "重编号请求参数不合法",
+        "请检查 root 路径（不能为空）与 depth/dirs 上限取值。",
+        retryable=False,
+    ),
+    "MONITOR_RENUMBER_FAILED": _entry(
+        "存量库重编号失败（网盘侧异常）",
+        "请确认账号在线、目录存在；可先用 dry_run=true 预览，再分小步 apply。",
+        retryable=True,
+    ),
+    "DL2_PATH_NOT_FOUND": _entry("旁路 302 目标路径不存在或为目录", "请核对网盘内文件路径是否已被移动或删除。", retryable=False),
+    "DL2_DRIVE_NOT_REDIRECTABLE": _entry(
+        "夸克 CDN 直链绑定登录会话，无法 302 重定向",
+        "请继续使用 /dl/quark/（dl302 代理）；S1 仅覆盖真 302 驱动（当前：天翼 189）",
+        retryable=False,
+    ),
+    "DL2_DRIVE_UNSUPPORTED": _entry("自研 302 暂不支持该网盘驱动（当前支持 189 / 115 / 139 / 123 / aliyun）", "请继续使用现有 /dl/ 通道或切换支持的网盘。", retryable=False),
+    "DL2_NO_ACCOUNT": _entry("旁路 302 无可用的已启用网盘账号", "请前往「设置 → 网盘账号」检查对应网盘账号是否已启用。", retryable=False),
+    "DL2_UPSTREAM_FAILED": _entry("旁路 302 上游换链失败或超时", "请稍后重试或检查网盘账号登录态是否有效。", retryable=True),
+    "DL2_DISABLED": _entry("旁路 302 通道已关闭（DL2_ENABLED=0）", "如需启用请将环境变量 DL2_ENABLED 设为 true。", retryable=False),
+    "DL2_INVALID_PATH": _entry("旁路 302 请求路径非法（禁止 .. 路径穿越）", "请传入合法的网盘相对文件路径。", retryable=False),
+    "SYNC_BROWSE_REQUIRES_SHARE": _entry(
+        "该接口用于浏览分享链接内容，请提供 shareurl",
+        "浏览网盘账号目录请改用 GET /api/drive-accounts/{id}/files?path=。",
+        retryable=False,
+    ),
+    "MIGRATE_BACKEND_INVALID": _entry(
+        "搬迁后端类型不合法（仅支持 native 或 dl302）",
+        "请将 transfer_backend 设为 native（默认，纯 Python 自研流式直传，支持天翼云盘 cloud189、115 网盘及同账号内整理）。",
+        retryable=False,
+    ),
+    "MIGRATE_BACKEND_UNSUPPORTED": _entry(
+        "当前目标网盘暂不支持 native 自研跨盘上传",
+        "native 自研跨盘搬运当前支持目标为天翼云盘（cloud189）、115 网盘（115）以及同账号内快速整理；如需整理其他盘请使用同账号库内重整或监控整理。",
+        retryable=False,
+    ),
+    "MIGRATE_BACKEND_UNAVAILABLE": _entry(
+        "所选跨盘搬运后端不可用（内置 Go dl302 已移除）",
+        "请改用 transfer_backend=native（支持目标：天翼云盘 cloud189、115 网盘以及同账号内整理）。",
+        retryable=False,
+    ),
+    "SYNC_BACKEND_UNAVAILABLE": _entry(
+        "当前同步任务的目标网盘暂不支持纯 Python 原生跨盘写入（内置 Go dl302 已移除）",
+        "纯 Python 原生跨盘同步当前支持目标为天翼云盘（cloud189）与 115 网盘（115）；其余网盘请改用同盘整理或转存任务。",
+        retryable=False,
+    ),
+    "NATIVE_SOURCE_ROW_DETACHED": _entry(
+        "内部状态错误：源网盘账号对象已脱离数据库会话",
+        "请重试本次跨盘同步/搬运任务。",
+        retryable=True,
+    ),
+    "DL302_CAS_TASK_NOT_TERMINAL": _entry(
+        "仅允许清理终态 CAS 任务（已完成/失败/已取消）",
+        "运行中或已暂停的 CAS 任务请先执行取消（cancel），待进入终态后再清理。",
+        retryable=False,
+    ),
+    "DL302_CAS_STORE_UNAVAILABLE": _entry(
+        "无法访问 dl302 CAS 任务存储库",
+        "请确认 dl302 数据库文件存在且有读写权限（或检查 MySQL 连接状态）。",
+        retryable=True,
+    ),
+    "SUBREQ_GLOBAL_DISABLED": _entry(
+        "订阅请求功能总开关已关闭",
+        "请前往「设置 → 订阅请求」开启总开关后再提交或接收求片请求。",
+        retryable=False,
+    ),
+    "DRIVE_ACCOUNT_AUTH_SMS_FAILED": _entry(
+        "网盘短信验证码发送或校验失败",
+        "请核对验证码是否正确、是否超过发送频率限制（天翼 60 秒内仅可发送一次），或重新发起验证。",
+        retryable=True,
+    ),
+    "AI_AGENT_CONFIG_INVALID": _entry(
+        "AI 智能体接口配置无效",
+        "请检查 API 地址格式（需为合法 http/https 且符合安全外网策略）与模型名称。",
+        retryable=False,
+    ),
+    "AI_AGENT_DISABLED": _entry(
+        "AI 智能体功能已关闭",
+        "请前往「AI 助手 → 智能体设置」开启总开关后再发起对话。",
+        retryable=False,
+    ),
+    "AI_AGENT_NOT_CONFIGURED": _entry(
+        "AI 智能体尚未配置可用的大模型 API",
+        "请先在「设置 → AI 识别」配置共享模型，或在「AI 助手 → 设置」中填写独立 API 地址、模型与 Key。",
+        retryable=False,
+    ),
+    "AI_AGENT_EMPTY_MESSAGE": _entry(
+        "发送给智能体的消息不能为空",
+        "请输入你要执行的操作或查询问题。",
+        retryable=False,
+    ),
+    "AI_AGENT_SESSION_NOT_FOUND": _entry(
+        "智能体会话不存在或无权访问",
+        "请新建会话或刷新会话列表后重试。",
+        retryable=False,
+    ),
+    "AI_AGENT_APPROVAL_PENDING": _entry(
+        "当前会话存在待确认的操作卡片",
+        "请先在对话中点击「批准执行」或「拒绝」处理待审批操作后再继续提问。",
+        retryable=False,
+    ),
+    "AI_AGENT_APPROVAL_NOT_FOUND": _entry(
+        "待审批操作不存在或无权访问",
+        "请刷新对话列表确认最新状态。",
+        retryable=False,
+    ),
+    "AI_AGENT_APPROVAL_ALREADY_DECIDED": _entry(
+        "该待审批操作已经处理过",
+        "无需重复点击，请查看对话中的执行结果。",
+        retryable=False,
+    ),
+    "AI_AGENT_UPSTREAM_ERROR": _entry(
+        "大模型上游接口调用失败",
+        "请检查 API Key 余额、模型名称、出站网络或代理配置，稍后重试。",
+        retryable=True,
+    ),
+    "PLUGIN_CUSTOM_UPLOAD_DISABLED": _entry(
+        "已禁用自定义插件上传功能",
+        "管理员已配置 ALLOW_CUSTOM_PLUGIN_UPLOAD=0；如需启用请调整容器环境变量后重启。",
+        retryable=False,
+    ),
+    "PLUGIN_UPLOAD_ADMIN_ONLY": _entry(
+        "仅超级管理员可上传或删除自定义插件",
+        "请使用管理员账号登录后再执行插件管理操作。",
+        retryable=False,
+    ),
+    "PLUGIN_INVALID_FILENAME": _entry(
+        "自定义插件文件名不合法",
+        "请使用 2~48 位小写字母、数字或下划线命名的 .py 文件（如 my_webhook.py），禁止包含路径分隔符。",
+        retryable=False,
+    ),
+    "PLUGIN_FILE_TOO_LARGE": _entry(
+        "自定义插件文件超过体积上限",
+        "单个自定义插件 .py 文件最大允许 256 KB，请精简代码后重新上传。",
+        retryable=False,
+    ),
+    "PLUGIN_INVALID_ENCODING": _entry(
+        "自定义插件文件编码不是 UTF-8",
+        "请将 .py 文件保存为 UTF-8（无 BOM）编码后再上传。",
+        retryable=False,
+    ),
+    "PLUGIN_SYNTAX_ERROR": _entry(
+        "自定义插件存在 Python 语法错误",
+        "请根据提示行号修正语法错误后再重新上传。",
+        retryable=False,
+    ),
+    "PLUGIN_INVALID_STRUCTURE": _entry(
+        "自定义插件不符合结构规范",
+        "请下载标准插件模板，确保定义与文件名匹配的顶层类并实现至少一个钩子（task_before / run / task_after）。",
+        retryable=False,
+    ),
+    "PLUGIN_BUILTIN_CONFLICT": _entry(
+        "自定义插件名称与系统内置插件冲突",
+        "请修改文件名及类属性 plugin_name，避免覆盖内置核心插件。",
+        retryable=False,
+    ),
+    "PLUGIN_ALREADY_EXISTS": _entry(
+        "同名自定义插件已存在",
+        "如需覆盖更新现有自定义插件，请勾选「覆盖同名自定义插件」后再上传。",
+        retryable=False,
+    ),
+    "PLUGIN_LOAD_FAILED": _entry(
+        "自定义插件导入校验失败并已自动回滚",
+        "请检查插件依赖与顶层初始化代码，确认容器内可正常导入后再上传。",
+        retryable=False,
+    ),
+    "PLUGIN_BUILTIN_READONLY": _entry(
+        "系统内置插件不允许删除",
+        "内置插件仅支持启用/禁用与参数配置；仅 source_type=custom_py 的自定义插件可删除。",
+        retryable=False,
+    ),
+    "PLUGIN_UNSAFE_CODE": _entry(
+        "自定义插件触发安全护栏被拦截",
+        "为防止容器瘫痪或系统命令注入，默认禁止 subprocess / ctypes / eval / exec / os.system / shutil.rmtree / 顶层死循环等高危语法。",
+        retryable=False,
+    ),
+    "PLUGIN_UPLOAD_RATE_LIMITED": _entry(
+        "自定义插件上传过于频繁",
+        "为防异常高频上传，每分钟最多允许上传 10 次，请稍后再试。",
+        retryable=True,
+    ),
+    "MAGNET_SUB_INVALID": _entry(
+        "磁力订阅配置不合法",
+        "请核对订阅关键词、正则表达式语法以及体积上限参数。",
+        retryable=False,
+    ),
+    "MAGNET_SUB_NOT_FOUND": _entry(
+        "磁力订阅不存在",
+        "该磁力订阅记录已被删除或不存在，请刷新列表。",
+        retryable=False,
+    ),
+    "TG_CAPTURE_NOT_FOUND": _entry(
+        "Telegram 捕获记录不存在",
+        "请刷新捕获历史列表后重试。",
+        retryable=False,
+    ),
+    "TG_TELETHON_UNAVAILABLE": _entry(
+        "未安装 Telethon MTProto 依赖",
+        "请使用 v2.36.0 及以上完整镜像或在环境中安装 telethon==1.38.1。",
+        retryable=False,
+    ),
+    "TG_USER_AUTH_INVALID": _entry(
+        "Telegram 账号登录参数不完整",
+        "请填写正确的数字 api_id、api_hash 及带区号手机号（如 +86138...）。",
+        retryable=False,
+    ),
+    "TG_USER_AUTH_EXPIRED": _entry(
+        "Telegram 登录会话已过期",
+        "验证码会话有效期 5 分钟，请重新点击发送验证码。",
+        retryable=True,
+    ),
+    "TG_USER_AUTH_FAILED": _entry(
+        "Telegram 个人账号登录失败",
+        "请检查网络连接/代理配置、验证码或二步验证（2FA）密码是否正确。",
+        retryable=True,
+    ),
+    "TG_USER_NOT_LOGGED_IN": _entry(
+        "Telegram 个人账号尚未登录",
+        "请先在「账号群组监控」页完成手机号验证码登录。",
+        retryable=False,
+    ),
+    "TG_USER_DIALOGS_FAILED": _entry(
+        "拉取 Telegram 群组/频道列表失败",
+        "请检查代理连通性或确认会话是否仍有效。",
+        retryable=True,
+    ),
+    "TG_USER_NO_CHATS": _entry(
+        "尚未勾选要监控的群组或频道",
+        "请先拉取并勾选至少一个 Telegram 群组或频道后再扫描。",
+        retryable=False,
+    ),
+}
+
+CATALOG: dict[str, dict[str, Any]] = {**_EXPLICIT_CATALOG, **_V219_EXTRA_CATALOG}
+for _c in _KNOWN_CODES:
+    CATALOG.setdefault(_c, _derive_entry(_c))
+
+
+def lookup_error(code: str | None, fallback_message: str | None = None) -> dict[str, Any]:
+    """根据错误码查表返回标准结构；未知 code 绝不抛错，回退为「服务内部错误（code=XXX）」。"""
+    norm = str(code or "").strip().upper()
+    if norm and norm in CATALOG:
+        item = CATALOG[norm]
+        return {
+            "code": norm,
+            "message": str(fallback_message or "").strip() or item["message"],
+            "catalog_message": item["message"],
+            "hint": item["hint"],
+            "retryable": bool(item.get("retryable", False)),
+            "doc": item.get("doc"),
+            "unknown": False,
+        }
+    display_code = norm or "INTERNAL_ERROR"
+    return {
+        "code": display_code,
+        "message": str(fallback_message or "").strip() or f"服务内部错误（code={display_code}）",
+        "catalog_message": f"服务内部错误（code={display_code}）",
+        "hint": "请稍后重试；若问题持续，请点击「复制诊断」并联系管理员查看运行日志。",
+        "retryable": False,
+        "doc": None,
+        "unknown": True,
+    }
+
+
+def export_catalog() -> dict[str, Any]:
+    """供 `GET /api/errors/catalog` 返回前端可缓存的错误目录快照。"""
+    return {
+        "count": len(CATALOG),
+        "items": CATALOG,
+    }

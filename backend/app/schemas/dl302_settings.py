@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class DL302SupportedDriverOut(BaseModel):
+    code: str
+    drive_name: str
+    account_count: int = 0
+    enabled_count: int = 0
+    default_account_name: str | None = None
+    accounts: list["DL302SupportedAccountOut"] = Field(default_factory=list)
+
+
+class DL302CASTaskOut(BaseModel):
+    id: int = 0
+    task_id: str = ""
+    drive_type: str = ""
+    account: str = ""
+    base_path: str = ""
+    status: Literal["pending", "running", "pausing", "paused", "done", "failed", "cancelled"] = "pending"
+    total_items: int = 0
+    done_items: int = 0
+    failed_items: int = 0
+    skipped_items: int = 0
+    total_bytes: int = 0
+    done_bytes: int = 0
+    current_item_id: int = 0
+    last_error: str = ""
+    created_at: str | None = None
+    updated_at: str | None = None
+    finished_at: str | None = None
+    hashes: dict[str, str] | None = None
+    rapid_hit_drives: list[str] = Field(default_factory=list)
+    rapid_probed_drives: list[str] = Field(default_factory=list)
+
+
+class DL302CASTaskItemOut(BaseModel):
+    id: int = 0
+    task_id: str = ""
+    file_id: str = ""
+    file_path: str = ""
+    name: str = ""
+    size: int = 0
+    status: Literal["pending", "running", "done", "failed", "skipped", "cancelled"] = "pending"
+    stage: str = ""
+    stage_done: int = 0
+    stage_total: int = 0
+    retry_count: int = 0
+    last_error: str = ""
+    error_class: str = ""
+    rapid_drive_types: str = ""
+    hashes: dict[str, str] | None = None
+    rapid_hit_drives: list[str] = Field(default_factory=list)
+    rapid_probed_drives: list[str] = Field(default_factory=list)
+    rapid_results: list[dict[str, object]] = Field(default_factory=list)
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class DL302CASTaskListOut(BaseModel):
+    tasks: list[DL302CASTaskOut] = Field(default_factory=list)
+
+
+class DL302SkippedAccountOut(BaseModel):
+    account_id: int
+    name: str
+    drive_type: str = ""
+    reason: str = "tv_only_no_cookie"
+
+
+class DL302SupportedAccountOut(BaseModel):
+    account_id: int
+    account_name: str
+    drive_type: str
+    drive_name: str
+    enabled: bool = False
+    is_default: bool = False
+    runtime_status: str | None = None
+    nickname: str | None = None
+    username: str | None = None
+    has_302_path: bool = False
+    media_base_path: str | None = None
+    cache_base_path: str | None = None
+    strm_scan_base_path: str | None = None
+    credential_mode: str = "cookie"
+    supports_302: bool = True
+    supports_cas: bool = True
+    unsupported_reason: str | None = None
+    cas_task: DL302CASTaskOut | None = None
+
+
+class DL302StrmSummaryOut(BaseModel):
+    enabled: bool = False
+    mode: Literal["auto", "independent"] = "auto"
+    prefix_ready: bool = False
+    root_exists: bool = False
+    source_account_count: int = 0
+    path_ready_account_count: int = 0
+    path_missing_account_count: int = 0
+    unsupported_account_count: int = 0
+    cookie_missing_accounts: list[DL302SkippedAccountOut] = Field(default_factory=list)
+    generated_file_count: int = 0
+    generated_dir_count: int = 0
+
+
+class ProxyTargetOut(BaseModel):
+    id: str
+    name: str
+    type: Literal["fnos", "emby", "jellyfin", "generic"]
+    target_url: str
+    listen_addr: str
+    path_offset: int = 0
+    enabled: bool = True
+
+
+class ProxyTargetIn(BaseModel):
+    id: str | None = None
+    name: str
+    type: Literal["fnos", "emby", "jellyfin", "generic"]
+    target_url: str
+    listen_addr: str
+    path_offset: int = 0
+    enabled: bool = True
+
+
+class DL302ConfigOut(BaseModel):
+    proxy_url: str | None = None
+    proxy_path_offset: int = -1
+    intranet_cidrs: list[str] = Field(default_factory=list)
+    auto_balance: bool = False
+    copy_download_mode: Literal["0", "1"] = "0"
+    strm_enabled: bool = False
+    strm_mode: Literal["auto", "independent"] = "auto"
+    strm_layout: Literal["account", "flat"] = "account"
+    strm_root_dir: str = "/strm"
+    strm_prefix_url: str | None = None
+    strm_include_cas_root_dir: bool = False
+    strm_source_priority: Literal["video_first", "cas_first"] = "video_first"
+    cas_root_dir: str | None = None
+    cas_workers: int = 4
+    dl2_strm_drives: list[str] = Field(default_factory=lambda: ["cloud189"])
+    strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
+    proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
+
+
+class DL302ConfigUpdateIn(BaseModel):
+    proxy_url: str | None = Field(default=None)
+    proxy_path_offset: int | None = Field(default=None)
+    intranet_cidrs: list[str] | None = Field(default=None)
+    auto_balance: bool | None = Field(default=None)
+    copy_download_mode: Literal["0", "1"] | None = Field(default=None)
+    strm_enabled: bool | None = Field(default=None)
+    strm_mode: Literal["auto", "independent"] | None = Field(default=None)
+    strm_layout: Literal["account", "flat"] | None = Field(default=None)
+    strm_root_dir: str | None = Field(default=None)
+    strm_prefix_url: str | None = Field(default=None)
+    strm_include_cas_root_dir: bool | None = Field(default=None)
+    strm_source_priority: Literal["video_first", "cas_first"] | None = Field(default=None)
+    cas_root_dir: str | None = Field(default=None)
+    cas_workers: int | None = Field(default=None)
+    dl2_strm_drives: list[str] | None = Field(default=None)
+    proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
+
+
+class DL302StrmGenerateIn(BaseModel):
+    mode: Literal["auto", "independent"] | None = Field(default=None)
+    persist_prefix_if_empty: bool = Field(default=True)
+
+
+class DL302StrmGenerateOut(BaseModel):
+    ok: bool = True
+    mode: Literal["auto", "independent"] = "auto"
+    strm_root_dir: str = "/strm"
+    generated_files: int = 0
+    generated_dirs: int = 0
+    added_files: int = 0
+    updated_files: int = 0
+    removed_files: int = 0
+    unchanged_files: int = 0
+    skipped_accounts: int = 0
+    collisions: int = 0
+    reason: str | None = None
+    cookie_missing_accounts: list[DL302SkippedAccountOut] = Field(default_factory=list)
+    message: str = ""
+
+
+class DL302CasGenerateIn(BaseModel):
+    fast_compute: bool = Field(default=False)
+    base_path: str | None = Field(default=None, max_length=1024)
+    dir_paths: list[str] | None = Field(default=None)
+    file_paths: list[str] | None = Field(default=None)
+
+
+class DL302InternalCasRefreshIn(BaseModel):
+    drive_type: str = ""
+    account: str = ""
+    task_id: str = ""
+    # 容忍 null：较旧的 dl302 在无子目录时会把空列表序列化成 null，
+    # 若此处声明为 list[str] 会直接 422，导致 CAS 输出目录缓存刷新静默丢失。
+    relative_dir_paths: list[str] | None = Field(default=None)
+
+
+class DL302InternalCasRefreshOut(BaseModel):
+    ok: bool = True
+    account_id: int = 0
+    drive_type: str = ""
+    account: str = ""
+    savepath: str = ""
+    relative_dir_paths: list[str] = Field(default_factory=list)
+    queued: bool = False
+    recursive: bool = False
+    scanned_dirs: int = 0
+    cached_items: int = 0
+    message: str = ""
+
+
+
+class DL302CasGenerateOut(BaseModel):
+    ok: bool = True
+    task: DL302CASTaskOut
+
+
+class DL302CASRapidDryRunIn(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=2000)
+    target_account_ids: list[int] = Field(default_factory=list)
+    allow_stream_hash: bool = False
+    hashes: dict[str, str] | None = None
+    file_size: int | None = None
+
+
+class DL302CASRapidDryRunTargetOut(BaseModel):
+    account_id: int
+    drive_type: str
+    probe_mode: Literal["protocol_check_only", "read_only_precheck", "unsupported"]
+    confidence: Literal["protocol", "precheck", "unsupported"] = "precheck"
+    matched: bool | None = None
+    ready: bool = False
+    file_created: bool = False
+    required_hashes: list[str] = Field(default_factory=list)
+    missing_hashes: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class DL302CASRapidDryRunOut(BaseModel):
+    ok: bool = True
+    read_only: bool = True
+    file_created: bool = False
+    account_id: int
+    drive_type: str
+    file_path: str
+    file_name: str
+    size: int = 0
+    hash_source: Literal["cache", "cross_account_cache", "cross_account_verified", "input", "stream", "missing"] = "missing"
+    hash_confidence: Literal["high", "low", "none"] = "none"
+    hashes: dict[str, str] | None = None
+    rapid_hit_drives: list[str] = Field(default_factory=list)
+    rapid_ready_drives: list[str] = Field(default_factory=list)
+    rapid_probed_drives: list[str] = Field(default_factory=list)
+    existing_cas_replicas: list[str] = Field(default_factory=list)
+    targets: list[DL302CASRapidDryRunTargetOut] = Field(default_factory=list)
+    message: str = ""

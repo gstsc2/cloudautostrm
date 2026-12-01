@@ -1,0 +1,413 @@
+"""命名：模板渲染 + 自定义识别词替换。
+
+命名模板分两类，与现网 `/api/media-organize/settings` 保持一致：
+- 目录模板：movie_dir_template / tv_dir_template 默认 `{title} ({year})`；
+            season_folder_template 默认 `Season {season:02d}`；
+            整理任务里留空表示「继承全局默认」。
+- 文件名模板：沿用站点既有的 guessit 模板（TMDB 设置里的 guessit_tmdb_*_rename_template），
+            变量集合与既有模板完全一致，不另造一套。
+
+自定义识别词（words_replace）语义对齐现网规则：
+    {"rule_type": "replace",       "pattern": "原样字符串", "replacement": "替换"}
+    {"rule_type": "regex_replace", "pattern": "正则",       "replacement": "替换"}
+    {"rule_type": "ignore",        "pattern": "正则"}          # 命中即删除
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from sqlalchemy.orm import Session
+
+from app.services.tmdb_settings import (
+    DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE,
+    DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE,
+    get_or_create_tmdb_setting,
+    load_tmdb_config,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MOVIE_DIR_TEMPLATE = "{title} ({year})"
+DEFAULT_TV_DIR_TEMPLATE = "{title} ({year})"
+DEFAULT_SEASON_FOLDER_TEMPLATE = "Season {season:02d}"
+
+# 目录布局（MonitorOrganizeTask.dir_layout）：
+#   auto          = 分类目录/作品目录(/季目录)（默认，现状行为）
+#   flat          = 作品目录(/季目录) 直接放在 target_root 下，忽略分类规则
+#   source        = 完全沿用文件在源目录里的相对目录（rel_path 的目录部分），只改文件名
+#   keep_category = 保留源相对路径的第一层目录名（如 电视剧/电影），其后接作品目录(/季目录)
+DIR_LAYOUTS: tuple[str, ...] = ("auto", "flat", "source", "keep_category")
+DEFAULT_DIR_LAYOUT = "auto"
+
+# 文件名/目录名里不能出现的字符（网盘与 Windows 双重保守）
+_ILLEGAL_CHARS_RE = re.compile(r'[\\/:*?"<>|\r\n\t]')
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_EMPTY_BRACKET_RE = re.compile(r"[\(（]\s*[\)）]|\[\s*\]")
+
+IDENTIFY_RULE_TYPES = ("replace", "regex_replace", "ignore")
+
+
+@dataclass(slots=True)
+class NamingTemplates:
+    """一套命名模板（目录模板来自任务/全局，文件名模板来自站点 TMDB 设置）。"""
+
+    movie_dir: str = DEFAULT_MOVIE_DIR_TEMPLATE
+    tv_dir: str = DEFAULT_TV_DIR_TEMPLATE
+    season_folder: str = DEFAULT_SEASON_FOLDER_TEMPLATE
+    movie_file: str = DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
+    tv_file: str = DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE
+
+
+@dataclass(slots=True)
+class NamePlan:
+    """一个文件的最终落位：分类目录 + 作品目录 + （剧集）季目录 + 文件名。"""
+
+    dir_parts: list[str] = field(default_factory=list)
+    file_name: str = ""
+    folder_name: str = ""
+    season_folder: str = ""
+
+    @property
+    def rel_dir(self) -> str:
+        return "/".join(part for part in self.dir_parts if part)
+
+
+def sanitize_name(value: str, *, fallback: str = "未命名") -> str:
+    """清掉文件名非法字符、空括号并压缩空白。"""
+    text = _ILLEGAL_CHARS_RE.sub("", str(value or ""))
+    text = _EMPTY_BRACKET_RE.sub("", text)
+    text = _MULTI_SPACE_RE.sub(" ", text).strip()
+    text = text.strip(". ")
+    return text or fallback
+
+
+def load_site_templates(db: Session) -> NamingTemplates:
+    """读取站点既有文件名模板（TMDB 设置里的 guessit 模板）。读不到就用内置默认值。"""
+    try:
+        setting = get_or_create_tmdb_setting(db)
+        config = load_tmdb_config(setting)
+    except Exception as exc:  # 读配置失败不应该阻断整理
+        logger.warning("读取 TMDB 命名配置失败，使用默认模板：%s", exc)
+        return NamingTemplates()
+    return NamingTemplates(
+        movie_file=str(config.get("guessit_tmdb_movie_rename_template") or DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE),
+        tv_file=str(config.get("guessit_tmdb_tv_rename_template") or DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE),
+    )
+
+
+def resolve_templates(
+    db: Session,
+    *,
+    movie_dir_template: str | None = None,
+    tv_dir_template: str | None = None,
+    season_folder_template: str | None = None,
+    movie_file_template: str | None = None,
+    tv_file_template: str | None = None,
+) -> NamingTemplates:
+    """任务级模板覆盖全局：留空（None/""）表示继承。"""
+    base = load_site_templates(db)
+    return NamingTemplates(
+        movie_dir=(movie_dir_template or "").strip() or DEFAULT_MOVIE_DIR_TEMPLATE,
+        tv_dir=(tv_dir_template or "").strip() or DEFAULT_TV_DIR_TEMPLATE,
+        season_folder=(season_folder_template or "").strip() or DEFAULT_SEASON_FOLDER_TEMPLATE,
+        movie_file=(movie_file_template or "").strip() or base.movie_file,
+        tv_file=(tv_file_template or "").strip() or base.tv_file,
+    )
+
+
+def normalize_identify_rules(raw: Any) -> list[dict[str, str]]:
+    """把自定义识别词规范成 [{"rule_type", "pattern", "replacement"}]。
+
+    兼容三种输入：结构化列表、JSON 字符串、"原样 => 替换" 文本行（旧写法按 regex_replace 处理）。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, dict):
+        return normalize_identify_rules([raw])
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("[") or text.startswith("{"):
+            try:
+                return normalize_identify_rules(json.loads(text))
+            except Exception:
+                logger.warning("识别词 JSON 解析失败，按文本行处理")
+        rules: list[dict[str, str]] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or "=>" not in line:
+                continue
+            pattern, _, replacement = line.partition("=>")
+            if pattern.strip():
+                rules.append({"rule_type": "regex_replace", "pattern": pattern.strip(), "replacement": replacement.strip()})
+        return rules
+
+    rules = []
+    for item in raw:
+        if isinstance(item, str):
+            rules.extend(normalize_identify_rules(item))
+            continue
+        if not isinstance(item, dict):
+            continue
+        rule_type = str(item.get("rule_type") or "").strip().lower()
+        pattern = str(item.get("pattern") or "")
+        replacement = str(item.get("replacement") or item.get("replace") or "")
+        if not pattern:
+            continue
+        if rule_type not in IDENTIFY_RULE_TYPES:
+            # 老写法只给 pattern/replace，按正则替换处理
+            rule_type = "regex_replace"
+        if rule_type == "ignore":
+            replacement = ""
+        rules.append({"rule_type": rule_type, "pattern": pattern, "replacement": replacement})
+    return rules
+
+
+def apply_identify_rules(text: str, rules: Iterable[dict[str, str]]) -> str:
+    """按识别词改写文本；拒绝超长或含嵌套量词的高危正则（防 ReDoS），单条写错跳过。"""
+    from app.core.net_safety import validate_safe_regex
+
+    result = str(text or "")
+    if len(result) > 4096:
+        result = result[:4096]
+    for rule in rules:
+        rule_type = rule.get("rule_type") or "regex_replace"
+        pattern = rule.get("pattern") or ""
+        replacement = rule.get("replacement") or ""
+        if not pattern:
+            continue
+        try:
+            if rule_type == "replace":
+                result = result.replace(pattern, replacement)
+            elif rule_type == "ignore":
+                validate_safe_regex(pattern)
+                result = re.sub(pattern, "", result)
+            else:
+                validate_safe_regex(pattern)
+                result = re.sub(pattern, replacement, result)
+        except (re.error, ValueError) as exc:
+            logger.warning("识别词正则无效或不安全已跳过：%s (%s)", pattern[:80], exc)
+    return result
+
+
+def build_template_values(
+    *,
+    title: str,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    ext: str = "",
+    tmdb_id: int | str | None = None,
+    category: str = "",
+    period: int | None = None,
+    part: str = "",
+    variant: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """返回 (零填充字符串版, 原始整型版) 两套模板变量。
+
+    站点既有文件名模板用的是「已零填充的字符串」({season}→"01")，
+    而现网目录模板用的是格式说明符（{season:02d}，需要整型），所以两套都要有。
+    """
+    safe_title = sanitize_name(title)
+    normalized_ext = ext if str(ext).startswith(".") or not ext else f".{ext}"
+    string_values: dict[str, Any] = {
+        "title": safe_title,
+        "title_dot": safe_title.replace(" ", "."),
+        "title_clean": safe_title.replace(" ", ""),
+        "year": str(year) if year else "",
+        "ext": normalized_ext,
+        "season": f"{season:02d}" if isinstance(season, int) else "",
+        "episode": f"{episode:02d}" if isinstance(episode, int) else "",
+        "season_num": str(season) if isinstance(season, int) else "",
+        "episode_num": str(episode) if isinstance(episode, int) else "",
+        "tmdb_id": str(tmdb_id) if tmdb_id else "",
+        "category": category or "",
+        # F-149：综艺多版本可用占位符（避免「同期多版本」共用一个集号/文件名）
+        "period": f"{period:02d}" if isinstance(period, int) else "",
+        "period_num": str(period) if isinstance(period, int) else "",
+        "part": part or "",
+        "variant": variant or "",
+        "variant_suffix": f".{variant}" if variant else "",
+    }
+    int_values: dict[str, Any] = {
+        "title": safe_title,
+        "title_dot": safe_title.replace(" ", "."),
+        "title_clean": safe_title.replace(" ", ""),
+        "year": year or 0,
+        "ext": normalized_ext,
+        "season": season if isinstance(season, int) else 0,
+        "episode": episode if isinstance(episode, int) else 0,
+        "season_num": season if isinstance(season, int) else 0,
+        "episode_num": episode if isinstance(episode, int) else 0,
+        "tmdb_id": str(tmdb_id) if tmdb_id else "",
+        "category": category or "",
+        "period": period if isinstance(period, int) else 0,
+        "period_num": period if isinstance(period, int) else 0,
+        "part": part or "",
+        "variant": variant or "",
+        "variant_suffix": f".{variant}" if variant else "",
+    }
+    return string_values, int_values
+
+
+def render_template(template: str, values: tuple[dict[str, Any], dict[str, Any]]) -> str | None:
+    """渲染模板：先按字符串变量试，失败再按整型变量试（兼容 {season:02d}）。"""
+    if not template:
+        return None
+    string_values, int_values = values
+    for candidate in (string_values, int_values):
+        try:
+            return str(template).format(**candidate)
+        except (KeyError, IndexError, ValueError):
+            continue
+    logger.warning("命名模板渲染失败：%s", template)
+    return None
+
+
+def normalize_dir_layout(layout: str | None) -> str:
+    """非法/空值一律回落到 auto（老任务读出来是 auto，行为不变）。"""
+    text = str(layout or "").strip().lower()
+    return text if text in DIR_LAYOUTS else DEFAULT_DIR_LAYOUT
+
+
+def split_rel_dir(source_parent_rel: str | None) -> list[str]:
+    """把源相对目录拆成路径段（兼容 Windows 反斜杠、忽略空段与 `.`）。"""
+    parts = [
+        piece.strip()
+        for piece in str(source_parent_rel or "").replace("\\", "/").split("/")
+        if piece.strip() and piece.strip() != "."
+    ]
+    return parts
+
+
+def derive_dir_parts(
+    *,
+    layout: str | None,
+    category: str,
+    folder_name: str,
+    season_folder: str = "",
+    source_parent_rel: str = "",
+) -> list[str]:
+    """按 dir_layout 推导「相对 target_root」的目标目录分段。
+
+    - auto：`[分类, 作品, 季]`（分类可能是多级，如 `电视剧/综艺`，调用方传入的 category 原样保留）
+    - flat：`[作品, 季]`
+    - source：源相对目录原样（源根下的文件没有目录 → 空列表，即落到 target_root 根）
+    - keep_category：`[源相对目录第一层, 作品, 季]`；源相对目录为空时退化成 auto
+    """
+    key = normalize_dir_layout(layout)
+    rel_parts = split_rel_dir(source_parent_rel)
+
+    if key == "source":
+        return rel_parts
+    if key == "flat":
+        return [part for part in (folder_name, season_folder) if part]
+    if key == "keep_category":
+        head = rel_parts[0] if rel_parts else ""
+        base = head or category
+        return [part for part in (base, folder_name, season_folder) if part]
+    # auto
+    return [part for part in (category, folder_name, season_folder) if part]
+
+
+def build_name_plan(
+    *,
+    media_type: str,
+    title: str,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    ext: str = "",
+    category: str = "",
+    tmdb_id: int | str | None = None,
+    templates: NamingTemplates | None = None,
+    identify_rules: Iterable[dict[str, str]] = (),
+    suffix_tags: Iterable[str] = (),
+    # F-149：综艺多版本占位符来源（{period}/{part}/{variant}/{variant_suffix}）
+    period_no: int | None = None,
+    part: str = "",
+    variant: str = "",
+) -> NamePlan:
+    """生成「分类目录/作品目录/季目录/文件名」。
+
+    - 电影：<分类>/<作品 (年份)>/<作品.年份.ext>
+    - 剧集：<分类>/<作品 (年份)>/Season NN/<作品.SxxExx.ext>
+
+    `suffix_tags` 是文件名后缀（综艺的「沉浸版/加更版/上/下」），
+    插在扩展名之前，否则同一期的多个版本会算出同一个目标名。
+    """
+    tpl = templates or NamingTemplates()
+    rules = list(identify_rules or [])
+
+    # 识别词只作用在标题上，模板本身不动
+    display_title = apply_identify_rules(title, rules) if rules else title
+    display_title = sanitize_name(display_title)
+
+    values = build_template_values(
+        title=display_title,
+        year=year,
+        season=season,
+        episode=episode,
+        ext=ext,
+        tmdb_id=tmdb_id,
+        category=category,
+        period=period_no,
+        part=part,
+        variant=variant,
+    )
+
+    dir_template = tpl.tv_dir if media_type == "tv" else tpl.movie_dir
+    folder_name = sanitize_name(render_template(dir_template, values) or "")
+    if not folder_name:
+        folder_name = sanitize_name(f"{display_title} ({year})" if year else display_title)
+
+    season_folder = ""
+    if media_type == "tv" and isinstance(season, int):
+        season_folder = sanitize_name(render_template(tpl.season_folder, values) or "")
+        if not season_folder:
+            season_folder = f"Season {season:02d}"
+
+    file_template = tpl.tv_file if media_type == "tv" else tpl.movie_file
+    rendered = render_template(file_template, values)
+    file_name = sanitize_name(rendered or "") if rendered else ""
+    if not file_name:
+        if media_type == "tv":
+            season_text = values[0]["season"] or "00"
+            episode_text = values[0]["episode"] or "00"
+            file_name = sanitize_name(f"{values[0]['title']}.S{season_text}E{episode_text}{values[0]['ext']}")
+        else:
+            year_text = f".{year}" if year else ""
+            file_name = sanitize_name(f"{values[0]['title']}{year_text}{values[0]['ext']}")
+
+    tags = [sanitize_name(tag) for tag in (suffix_tags or ()) if str(tag or "").strip()]
+    if tags and file_name:
+        stem, file_ext = os.path.splitext(file_name)
+        file_name = f"{stem}.{'.'.join(tags)}{file_ext}"
+
+    dir_parts = [part for part in (category, folder_name, season_folder) if part]
+    return NamePlan(dir_parts=dir_parts, file_name=file_name, folder_name=folder_name, season_folder=season_folder)
+
+
+__all__ = [
+    "DEFAULT_MOVIE_DIR_TEMPLATE",
+    "DEFAULT_SEASON_FOLDER_TEMPLATE",
+    "DEFAULT_TV_DIR_TEMPLATE",
+    "IDENTIFY_RULE_TYPES",
+    "NamePlan",
+    "NamingTemplates",
+    "apply_identify_rules",
+    "build_name_plan",
+    "build_template_values",
+    "load_site_templates",
+    "normalize_identify_rules",
+    "render_template",
+    "resolve_templates",
+    "sanitize_name",
+]

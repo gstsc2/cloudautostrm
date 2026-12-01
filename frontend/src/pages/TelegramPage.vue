@@ -1,0 +1,686 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { Bot, CheckCircle2, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
+import {
+  fetchTelegramBotConfig,
+  fetchTelegramBotStatus,
+  fetchTelegramCaptures,
+  fetchTelegramUserDialogs,
+  fetchTelegramUserMonitorConfig,
+  fetchTelegramUserMonitorStatus,
+  logoutTelegramUserMonitor,
+  retryTelegramCapture,
+  saveTelegramBotConfig,
+  saveTelegramUserMonitorConfig,
+  scanTelegramRecentMessages,
+  sendTelegramUserAuthCode,
+  testTelegramBot,
+  testTelegramExtract,
+  verifyTelegramUserAuthCode,
+  type TelegramBotStatus,
+  type TelegramCaptureItem,
+  type TelegramChatItem,
+  type TelegramUserMonitorStatus,
+} from '@/api/magnetTelegram'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { useToast } from '@/composables/useToast'
+import { NOTIFY_WRITE, TASK_WRITE } from '@/constants/permissions'
+import { formatTime } from '@/lib/monitorOrganize'
+import { useAuthStore } from '@/stores/auth'
+
+type TabKey = 'bot' | 'monitor' | 'captures'
+
+const auth = useAuthStore()
+const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE) || auth.permissions.includes(TASK_WRITE))
+const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
+const { toast } = useToast()
+
+const activeTab = ref<TabKey>('bot')
+const loading = ref(false)
+const botStatus = ref<TelegramBotStatus | null>(null)
+const monitorStatus = ref<TelegramUserMonitorStatus | null>(null)
+const captures = ref<TelegramCaptureItem[]>([])
+
+const botForm = reactive({
+  enabled: true,
+  token: '',
+  user_id: '',
+  api_host: 'https://api.telegram.org',
+  proxy_scheme: '',
+  proxy_host: '',
+  proxy_port: '',
+  proxy_auth: '',
+  auto_save_enabled: true,
+  allowedChatsText: '',
+  includeKwText: '',
+  excludeKwText: '',
+  offline_account_name: '',
+  offline_savepath: '/离线下载',
+  share_savepath: '/转存目录',
+  auto_execute_share: true,
+  reply_in_chat: true,
+})
+
+const monForm = reactive({
+  enabled: false,
+  logged_in: false,
+  telethon_available: true,
+  api_id: '',
+  api_hash: '',
+  phone: '',
+  proxy_scheme: '',
+  proxy_host: '',
+  proxy_port: '',
+  proxy_username: '',
+  proxy_password: '',
+  monitored_chats: [] as TelegramChatItem[],
+  includeKwText: '',
+  excludeKwText: '',
+  offline_account_name: '',
+  offline_savepath: '/离线下载',
+  share_savepath: '/转存目录',
+  auto_execute_share: true,
+})
+
+const authStep = reactive({
+  sessionId: '',
+  code: '',
+  password: '',
+  needs2fa: false,
+  sending: false,
+  verifying: false,
+})
+
+const dialogs = ref<TelegramChatItem[]>([])
+const loadingDialogs = ref(false)
+const scanningRecent = ref(false)
+const savingBot = ref(false)
+const testingBot = ref(false)
+const savingMon = ref(false)
+
+const testText = ref('')
+const testResult = ref<{ matched_links: number; processed: number; skipped_reason?: string; results: TelegramCaptureItem[] } | null>(null)
+
+async function loadAll() {
+  loading.value = true
+  try {
+    const [bCfg, bSt, mCfg, mSt, caps] = await Promise.all([
+      fetchTelegramBotConfig(),
+      fetchTelegramBotStatus(),
+      fetchTelegramUserMonitorConfig(),
+      fetchTelegramUserMonitorStatus(),
+      fetchTelegramCaptures(100),
+    ])
+    botStatus.value = bSt
+    monitorStatus.value = mSt
+    captures.value = caps
+
+    botForm.enabled = bCfg.enabled
+    botForm.token = bCfg.token || ''
+    botForm.user_id = bCfg.user_id || ''
+    botForm.api_host = bCfg.api_host || 'https://api.telegram.org'
+    botForm.proxy_scheme = bCfg.proxy_scheme || ''
+    botForm.proxy_host = bCfg.proxy_host || ''
+    botForm.proxy_port = bCfg.proxy_port || ''
+    botForm.proxy_auth = bCfg.proxy_auth || ''
+    botForm.auto_save_enabled = bCfg.auto_save_enabled
+    botForm.allowedChatsText = (bCfg.allowed_chat_ids || []).join(', ')
+    botForm.includeKwText = (bCfg.include_keywords || []).join(', ')
+    botForm.excludeKwText = (bCfg.exclude_keywords || []).join(', ')
+    botForm.offline_account_name = bCfg.offline_account_name || ''
+    botForm.offline_savepath = bCfg.offline_savepath || '/离线下载'
+    botForm.share_savepath = bCfg.share_savepath || '/转存目录'
+    botForm.auto_execute_share = bCfg.auto_execute_share
+    botForm.reply_in_chat = bCfg.reply_in_chat
+
+    monForm.enabled = mCfg.enabled
+    monForm.logged_in = mCfg.logged_in
+    monForm.telethon_available = mCfg.telethon_available
+    monForm.api_id = mCfg.api_id || ''
+    monForm.api_hash = mCfg.api_hash || ''
+    monForm.phone = mCfg.phone || ''
+    monForm.proxy_scheme = mCfg.proxy_scheme || ''
+    monForm.proxy_host = mCfg.proxy_host || ''
+    monForm.proxy_port = mCfg.proxy_port || ''
+    monForm.proxy_username = mCfg.proxy_username || ''
+    monForm.proxy_password = mCfg.proxy_password || ''
+    monForm.monitored_chats = mCfg.monitored_chats || []
+    monForm.includeKwText = (mCfg.include_keywords || []).join(', ')
+    monForm.excludeKwText = (mCfg.exclude_keywords || []).join(', ')
+    monForm.offline_account_name = mCfg.offline_account_name || ''
+    monForm.offline_savepath = mCfg.offline_savepath || '/离线下载'
+    monForm.share_savepath = mCfg.share_savepath || '/转存目录'
+    monForm.auto_execute_share = mCfg.auto_execute_share
+  } catch {
+    toast.error('加载 Telegram 配置失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function splitList(text: string): string[] {
+  return text
+    .split(/[\r\n,;，；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function handleSaveBot() {
+  savingBot.value = true
+  try {
+    await saveTelegramBotConfig({
+      enabled: botForm.enabled,
+      token: botForm.token,
+      user_id: botForm.user_id,
+      api_host: botForm.api_host,
+      proxy_scheme: botForm.proxy_scheme,
+      proxy_host: botForm.proxy_host,
+      proxy_port: botForm.proxy_port,
+      proxy_auth: botForm.proxy_auth,
+      auto_save_enabled: botForm.auto_save_enabled,
+      allowed_chat_ids: splitList(botForm.allowedChatsText),
+      include_keywords: splitList(botForm.includeKwText),
+      exclude_keywords: splitList(botForm.excludeKwText),
+      offline_account_name: botForm.offline_account_name,
+      offline_savepath: botForm.offline_savepath,
+      share_savepath: botForm.share_savepath,
+      auto_execute_share: botForm.auto_execute_share,
+      reply_in_chat: botForm.reply_in_chat,
+    })
+    toast.success('Telegram 机器人配置已保存并生效')
+    await loadAll()
+  } catch {
+    // 全局提示
+  } finally {
+    savingBot.value = false
+  }
+}
+
+async function handleTestBot() {
+  testingBot.value = true
+  try {
+    const res = await testTelegramBot()
+    if (res.ok) toast.success(res.message)
+    else toast.error(res.message)
+  } finally {
+    testingBot.value = false
+  }
+}
+
+async function handleSendCode() {
+  authStep.sending = true
+  try {
+    const res = await sendTelegramUserAuthCode({
+      api_id: monForm.api_id.trim(),
+      api_hash: monForm.api_hash.trim(),
+      phone: monForm.phone.trim(),
+      proxy_scheme: monForm.proxy_scheme.trim(),
+      proxy_host: monForm.proxy_host.trim(),
+      proxy_port: monForm.proxy_port.trim(),
+      proxy_username: monForm.proxy_username.trim(),
+      proxy_password: monForm.proxy_password.trim(),
+    })
+    authStep.sessionId = res.session_id
+    authStep.needs2fa = false
+    toast.success(res.message)
+  } catch {
+    // 全局提示
+  } finally {
+    authStep.sending = false
+  }
+}
+
+async function handleVerifyCode() {
+  if (!authStep.sessionId) return
+  authStep.verifying = true
+  try {
+    const res = await verifyTelegramUserAuthCode({
+      session_id: authStep.sessionId,
+      code: authStep.code.trim(),
+      password: authStep.password.trim(),
+    })
+    if (res.needs_2fa) {
+      authStep.needs2fa = true
+      toast.info(res.message)
+      return
+    }
+    if (res.ok) {
+      authStep.sessionId = ''
+      authStep.code = ''
+      authStep.password = ''
+      authStep.needs2fa = false
+      toast.success(res.message)
+      await loadAll()
+    }
+  } catch {
+    // 全局提示
+  } finally {
+    authStep.verifying = false
+  }
+}
+
+async function handleLogoutUser() {
+  if (!window.confirm('确定退出 Telegram 个人账号监控并清除加密会话吗？')) return
+  try {
+    const res = await logoutTelegramUserMonitor()
+    toast.success(res.message)
+    dialogs.value = []
+    await loadAll()
+  } catch {
+    // 全局提示
+  }
+}
+
+async function handleLoadDialogs() {
+  loadingDialogs.value = true
+  try {
+    dialogs.value = await fetchTelegramUserDialogs(120)
+    toast.success(`已拉取 ${dialogs.value.length} 个群组与频道`)
+  } catch {
+    // 全局提示
+  } finally {
+    loadingDialogs.value = false
+  }
+}
+
+function isChatMonitored(chatId: string): boolean {
+  return monForm.monitored_chats.some((c) => c.id === chatId && c.enabled !== false)
+}
+
+function toggleMonitorChat(chat: TelegramChatItem) {
+  const idx = monForm.monitored_chats.findIndex((c) => c.id === chat.id)
+  if (idx >= 0) {
+    monForm.monitored_chats.splice(idx, 1)
+  } else {
+    monForm.monitored_chats.push({
+      id: chat.id,
+      title: chat.title,
+      username: chat.username,
+      type: chat.type,
+      enabled: true,
+    })
+  }
+}
+
+async function handleSaveMonitor() {
+  savingMon.value = true
+  try {
+    await saveTelegramUserMonitorConfig({
+      enabled: monForm.enabled,
+      api_id: monForm.api_id.trim(),
+      api_hash: monForm.api_hash.trim(),
+      phone: monForm.phone.trim(),
+      proxy_scheme: monForm.proxy_scheme.trim(),
+      proxy_host: monForm.proxy_host.trim(),
+      proxy_port: monForm.proxy_port.trim(),
+      proxy_username: monForm.proxy_username.trim(),
+      proxy_password: monForm.proxy_password.trim(),
+      monitored_chats: monForm.monitored_chats,
+      include_keywords: splitList(monForm.includeKwText),
+      exclude_keywords: splitList(monForm.excludeKwText),
+      offline_account_name: monForm.offline_account_name.trim(),
+      offline_savepath: monForm.offline_savepath.trim() || '/离线下载',
+      share_savepath: monForm.share_savepath.trim() || '/转存目录',
+      auto_execute_share: monForm.auto_execute_share,
+    })
+    toast.success('账号群组监控配置已保存并热重载')
+    await loadAll()
+  } catch {
+    // 全局提示
+  } finally {
+    savingMon.value = false
+  }
+}
+
+async function handleScanRecent(dryRun: boolean) {
+  scanningRecent.value = true
+  try {
+    const res = await scanTelegramRecentMessages(20, dryRun)
+    toast.success(
+      `扫描 ${res.scanned_chats} 个群组共 ${res.scanned_messages} 条消息：命中 ${res.matched_links} 条链接，${dryRun ? '预演' : `自动执行 ${res.processed} 条`}`,
+    )
+    if (!dryRun) await loadAll()
+  } catch {
+    // 全局提示
+  } finally {
+    scanningRecent.value = false
+  }
+}
+
+async function handleTestExtract(dryRun: boolean) {
+  if (!testText.value.trim()) return
+  try {
+    testResult.value = await testTelegramExtract(testText.value, dryRun)
+    if (!dryRun) {
+      toast.success(`已执行 ${testResult.value.processed} 条链接`)
+      await loadAll()
+    }
+  } catch {
+    // 全局提示
+  }
+}
+
+async function handleRetryCapture(id: string) {
+  try {
+    const res = await retryTelegramCapture(id)
+    toast.success(`重试完成：${res.message}`)
+    await loadAll()
+  } catch {
+    // 全局提示
+  }
+}
+
+onMounted(() => void loadAll())
+</script>
+
+<template>
+  <div class="space-y-5">
+    <PageHeader
+      title="Telegram 机器人与群组监控"
+      description="支持 Bot 私聊/进群秒抓磁力与网盘分享链接，以及个人账号（MTProto）实时监听任意公开/私密资源频道自动转存与 115 离线"
+    >
+      <template #actions>
+        <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+          <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+          刷新状态
+        </Button>
+      </template>
+    </PageHeader>
+
+    <!-- 顶部状态摘要 -->
+    <div class="grid gap-3 sm:grid-cols-3">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold flex items-center gap-1.5"><Bot class="h-4 w-4 text-primary" />Telegram 机器人</span>
+          <span :class="botStatus?.enabled ? 'text-emerald-500 font-medium' : 'text-[hsl(var(--muted-foreground))]'">
+            {{ botStatus?.enabled ? '运行中' : '未启用' }}
+          </span>
+        </div>
+        <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          最近轮询：{{ botStatus?.last_polled_at ? formatTime(botStatus.last_polled_at) : '—' }}
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold flex items-center gap-1.5"><Radio class="h-4 w-4 text-sky-500" />个人账号监控（MTProto）</span>
+          <span :class="monitorStatus?.connected ? 'text-emerald-500 font-medium' : 'text-[hsl(var(--muted-foreground))]'">
+            {{ monitorStatus?.connected ? '已连线监听' : monitorStatus?.logged_in ? '已登录待机' : '未登录' }}
+          </span>
+        </div>
+        <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          监控群组：{{ monitorStatus?.monitored_count ?? 0 }} 个 · 实时捕获：{{ monitorStatus?.captured_count ?? 0 }} 条
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 text-xs space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold flex items-center gap-1.5"><History class="h-4 w-4 text-amber-500" />资源捕获记录</span>
+          <span class="font-mono font-medium">{{ captures.length }} 条</span>
+        </div>
+        <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          磁力自动送 115 离线（含广告过滤），网盘链接自动转存
+        </div>
+      </div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="flex flex-wrap gap-2 border-b border-[hsl(var(--border))] pb-2">
+      <Button size="sm" :variant="activeTab === 'bot' ? 'default' : 'ghost'" @click="activeTab = 'bot'">
+        <Bot class="mr-1.5 h-3.5 w-3.5" />Telegram 机器人
+      </Button>
+      <Button size="sm" :variant="activeTab === 'monitor' ? 'default' : 'ghost'" @click="activeTab = 'monitor'">
+        <Users class="mr-1.5 h-3.5 w-3.5" />账号群组监控（MTProto）
+      </Button>
+      <Button size="sm" :variant="activeTab === 'captures' ? 'default' : 'ghost'" @click="activeTab = 'captures'">
+        <History class="mr-1.5 h-3.5 w-3.5" />捕获记录与测试
+      </Button>
+    </div>
+
+    <!-- Tab 1: Bot -->
+    <div v-if="activeTab === 'bot'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold text-sm">机器人连接与自动转存配置</div>
+        <div class="flex items-center gap-4">
+          <label class="inline-flex items-center gap-2">启用机器人 <ToggleSwitch v-model="botForm.enabled" :disabled="!canWriteBot" /></label>
+          <label class="inline-flex items-center gap-2">自动捕获链接 <ToggleSwitch v-model="botForm.auto_save_enabled" :disabled="!canWriteBot" /></label>
+        </div>
+      </div>
+
+      <div class="grid gap-3 md:grid-cols-2">
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">Bot Token（来自 @BotFather）</label>
+          <Input v-model="botForm.token" type="password" placeholder="123456:ABC-DEF..." class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">管理员 Telegram User ID</label>
+          <Input v-model="botForm.user_id" placeholder="如 123456789" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">允许捕获的群组/频道 ID（逗号分隔，填 * 允许全部进群）</label>
+          <Input v-model="botForm.allowedChatsText" placeholder="-1001234567890, @my_channel" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">API Host（反代可选）</label>
+          <Input v-model="botForm.api_host" placeholder="https://api.telegram.org" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">115 磁力离线默认目录</label>
+          <Input v-model="botForm.offline_savepath" placeholder="/离线下载" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">网盘分享链接默认转存目录</label>
+          <Input v-model="botForm.share_savepath" placeholder="/转存目录" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">包含关键词（留空不限，逗号分隔）</label>
+          <Input v-model="botForm.includeKwText" placeholder="4K, 2160p, 杜比" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">排除关键词（逗号分隔）</label>
+          <Input v-model="botForm.excludeKwText" placeholder="广告, 抢先版, 宣传" class="text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">代理类型 / 主机 / 端口（如 socks5 / 127.0.0.1 / 7890）</label>
+          <div class="grid grid-cols-3 gap-2">
+            <Input v-model="botForm.proxy_scheme" placeholder="socks5" class="text-xs" />
+            <Input v-model="botForm.proxy_host" placeholder="主机" class="text-xs" />
+            <Input v-model="botForm.proxy_port" placeholder="端口" class="text-xs" />
+          </div>
+        </div>
+        <div class="space-y-1">
+          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">指定 115 离线账号名（留空自动）</label>
+          <Input v-model="botForm.offline_account_name" placeholder="留空自动选启用中的 115 账号" class="text-xs" />
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-4 pt-2">
+        <label class="inline-flex items-center gap-2"><ToggleSwitch v-model="botForm.auto_execute_share" :disabled="!canWriteBot" />捕获网盘链接后立即执行转存</label>
+        <label class="inline-flex items-center gap-2"><ToggleSwitch v-model="botForm.reply_in_chat" :disabled="!canWriteBot" />在群组/私聊回复执行结果</label>
+        <div class="ml-auto flex gap-2">
+          <Button size="sm" variant="outline" :disabled="testingBot" @click="handleTestBot">
+            <Send class="mr-1 h-3.5 w-3.5" />发送测试消息
+          </Button>
+          <Button size="sm" :disabled="!canWriteBot || savingBot" @click="handleSaveBot">保存 Bot 配置</Button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: MTProto User Monitor -->
+    <div v-else-if="activeTab === 'monitor'" class="space-y-4 text-xs">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <Shield class="h-4 w-4 text-emerald-500" />
+            Telegram 个人账号登录（API 密钥与会话经 Fernet 加密落库）
+          </div>
+          <div class="flex items-center gap-2">
+            <span v-if="monForm.logged_in" class="inline-flex items-center gap-1 text-emerald-500 font-medium">
+              <CheckCircle2 class="h-3.5 w-3.5" />已登录
+            </span>
+            <Button v-if="monForm.logged_in" size="sm" variant="outline" :disabled="!canWriteTask" @click="handleLogoutUser">
+              <LogOut class="mr-1 h-3.5 w-3.5" />退出登录
+            </Button>
+          </div>
+        </div>
+
+        <p v-if="!monForm.telethon_available" class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-600 dark:text-amber-400">
+          当前环境尚未安装 telethon 依赖；部署 v2.36.0 Docker 镜像后将自动内置。
+        </p>
+
+        <div class="grid gap-3 md:grid-cols-3">
+          <Input v-model="monForm.api_id" placeholder="api_id（my.telegram.org 申请）" class="text-xs" />
+          <Input v-model="monForm.api_hash" type="password" placeholder="api_hash（留空保持不变）" class="text-xs" />
+          <Input v-model="monForm.phone" placeholder="手机号（含区号，如 +8613800138000）" class="text-xs" />
+          <Input v-model="monForm.proxy_scheme" placeholder="代理协议（socks5 / http，可选）" class="text-xs" />
+          <Input v-model="monForm.proxy_host" placeholder="代理主机（可选）" class="text-xs" />
+          <Input v-model="monForm.proxy_port" placeholder="代理端口（可选）" class="text-xs" />
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <Button size="sm" :disabled="!canWriteTask || authStep.sending" @click="handleSendCode">
+            {{ authStep.sending ? '发送中...' : '1. 发送登录验证码' }}
+          </Button>
+          <template v-if="authStep.sessionId">
+            <Input v-model="authStep.code" placeholder="输入 Telegram 收到的验证码" class="max-w-[200px] text-xs" />
+            <Input
+              v-if="authStep.needs2fa"
+              v-model="authStep.password"
+              type="password"
+              placeholder="输入两步验证（2FA）密码"
+              class="max-w-[200px] text-xs"
+            />
+            <Button size="sm" variant="default" :disabled="authStep.verifying" @click="handleVerifyCode">
+              {{ authStep.verifying ? '校验中...' : '2. 验证并登录' }}
+            </Button>
+          </template>
+        </div>
+      </div>
+
+      <!-- 群组选择与监控规则 -->
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-sm font-semibold">监听群组/频道与自动转存规则</div>
+          <div class="flex items-center gap-3">
+            <label class="inline-flex items-center gap-2">开启后台实时监听 <ToggleSwitch v-model="monForm.enabled" :disabled="!canWriteTask" /></label>
+            <Button size="sm" variant="outline" :disabled="!monForm.logged_in || loadingDialogs" @click="handleLoadDialogs">
+              拉取我的群组与频道
+            </Button>
+          </div>
+        </div>
+
+        <div v-if="dialogs.length" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 max-h-60 overflow-y-auto rounded-lg border border-[hsl(var(--border))]/70 p-2.5">
+          <button
+            v-for="d in dialogs"
+            :key="d.id"
+            type="button"
+            class="flex items-center justify-between rounded-lg border px-2.5 py-2 text-left transition"
+            :class="isChatMonitored(d.id) ? 'border-primary bg-primary/10' : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]/40'"
+            @click="toggleMonitorChat(d)"
+          >
+            <div class="min-w-0">
+              <div class="font-medium truncate">{{ d.title }}</div>
+              <div class="text-[10px] text-[hsl(var(--muted-foreground))] font-mono">{{ d.type }} · {{ d.id }}</div>
+            </div>
+            <span class="text-[10px] font-semibold" :class="isChatMonitored(d.id) ? 'text-primary' : 'text-[hsl(var(--muted-foreground))]'">
+              {{ isChatMonitored(d.id) ? '已监控' : '选择' }}
+            </span>
+          </button>
+        </div>
+
+        <div v-if="monForm.monitored_chats.length" class="flex flex-wrap gap-1.5">
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))] self-center">当前监控中：</span>
+          <span
+            v-for="c in monForm.monitored_chats"
+            :key="c.id"
+            class="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px]"
+          >
+            {{ c.title }}
+            <button type="button" class="hover:text-destructive" @click="toggleMonitorChat(c)">×</button>
+          </span>
+        </div>
+
+        <div class="grid gap-3 md:grid-cols-2">
+          <Input v-model="monForm.includeKwText" placeholder="包含关键词（逗号分隔，留空不限）" class="text-xs" />
+          <Input v-model="monForm.excludeKwText" placeholder="排除关键词（逗号分隔）" class="text-xs" />
+          <Input v-model="monForm.offline_savepath" placeholder="115 离线目录（默认 /离线下载）" class="text-xs" />
+          <Input v-model="monForm.share_savepath" placeholder="网盘转存目录（默认 /转存目录）" class="text-xs" />
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <Button size="sm" :disabled="!canWriteTask || savingMon" @click="handleSaveMonitor">保存监控配置并生效</Button>
+          <Button size="sm" variant="outline" :disabled="!monForm.logged_in || scanningRecent" @click="handleScanRecent(true)">
+            预演扫描最近 20 条
+          </Button>
+          <Button size="sm" variant="secondary" :disabled="!canWriteTask || !monForm.logged_in || scanningRecent" @click="handleScanRecent(false)">
+            立即拉取最近 20 条并转存
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Captures & Extract Test -->
+    <div v-else class="space-y-4 text-xs">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
+        <div class="flex items-center gap-2 text-sm font-semibold">
+          <MessageSquareCode class="h-4 w-4 text-primary" />
+          消息链接提取与规则测试（粘贴任意 Telegram 频道帖子即可测试）
+        </div>
+        <textarea
+          v-model="testText"
+          rows="3"
+          placeholder="粘贴包含 magnet:? 或 115/夸克/天翼/阿里/123 网盘分享链接与提取码的帖子..."
+          class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-xs"
+        />
+        <div class="flex gap-2">
+          <Button size="sm" variant="outline" @click="handleTestExtract(true)">仅测试提取（预演）</Button>
+          <Button size="sm" :disabled="!canWriteTask" @click="handleTestExtract(false)">立即提交转存/离线</Button>
+        </div>
+        <div v-if="testResult" class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-2.5 space-y-1">
+          <div>命中 {{ testResult.matched_links }} 条链接 <span v-if="testResult.skipped_reason" class="text-amber-500">（{{ testResult.skipped_reason }}）</span></div>
+          <div v-for="r in testResult.results" :key="r.url" class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+            [{{ r.drive_type }}] {{ r.title }} → {{ r.message }}
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
+        <div v-if="!captures.length" class="py-12 text-center text-[hsl(var(--muted-foreground))]">暂无 Telegram 资源捕获记录</div>
+        <table v-else class="w-full text-xs">
+          <thead class="bg-[hsl(var(--muted))]/50 text-left text-[11px] text-[hsl(var(--muted-foreground))]">
+            <tr>
+              <th class="px-3 py-2">时间</th>
+              <th class="px-3 py-2">来源</th>
+              <th class="px-3 py-2">资源</th>
+              <th class="px-3 py-2">状态</th>
+              <th class="px-3 py-2 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-[hsl(var(--border))]/60">
+            <tr v-for="c in captures" :key="c.id">
+              <td class="px-3 py-2 whitespace-nowrap text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatTime(c.created_at) }}</td>
+              <td class="px-3 py-2">
+                <div class="font-medium">{{ c.chat_title }}</div>
+                <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ c.source }}</div>
+              </td>
+              <td class="px-3 py-2">
+                <div class="font-medium">[{{ c.drive_type }}] {{ c.title }}</div>
+                <div class="text-[10px] font-mono text-[hsl(var(--muted-foreground))] truncate max-w-[320px]">{{ c.url }}</div>
+              </td>
+              <td class="px-3 py-2">
+                <span class="font-medium" :class="c.status === 'failed' ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'">{{ c.status }}</span>
+                <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ c.message }}</div>
+              </td>
+              <td class="px-3 py-2 text-right">
+                <Button size="sm" variant="outline" :disabled="!canWriteTask" @click="handleRetryCapture(c.id)">重试</Button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>
