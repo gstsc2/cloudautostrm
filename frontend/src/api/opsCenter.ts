@@ -1379,6 +1379,10 @@ export interface DriveTrashListResult {
   source?: 'native' | 'soft_delete' | 'unsupported'
   delete_semantics?: 'recycle' | 'permanent' | 'unknown'
   supports_recycle?: boolean
+  restorable?: boolean
+  cleanable?: boolean
+  native_recycle_available?: boolean
+  soft_delete_available?: boolean
   account_id: number
   account_name: string
   drive_type: string
@@ -1408,8 +1412,22 @@ export async function trashDriveAccountFiles(
   return data
 }
 
-export async function listDriveAccountTrash(accountId: number, params?: { page?: number; size?: number }) {
+export async function listDriveAccountTrash(
+  accountId: number,
+  params?: { page?: number; size?: number; scope?: 'auto' | 'soft_delete' | 'native' },
+) {
   const { data } = await http.get<DriveTrashListResult>(`/drive-accounts/${accountId}/trash`, { params })
+  return data
+}
+
+export async function cleanDriveAccountNativeTrash(
+  accountId: number,
+  payload: { record_ids?: string[] | null; confirm: boolean },
+) {
+  const { data } = await http.post<{ ok: boolean; cleaned: number; message: string }>(
+    `/drive-accounts/${accountId}/trash/native-clean`,
+    payload,
+  )
   return data
 }
 

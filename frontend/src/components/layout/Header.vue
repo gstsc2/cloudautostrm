@@ -59,14 +59,14 @@ const userInitial = computed(() => {
   const s = (userName.value || 'U').trim()
   return s ? s.charAt(0).toUpperCase() : 'U'
 })
-const buildTag = ref<string>('v2.37.11')
+const buildTag = ref<string>('v2.37.12')
 const buildSha = ref<string | null>(null)
 const githubUrl = ref<string>('https://github.com/hufangchao123/cloudautostrm')
 const versionCheck = ref<VersionCheckOut | null>(null)
 const checkingVersion = ref(false)
 const hasUpdate = computed(() => Boolean(versionCheck.value?.has_update))
 const versionText = computed(() => {
-  const tag = (buildTag.value || '').trim() || 'v2.37.11'
+  const tag = (buildTag.value || '').trim() || 'v2.37.12'
   const sha = (buildSha.value || '').trim()
   if (sha && sha !== 'local' && sha !== 'cloudautostrm-full') return `${tag} (${sha.slice(0, 7)})`
   return tag

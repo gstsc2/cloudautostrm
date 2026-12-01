@@ -8,6 +8,8 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import unquote
+import xml.etree.ElementTree as ET
 
 from fastapi import APIRouter, Depends, Query
 import requests
@@ -237,6 +239,7 @@ _VERSION_CHECK_CACHE_LOCK = threading.Lock()
 _VERSION_CHECK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _VERSION_CHECK_TTL_SECONDS = 600.0
 _SEMVER_RE = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_RELEASE_TAG_LOC_RE = re.compile(r"/releases/tag/([^/?#]+)")
 
 
 def clear_version_check_cache() -> None:
@@ -251,13 +254,96 @@ def _parse_semver(raw: str | None) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
 
 
+def _pick_latest_tag_from_names(tag_entries: list[tuple[str, str | None]]) -> tuple[str | None, str | None]:
+    parsed: list[tuple[tuple[int, int, int], str, str | None]] = []
+    for name, pub in tag_entries:
+        tname = str(name or "").strip()
+        if not tname:
+            continue
+        sv = _parse_semver(tname)
+        if sv is not None:
+            parsed.append((sv, tname, pub))
+    if parsed:
+        parsed.sort(key=lambda x: x[0], reverse=True)
+        return parsed[0][1], parsed[0][2]
+    for name, pub in tag_entries:
+        tname = str(name or "").strip()
+        if tname:
+            return tname, pub
+    return None, None
+
+
+def _fetch_github_latest_via_web(
+    repo: str,
+    github_url: str,
+    proxies: dict[str, str] | None,
+) -> tuple[str | None, str, str | None, str | None, str | None]:
+    """v2.37.12: 零 API 配额限制回退通道（github.com/releases/latest 302 重定向 + tags.atom），避免共享代理 IP 触发 api.github.com 403 限流。"""
+    web_headers = {
+        "User-Agent": f"{APP_BRAND}/{APP_VERSION}",
+        "Accept": "text/html,application/xhtml+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    latest_web_url = f"https://github.com/{repo}/releases/latest"
+    r_web = requests.get(
+        latest_web_url,
+        headers=web_headers,
+        proxies=proxies,
+        allow_redirects=False,
+        timeout=(5, 8),
+    )
+    if r_web.status_code == 404:
+        raise RuntimeError("GitHub 仓库不存在或为私有仓库（HTTP 404）")
+    if r_web.status_code in (301, 302, 303, 307, 308):
+        loc = str(r_web.headers.get("Location") or r_web.headers.get("location") or "").strip()
+        m = _RELEASE_TAG_LOC_RE.search(loc)
+        if m:
+            tag = unquote(m.group(1)).strip()
+            if tag:
+                return tag, f"{github_url}/releases/tag/{tag}", tag, None, None
+    elif r_web.status_code != 200:
+        raise RuntimeError(f"GitHub 网页重定向返回 HTTP {r_web.status_code}")
+
+    # 尚无正式 Release（例如重定向到了 /releases）时，读取零限额的 tags.atom
+    tags_atom_url = f"https://github.com/{repo}/tags.atom"
+    r_atom = requests.get(
+        tags_atom_url,
+        headers=web_headers,
+        proxies=proxies,
+        timeout=(5, 8),
+    )
+    if r_atom.status_code == 404:
+        raise RuntimeError("GitHub 仓库不存在或为私有仓库（HTTP 404）")
+    if r_atom.status_code != 200:
+        raise RuntimeError(f"GitHub tags.atom 返回 HTTP {r_atom.status_code}")
+
+    root = ET.fromstring(r_atom.text or "")
+    entries: list[tuple[str, str | None]] = []
+    for elem in root.iter():
+        if not elem.tag.endswith("entry"):
+            continue
+        title_txt = ""
+        updated_txt: str | None = None
+        for child in elem:
+            if child.tag.endswith("title") and child.text:
+                title_txt = child.text.strip()
+            elif child.tag.endswith("updated") and child.text:
+                updated_txt = child.text.strip()
+        if title_txt:
+            entries.append((title_txt, updated_txt))
+
+    latest_tag, pub_at = _pick_latest_tag_from_names(entries)
+    if latest_tag:
+        return latest_tag, f"{github_url}/releases/tag/{latest_tag}", latest_tag, None, pub_at
+    return None, f"{github_url}/releases", None, None, None
+
+
 @router.get("/health/version-check")
 def check_github_version(
     refresh: bool = Query(default=False),
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """v2.37.11: 检查 GitHub 最新 Release / Tag 并与当前版本比对（10 分钟缓存，支持手动刷新与出站代理）。"""
+    """v2.37.11 / v2.37.12: 检查 GitHub 最新 Release / Tag 并与当前版本比对（10 分钟缓存，支持出站代理、可选 GITHUB_TOKEN 与零限额 Web/Atom 回退）。"""
     del current
     repo = get_github_repo()
     github_url = get_github_url()
@@ -279,6 +365,10 @@ def check_github_version(
         "Accept": "application/vnd.github+json",
         "User-Agent": f"{APP_BRAND}/{APP_VERSION}",
     }
+    gh_token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
     release_api = f"https://api.github.com/repos/{repo}/releases/latest"
     tags_api = f"https://api.github.com/repos/{repo}/tags"
     proxies = build_proxies("", target_url=release_api, db=db)
@@ -288,6 +378,8 @@ def check_github_version(
     release_name: str | None = None
     release_notes: str | None = None
     published_at: str | None = None
+    api_err: Exception | None = None
+    need_web_fallback = False
 
     try:
         resp = requests.get(release_api, headers=headers, proxies=proxies, timeout=(5, 8))
@@ -306,34 +398,50 @@ def check_github_version(
             if r_tags.status_code == 200:
                 tags = r_tags.json() if r_tags.text else []
                 if isinstance(tags, list) and tags:
-                    parsed_tags: list[tuple[tuple[int, int, int], str]] = []
-                    for t in tags:
-                        if not isinstance(t, dict):
-                            continue
-                        tname = str(t.get("name") or "").strip()
-                        sv = _parse_semver(tname)
-                        if sv is not None:
-                            parsed_tags.append((sv, tname))
-                    if parsed_tags:
-                        parsed_tags.sort(key=lambda x: x[0], reverse=True)
-                        latest_version = parsed_tags[0][1]
-                    else:
-                        first_name = str((tags[0] or {}).get("name") or "").strip()
-                        latest_version = first_name or None
+                    tag_pairs = [(str(t.get("name") or "").strip(), None) for t in tags if isinstance(t, dict)]
+                    latest_version, _ = _pick_latest_tag_from_names(tag_pairs)
                     if latest_version:
                         release_url = f"{github_url}/releases/tag/{latest_version}"
                         release_name = latest_version
+            elif r_tags.status_code in (403, 429):
+                need_web_fallback = True
+                api_err = RuntimeError(f"GitHub Tags 接口返回 HTTP {r_tags.status_code}")
             elif r_tags.status_code != 404:
-                raise RuntimeError(f"GitHub Tags 接口返回 HTTP {r_tags.status_code}")
-        else:
+                need_web_fallback = True
+                api_err = RuntimeError(f"GitHub Tags 接口返回 HTTP {r_tags.status_code}")
+        elif resp.status_code in (403, 429):
+            need_web_fallback = True
             err_msg = ""
             try:
                 err_msg = str((resp.json() or {}).get("message") or "").strip()
             except Exception as exc:
                 logger.debug("parse github error body failed: %s", exc)
-            raise RuntimeError(f"GitHub API 返回 HTTP {resp.status_code}{f'（{err_msg[:80]}）' if err_msg else ''}")
+            api_err = RuntimeError(f"GitHub API 返回 HTTP {resp.status_code}{f'（{err_msg[:80]}）' if err_msg else ''}")
+        else:
+            need_web_fallback = True
+            err_msg = ""
+            try:
+                err_msg = str((resp.json() or {}).get("message") or "").strip()
+            except Exception as exc:
+                logger.debug("parse github error body failed: %s", exc)
+            api_err = RuntimeError(f"GitHub API 返回 HTTP {resp.status_code}{f'（{err_msg[:80]}）' if err_msg else ''}")
     except Exception as exc:
-        safe_err = mask_secrets(str(exc))[:160]
+        need_web_fallback = True
+        api_err = exc
+
+    if need_web_fallback:
+        logger.debug("github api version-check fallback to web/atom for %s: %s", repo, api_err)
+        try:
+            latest_version, release_url, release_name, release_notes, published_at = _fetch_github_latest_via_web(
+                repo, github_url, proxies
+            )
+            api_err = None
+        except Exception as web_exc:
+            logger.debug("github web/atom fallback failed for %s: %s", repo, web_exc)
+            api_err = web_exc
+
+    if api_err is not None:
+        safe_err = mask_secrets(str(api_err))[:160]
         return {
             "ok": False,
             "status": "error",

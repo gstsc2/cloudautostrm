@@ -1948,6 +1948,218 @@ def test_v23711_health_github_url_and_version_check(db_session, monkeypatch):
     assert out_err["has_update"] is False
 
 
+def test_v23712_juying_re0_main_switch_disables_auto_checkin(db_session, monkeypatch):
+    from app.services import resource_search
+
+    # 1) 开启聚影 & RE0 并配置凭据与自动签到
+    resource_search.update_source(
+        db_session,
+        "juying",
+        {"enabled": True, "checkin_enabled": True, "token": "jy_test_key"},
+    )
+    resource_search.update_source(
+        db_session,
+        "re0",
+        {"enabled": True, "checkin_enabled": True, "token": "re0_test_cookie"},
+    )
+    db_session.commit()
+
+    # 2) 关闭聚影主开关（即使 payload 未显式传 checkin_enabled=False 或传 True）→ 必须联动关闭 checkin_enabled
+    resource_search.update_source(
+        db_session,
+        "juying",
+        {"enabled": False, "checkin_enabled": True},
+    )
+    resource_search.update_source(
+        db_session,
+        "re0",
+        {"enabled": False},
+    )
+    db_session.commit()
+
+    sources = {s["key"]: s for s in resource_search.list_sources(db_session)}
+    assert sources["juying"]["enabled"] is False
+    assert sources["juying"]["checkin_enabled"] is False
+    assert sources["re0"]["enabled"] is False
+    assert sources["re0"]["checkin_enabled"] is False
+
+    # 3) 即使历史存量 DB 里 enabled=False 但 config_json 仍残留 checkin_enabled=True，定时调度也必须跳过不发请求
+    rows = resource_search.ensure_default_sources(db_session)
+    j_cfg = json.loads(rows["juying"].config_json or "{}")
+    j_cfg["checkin_enabled"] = True
+    rows["juying"].config_json = json.dumps(j_cfg)
+    rows["juying"].enabled = False
+    r_cfg = json.loads(rows["re0"].config_json or "{}")
+    r_cfg["checkin_enabled"] = True
+    rows["re0"].config_json = json.dumps(r_cfg)
+    rows["re0"].enabled = False
+    db_session.commit()
+
+    called = []
+    monkeypatch.setattr(resource_search, "checkin_juying_source", lambda *a, **kw: called.append("juying") or {"ok": True})
+    monkeypatch.setattr(resource_search, "checkin_re0_source", lambda *a, **kw: called.append("re0") or {"ok": True})
+
+    out = resource_search.run_due_site_checkins(db_session)
+    assert called == []
+    assert out["juying"] == {"skipped": True, "reason": "source_disabled"}
+    assert out["re0"] == {"skipped": True, "reason": "source_disabled"}
+
+
+def test_v23712_github_version_check_403_fallback_to_web_and_atom(db_session, monkeypatch):
+    from app.api.routes import health as health_route
+    from app.core.version import APP_VERSION
+
+    health_route.clear_version_check_cache()
+    fake_cur = SimpleNamespace(user=SimpleNamespace(id=1, username="admin"))
+
+    # 1) api.github.com 返回 403 限流 → 自动回退 github.com/releases/latest 302 重定向
+    def fake_403_then_302(url, **kw):
+        if "api.github.com" in url:
+            return SimpleNamespace(
+                status_code=403,
+                text='{"message":"API rate limit exceeded"}',
+                json=lambda: {"message": "API rate limit exceeded"},
+                headers={},
+            )
+        if url.endswith("/releases/latest"):
+            assert kw.get("allow_redirects") is False
+            return SimpleNamespace(
+                status_code=302,
+                text="",
+                headers={"Location": "https://github.com/hufangchao123/cloudautostrm/releases/tag/v9.88.1"},
+            )
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(health_route.requests, "get", fake_403_then_302)
+    res1 = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert res1["ok"] is True
+    assert res1["status"] == "update_available"
+    assert res1["has_update"] is True
+    assert res1["latest_version"] == "v9.88.1"
+    assert res1["release_url"].endswith("/releases/tag/v9.88.1")
+
+    # 2) api 403 + releases/latest 跳回 /releases（无正式 Release）→ 回退 tags.atom 读最新标签
+    atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><title>{APP_VERSION}</title><updated>2026-12-01T14:00:00Z</updated></entry>
+      <entry><title>v2.37.0</title><updated>2026-11-30T10:00:00Z</updated></entry>
+    </feed>"""
+
+    def fake_403_then_atom(url, **kw):
+        if "api.github.com" in url:
+            return SimpleNamespace(status_code=403, text="{}", json=lambda: {"message": "rate limit"}, headers={})
+        if url.endswith("/releases/latest"):
+            return SimpleNamespace(
+                status_code=302,
+                text="",
+                headers={"Location": "https://github.com/hufangchao123/cloudautostrm/releases"},
+            )
+        if url.endswith("/tags.atom"):
+            return SimpleNamespace(status_code=200, text=atom_xml, headers={})
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(health_route.requests, "get", fake_403_then_atom)
+    res2 = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert res2["ok"] is True
+    assert res2["status"] == "up_to_date"
+    assert res2["has_update"] is False
+    assert res2["latest_version"] == APP_VERSION
+
+    # 3) 空 tags.atom → no_release（不报错）
+    empty_atom = '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
+
+    def fake_empty_atom(url, **kw):
+        if "api.github.com" in url:
+            return SimpleNamespace(status_code=403, text="{}", json=lambda: {"message": "rate limit"}, headers={})
+        if url.endswith("/releases/latest"):
+            return SimpleNamespace(status_code=302, text="", headers={"Location": "https://github.com/hufangchao123/cloudautostrm/releases"})
+        if url.endswith("/tags.atom"):
+            return SimpleNamespace(status_code=200, text=empty_atom, headers={})
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(health_route.requests, "get", fake_empty_atom)
+    res3 = health_route.check_github_version(refresh=True, db=db_session, current=fake_cur)
+    assert res3["ok"] is True
+    assert res3["status"] == "no_release"
+    assert res3["has_update"] is False
+
+
+def test_v23712_d51_cloud189_trash_soft_delete_and_native_view_clean(db_session, monkeypatch):
+    from app.extensions.adapters.cloud189_adapter import Cloud189Adapter
+
+    acc = DriveAccount(
+        name="天翼D51测试",
+        drive_type="cloud189",
+        cookie="COOKIE_LOGIN_USER=abc",
+        config_json=json.dumps({"ssoncookie": "abc", "protocol": "pc"}),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add(acc)
+    db_session.commit()
+
+    adapter = Cloud189Adapter(cookie="", no_login=True)
+    monkeypatch.setattr(
+        adapter,
+        "recycle_list",
+        lambda page=1, size=50: [
+            {
+                "record_id": "rec_189_1",
+                "id": "rec_189_1",
+                "fid": "rec_189_1",
+                "file_name": "demo.mkv",
+                "size": 1024 * 1024,
+                "is_dir": False,
+                "dtime": 1764500000,
+                "last_op_time": "2026-12-01 10:00:00",
+                "path_str": "/电影",
+            }
+        ],
+    )
+    cleaned_calls = []
+    monkeypatch.setattr(
+        adapter,
+        "recycle_clean",
+        lambda record_ids=None, password="": cleaned_calls.append(record_ids) or {
+            "code": 0,
+            "message": "已彻底清理天翼原生回收站 1 项",
+            "data": {"cleaned": 1},
+        },
+    )
+
+    # 1) 默认 scope="auto" 仍保持软删隔离区（/_回收），同时声明 native_recycle_available=True
+    res_auto = drive_trash.list_drive_trash(db_session, account_id=acc.id, scope="auto", adapter_override=adapter)
+    assert res_auto["ok"] is True
+    assert res_auto["supported"] is True
+    assert res_auto["source"] == "soft_delete"
+    assert res_auto["native_recycle_available"] is True
+    assert res_auto["soft_delete_available"] is True
+    assert res_auto["restorable"] is True
+
+    # 2) scope="native" 列出天翼官方原生回收站，并诚实标明 restorable=False, cleanable=True
+    res_native = drive_trash.list_drive_trash(db_session, account_id=acc.id, scope="native", adapter_override=adapter)
+    assert res_native["ok"] is True
+    assert res_native["source"] == "native"
+    assert res_native["restorable"] is False
+    assert res_native["cleanable"] is True
+    assert len(res_native["items"]) == 1
+    assert res_native["items"][0]["record_id"] == "rec_189_1"
+    assert res_native["items"][0]["src_path"] == "/电影"
+
+    # 3) clean_drive_native_recycle 必须 confirm=True 否则 400 DRIVE_TRASH_CONFIRM_REQUIRED
+    with pytest.raises(ApiError) as ei:
+        drive_trash.clean_drive_native_recycle(db_session, account_id=acc.id, record_ids=["rec_189_1"], confirm=False, adapter_override=adapter)
+    assert ei.value.code == "DRIVE_TRASH_CONFIRM_REQUIRED"
+
+    res_clean = drive_trash.clean_drive_native_recycle(
+        db_session, account_id=acc.id, record_ids=["rec_189_1"], confirm=True, adapter_override=adapter
+    )
+    assert res_clean["ok"] is True
+    assert res_clean["cleaned"] == 1
+    assert cleaned_calls == [["rec_189_1"]]
+
+
+
 
 
 

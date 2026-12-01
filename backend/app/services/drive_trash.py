@@ -10,6 +10,7 @@ import math
 from datetime import datetime, timedelta, timezone
 import logging
 import posixpath
+import time
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -783,23 +784,42 @@ def trash_drive_files(
     }
 
 
+def get_adapter_supports_native_recycle_view(adapter: Any, drive_type: str | None = None) -> bool:
+    """D-51 / v2.37.12: 判断驱动是否支持在面板中查看网盘官方原生回收站（含 115/quark/uc 及支持 recycle_list+recycle_clean 的 cloud189）。"""
+    if get_adapter_supports_recycle(adapter, drive_type):
+        return True
+    if adapter is not None and hasattr(adapter, "recycle_list") and bool(getattr(adapter, "supports_recycle_clean", False)):
+        return True
+    dt = str(drive_type or getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
+    return dt in ("cloud189", "115")
+
+
 def list_drive_trash(
     db: Session,
     *,
     account_id: int,
     page: int = 1,
     size: int = 30,
+    scope: str = "auto",
     adapter_override: Any = None,
 ) -> dict[str, Any]:
-    """F-078 / R2-149 / R2-151 / R2-152: 按能力位查询原生回收站或软删除记录。"""
+    """F-078 / R2-149 / R2-151 / R2-152 / D-51: 按能力位与视图范围（auto / soft_delete / native）查询原生回收站或软删除隔离区。"""
     account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
     semantics = get_adapter_delete_semantics(adapter, account.drive_type)
     supports_recycle = get_adapter_supports_recycle(adapter, account.drive_type)
+    soft_delete_avail = _is_soft_delete_enabled(adapter, semantics)
+    native_recycle_avail = get_adapter_supports_native_recycle_view(adapter, account.drive_type)
+    cleanable_native = bool(getattr(adapter, "supports_recycle_clean", False) and hasattr(adapter, "recycle_clean"))
+    req_scope = str(scope or "auto").strip().lower()
+    if req_scope not in ("auto", "soft_delete", "native"):
+        req_scope = "auto"
     p = max(1, int(page))
     ps = max(1, min(100, int(size)))
 
-    # 1. 原生支持面板回收站（quark / uc）
-    if supports_recycle:
+    # 1. 原生回收站视图（quark / uc / 115 默认；cloud189 显式 scope=native 时只读查看 + 显式彻底清空，不覆盖 /_回收 软删隔离区）
+    if (req_scope == "native" and native_recycle_avail and hasattr(adapter, "recycle_list")) or (
+        req_scope == "auto" and supports_recycle
+    ):
         try:
             db.commit()
         except Exception as exc:
@@ -822,29 +842,46 @@ def list_drive_trash(
                     "record_id": record_id,
                     "fid": str(raw.get("fid") or record_id),
                     "name": str(raw.get("file_name") or raw.get("name") or record_id),
+                    "src_path": str(raw.get("path_str") or raw.get("src_path") or "") or None,
                     "is_dir": bool(raw.get("dir") or raw.get("is_dir") or raw.get("file_type") == 0),
                     "size": int(raw.get("size") or 0),
-                    "deleted_at": raw.get("deleted_at") or raw.get("operate_at") or raw.get("updated_at"),
+                    "deleted_at": (
+                        raw.get("deleted_at")
+                        or raw.get("last_op_time")
+                        or raw.get("operate_at")
+                        or raw.get("updated_at")
+                        or raw.get("dtime")
+                    ),
                     "left_days": raw.get("left_days") or raw.get("remain_days"),
                 }
             )
+        restorable = bool(supports_recycle)
+        msg = (
+            f"共 {len(items)} 项回收站记录"
+            if restorable
+            else f"官方原生回收站共 {len(items)} 项（仅支持查看与彻底清空，清空后永久不可恢复；如需还原请前往官方客户端）"
+        )
         return {
             "ok": True,
             "supported": True,
             "source": "native",
             "delete_semantics": semantics,
-            "supports_recycle": True,
+            "supports_recycle": supports_recycle,
+            "restorable": restorable,
+            "cleanable": cleanable_native,
+            "native_recycle_available": native_recycle_avail,
+            "soft_delete_available": soft_delete_avail,
             "account_id": int(account.id),
             "account_name": account.name,
             "drive_type": account.drive_type,
             "page": p,
             "size": ps,
             "items": items,
-            "message": f"共 {len(items)} 项回收站记录",
+            "message": msg,
         }
 
     # 2. 永久删除类驱动（如天翼云盘）启用 R2-152 软删除隔离区
-    if _is_soft_delete_enabled(adapter, semantics):
+    if soft_delete_avail and req_scope in ("auto", "soft_delete"):
         now_utc = _utcnow()
         rows = list(
             db.scalars(
@@ -888,6 +925,10 @@ def list_drive_trash(
             "source": "soft_delete",
             "delete_semantics": semantics,
             "supports_recycle": False,
+            "restorable": True,
+            "cleanable": False,
+            "native_recycle_available": native_recycle_avail,
+            "soft_delete_available": True,
             "keep_days": get_soft_delete_keep_days(account),
             "account_id": int(account.id),
             "account_name": account.name,
@@ -905,6 +946,10 @@ def list_drive_trash(
         "source": "unsupported",
         "delete_semantics": semantics,
         "supports_recycle": False,
+        "restorable": False,
+        "cleanable": False,
+        "native_recycle_available": False,
+        "soft_delete_available": False,
         "account_id": int(account.id),
         "account_name": account.name,
         "drive_type": account.drive_type,
@@ -1230,6 +1275,98 @@ def restore_drive_trash(
         "restored_ids": restored_ids,
         "not_found_ids": not_found_ids,
         "record_ids": clean_ids,
+        "message": msg,
+    }
+
+
+def clean_drive_native_recycle(
+    db: Session,
+    *,
+    account_id: int,
+    record_ids: list[str] | None = None,
+    confirm: bool = False,
+    trigger: str = "manual",
+    adapter_override: Any = None,
+) -> dict[str, Any]:
+    """D-51 / v2.37.12: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复，仅对声明 supports_recycle_clean 的驱动开放）。"""
+    if not confirm:
+        raise bad_request("DRIVE_TRASH_CONFIRM_REQUIRED", "彻底清空网盘官方原生回收站不可恢复，必须显式确认（confirm=true）")
+
+    account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
+    if not (bool(getattr(adapter, "supports_recycle_clean", False)) and hasattr(adapter, "recycle_clean")):
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", f"网盘 {account.drive_type} 暂不支持通过面板清空官方原生回收站")
+
+    clean_ids: list[str] | None = None
+    if record_ids is not None:
+        cleaned = [str(x).strip() for x in record_ids if str(x).strip()]
+        if not cleaned:
+            raise bad_request("DRIVE_TRASH_EMPTY", "请至少指定一条原生回收站记录")
+        clean_ids = cleaned
+
+    cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+    recycle_pwd = str(cfg.get("recycle_password") or "").strip() if isinstance(cfg, dict) else ""
+
+    try:
+        db.commit()
+    except Exception as exc:
+        logger.debug("clean_drive_native_recycle pre-clean rollback: %s", exc)
+        db.rollback()
+
+    t0 = time.monotonic()
+    try:
+        resp = adapter.recycle_clean(clean_ids, password=recycle_pwd)
+    except Exception as exc:
+        raise bad_request("DRIVE_TRASH_FAILED", f"清空官方原生回收站失败：{humanize_adapter_error(exc)}")
+
+    if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
+        raise bad_request(
+            "DRIVE_TRASH_FAILED",
+            str(resp.get("message") or resp.get("msg") or f"清空官方原生回收站失败（code={resp.get('code')}）"),
+        )
+
+    cleaned_cnt = 0
+    if isinstance(resp, dict):
+        data_obj = resp.get("data")
+        if isinstance(data_obj, dict) and data_obj.get("cleaned") is not None:
+            try:
+                cleaned_cnt = int(data_obj["cleaned"])
+            except (TypeError, ValueError) as exc:
+                logger.debug("parse native recycle cleaned count failed: %s", exc)
+        elif clean_ids is not None:
+            cleaned_cnt = len(clean_ids)
+    msg = str((resp or {}).get("message") or f"已彻底清理官方原生回收站 {cleaned_cnt} 项")
+    duration_ms = int((time.monotonic() - t0) * 1000)
+
+    try:
+        op_logs.record(
+            db,
+            module="drive_trash",
+            action="native_recycle_clean",
+            status="success",
+            trigger=trigger,
+            target_type="drive_account",
+            target_id=str(account.id),
+            target_name=account.name,
+            summary=msg,
+            detail={
+                "drive_type": account.drive_type,
+                "mode": "all" if clean_ids is None else "selected",
+                "requested_count": len(clean_ids) if clean_ids is not None else None,
+                "cleaned": cleaned_cnt,
+            },
+            duration_ms=duration_ms,
+        )
+        db.commit()
+    except Exception as exc:
+        logger.debug("clean_drive_native_recycle write op_log failed: %s", exc)
+        db.rollback()
+
+    return {
+        "ok": True,
+        "account_id": int(account.id),
+        "account_name": account.name,
+        "drive_type": account.drive_type,
+        "cleaned": cleaned_cnt,
         "message": msg,
     }
 

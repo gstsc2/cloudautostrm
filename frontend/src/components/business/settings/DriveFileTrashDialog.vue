@@ -21,6 +21,7 @@ import {
   trashDriveAccountFiles,
   listDriveAccountTrash,
   restoreDriveAccountTrash,
+  cleanDriveAccountNativeTrash,
   type DriveFileEntry,
   type DriveTrashEntry,
   type DriveTrashResult,
@@ -65,9 +66,16 @@ const trashLoading = ref(false)
 const trashError = ref('')
 const trashSupported = ref(true)
 const trashSource = ref<'native' | 'soft_delete' | 'unsupported'>('native')
+const trashScope = ref<'auto' | 'soft_delete' | 'native'>('auto')
+const nativeRecycleAvailable = ref(false)
+const softDeleteAvailable = ref(false)
+const trashRestorable = ref(true)
+const trashCleanable = ref(false)
 const trashMessage = ref('')
 const trashItems = ref<DriveTrashEntry[]>([])
 const restoringIds = ref<Set<string>>(new Set())
+const cleaningNativeIds = ref<Set<string>>(new Set())
+const cleaningAllNative = ref(false)
 
 const selectedList = computed(() => files.value.filter((f) => selectedFids.value.has(f.fid)))
 
@@ -225,16 +233,25 @@ async function executeConfirmedTrash() {
   }
 }
 
-async function loadTrashList() {
+async function loadTrashList(scopeOverride?: 'auto' | 'soft_delete' | 'native') {
   if (!props.accountId) return
+  if (scopeOverride) trashScope.value = scopeOverride
   trashLoading.value = true
   trashError.value = ''
   try {
-    const res = await listDriveAccountTrash(props.accountId, { page: 1, size: 50 })
+    const res = await listDriveAccountTrash(props.accountId, {
+      page: 1,
+      size: 50,
+      scope: trashScope.value,
+    })
     trashSupported.value = Boolean(res.supported)
     trashSource.value = res.source || (res.supported ? 'native' : 'unsupported')
     if (res.delete_semantics) deleteSemantics.value = res.delete_semantics
     if (typeof res.supports_recycle === 'boolean') supportsRecycle.value = res.supports_recycle
+    nativeRecycleAvailable.value = Boolean(res.native_recycle_available)
+    softDeleteAvailable.value = Boolean(res.soft_delete_available)
+    trashRestorable.value = typeof res.restorable === 'boolean' ? res.restorable : true
+    trashCleanable.value = Boolean(res.cleanable)
     trashMessage.value = res.message || ''
     trashItems.value = res.items || []
   } catch (e: any) {
@@ -259,11 +276,56 @@ async function handleRestore(recordId: string) {
   }
 }
 
+async function handleCleanNativeItem(item: DriveTrashEntry) {
+  if (!props.accountId || !item.record_id) return
+  const ok = window.confirm(
+    `确定彻底删除官方原生回收站条目「${item.name}」吗？\n\n注意：清空后永久不可恢复，且不影响 /_回收 软删隔离区。`,
+  )
+  if (!ok) return
+  cleaningNativeIds.value.add(item.record_id)
+  try {
+    const res = await cleanDriveAccountNativeTrash(props.accountId, {
+      record_ids: [item.record_id],
+      confirm: true,
+    })
+    toast.success(res.message || '已彻底删除')
+    await loadTrashList('native')
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '彻底删除失败')
+  } finally {
+    cleaningNativeIds.value.delete(item.record_id)
+  }
+}
+
+async function handleCleanAllNative() {
+  if (!props.accountId || cleaningAllNative.value) return
+  const ok = window.confirm(
+    `确定彻底清空「${props.accountName}」的官方原生回收站全部条目吗？\n\n警告：清空后永久不可恢复！如需还原请先前往网盘官方客户端操作。`,
+  )
+  if (!ok) return
+  cleaningAllNative.value = true
+  try {
+    const res = await cleanDriveAccountNativeTrash(props.accountId, {
+      record_ids: null,
+      confirm: true,
+    })
+    toast.success(res.message || '已清空官方原生回收站')
+    await loadTrashList('native')
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '清空原生回收站失败')
+  } finally {
+    cleaningAllNative.value = false
+  }
+}
+
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen && props.accountId) {
       activeTab.value = 'files'
+      trashScope.value = 'auto'
+      nativeRecycleAvailable.value = false
+      softDeleteAvailable.value = false
       currentPath.value = '/'
       pathStack.value = [{ path: '/', fid: null }]
       trashPreview.value = null
@@ -513,11 +575,61 @@ watch(forcePermanent, () => {
         <!-- Recycle bin / Soft delete tab -->
         <template v-else>
           <div class="flex-1 overflow-y-auto px-5 py-3">
+            <!-- D-51: 天翼等同时具备 /_回收 软删保护与官方原生回收站的网盘，提供明确视图切换 -->
+            <div
+              v-if="softDeleteAvailable && nativeRecycleAvailable"
+              class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 px-3 py-2 text-xs"
+            >
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+                  :class="
+                    trashSource === 'soft_delete'
+                      ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm'
+                      : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+                  "
+                  @click="loadTrashList('soft_delete')"
+                >
+                  软删隔离区 (/_回收)
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+                  :class="
+                    trashSource === 'native'
+                      ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm'
+                      : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+                  "
+                  @click="loadTrashList('native')"
+                >
+                  官方原生回收站
+                </button>
+              </div>
+              <Button
+                v-if="canWrite && trashSource === 'native' && trashCleanable && trashItems.length"
+                size="sm"
+                variant="destructive"
+                class="h-7 px-2.5 text-xs"
+                :disabled="cleaningAllNative || trashLoading"
+                @click="handleCleanAllNative"
+              >
+                <Loader2 v-if="cleaningAllNative" class="mr-1 h-3 w-3 animate-spin" />
+                <Trash2 v-else class="mr-1 h-3 w-3" />
+                清空全部原生回收站
+              </Button>
+            </div>
             <div
               v-if="trashSource === 'soft_delete' && trashMessage"
               class="mb-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
             >
               {{ trashMessage }}
+            </div>
+            <div
+              v-else-if="trashSource === 'native' && !trashRestorable"
+              class="mb-3 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+            >
+              {{ trashMessage || '当前为网盘官方原生回收站：清空后永久不可恢复；面板仅支持查看与彻底清空，如需还原请前往官方客户端。' }}
             </div>
             <div v-if="trashLoading" class="flex items-center justify-center py-12">
               <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
@@ -527,7 +639,7 @@ watch(forcePermanent, () => {
               {{ trashMessage || '该网盘暂不支持在面板内查看/还原回收站，请到网盘 App 或官网操作' }}
             </div>
             <div v-else-if="!trashItems.length" class="py-10 text-center text-xs text-[hsl(var(--muted-foreground))]">
-              {{ trashSource === 'soft_delete' ? '软删隔离区为空' : '回收站为空' }}
+              {{ trashSource === 'soft_delete' ? '软删隔离区为空' : '官方原生回收站为空' }}
             </div>
             <div v-else class="space-y-1.5">
               <div
@@ -549,17 +661,31 @@ watch(forcePermanent, () => {
                     <span v-if="item.left_days != null"> · 剩余 {{ item.left_days }} 天</span>
                   </div>
                 </div>
-                <Button
-                  v-if="canWrite && trashSupported"
-                  size="sm"
-                  variant="outline"
-                  class="h-7 px-2.5 text-xs shrink-0"
-                  :disabled="restoringIds.has(item.record_id)"
-                  @click="handleRestore(item.record_id)"
-                >
-                  <RotateCcw class="mr-1 h-3 w-3" :class="{ 'animate-spin': restoringIds.has(item.record_id) }" />
-                  还原
-                </Button>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    v-if="canWrite && trashSupported && trashRestorable"
+                    size="sm"
+                    variant="outline"
+                    class="h-7 px-2.5 text-xs shrink-0"
+                    :disabled="restoringIds.has(item.record_id)"
+                    @click="handleRestore(item.record_id)"
+                  >
+                    <RotateCcw class="mr-1 h-3 w-3" :class="{ 'animate-spin': restoringIds.has(item.record_id) }" />
+                    还原
+                  </Button>
+                  <Button
+                    v-if="canWrite && trashSource === 'native' && trashCleanable"
+                    size="sm"
+                    variant="ghost"
+                    class="h-7 px-2 text-xs text-rose-600 hover:text-rose-700 shrink-0"
+                    :disabled="cleaningNativeIds.has(item.record_id)"
+                    @click="handleCleanNativeItem(item)"
+                  >
+                    <Loader2 v-if="cleaningNativeIds.has(item.record_id)" class="mr-1 h-3 w-3 animate-spin" />
+                    <Trash2 v-else class="mr-1 h-3 w-3" />
+                    彻底删除
+                  </Button>
+                </div>
               </div>
             </div>
           </div>

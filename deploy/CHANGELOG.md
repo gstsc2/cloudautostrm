@@ -5,6 +5,22 @@
 
 ---
 
+## [v2.37.12] - 2026-12-01（聚影/RE0 主开关↔自动签到三层联动 + GitHub 版本检查零限额回退 + D-51 天翼官方原生回收站查看与清空，零新迁移）
+
+> **交付范围**：
+> 1. **聚影（`jying.top`）/ RE0（`re0.me`）主开关 ↔ 每日自动签到三层联动**：
+>    - [resource_search.py](./backend/app/services/resource_search.py) 在 `update_source()` 中，关闭聚影/RE0 主开关时自动将 `checkin_enabled` 置为 `False`；`list_sources()` 同步按主开关推导展示态；`run_due_site_checkins()` 强制要求 `bool(row.enabled)` 才执行定时签到（主开关关闭时直接跳过返回 `source_disabled`，杜绝停用后继续撞 401/风控）；
+>    - [ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue) 关闭聚影/RE0 主开关时立即将自动签到开关联动置关、禁用签到开关并给出「主开关已关闭，每日自动签到已联动停用」提示。
+> 2. **GitHub 版本检查防共享代理 `403` 限流加固**：
+>    - [health.py](./backend/app/api/routes/health.py) `GET /api/health/version-check` 新增可选 `GITHUB_TOKEN`/`GH_TOKEN` 认证头支持，并在 `api.github.com` 遇到 `403/429` 限流（如共享代理出口 IP 触发匿名 60 次/小时配额）或异常时，自动回退至零 API 限额的 `https://github.com/{repo}/releases/latest`（`302 Location` 提取标签）与 `https://github.com/{repo}/tags.atom`（XML 解析，空仓库稳定返回 `no_release`）；双通道皆失败仍诚实返回 `ok=False, status="error"`，绝不伪绿。
+> 3. **D-51 收口：保留天翼 `/_回收/` 软删保护，同时支持面板查看与彻底清空官方原生回收站**：
+>    - [drive_trash.py](./backend/app/services/drive_trash.py) 与 [drive_accounts.py](./backend/app/api/routes/drive_accounts.py) 扩展 `GET /api/drive-accounts/{id}/trash?scope=auto|soft_delete|native`（默认 `auto` 保持天翼 `/_回收/` 软删隔离区不变并返回 `native_recycle_available=True`；`scope=native` 实时列出天翼官方原生回收站并诚实标明 `restorable=False, cleanable=True`），新增 `POST /api/drive-accounts/{id}/trash/native-clean`（强制 `confirm=true` + 审计与操作日志）；
+>    - [DriveFileTrashDialog.vue](./frontend/src/components/business/settings/DriveFileTrashDialog.vue) 与 [cloud189_adapter.py](./backend/app/extensions/adapters/cloud189_adapter.py) 新增「软删隔离区 (`/_回收`) / 官方原生回收站」切换栏、单条/全量彻底删除（显式二次确认）与不可恢复风险明示。
+> 4. **验证与基线**：
+>    - `test_v2370_d37_to_d44.py`（含 3 条 `v2.37.12` 新测试）与 `test_v2360_magnet_telegram_and_d14.py` 全绿；四道静态门禁全绿（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW current=232, new=0`）；前端 `pnpm build` 0 错通过；单一 Alembic head `20260911_ai_agent`，OpenAPI **392** 路由。
+
+---
+
 ## [v2.37.11] - 2026-12-01（聚影个人 API Key 低频抗风控加固 + 顶栏 GitHub 图标直达与在线版本检查，零新迁移）
 
 > **交付范围**：

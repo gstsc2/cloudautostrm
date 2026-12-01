@@ -179,7 +179,11 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
             "configured": _source_configured(row.key, cfg),
             "token_configured": token_set,
             "password_configured": password_set,
-            "checkin_enabled": bool(cfg.get("checkin_enabled", row.key in ("juying", "re0"))),
+            "checkin_enabled": (
+                bool(row.enabled) and bool(cfg.get("checkin_enabled", True))
+                if row.key in ("juying", "re0")
+                else bool(cfg.get("checkin_enabled", False))
+            ),
             "checkin_is_gambler": bool(cfg.get("checkin_is_gambler", False)),
             "last_checkin_at": str(cfg.get("last_checkin_at") or "").strip() or None,
             "last_checkin_result": str(cfg.get("last_checkin_result") or "").strip() or None,
@@ -222,6 +226,10 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
 
     if "checkin_enabled" in payload and payload["checkin_enabled"] is not None:
         cfg["checkin_enabled"] = bool(payload["checkin_enabled"])
+
+    # v2.37.12: 聚影 / RE0 主开关关闭时联动关闭每日自动签到，避免停用后仍持续请求触发风控/401
+    if key in ("juying", "re0") and not bool(row.enabled):
+        cfg["checkin_enabled"] = False
 
     if "checkin_is_gambler" in payload and payload["checkin_is_gambler"] is not None:
         cfg["checkin_is_gambler"] = bool(payload["checkin_is_gambler"])
@@ -1271,21 +1279,27 @@ def run_due_site_checkins(db: Session) -> dict[str, Any]:
     rows = ensure_default_sources(db)
     j_row = rows.get("juying")
     if j_row is not None:
-        j_cfg = _loads(j_row.config_json or "")
-        has_token = bool(str(j_cfg.get("token") or "").strip())
-        checkin_on = bool(j_cfg.get("checkin_enabled", True))
-        already_done = str(j_cfg.get("last_checkin_date") or "").strip() == today_cn
-        if has_token and checkin_on and not already_done:
-            juying_result = checkin_juying_source(db, trigger="scheduler")
+        if not bool(j_row.enabled):
+            juying_result = {"skipped": True, "reason": "source_disabled"}
+        else:
+            j_cfg = _loads(j_row.config_json or "")
+            has_token = bool(str(j_cfg.get("token") or "").strip())
+            checkin_on = bool(j_cfg.get("checkin_enabled", True))
+            already_done = str(j_cfg.get("last_checkin_date") or "").strip() == today_cn
+            if has_token and checkin_on and not already_done:
+                juying_result = checkin_juying_source(db, trigger="scheduler")
 
     r_row = rows.get("re0")
     if r_row is not None:
-        r_cfg = _loads(r_row.config_json or "")
-        has_token = bool(str(r_cfg.get("token") or "").strip())
-        checkin_on = bool(r_cfg.get("checkin_enabled", True))
-        already_done = str(r_cfg.get("last_checkin_date") or "").strip() == today_cn
-        if has_token and checkin_on and not already_done:
-            re0_result = checkin_re0_source(db, trigger="scheduler")
+        if not bool(r_row.enabled):
+            re0_result = {"skipped": True, "reason": "source_disabled"}
+        else:
+            r_cfg = _loads(r_row.config_json or "")
+            has_token = bool(str(r_cfg.get("token") or "").strip())
+            checkin_on = bool(r_cfg.get("checkin_enabled", True))
+            already_done = str(r_cfg.get("last_checkin_date") or "").strip() == today_cn
+            if has_token and checkin_on and not already_done:
+                re0_result = checkin_re0_source(db, trigger="scheduler")
 
     hdhive_result = hdhive_service.run_due_hdhive_checkins(db)
     db.commit()

@@ -1706,6 +1706,11 @@ class DriveTrashRestoreIn(BaseModel):
     record_ids: list[str] = Field(default_factory=list)
 
 
+class DriveNativeTrashCleanIn(BaseModel):
+    record_ids: list[str] | None = Field(default=None, max_length=200)
+    confirm: bool = False
+
+
 class SoftDeletePurgeIn(BaseModel):
     account_id: int | None = None
 
@@ -1768,12 +1773,46 @@ def get_drive_account_trash(
     account_id: int,
     page: int = Query(default=1, ge=1, le=50),
     size: int = Query(default=30, ge=1, le=100),
+    scope: str = Query(default="auto"),
     db: Session = Depends(get_db),
 ):
-    """F-078: 获取指定网盘账号的回收站列表。"""
+    """F-078 / D-51: 获取指定网盘账号的回收站或软删隔离区列表（支持 scope=auto|soft_delete|native）。"""
     from app.services.drive_trash import list_drive_trash
 
-    return list_drive_trash(db, account_id=account_id, page=page, size=size)
+    return list_drive_trash(db, account_id=account_id, page=page, size=size, scope=scope)
+
+
+@router.post('/{account_id:int}/trash/native-clean', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_drive_account_native_trash_clean(
+    request: Request,
+    account_id: int,
+    payload: DriveNativeTrashCleanIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """D-51: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复）。"""
+    from app.services.drive_trash import clean_drive_native_recycle
+
+    res = clean_drive_native_recycle(
+        db,
+        account_id=account_id,
+        record_ids=payload.record_ids,
+        confirm=bool(payload.confirm),
+        trigger="manual",
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='drive_account.trash.native_clean',
+        target_type='drive_account',
+        target_id=str(account_id),
+        ip=request.client.host if request.client else None,
+        user_agent=request.headers.get('user-agent'),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
+    )
+    db.commit()
+    return res
 
 
 @router.post('/{account_id:int}/trash/restore', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])

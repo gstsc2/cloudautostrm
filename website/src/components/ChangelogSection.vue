@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.12',
+    tag: '主开关联动 & 零限额检查 & D-51',
+    title: '聚影/RE0 主开关↔自动签到三层联动 + GitHub 零限额版本检查回退 + D-51 天翼官方原生回收站查看与清空（零新迁移）',
+    highlights: [
+      '聚影/RE0 主开关关闭时自动置停每日签到开关并拦截 run_due_site_checkins，前端即时联动提示停用防撞 401/风控',
+      'GET /api/health/version-check 支持 GITHUB_TOKEN，并在 api.github.com 403/429 时自动回退至 releases/latest 302 与 tags.atom 零限额通道',
+      'D-51 收口：保留天翼 /_回收/ 软删隔离区，Trash 弹窗新增「官方原生回收站」切换栏与确认彻底删除（POST /trash/native-clean）；OpenAPI 392 路由',
+    ],
+  },
+  {
     version: 'v2.37.11',
     tag: '聚影防风控 & GitHub 更新检查',
     title: '收紧聚影个人 API Key 单并发串行/低频抗风控 + 顶栏 GitHub 入口与在线版本检查（零新迁移）',
@@ -150,7 +160,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.11）
+                更新记录（最新 v2.37.12）
               </h2>
             </div>
             <button

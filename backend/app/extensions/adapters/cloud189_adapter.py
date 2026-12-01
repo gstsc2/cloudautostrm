@@ -3669,7 +3669,7 @@ Cloud189Adapter.config_fields.extend(
         {
             "key": "recycle_auto_clean_enabled",
             "label": "定时自动清空原生回收站",
-            "description": "默认关闭。开启后，每日定时清理任务（03:15）及手动「清理到期回收站」会在清理 /_回收 隔离区后，自动彻底删除天翼官方回收站中超过保留天数的文件（释放网盘配额）。",
+            "description": "默认关闭。开启后，每日定时清理任务（03:15）及手动「清理到期回收站」会在清理 /_回收 隔离区后，自动彻底删除天翼官方回收站中超过保留天数的文件（清空后永久不可恢复；可在「网盘管理 → 文件/回收站 → 官方原生回收站」提前预览，面板删除保护区 /_回收 仍独立保留）。",
             "input_type": "switch",
             "required": False,
             "secret": False,
@@ -3678,7 +3678,7 @@ Cloud189Adapter.config_fields.extend(
         {
             "key": "recycle_keep_days",
             "label": "原生回收站保留天数",
-            "description": "仅永久清理删除超过该天数的天翼官方回收站条目（默认 30 天）；填 0 表示每次定时任务直接清空全部天翼原生回收站。",
+            "description": "仅永久清理删除超过该天数的天翼官方回收站条目（默认 30 天）；填 0 表示每次定时任务直接清空全部天翼原生回收站（不可恢复，请先在面板「官方原生回收站」核对内容）。",
             "input_type": "text",
             "required": False,
             "secret": False,

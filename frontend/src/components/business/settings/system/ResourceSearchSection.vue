@@ -133,7 +133,7 @@ watch(rsData, (d) => {
   const jy = d.sources.find((s) => s.key === 'juying')
   if (jy) {
     form.juying.enabled = jy.enabled
-    form.juying.checkin_enabled = jy.checkin_enabled ?? true
+    form.juying.checkin_enabled = jy.enabled ? (jy.checkin_enabled ?? true) : false
     form.juying.drive_scopes = Array.isArray(jy.drive_scopes) ? [...jy.drive_scopes] : ['115', 'magnet']
     form.juying.default_drive_scopes = Array.isArray(jy.default_drive_scopes) ? [...jy.default_drive_scopes] : ['115', 'magnet']
     form.juying.drive_scopes_source = jy.drive_scopes_source || 'default'
@@ -147,7 +147,7 @@ watch(rsData, (d) => {
   const r0 = d.sources.find((s) => s.key === 're0')
   if (r0) {
     form.re0.enabled = r0.enabled
-    form.re0.checkin_enabled = r0.checkin_enabled ?? true
+    form.re0.checkin_enabled = r0.enabled ? (r0.checkin_enabled ?? true) : false
     form.re0.checkin_is_gambler = Boolean(r0.checkin_is_gambler)
     form.re0.drive_scopes = Array.isArray(r0.drive_scopes) ? [...r0.drive_scopes] : ['115', 'magnet']
     form.re0.default_drive_scopes = Array.isArray(r0.default_drive_scopes) ? [...r0.default_drive_scopes] : ['115', 'magnet']
@@ -160,6 +160,14 @@ watch(rsData, (d) => {
     form.re0.last_checkin_result = r0.last_checkin_result || null
   }
 }, { immediate: true })
+
+// v2.37.12: 聚影 / RE0 主开关关闭时前端立即联动关闭自动签到
+watch(() => form.juying.enabled, (on) => {
+  if (!on) form.juying.checkin_enabled = false
+})
+watch(() => form.re0.enabled, (on) => {
+  if (!on) form.re0.checkin_enabled = false
+})
 
 function saveSource(key: ResourceSearchSourceKey) {
   let payload: any = {}
@@ -454,11 +462,14 @@ async function handleRe0Checkin() {
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] px-3 py-2 text-xs">
           <div class="space-y-0.5">
             <div class="font-medium text-[hsl(var(--foreground))]">每日自动签到（每天 08:17 自动执行）</div>
-            <div v-if="form.juying.last_checkin_result" class="text-[hsl(var(--muted-foreground))]">
+            <div v-if="!form.juying.enabled" class="text-[hsl(var(--muted-foreground))]">
+              主开关已关闭，每日自动签到已联动停用
+            </div>
+            <div v-else-if="form.juying.last_checkin_result" class="text-[hsl(var(--muted-foreground))]">
               最近签到：{{ form.juying.last_checkin_result }}
             </div>
           </div>
-          <ToggleSwitch v-model="form.juying.checkin_enabled" />
+          <ToggleSwitch v-model="form.juying.checkin_enabled" :disabled="!form.juying.enabled" />
         </div>
         <template #footer>
           <div class="flex flex-wrap items-center gap-2">
@@ -577,16 +588,19 @@ async function handleRe0Checkin() {
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] px-3 py-2 text-xs">
           <div class="space-y-0.5">
             <div class="font-medium text-[hsl(var(--foreground))]">每日自动签到（每天 08:17 自动执行）</div>
-            <div v-if="form.re0.last_checkin_result" class="text-[hsl(var(--muted-foreground))]">
+            <div v-if="!form.re0.enabled" class="text-[hsl(var(--muted-foreground))]">
+              主开关已关闭，每日自动签到已联动停用
+            </div>
+            <div v-else-if="form.re0.last_checkin_result" class="text-[hsl(var(--muted-foreground))]">
               最近签到：{{ form.re0.last_checkin_result }}
             </div>
           </div>
           <div class="flex items-center gap-4">
             <label class="flex cursor-pointer items-center gap-1.5 text-[hsl(var(--muted-foreground))]">
-              <input v-model="form.re0.checkin_is_gambler" type="checkbox" class="rounded" />
+              <input v-model="form.re0.checkin_is_gambler" type="checkbox" class="rounded" :disabled="!form.re0.enabled" />
               赌狗签到
             </label>
-            <ToggleSwitch v-model="form.re0.checkin_enabled" />
+            <ToggleSwitch v-model="form.re0.checkin_enabled" :disabled="!form.re0.enabled" />
           </div>
         </div>
         <template #footer>
