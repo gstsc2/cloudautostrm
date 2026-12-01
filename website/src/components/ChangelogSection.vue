@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.14',
+    tag: '8 盘播放实测修复（夸克 / UC）',
+    title: '夸克 /dl2/quark/ 补齐 import re + UC 等流式反代通道 HEAD 0ms 直出与 1B Range 回退（零新迁移）',
+    highlights: [
+      'quark_adapter.py 补齐模块级 import re，根治 resolve_download_by_path() 真机播放报 NameError → 502 DL2_UPSTREAM_FAILED；AST 全扫全部网盘适配器确认无遗漏',
+      'dl2_stream_proxy.py 透传已知 file_size 时无 Range HEAD 0ms 直出 200 OK；未知大小遇 CDN 拒 HEAD (502/403/405) 自动回退 1B GET Range 探测，不误逐账号缓存',
+      '新增回归测试与四道静态门禁全绿，OpenAPI 保持 397 路由',
+    ],
+  },
+  {
     version: 'v2.37.13',
     tag: 'MediaInfo 同步 & TG/企微 AI & UC 扫码',
     title: 'Emby 一键补齐 MediaInfo + Telegram/企微 AI 智能体与诊断日志 + MTProto 会话保活 + UC 官方网页扫码自动得 Cookie（零新迁移）',
@@ -170,7 +180,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.13）
+                更新记录（最新 v2.37.14）
               </h2>
             </div>
             <button

@@ -171,6 +171,7 @@ async def dl2_redirect_endpoint(
                 upstream_headers=link.upstream_headers,
                 extra_headers=headers,
                 is_head=is_head,
+                file_size=link.size,
                 on_auth_error=_evict_on_auth,
                 refresh_upstream=_refresh_upstream,
             )

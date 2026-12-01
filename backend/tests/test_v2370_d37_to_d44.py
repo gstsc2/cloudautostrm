@@ -2578,6 +2578,97 @@ def test_v23713_uc_web_qrcode_auth_flow(monkeypatch):
     assert "__uid=uc_uid_val" in cookie_str
 
 
+def test_v23714_quark_get_download_url_no_nameerror_and_proxy_head_fallback():
+    """v2.37.14: 1) QuarkAdapter.get_download_url 正常 import re；2) proxy_stream_response HEAD 已知大小直出 & 上游拒绝 HEAD 时回退 1B GET Range。"""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from starlette.requests import Request
+    from app.extensions.adapters.quark_adapter import QuarkAdapter
+    from app.services import dl2_stream_proxy
+
+    # 1) QuarkAdapter.resolve_download_by_path 不再因缺少 import re 报 NameError
+    qa = QuarkAdapter(cookie="__puus=abc", no_login=True)
+    with (
+        patch.object(
+            qa,
+            "ls_dir",
+            side_effect=[
+                {"code": 0, "data": {"list": [{"file_name": "电影", "dir": True, "fid": "dir_1"}]}},
+                {"code": 0, "data": {"list": [{"file_name": "test.mkv", "dir": False, "fid": "fid_123"}]}},
+            ],
+        ),
+        patch.object(
+            qa,
+            "get_download_info_by_fid",
+            return_value={"url": "https://cdn.quark.test/v.mkv", "size": 2048, "headers": {"Cookie": "__puus=abc"}},
+        ),
+    ):
+        info = qa.resolve_download_by_path("//电影//test.mkv")
+    assert info["url"] == "https://cdn.quark.test/v.mkv"
+    assert info["headers"]["Cookie"] == "__puus=abc"
+
+    def _make_req(headers=None):
+        raw_headers = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        return Request({"type": "http", "method": "HEAD", "path": "/dl2/uc/sample.mkv", "headers": raw_headers})
+
+    # 2) proxy HEAD 已知 file_size 时零上游请求直出 200 + Content-Length
+    resp_meta = asyncio.run(
+        dl2_stream_proxy.proxy_stream_response(
+            _make_req(),
+            drive_key="uc",
+            clean_path="sample.mkv",
+            fid="f1",
+            upstream_url="https://cdn.uc.test/sample.mkv",
+            upstream_headers=(),
+            extra_headers={"X-Test": "1"},
+            is_head=True,
+            file_size=186678707,
+        )
+    )
+    assert resp_meta.status_code == 200
+    assert resp_meta.headers["content-length"] == "186678707"
+    assert resp_meta.headers["x-dl2-range-cache"] == "meta"
+
+    # 3) proxy HEAD 未知大小且上游 HEAD 返 502 时自动回退 1 字节 GET Range: bytes=0-0 返回 200 + Content-Length
+    class _FakeClient:
+        async def request(self, method, url, headers=None):
+            r = MagicMock()
+            r.status_code = 502
+            r.headers = {}
+            return r
+
+        @asynccontextmanager
+        async def stream(self, method, url, headers=None):
+            assert method == "GET"
+            assert headers.get("Range") == "bytes=0-0"
+            r = MagicMock()
+            r.status_code = 206
+            r.headers = {"content-range": "bytes 0-0/186678707", "content-type": "video/mp4"}
+            yield r
+
+    auth_called = {"n": 0}
+    with patch.object(dl2_stream_proxy, "_get_async_client", return_value=_FakeClient()):
+        resp_fb = asyncio.run(
+            dl2_stream_proxy.proxy_stream_response(
+                _make_req(),
+                drive_key="uc",
+                clean_path="sample.mp4",
+                fid="f1",
+                upstream_url="https://cdn.uc.test/sample.mp4",
+                upstream_headers=(),
+                extra_headers={},
+                is_head=True,
+                file_size=None,
+                on_auth_error=lambda: auth_called.__setitem__("n", auth_called["n"] + 1),
+            )
+        )
+    assert resp_fb.status_code == 200
+    assert resp_fb.headers["content-length"] == "186678707"
+    assert resp_fb.headers["x-dl2-range-cache"] == "head_fallback"
+    assert auth_called["n"] == 0
+
+
+
 
 
 

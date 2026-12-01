@@ -17,6 +17,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -474,6 +475,7 @@ async def proxy_stream_response(
     upstream_headers: tuple[tuple[str, str], ...],
     extra_headers: dict[str, str],
     is_head: bool,
+    file_size: int | None = None,
     on_auth_error: Any = None,
     refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
 ) -> Response:
@@ -496,29 +498,93 @@ async def proxy_stream_response(
     base_headers: dict[str, str] = {k: v for k, v in upstream_headers if k and v}
     client = _get_async_client()
 
-    # 2) HEAD 请求直接探测上游头（不拉体）
+    # 2) HEAD 请求：优先用已知元数据直出 200（免疫 UC/夸克等阿里系 CDN 拒绝 HEAD 返回 403/502），
+    #    未知大小或带 Range 时先试上游 HEAD，遇 >=400/异常自动回退 1 字节 GET Range: bytes=0-0 探测总大小。
     if is_head:
+        guessed_ct = mimetypes.guess_type(clean_path)[0] or "application/octet-stream"
+        known_size = int(file_size or 0)
+        if known_size > 0 and not req_range:
+            out_headers = {
+                "accept-ranges": "bytes",
+                "content-length": str(known_size),
+                "content-type": guessed_ct,
+            }
+            out_headers.update(extra_headers)
+            out_headers["X-DL2-Mode"] = "proxy"
+            out_headers["X-DL2-Range-Cache"] = "meta"
+            return Response(status_code=200, headers=out_headers)
+
         send_headers = dict(base_headers)
         if req_range:
             send_headers["Range"] = req_range
         if req_if_range:
             send_headers["If-Range"] = req_if_range
+        up_resp = None
+        head_exc: Exception | None = None
         try:
             up_resp = await client.request("HEAD", upstream_url, headers=send_headers)
         except Exception as exc:
-            logger.warning("dl2 proxy HEAD failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+            head_exc = exc
+
+        if up_resp is not None and up_resp.status_code < 400:
+            out_headers = {}
+            for h in _PASS_THROUGH_RESP_HEADERS:
+                if h in up_resp.headers:
+                    out_headers[h] = up_resp.headers[h]
+            out_headers.setdefault("accept-ranges", "bytes")
+            out_headers.setdefault("content-type", guessed_ct)
+            out_headers.update(extra_headers)
+            out_headers["X-DL2-Mode"] = "proxy"
+            out_headers["X-DL2-Range-Cache"] = "bypass"
+            return Response(status_code=up_resp.status_code, headers=out_headers)
+
+        # 上游拒绝 HEAD（如 UC CDN 返 502/403/405）或网络失败 → 回退 1 字节 GET Range 探测
+        probe_headers = dict(base_headers)
+        probe_headers["Range"] = req_range or "bytes=0-0"
+        if req_if_range:
+            probe_headers["If-Range"] = req_if_range
+        probe_status = up_resp.status_code if up_resp is not None else 502
+        try:
+            async with client.stream("GET", upstream_url, headers=probe_headers) as probe_resp:
+                probe_status = probe_resp.status_code
+                if probe_status in (200, 206):
+                    out_headers = {}
+                    for h in _PASS_THROUGH_RESP_HEADERS:
+                        if h in probe_resp.headers:
+                            out_headers[h] = probe_resp.headers[h]
+                    if not req_range:
+                        parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
+                        if parsed_cr is not None and parsed_cr[2] > 0:
+                            out_headers["content-length"] = str(parsed_cr[2])
+                            out_headers.pop("content-range", None)
+                        elif known_size > 0:
+                            out_headers["content-length"] = str(known_size)
+                            out_headers.pop("content-range", None)
+                        final_status = 200
+                    else:
+                        final_status = probe_status
+                    out_headers.setdefault("accept-ranges", "bytes")
+                    out_headers.setdefault("content-type", guessed_ct)
+                    out_headers.update(extra_headers)
+                    out_headers["X-DL2-Mode"] = "proxy"
+                    out_headers["X-DL2-Range-Cache"] = "head_fallback"
+                    return Response(status_code=final_status, headers=out_headers)
+        except Exception as probe_exc:
+            logger.warning(
+                "dl2 proxy HEAD+fallback failed drive=%s path=%s head_err=%s probe_err=%s",
+                drive_key,
+                clean_path[:120],
+                head_exc or (up_resp.status_code if up_resp is not None else None),
+                probe_exc,
+            )
             return Response(status_code=502, content=b"upstream head failed")
-        if up_resp.status_code in (401, 403, 412) and callable(on_auth_error):
+
+        if probe_status in (401, 403, 412) and callable(on_auth_error):
             on_auth_error()
-        out_headers: dict[str, str] = {}
-        for h in _PASS_THROUGH_RESP_HEADERS:
-            if h in up_resp.headers:
-                out_headers[h] = up_resp.headers[h]
-        out_headers.setdefault("accept-ranges", "bytes")
-        out_headers.update(extra_headers)
+        out_headers = dict(extra_headers)
         out_headers["X-DL2-Mode"] = "proxy"
         out_headers["X-DL2-Range-Cache"] = "bypass"
-        return Response(status_code=up_resp.status_code, headers=out_headers)
+        return Response(status_code=probe_status, headers=out_headers)
 
     # 3) D-7 P0: 无 Range / 开放式 Range (bytes=N-) / 超大区间 (>8 MiB) → 上游有界窗口循环
     window_bytes = get_proxy_window_bytes()

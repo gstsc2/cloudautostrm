@@ -5,6 +5,18 @@
 
 ---
 
+## [v2.37.14] - 2026-12-02（8 盘实机联测修复：夸克 `/dl2/quark/` 补齐 `import re` + UC/反代通道 `HEAD` 免 502 直出与 1B Range 回退，零新迁移）
+
+> **交付范围**：
+> 1. **修复夸克 `/dl2/quark/` 换链 `NameError: name 're' is not defined`**：
+>    - [quark_adapter.py](./backend/app/extensions/adapters/quark_adapter.py) 顶部补齐模块级 `import re`，修复 `resolve_download_by_path()` 路径规范化（第 1658 行）在真机播放时触发 `502 DL2_UPSTREAM_FAILED` 的缺陷；同步全量 AST 复扫全部网盘适配器确认无其他漏导 `re`。
+> 2. **修复 UC 等流式反代通道 `HEAD` 返回 `502`（兼容 Emby / Infuse / mpv 开播前探测）**：
+>    - [dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 与 [routes/dl2.py](./backend/app/api/routes/dl2.py)：`proxy_stream_response()` 新增 `file_size=link.size` 透传；当客户端发起无 `Range` 的 `HEAD` 且已知文件大小时，0 ms 零上游请求直出 `200 OK` + `Accept-Ranges: bytes` + `Content-Length`；当大小未知或带 `Range` 时，若上游 CDN 拒绝 `HEAD`（如 UC CDN 返回 `502`/`403`/`405`），自动回退 1 字节 `GET Range: bytes=0-0` 解析总长度返回 `200 OK`，并避免把 CDN 拒绝 `HEAD` 误判为账号凭据失效而误逐缓存。
+> 3. **验证与基线**：
+>    - 新增 `test_v23714_quark_get_download_url_no_nameerror_and_proxy_head_fallback`（[test_v2370_d37_to_d44.py](./backend/tests/test_v2370_d37_to_d44.py)），回归测试与四道静态门禁全绿；单一 Alembic head `20260911_ai_agent`，OpenAPI **397** 路由。
+
+---
+
 ## [v2.37.13] - 2026-12-01（Emby 一键补齐 MediaInfo + Telegram/企微 AI 智能体与诊断日志 + MTProto 会话保活 + UC 官方网页扫码自动得 Cookie，零新迁移）
 
 > **交付范围**：
