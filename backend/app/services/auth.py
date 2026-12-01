@@ -30,9 +30,9 @@ def _normalize_dt(value: datetime) -> datetime:
 
 
 def _client_ip(request: Request) -> str | None:
-    if request.client is None:
-        return None
-    return request.client.host
+    from app.core.net_safety import get_client_ip
+
+    return get_client_ip(request)
 
 
 def _user_agent(request: Request) -> str | None:

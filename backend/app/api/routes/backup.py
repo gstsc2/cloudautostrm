@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
-from app.core.errors import bad_request, not_found
+from app.core.errors import bad_request, forbidden, not_found
 from app.core.net_safety import get_client_ip
 from app.core.permissions import AUDIT_READ, TASK_READ, TASK_WRITE, USER_WRITE
 from app.db.session import get_db
@@ -150,6 +150,8 @@ def export_config(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
+    if include_secrets and USER_WRITE not in (current.permissions or set()):
+        raise forbidden("AUTH_FORBIDDEN", "导出含敏感凭据的配置需要管理员权限（user:write）")
     return service.export_declarative_config(db, include_secrets=include_secrets)
 
 

@@ -28,6 +28,7 @@ import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
+import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
 
 const { toast } = useToast()
@@ -71,8 +72,14 @@ async function loadLatest() {
   try {
     data.value = await fetchLibraryHealthLatest(8)
     scanning.value = Boolean(data.value.running)
+    if (data.value.running && data.value.job_id) {
+      void pollScanJob(data.value.job_id)
+    } else if (data.value.running) {
+      stopPoll()
+      pollTimer = setTimeout(() => void loadLatest(), 3000)
+    }
   } catch (e: any) {
-    toast.error(e?.message || '加载媒体库健康报告失败')
+    toast.error(extractErrorMessage(e, '加载媒体库健康报告失败'))
   } finally {
     loading.value = false
   }

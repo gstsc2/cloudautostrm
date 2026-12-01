@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
 
 from sqlalchemy import select
@@ -31,6 +32,7 @@ from app.services.ai_agent import (
 logger = logging.getLogger(__name__)
 
 _IM_SESSION_MAP_KEY = "im_agent_sessions"
+_IM_SESSION_LOCK = threading.Lock()
 
 
 def resolve_im_admin_user(db: Session) -> CurrentUser:
@@ -92,6 +94,24 @@ def _save_session_map(db: Session, mapping: dict[str, int]) -> None:
     db.flush()
 
 
+def get_existing_im_session_id(
+    db: Session,
+    current: CurrentUser,
+    *,
+    channel: str,
+    peer_id: str,
+) -> int | None:
+    key = f"{str(channel).strip().lower()}:{str(peer_id).strip()}"
+    with _IM_SESSION_LOCK:
+        mapping = _load_session_map(db)
+        existing_id = mapping.get(key)
+    if existing_id:
+        row = db.get(AgentSession, int(existing_id))
+        if row is not None and int(row.user_id) == int(current.user.id):
+            return int(row.id)
+    return None
+
+
 def get_or_create_im_session(
     db: Session,
     current: CurrentUser,
@@ -101,20 +121,21 @@ def get_or_create_im_session(
     reset: bool = False,
 ) -> int:
     key = f"{str(channel).strip().lower()}:{str(peer_id).strip()}"
-    mapping = _load_session_map(db)
-    existing_id = mapping.get(key)
-    if not reset and existing_id:
-        row = db.get(AgentSession, int(existing_id))
-        if row is not None and int(row.user_id) == int(current.user.id):
-            return int(row.id)
+    with _IM_SESSION_LOCK:
+        mapping = _load_session_map(db)
+        existing_id = mapping.get(key)
+        if not reset and existing_id:
+            row = db.get(AgentSession, int(existing_id))
+            if row is not None and int(row.user_id) == int(current.user.id):
+                return int(row.id)
 
-    label = "TG" if channel == "telegram" else ("企微" if channel == "wecom" else channel.upper())
-    created = create_session(db, current, title=f"[{label}] 智能体对话")
-    sid = int(created["id"])
-    mapping[key] = sid
-    _save_session_map(db, mapping)
-    db.commit()
-    return sid
+        label = "TG" if channel == "telegram" else ("企微" if channel == "wecom" else channel.upper())
+        created = create_session(db, current, title=f"[{label}] 智能体对话")
+        sid = int(created["id"])
+        mapping[key] = sid
+        _save_session_map(db, mapping)
+        db.commit()
+        return sid
 
 
 def _extract_reply_and_approvals(res: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
@@ -207,14 +228,23 @@ def decide_im_agent_approval(
     approve: bool,
     reason: str = "",
 ) -> dict[str, Any]:
-    """在 IM 渠道中批准或拒绝 AI 智能体的待确认写操作。"""
+    """在 IM 渠道中批准或拒绝 AI 智能体的待确认写操作（严格限定归属当前渠道会话）。"""
     current = resolve_im_admin_user(db)
+    expected_sid = get_existing_im_session_id(db, current, channel=channel, peer_id=peer_id)
+    if expected_sid is None:
+        return {
+            "ok": False,
+            "reply": f"待审批操作 #{int(approval_id)} 不存在或不属于当前对话会话。",
+            "pending_approvals": [],
+            "error_code": "AI_AGENT_APPROVAL_NOT_FOUND",
+        }
     try:
         if approve:
             res = approve_action(
                 db,
                 current,
                 approval_id=int(approval_id),
+                expected_session_id=expected_sid,
                 ip=f"im:{channel}",
                 user_agent=f"{channel}:{peer_id}",
             )
@@ -224,6 +254,7 @@ def decide_im_agent_approval(
                 current,
                 approval_id=int(approval_id),
                 reason=reason or f"管理员在 {channel} 中拒绝执行",
+                expected_session_id=expected_sid,
                 ip=f"im:{channel}",
                 user_agent=f"{channel}:{peer_id}",
             )

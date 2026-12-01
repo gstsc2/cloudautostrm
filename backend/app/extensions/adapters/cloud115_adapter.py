@@ -131,6 +131,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     # v2.37.6: 115 删除进原生回收站，完整对接回收站列表/还原/按保留天数或全量清空（webapi.115.com/rb/*）
     delete_semantics: str = "recycle"
     supports_recycle: bool = True
+    supports_recycle_clean: bool = True
     default_config = {
         "cookie": "",
         "lsdir_cache_path": "",

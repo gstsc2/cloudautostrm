@@ -434,7 +434,7 @@ def test_r2_152_alembic_single_head_and_reversible(tmp_path: Path):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["20260911_ai_agent"]
+    assert script.get_heads() == ["20260912_schema_align_bigint"]
 
     db_file = tmp_path / "alembic_v2250.db"
     env = os.environ.copy()

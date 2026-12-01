@@ -26,6 +26,7 @@ from app.core.deps import CurrentUser
 from app.core.permissions import (
     DRIVE_ACCOUNT_READ,
     DRIVE_ACCOUNT_WRITE,
+    SUBREQ_WRITE,
     TASK_READ,
     TASK_RUN,
     TASK_WRITE,
@@ -103,8 +104,15 @@ def truncate_tool_output(data: Any) -> str:
 def _has_perm(current: CurrentUser, perm: str | None) -> bool:
     if not perm:
         return True
-    perms = getattr(current, "permissions", None) or []
-    return len(perms) == 0 or perm in perms
+    perms = getattr(current, "permissions", None)
+    if not perms:
+        return False
+    return perm in perms
+
+
+def has_tool_permission(current: CurrentUser, perm: str | None) -> bool:
+    """对外暴露的工具权限校验，严格遵循 Fail-Closed。"""
+    return _has_perm(current, perm)
 
 
 # =============================================================================
@@ -189,13 +197,14 @@ def _tool_run_monitor_organize_task(db: Session, _current: CurrentUser, args: di
     if task is None:
         return {"ok": False, "error": f"整理任务 #{task_id} 不存在"}
     db.commit()
-    run = mo_runner.run_task(db, task, mode="plan" if dry_run else "apply", trigger="ai_agent")
+    run_mode = "dry_run" if dry_run else "apply"
+    run = mo_runner.run_task(db, task, mode=run_mode, trigger="ai_agent")
     return {
         "ok": True,
         "run_id": int(getattr(run, "id", 0) or 0),
         "task_id": task_id,
         "task_name": str(task.name),
-        "mode": "plan" if dry_run else "apply",
+        "mode": run_mode,
         "status": str(getattr(run, "status", "") or ""),
         "summary": str(getattr(run, "summary", "") or ""),
         "planned_count": int(getattr(run, "planned_count", 0) or 0),
@@ -300,7 +309,8 @@ def _tool_scrape_strm_nfo(db: Session, _current: CurrentUser, args: dict[str, An
                     "title": it.title,
                     "media_type": it.media_type,
                     "status": it.status,
-                    "strm_path": it.strm_path,
+                    "rel_path": it.rel_path,
+                    "strm_path": it.rel_path,
                     "has_nfo": bool(it.has_nfo),
                 }
                 for it in (listing.get("items") or [])[:15]
@@ -1175,7 +1185,7 @@ def _build_registry() -> list[AgentToolSpec]:
             label="查看与审批订阅求片",
             description="查看求片请求队列（action=list），或审批通过自动建追剧任务（action=approve）/拒绝（action=reject）。",
             default_risk="medium",
-            required_permission=TASK_WRITE,
+            required_permission=SUBREQ_WRITE,
             parameters={
                 "type": "object",
                 "properties": {

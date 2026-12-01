@@ -1164,14 +1164,23 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
                 "samples": {k: (raw_samples.get(k) or []) for k in _ALL_CATEGORIES},
             }
 
-    # 检查当前是否有运行中的库健康扫描任务
+    # 检查当前是否有运行中的库健康扫描任务，并返回活跃 job_id 以便前端初载续接轮询
     active_snap = task_heartbeat.snapshot_active_tasks()
-    running = any(str(t.get("module") or "") == "library_health" for t in active_snap.get("tasks") or [])
+    running_hb = any(str(t.get("module") or "") == "library_health" for t in active_snap.get("tasks") or [])
+    active_job_id: str | None = None
+    with _JOB_LOCK:
+        for jid in reversed(_JOB_ORDER):
+            info = _JOBS.get(jid)
+            if isinstance(info, dict) and str(info.get("status") or "") in ("queued", "running"):
+                active_job_id = jid
+                break
+    running = bool(running_hb or active_job_id)
 
     return {
         "ok": True,
         "has_report": latest_report is not None,
         "running": running,
+        "job_id": active_job_id,
         "latest": latest_report,
         "trend": list(reversed(trend)),
     }
@@ -1197,6 +1206,12 @@ def export_library_health_csv(db: Session, *, root: str = "/媒体库") -> tuple
             items_map = full["items"]
             report_meta = full
 
+    def _safe_csv_cell(val: Any) -> str:
+        s = str(val if val is not None else "")
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
+
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf)
@@ -1207,10 +1222,10 @@ def export_library_health_csv(db: Session, *, root: str = "/媒体库") -> tuple
                 continue
             detail = item.get("detail") or item.get("reason") or ""
             writer.writerow([
-                cat,
-                str(item.get("account_name") or ""),
-                str(item.get("path") or ""),
+                _safe_csv_cell(cat),
+                _safe_csv_cell(item.get("account_name") or ""),
+                _safe_csv_cell(item.get("path") or ""),
                 "" if item.get("size") is None else str(item.get("size")),
-                str(detail),
+                _safe_csv_cell(detail),
             ])
     return buf.getvalue(), report_meta

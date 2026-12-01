@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.crypto import is_encrypted
+from app.core.net_safety import mask_secrets
 from app.core.settings import settings
 from app.core.version import APP_BRAND, APP_VERSION
 from app.models.category_rule import CategoryRule
@@ -89,6 +90,78 @@ def _resolve_sqlite_path() -> Path | None:
 # ---------------------------------------------------------------- F-050 配置即代码
 
 
+_SENSITIVE_FIELD_TOKENS: tuple[str, ...] = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "cookie",
+    "api_key",
+    "apikey",
+    "private_key",
+    "session_string",
+    "api_hash",
+    "aes_key",
+    "encoding_aes_key",
+    "corp_secret",
+    "bot_token",
+    "webhook_url",
+    "authorization",
+    "p256dh",
+    "auth",
+    "passphrase",
+    "access_key",
+)
+
+_SENSITIVE_SYS_CONFIG_KEYS: set[str] = {
+    "webpush_vapid",
+}
+
+_URL_CRED_RE = re.compile(r"(https?|socks5h?|socks4a?)://([^/\s:@]+):([^/\s@]+)@", re.I)
+
+
+def _is_sensitive_field_name(key: str) -> bool:
+    kl = str(key or "").strip().lower()
+    if not kl:
+        return False
+    if kl in ("auth_ms", "is_auth", "auth_mode", "auth_type", "auto_auth", "has_token", "has_secret", "has_api_key", "has_corp_secret", "has_encoding_aes_key"):
+        return False
+    return any(tok in kl for tok in _SENSITIVE_FIELD_TOKENS)
+
+
+def _redact_nested_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if _is_sensitive_field_name(str(k)):
+                out[k] = "***" if v not in (None, "") else v
+            else:
+                out[k] = _redact_nested_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_nested_secrets(item) for item in obj]
+    if isinstance(obj, str):
+        s = _URL_CRED_RE.sub(r"\1://***:***@", obj)
+        return mask_secrets(s)
+    return obj
+
+
+def _redact_system_config_value(config_key: str, raw_val: str | None) -> str | None:
+    if raw_val is None:
+        return None
+    kl = str(config_key or "").strip().lower()
+    if kl in _SENSITIVE_SYS_CONFIG_KEYS or any(w in kl for w in ("secret", "token", "key", "password")):
+        return "***"
+    text = str(raw_val)
+    if not text.strip():
+        return text
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return mask_secrets(_URL_CRED_RE.sub(r"\1://***:***@", text))
+    return json.dumps(_redact_nested_secrets(parsed), ensure_ascii=False)
+
+
 def export_declarative_config(db: Session, *, include_secrets: bool = False) -> dict[str, Any]:
     """导出可复现的声明式系统配置（支持 JSON/YAML 序列化与 dry-run 差异导入）。"""
     sources = list(db.scalars(select(MonitorSource).order_by(MonitorSource.id.asc())).all())
@@ -101,11 +174,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     targets = list(db.scalars(select(ExternalMediaTarget).order_by(ExternalMediaTarget.id.asc())).all())
     notifs = list(db.scalars(select(NotificationSetting).order_by(NotificationSetting.id.asc())).all())
     sys_cfgs = {
-        r.config_key: (
-            "***"
-            if any(w in r.config_key.lower() for w in ("secret", "token", "key", "password")) and not include_secrets
-            else r.config_json
-        )
+        r.config_key: (r.config_json if include_secrets else _redact_system_config_value(r.config_key, r.config_json))
         for r in db.scalars(select(SystemConfig).order_by(SystemConfig.config_key.asc())).all()
     }
 
@@ -525,9 +594,13 @@ _BACKUP_SECRET_CONFIG_KEYS = {
 
 
 def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
-    """v2.19.0 凭据硬化（第 23 条）：include_secrets=False 时对临时快照副本脱敏，不触碰线上主库。"""
+    """v2.38.0 凭据硬化：include_secrets=False 时对临时快照副本全表脱敏，不触碰线上主库。"""
     cur = conn.cursor()
     tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+    def _table_cols(tbl: str) -> set[str]:
+        return {str(r[1]) for r in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+
     if "drive_accounts" in tables:
         rows = cur.execute("SELECT id, config_json FROM drive_accounts").fetchall()
         for acc_id, raw_cfg in rows:
@@ -549,10 +622,69 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
                 "UPDATE drive_accounts SET cookie = '', config_json = ? WHERE id = ?",
                 (json.dumps(cleaned_cfg, ensure_ascii=False), acc_id),
             )
-    if "media_targets" in tables:
-        cur.execute("UPDATE media_targets SET token = '' WHERE token IS NOT NULL")
+    if "drive_account_token_locks" in tables:
+        cur.execute("DELETE FROM drive_account_token_locks")
+    for mt_tbl in ("external_media_targets", "media_targets"):
+        if mt_tbl in tables:
+            cols = _table_cols(mt_tbl)
+            sets = [f"{c} = ''" for c in ("token", "password", "secret", "api_key") if c in cols]
+            if sets:
+                cur.execute(f"UPDATE {mt_tbl} SET " + ", ".join(sets))
     if "notification_settings" in tables:
         cur.execute("UPDATE notification_settings SET config_json = '{}' WHERE config_json IS NOT NULL")
+    if "system_configs" in tables:
+        sc_rows = cur.execute("SELECT id, config_key, config_json FROM system_configs").fetchall()
+        for sc_id, sc_key, sc_raw in sc_rows:
+            if sc_raw is None:
+                continue
+            if is_encrypted(sc_raw):
+                cur.execute("UPDATE system_configs SET config_json = '{}' WHERE id = ?", (sc_id,))
+            else:
+                redacted = _redact_system_config_value(str(sc_key or ""), str(sc_raw))
+                cur.execute("UPDATE system_configs SET config_json = ? WHERE id = ?", (redacted, sc_id))
+    if "users" in tables:
+        cur.execute("UPDATE users SET hashed_password = ''")
+    if "refresh_tokens" in tables:
+        cur.execute("DELETE FROM refresh_tokens")
+    if "workflows" in tables:
+        cols = _table_cols("workflows")
+        if "webhook_token" in cols:
+            cur.execute("UPDATE workflows SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
+    if "push_subscriptions" in tables:
+        cur.execute("DELETE FROM push_subscriptions")
+    if "tmdb_settings" in tables:
+        cur.execute("UPDATE tmdb_settings SET config_json = '{}' WHERE config_json IS NOT NULL")
+    if "openlist_settings" in tables:
+        cols = _table_cols("openlist_settings")
+        if "token" in cols:
+            cur.execute("UPDATE openlist_settings SET token = NULL WHERE token IS NOT NULL")
+    if "resource_search_sources" in tables:
+        rs_rows = cur.execute("SELECT id, config_json FROM resource_search_sources").fetchall()
+        for rs_id, rs_raw in rs_rows:
+            if not rs_raw:
+                continue
+            try:
+                parsed = json.loads(rs_raw)
+                cleaned = _redact_nested_secrets(parsed)
+                cur.execute(
+                    "UPDATE resource_search_sources SET config_json = ? WHERE id = ?",
+                    (json.dumps(cleaned, ensure_ascii=False), rs_id),
+                )
+            except Exception as exc:
+                logger.debug("脱敏备份副本 resource_search_sources 失败 id=%s err=%s", rs_id, exc)
+                cur.execute("UPDATE resource_search_sources SET config_json = '{}' WHERE id = ?", (rs_id,))
+    if "hdhive_accounts" in tables:
+        cols = _table_cols("hdhive_accounts")
+        sets = [f"{c} = NULL" for c in ("app_secret", "access_token", "refresh_token") if c in cols]
+        if sets:
+            cur.execute("UPDATE hdhive_accounts SET " + ", ".join(sets))
+    for cfg_tbl in ("plugin_configs", "sync_plugin_configs", "subreq_channel_states"):
+        if cfg_tbl in tables:
+            cur.execute(f"UPDATE {cfg_tbl} SET config_json = '{{}}' WHERE config_json IS NOT NULL")
+    if "subreq_requests" in tables:
+        cols = _table_cols("subreq_requests")
+        if "reply_token" in cols:
+            cur.execute("UPDATE subreq_requests SET reply_token = NULL WHERE reply_token IS NOT NULL")
     conn.commit()
     try:
         conn.execute("VACUUM")
@@ -909,7 +1041,7 @@ def get_security_status(db: Session) -> dict[str, Any]:
         if r.expires_at is None
         or (r.expires_at.replace(tzinfo=None) if r.expires_at.tzinfo else r.expires_at) >= now_naive
     )
-    encrypt_all = str(os.getenv("DRIVE_CREDENTIALS_ENCRYPT_ALL", "0") or "").strip().lower() in {"1", "true", "yes", "on"}
+    encrypt_all = str(os.getenv("DRIVE_CREDENTIALS_ENCRYPT_ALL", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}
     secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
     return {
         "fernet_enabled": True,
@@ -920,7 +1052,7 @@ def get_security_status(db: Session) -> dict[str, Any]:
         "encrypt_all_drive_credentials": encrypt_all,
         "total_drive_accounts": len(accounts),
         "encrypted_drive_accounts": encrypted_accounts,
-        "dl302_plaintext_note": "默认保留 dl302 驱动可读配置以兼容 Go 二进制直读；设置 DRIVE_CREDENTIALS_ENCRYPT_ALL=1 可强制全加密。",
+        "dl302_plaintext_note": "v2.33.0 起已全面采用纯 Python 302 引擎，所有网盘凭据默认全量 Fernet 加密存储（DRIVE_CREDENTIALS_ENCRYPT_ALL=1）。",
         "active_sessions": active_sessions,
         "expose_api_docs": bool(getattr(settings, "expose_api_docs", False)),
         "outbound_allow_loopback": bool(getattr(settings, "outbound_allow_loopback", False)),

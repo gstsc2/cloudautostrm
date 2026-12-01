@@ -3,15 +3,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
 import uuid
 
+from urllib.parse import urljoin, urlparse
+
 from fastapi import Response
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import requests
 from starlette.background import BackgroundTask
+
+from app.core.net_safety import validate_outbound_url
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,8 +30,51 @@ class ProxyImageCacheConfig:
     max_total_bytes: int
 
 
-_locks: dict[str, threading.Lock] = {}
-_locks_guard = threading.Lock()
+_SHARD_LOCK_COUNT = 128
+_SHARD_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_SHARD_LOCK_COUNT))
+_DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_REDIRECT_HOPS = 5
+
+
+def _is_allowed_douban_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url)
+    except Exception as exc:
+        logger.debug("proxy_image parse url failed: %s", exc)
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not (host in ("doubanio.com", "douban.com") or host.endswith(".doubanio.com") or host.endswith(".douban.com")):
+        return False
+    try:
+        validate_outbound_url(raw_url, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
+    except ValueError as exc:
+        logger.debug("proxy_image outbound validation rejected url: %s", exc)
+        return False
+    return True
+
+
+def _safe_fetch_image(
+    session: requests.Session,
+    url: str,
+    headers: dict[str, str] | None = None,
+) -> requests.Response | None:
+    """安全拉取豆瓣图片：禁用自动跳转，逐跳校验豆瓣域名与出站安全边界，防开放重定向 SSRF。"""
+    cur_url = url
+    for _ in range(_MAX_REDIRECT_HOPS + 1):
+        if not _is_allowed_douban_url(cur_url):
+            return None
+        res = session.get(cur_url, stream=True, timeout=15, headers=headers, allow_redirects=False)
+        if res.status_code in (301, 302, 303, 307, 308):
+            location = str(res.headers.get("location") or "").strip()
+            _best_effort_close(res)
+            if not location:
+                return None
+            cur_url = urljoin(cur_url, location)
+            continue
+        return res
+    return None
 
 
 def _now_ts() -> int:
@@ -69,12 +119,8 @@ def ensure_dir(path: str) -> bool:
 
 
 def _get_lock(key: str) -> threading.Lock:
-    with _locks_guard:
-        lock = _locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[key] = lock
-        return lock
+    idx = int(key[:4], 16) % _SHARD_LOCK_COUNT if len(key) >= 4 else 0
+    return _SHARD_LOCKS[idx]
 
 
 def _paths_for_url(cache_dir: str, url: str) -> tuple[str, str, str, str]:
@@ -170,12 +216,13 @@ def fetch_store_and_build_response(
     cache_control: str,
     headers: dict[str, str] | None = None,
 ) -> tuple[Response, str]:
+    max_bytes = int(cfg.max_file_bytes or 0) if int(cfg.max_file_bytes or 0) > 0 else _DEFAULT_MAX_IMAGE_BYTES
     if not cfg.enabled:
-        return _bypass_stream(session=session, url=url, cache_control=cache_control, headers=headers), "BYPASS"
+        return _bypass_stream(session=session, url=url, cache_control=cache_control, headers=headers, max_bytes=max_bytes), "BYPASS"
 
     key, shard_dir, meta_path, bin_path = _paths_for_url(cfg.cache_dir, url)
     if not ensure_dir(shard_dir):
-        return _bypass_stream(session=session, url=url, cache_control=cache_control, headers=headers), "BYPASS"
+        return _bypass_stream(session=session, url=url, cache_control=cache_control, headers=headers, max_bytes=max_bytes), "BYPASS"
 
     lock = _get_lock(key)
     with lock:
@@ -184,35 +231,35 @@ def fetch_store_and_build_response(
             cached.headers["X-Proxy-Cache"] = "HIT"
             return cached, "HIT"
 
-        res = session.get(url, stream=True, timeout=15, headers=headers)
-        res.raise_for_status()
-        content_type = res.headers.get("content-type") or "image/jpeg"
-        if not _is_image_content_type(content_type):
-            _best_effort_close(res)
-            return (
-                RedirectResponse(url=url, status_code=302, headers={"Cache-Control": cache_control, "X-Proxy-Cache": "BYPASS"}),
-                "BYPASS",
-            )
-        content_length = _safe_int(res.headers.get("content-length"))
-        if cfg.max_file_bytes > 0 and (content_length is None or content_length > cfg.max_file_bytes):
-            return _bypass_stream_res(res=res, content_type=content_type, cache_control=cache_control), "BYPASS"
-
-        tmp_path = os.path.join(shard_dir, f"{key}.{uuid.uuid4().hex}.tmp")
-        hasher = hashlib.sha256()
-        written = 0
+        res = _safe_fetch_image(session, url, headers=headers)
+        if res is None:
+            return Response(status_code=400), "BLOCKED"
         try:
+            res.raise_for_status()
+            content_type = res.headers.get("content-type") or "image/jpeg"
+            if not _is_image_content_type(content_type):
+                return Response(status_code=415), "BLOCKED"
+            content_length = _safe_int(res.headers.get("content-length"))
+            if content_length is not None and content_length > max_bytes:
+                return Response(status_code=413), "TOO_LARGE"
+
+            tmp_path = os.path.join(shard_dir, f"{key}.{uuid.uuid4().hex}.tmp")
+            hasher = hashlib.sha256()
+            written = 0
             try:
                 with open(tmp_path, "wb") as f:
                     for chunk in res.iter_content(chunk_size=8192):
                         if not chunk:
                             continue
                         written += len(chunk)
-                        if cfg.max_file_bytes > 0 and written > cfg.max_file_bytes:
-                            raise ValueError("proxy image too large")
+                        if written > max_bytes:
+                            _best_effort_delete(tmp_path, tmp_path)
+                            return Response(status_code=413), "TOO_LARGE"
                         hasher.update(chunk)
                         f.write(chunk)
-            except (OSError, ValueError):
-                return _bypass_stream(session=session, url=url, cache_control=cache_control, headers=headers), "BYPASS"
+            except OSError:
+                _best_effort_delete(tmp_path, tmp_path)
+                return Response(status_code=502), "ERROR"
 
             etag_hex = hasher.hexdigest()
             os.replace(tmp_path, bin_path)
@@ -229,15 +276,16 @@ def fetch_store_and_build_response(
                 _enforce_total_size_limit(cfg=cfg)
             except OSError:
                 pass
-            headers = {
+            resp_headers = {
                 "Cache-Control": cache_control,
                 "ETag": _format_etag(etag_hex),
                 "X-Proxy-Cache": "MISS",
             }
-            return FileResponse(path=bin_path, media_type=content_type, headers=headers), "MISS"
+            return FileResponse(path=bin_path, media_type=content_type, headers=resp_headers), "MISS"
         finally:
             _best_effort_close(res)
-            _best_effort_delete(tmp_path, tmp_path)
+            if "tmp_path" in locals():
+                _best_effort_delete(tmp_path, tmp_path)
 
 
 def _atomic_write_json(path: str, data: dict) -> None:
@@ -267,21 +315,49 @@ def _best_effort_delete(path_a: str, path_b: str) -> None:
             continue
 
 
-def _bypass_stream(*, session: requests.Session, url: str, cache_control: str, headers: dict[str, str] | None = None) -> Response:
-    res = session.get(url, stream=True, timeout=15, headers=headers)
-    res.raise_for_status()
+def _bypass_stream(
+    *,
+    session: requests.Session,
+    url: str,
+    cache_control: str,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
+) -> Response:
+    res = _safe_fetch_image(session, url, headers=headers)
+    if res is None:
+        return Response(status_code=400)
+    try:
+        res.raise_for_status()
+    except Exception:
+        _best_effort_close(res)
+        raise
     content_type = res.headers.get("content-type") or "image/jpeg"
     if not _is_image_content_type(content_type):
         _best_effort_close(res)
-        return RedirectResponse(url=url, status_code=302, headers={"Cache-Control": cache_control, "X-Proxy-Cache": "BYPASS"})
-    return _bypass_stream_res(res=res, content_type=content_type, cache_control=cache_control)
+        return Response(status_code=415)
+    content_length = _safe_int(res.headers.get("content-length"))
+    if content_length is not None and content_length > max_bytes:
+        _best_effort_close(res)
+        return Response(status_code=413)
+    return _bypass_stream_res(res=res, content_type=content_type, cache_control=cache_control, max_bytes=max_bytes)
 
 
-def _bypass_stream_res(*, res: requests.Response, content_type: str, cache_control: str) -> Response:
+def _bypass_stream_res(
+    *,
+    res: requests.Response,
+    content_type: str,
+    cache_control: str,
+    max_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
+) -> Response:
     def iterator():
+        sent = 0
         for chunk in res.iter_content(chunk_size=8192):
-            if chunk:
-                yield chunk
+            if not chunk:
+                continue
+            sent += len(chunk)
+            if max_bytes > 0 and sent > max_bytes:
+                break
+            yield chunk
 
     return StreamingResponse(
         iterator(),

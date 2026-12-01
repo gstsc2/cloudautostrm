@@ -27,6 +27,7 @@ import {
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
+import { extractErrorMessage } from '@/lib/driveAuth'
 
 const { toast } = useToast()
 const auth = useAuthStore()
@@ -97,7 +98,7 @@ async function loadList() {
       form.account_name = accounts.value[0].name
     }
   } catch (e: any) {
-    toast.error(e?.message || '加载磁力离线任务失败')
+    toast.error(extractErrorMessage(e, '加载磁力离线任务失败'))
   } finally {
     loading.value = false
   }
@@ -136,7 +137,7 @@ async function handleCreate() {
     form.shareurl = ''
     await loadList()
   } catch (e: any) {
-    toast.error(e?.message || '创建磁力离线任务失败')
+    toast.error(extractErrorMessage(e, '创建磁力离线任务失败'))
   } finally {
     creating.value = false
   }
@@ -153,7 +154,7 @@ async function handleSubmit(item: OfflineTaskItem) {
     }
     await loadList()
   } catch (e: any) {
-    toast.error(e?.message || '提交离线任务失败')
+    toast.error(extractErrorMessage(e, '提交离线任务失败'))
   } finally {
     submittingId.value = null
   }
@@ -168,7 +169,7 @@ async function handlePollAll() {
     })
     await loadList()
   } catch (e: any) {
-    toast.error(e?.message || '轮询进度失败')
+    toast.error(extractErrorMessage(e, '轮询进度失败'))
   } finally {
     polling.value = false
   }
@@ -180,7 +181,7 @@ async function handleDelete(item: OfflineTaskItem) {
     toast.success(`已删除离线任务「${item.taskname}」`)
     await loadList()
   } catch (e: any) {
-    toast.error(e?.message || '删除失败')
+    toast.error(extractErrorMessage(e, '删除失败'))
   }
 }
 

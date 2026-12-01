@@ -1067,7 +1067,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             "User-Agent": str(user_agent or self.WEB_USER_AGENT),
         }
         try:
-            probe_resp = requests.get(candidate_url, headers=probe_headers, allow_redirects=False, timeout=15)
+            probe_resp = requests.get(candidate_url, headers=probe_headers, allow_redirects=False, stream=True, timeout=15)
             try:
                 if probe_resp.status_code in (301, 302, 303, 307, 308):
                     loc = str(probe_resp.headers.get("Location") or "").strip()
@@ -1075,11 +1075,22 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                         return loc
                 elif probe_resp.status_code < 300:
                     ct = str(probe_resp.headers.get("Content-Type") or "").lower()
-                    if "json" in ct or probe_resp.text.lstrip().startswith("{"):
-                        j = probe_resp.json()
-                        redir = str(((j.get("data") or {}).get("redirect_url")) or "").strip() if isinstance(j, dict) else ""
-                        if redir:
-                            return redir
+                    if "json" in ct or "text" in ct:
+                        raw_chunks: list[bytes] = []
+                        read_bytes = 0
+                        for chunk in probe_resp.iter_content(chunk_size=4096):
+                            if not chunk:
+                                continue
+                            raw_chunks.append(chunk)
+                            read_bytes += len(chunk)
+                            if read_bytes >= 65536:
+                                break
+                        raw_text = b"".join(raw_chunks).decode("utf-8", errors="ignore").lstrip()
+                        if raw_text.startswith("{"):
+                            j = json.loads(raw_text)
+                            redir = str(((j.get("data") or {}).get("redirect_url")) or "").strip() if isinstance(j, dict) else ""
+                            if redir:
+                                return redir
             finally:
                 probe_resp.close()
         except Exception as exc:

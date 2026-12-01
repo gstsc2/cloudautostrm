@@ -142,6 +142,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ai-agent/wecom": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Wecom Agent Config Api
+         * @description v2.37.13: 获取企业微信 AI 智能体回调配置（敏感字段脱敏，支持自动继承通知设置 QYWX_AM）。
+         */
+        get: operations["get_wecom_agent_config_api_api_ai_agent_wecom_get"];
+        /**
+         * Put Wecom Agent Config Api
+         * @description v2.37.13: 保存企业微信 AI 智能体回调配置（凭据经 Fernet 加密落库）。
+         */
+        put: operations["put_wecom_agent_config_api_api_ai_agent_wecom_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ai-agent/wecom/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Wecom Agent Test Api
+         * @description v2.37.13: 发送企业微信自建应用测试消息，验证 CorpID/Secret/AgentID 连通性。
+         */
+        post: operations["post_wecom_agent_test_api_api_ai_agent_wecom_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/audit-logs": {
         parameters: {
             query?: never;
@@ -207,6 +251,26 @@ export interface paths {
         put?: never;
         /** Login */
         post: operations["login_api_auth_login_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/login-background": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Login Background
+         * @description 登录页公开背景接口（免鉴权，默认返回缓存的豆瓣热门影视海报代理列表）。
+         */
+        get: operations["get_login_background_api_auth_login_background_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1448,7 +1512,7 @@ export interface paths {
         put?: never;
         /**
          * Post Account Auth Sms Start
-         * @description v2.30.0: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 123 云盘 / 光鸭）。
+         * @description v2.30.0 / v2.37.13: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 光鸭；123 云盘官方短信受滑块风控限制请用账密登录）。
          */
         post: operations["post_account_auth_sms_start_api_drive_accounts__account_id__auth_sms_start_post"];
         delete?: never;
@@ -1628,7 +1692,7 @@ export interface paths {
         };
         /**
          * Get Drive Account Trash
-         * @description F-078: 获取指定网盘账号的回收站列表。
+         * @description F-078 / D-51: 获取指定网盘账号的回收站或软删隔离区列表（支持 scope=auto|soft_delete|native）。
          */
         get: operations["get_drive_account_trash_api_drive_accounts__account_id__trash_get"];
         put?: never;
@@ -1637,6 +1701,26 @@ export interface paths {
          * @description F-078: 将指定网盘文件移入网盘回收站（默认 dry_run=true，真实删除需 confirm=true，上限 50 项）。
          */
         post: operations["post_drive_account_trash_api_drive_accounts__account_id__trash_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/{account_id}/trash/native-clean": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Drive Account Native Trash Clean
+         * @description D-51: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复）。
+         */
+        post: operations["post_drive_account_native_trash_clean_api_drive_accounts__account_id__trash_native_clean_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2087,6 +2171,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/health/version-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check Github Version
+         * @description v2.37.11 / v2.37.12: 检查 GitHub 最新 Release / Tag 并与当前版本比对（10 分钟缓存，支持出站代理、可选 GITHUB_TOKEN 与零限额 Web/Atom 回退）。
+         */
+        get: operations["check_github_version_api_health_version_check_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/inbound/emby/{token}": {
         parameters: {
             query?: never;
@@ -2098,6 +2202,30 @@ export interface paths {
         put?: never;
         /** Emby Inbound */
         post: operations["emby_inbound_api_inbound_emby__token__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inbound/wecom": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Wecom Inbound Verify
+         * @description v2.37.13: 企业微信自建应用回调 URL 有效性校验（SHA1 验签 + AES-256-CBC 解密 echostr）。
+         */
+        get: operations["wecom_inbound_verify_api_inbound_wecom_get"];
+        put?: never;
+        /**
+         * Wecom Inbound Message
+         * @description v2.37.13: 企业微信加密消息接收回调（验签解密 → 异步调用 AI 智能体回推，5 秒内立即返 success）。
+         */
+        post: operations["wecom_inbound_message_api_inbound_wecom_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2407,6 +2535,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library-health/sync-mediainfo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Library Health Sync Mediainfo
+         * @description v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。
+         */
+        post: operations["post_library_health_sync_mediainfo_api_library_health_sync_mediainfo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library-repair/apply": {
         parameters: {
             query?: never;
@@ -2418,6 +2566,40 @@ export interface paths {
         put?: never;
         /** Post Apply */
         post: operations["post_apply_api_library_repair_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-repair/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Job */
+        get: operations["get_job_api_library_repair_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-repair/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Cancel Job */
+        post: operations["post_cancel_job_api_library_repair_jobs__job_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5795,6 +5977,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system-settings/login-background": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Login Background Settings */
+        get: operations["get_login_background_settings_api_system_settings_login_background_get"];
+        /** Put Login Background Settings */
+        put: operations["put_login_background_settings_api_system_settings_login_background_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system-settings/login-background/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview Login Background Settings */
+        get: operations["preview_login_background_settings_api_system_settings_login_background_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system-settings/save-rules": {
         parameters: {
             query?: never;
@@ -6476,6 +6693,26 @@ export interface paths {
         put?: never;
         /** Post Tg Capture Test Extract */
         post: operations["post_tg_capture_test_extract_api_telegram_captures_test_extract_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/telegram/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Telegram Logs Api
+         * @description v2.37.13: 获取 Telegram 机器人与群组监控的运行与诊断日志（已脱敏，按时间倒序）。
+         */
+        get: operations["get_telegram_logs_api_api_telegram_logs_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -8044,11 +8281,17 @@ export interface components {
             /** File Path */
             file_path: string;
             /**
+             * Hash Confidence
+             * @default none
+             * @enum {string}
+             */
+            hash_confidence: "high" | "low" | "none";
+            /**
              * Hash Source
              * @default missing
              * @enum {string}
              */
-            hash_source: "cache" | "cross_account_cache" | "input" | "stream" | "missing";
+            hash_source: "cache" | "cross_account_cache" | "cross_account_verified" | "input" | "stream" | "missing";
             /** Hashes */
             hashes?: {
                 [key: string]: string;
@@ -9481,6 +9724,16 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** DriveNativeTrashCleanIn */
+        DriveNativeTrashCleanIn: {
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+            /** Record Ids */
+            record_ids?: string[] | null;
+        };
         /** DriveTrashIn */
         DriveTrashIn: {
             /**
@@ -10174,12 +10427,50 @@ export interface components {
              */
             send_notify: boolean;
         };
+        /** LibraryMediainfoSyncIn */
+        LibraryMediainfoSyncIn: {
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /**
+             * Max Probe
+             * @default 15
+             */
+            max_probe: number;
+            /**
+             * Overwrite
+             * @default false
+             */
+            overwrite: boolean;
+            /**
+             * Probe Missing
+             * @default false
+             */
+            probe_missing: boolean;
+            /**
+             * Rescan Health
+             * @default true
+             */
+            rescan_health: boolean;
+            /**
+             * Root
+             * @default /媒体库
+             */
+            root: string;
+        };
         /** LibraryRepairApplyIn */
         LibraryRepairApplyIn: {
             /** Account Id */
             account_id?: number | null;
             /** Account Name */
             account_name?: string | null;
+            /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
             /**
              * Cleanup Empty Dirs
              * @default false
@@ -10228,6 +10519,16 @@ export interface components {
              * @default true
              */
             ai_enabled: boolean;
+            /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
+            /**
+             * Ignore Path Prior
+             * @default false
+             */
+            ignore_path_prior: boolean;
             /**
              * Include Variety
              * @default false
@@ -10285,6 +10586,105 @@ export interface components {
              * Format: date-time
              */
             ts: string;
+        };
+        /** LoginBackgroundConfigOut */
+        LoginBackgroundConfigOut: {
+            /**
+             * Blur Px
+             * @default 0
+             */
+            blur_px: number;
+            /** Custom Urls */
+            custom_urls?: string[];
+            /**
+             * Douban Category
+             * @default movie_hot
+             */
+            douban_category: string;
+            /**
+             * Mode
+             * @default douban
+             */
+            mode: string;
+            /**
+             * Overlay Opacity
+             * @default 0.32
+             */
+            overlay_opacity: number;
+            /**
+             * Rotate Seconds
+             * @default 12
+             */
+            rotate_seconds: number;
+        };
+        /** LoginBackgroundItemOut */
+        LoginBackgroundItemOut: {
+            /** Rating */
+            rating?: number | null;
+            /**
+             * Source
+             * @default
+             */
+            source: string;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /** Url */
+            url: string;
+            /**
+             * Year
+             * @default
+             */
+            year: string;
+        };
+        /** LoginBackgroundPublicOut */
+        LoginBackgroundPublicOut: {
+            /**
+             * Blur Px
+             * @default 0
+             */
+            blur_px: number;
+            /**
+             * Douban Category
+             * @default movie_hot
+             */
+            douban_category: string;
+            /** Items */
+            items?: components["schemas"]["LoginBackgroundItemOut"][];
+            /**
+             * Mode
+             * @default douban
+             */
+            mode: string;
+            /** Notice */
+            notice?: string | null;
+            /**
+             * Overlay Opacity
+             * @default 0.32
+             */
+            overlay_opacity: number;
+            /**
+             * Rotate Seconds
+             * @default 12
+             */
+            rotate_seconds: number;
+        };
+        /** LoginBackgroundUpdateIn */
+        LoginBackgroundUpdateIn: {
+            /** Blur Px */
+            blur_px?: number | null;
+            /** Custom Urls */
+            custom_urls?: string[] | null;
+            /** Douban Category */
+            douban_category?: string | null;
+            /** Mode */
+            mode?: string | null;
+            /** Overlay Opacity */
+            overlay_opacity?: number | null;
+            /** Rotate Seconds */
+            rotate_seconds?: number | null;
         };
         /** LoginOut */
         LoginOut: {
@@ -12508,6 +12908,15 @@ export interface components {
              * @default false
              */
             configured: boolean;
+            /** Default Drive Scopes */
+            default_drive_scopes?: string[];
+            /** Drive Scopes */
+            drive_scopes?: string[];
+            /**
+             * Drive Scopes Source
+             * @default default
+             */
+            drive_scopes_source: string;
             /** Enabled */
             enabled: boolean;
             /** Key */
@@ -12549,10 +12958,14 @@ export interface components {
             checkin_enabled?: boolean | null;
             /** Checkin Is Gambler */
             checkin_is_gambler?: boolean | null;
+            /** Drive Scopes */
+            drive_scopes?: string[] | null;
             /** Enabled */
             enabled?: boolean | null;
             /** Password */
             password?: string | null;
+            /** Reset Drive Scopes */
+            reset_drive_scopes?: boolean | null;
             /** Server */
             server?: string | null;
             /** Token */
@@ -13067,6 +13480,11 @@ export interface components {
              * @default 0
              */
             checked: number;
+            /**
+             * Deleted
+             * @default 0
+             */
+            deleted: number;
             /**
              * Matched
              * @default 0
@@ -13946,6 +14364,11 @@ export interface components {
             sort_index?: number | null;
             /** Startfid */
             startfid?: string | null;
+            /**
+             * Subscription Completed
+             * @default false
+             */
+            subscription_completed: boolean;
             /**
              * Sync Task Uids
              * @default []
@@ -15065,6 +15488,36 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /** WecomAgentConfigIn */
+        WecomAgentConfigIn: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Allow All Users */
+            allow_all_users?: boolean | null;
+            /** Allowed Users */
+            allowed_users?: string[] | string | null;
+            /** Api Origin */
+            api_origin?: string | null;
+            /** Auto Save Links */
+            auto_save_links?: boolean | null;
+            /** Corp Id */
+            corp_id?: string | null;
+            /** Corp Secret */
+            corp_secret?: string | null;
+            /** Default Touser */
+            default_touser?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Encoding Aes Key */
+            encoding_aes_key?: string | null;
+            /** Token */
+            token?: string | null;
+        };
+        /** WecomAgentTestIn */
+        WecomAgentTestIn: {
+            /** To User */
+            to_user?: string | null;
+        };
         /** WorkflowCreateIn */
         WorkflowCreateIn: {
             /** Crontab */
@@ -15647,6 +16100,98 @@ export interface operations {
             };
         };
     };
+    get_wecom_agent_config_api_api_ai_agent_wecom_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_wecom_agent_config_api_api_ai_agent_wecom_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WecomAgentConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_wecom_agent_test_api_api_ai_agent_wecom_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WecomAgentTestIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_audit_logs_api_audit_logs_get: {
         parameters: {
             query?: {
@@ -15764,6 +16309,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_login_background_api_auth_login_background_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginBackgroundPublicOut"];
                 };
             };
         };
@@ -18166,6 +18731,7 @@ export interface operations {
         parameters: {
             query?: {
                 page?: number;
+                scope?: string;
                 size?: number;
             };
             header?: never;
@@ -18208,6 +18774,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DriveTrashIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_drive_account_native_trash_clean_api_drive_accounts__account_id__trash_native_clean_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriveNativeTrashCleanIn"];
             };
         };
         responses: {
@@ -18334,7 +18935,9 @@ export interface operations {
     };
     post_account_auth_qrcode_poll_api_drive_accounts_auth__session_id__qrcode_poll_post: {
         parameters: {
-            query?: never;
+            query?: {
+                wait?: number | null;
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -18435,7 +19038,9 @@ export interface operations {
     };
     post_precreate_auth_qrcode_poll_api_drive_accounts_auth_qrcode__session_id__poll_post: {
         parameters: {
-            query?: never;
+            query?: {
+                wait?: number | null;
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -19035,6 +19640,37 @@ export interface operations {
             };
         };
     };
+    check_github_version_api_health_version_check_get: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     emby_inbound_api_inbound_emby__token__post: {
         parameters: {
             query?: never;
@@ -19042,6 +19678,73 @@ export interface operations {
             path: {
                 token: string;
             };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    wecom_inbound_verify_api_inbound_wecom_get: {
+        parameters: {
+            query?: {
+                echostr?: string;
+                msg_signature?: string;
+                nonce?: string;
+                timestamp?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    wecom_inbound_message_api_inbound_wecom_post: {
+        parameters: {
+            query?: {
+                msg_signature?: string;
+                nonce?: string;
+                timestamp?: string;
+            };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -19661,6 +20364,39 @@ export interface operations {
             };
         };
     };
+    post_library_health_sync_mediainfo_api_library_health_sync_mediainfo_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["LibraryMediainfoSyncIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_apply_api_library_repair_apply_post: {
         parameters: {
             query?: never;
@@ -19673,6 +20409,72 @@ export interface operations {
                 "application/json": components["schemas"]["LibraryRepairApplyIn"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_api_library_repair_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_cancel_job_api_library_repair_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -26358,6 +27160,90 @@ export interface operations {
             };
         };
     };
+    get_login_background_settings_api_system_settings_login_background_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginBackgroundConfigOut"];
+                };
+            };
+        };
+    };
+    put_login_background_settings_api_system_settings_login_background_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginBackgroundUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginBackgroundConfigOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_login_background_settings_api_system_settings_login_background_preview_get: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginBackgroundPublicOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_save_rule_config_api_system_settings_save_rules_get: {
         parameters: {
             query?: never;
@@ -27355,6 +28241,7 @@ export interface operations {
                 d?: number;
                 drive_type?: string;
                 drive_types?: string;
+                force?: boolean;
                 q?: string;
                 refresh?: boolean;
                 sources?: string;
@@ -27597,6 +28484,39 @@ export interface operations {
                 "application/json": components["schemas"]["TelegramExtractTestIn"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_telegram_logs_api_api_telegram_logs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

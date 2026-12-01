@@ -54,7 +54,7 @@ class SubreqChannelState(Base):
     __tablename__ = "subreq_channel_states"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    channel: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    channel: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
     auto_approve: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
     default_account: Mapped[str | None] = mapped_column(String(128), nullable=True)

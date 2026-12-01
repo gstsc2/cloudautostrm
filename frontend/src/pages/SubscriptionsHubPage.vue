@@ -262,9 +262,13 @@ async function handleSyncDouban(id: number) {
 }
 
 async function handleDeleteDouban(id: number) {
-  await deleteDoubanSub(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteDoubanSub(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 // --- F-064a/b/c handlers ---
@@ -299,9 +303,13 @@ async function handleSyncKeyword(id: number) {
   }
 }
 async function handleDeleteKeyword(id: number) {
-  await deleteKeywordSub(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteKeywordSub(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 async function handleCreateRss() {
@@ -333,9 +341,13 @@ async function handleSyncRss(id: number) {
   }
 }
 async function handleDeleteRss(id: number) {
-  await deleteRssSub(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteRssSub(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 async function handleCreateTmdb() {
@@ -372,9 +384,13 @@ async function handleSyncTmdb(id: number) {
   }
 }
 async function handleDeleteTmdb(id: number) {
-  await deleteTmdbSub(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteTmdbSub(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 async function handlePullMP() {
@@ -390,9 +406,13 @@ async function handlePullMP() {
 }
 
 async function handleDeleteMP(id: number) {
-  await deleteMoviePilotSub(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteMoviePilotSub(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 async function handleCreateTaskFromMP(id: number) {
@@ -439,34 +459,54 @@ async function handleCreateHDHive() {
 }
 
 async function handleCheckinHDHive(id: number) {
-  const res = await checkinHDHiveAccount(id)
-  if (res.ok) toast.success(res.message)
-  else toast.error(res.message)
-  await loadTab()
+  try {
+    const res = await checkinHDHiveAccount(id)
+    if (res.ok) toast.success(res.message)
+    else toast.error(res.message)
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '签到失败'))
+  }
 }
 
 async function handleDeleteHDHive(id: number) {
-  await deleteHDHiveAccount(id)
-  toast.success('已删除')
-  await loadTab()
+  try {
+    await deleteHDHiveAccount(id)
+    toast.success('已删除')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '删除失败'))
+  }
 }
 
 async function handleToggleChannelAuto(ch: SubreqChannel, val: boolean) {
-  await updateSubreqChannel(ch.channel, { auto_approve: val })
-  ch.auto_approve = val
-  toast.success(`${ch.channel} 自动审批已${val ? '开启' : '关闭'}`)
+  try {
+    await updateSubreqChannel(ch.channel, { auto_approve: val })
+    ch.auto_approve = val
+    toast.success(`${ch.channel} 自动审批已${val ? '开启' : '关闭'}`)
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '更新自动审批设置失败'))
+  }
 }
 
 async function handleApprove(id: number) {
-  await approveSubreq(id)
-  toast.success('已批准求片请求')
-  await loadTab()
+  try {
+    await approveSubreq(id)
+    toast.success('已批准求片请求')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '批准求片失败'))
+  }
 }
 
 async function handleReject(id: number) {
-  await rejectSubreq(id, '管理员已拒绝')
-  toast.info('已拒绝求片请求')
-  await loadTab()
+  try {
+    await rejectSubreq(id, '管理员已拒绝')
+    toast.info('已拒绝求片请求')
+    await loadTab()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '拒绝求片失败'))
+  }
 }
 
 function selectTab(tab: TabKey) {

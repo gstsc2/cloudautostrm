@@ -311,11 +311,27 @@ def _run_share_task_async(task_id: int) -> bool:
                         time.sleep(wait_s)
             with SessionLocal() as db:
                 try:
-                    am = DatabaseAccountManager(db)
-                    am.init_for_tasks()
-                    executor = TaskExecutor(db, am)
-                    executor.run_task(tid, trigger="telegram_capture")
-                    db.commit()
+                    task = db.get(Task, tid)
+                    if task is None:
+                        logger.warning("telegram capture async share skipped: task=%s not found", tid)
+                    else:
+                        am = DatabaseAccountManager(db)
+                        am.init_for_tasks(
+                            [
+                                {
+                                    "account_name": getattr(task, "account_name", None),
+                                    "shareurl": getattr(task, "shareurl", "") or "",
+                                }
+                            ]
+                        )
+                        executor = TaskExecutor(db)
+                        executor.run_task(
+                            task,
+                            account_manager=am,
+                            init_account_for_task=False,
+                            audit_source="telegram_capture",
+                        )
+                        db.commit()
                 except Exception as exc:
                     db.rollback()
                     logger.warning("telegram capture async share execute failed task=%s: %s", tid, exc)

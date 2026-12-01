@@ -158,12 +158,18 @@ def get_tmdb_detail(
 
 @router.get("/proxy-image")
 def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_length=2048)):
+    from app.core.net_safety import validate_outbound_url
+
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         return Response(status_code=400)
     host = (parsed.hostname or "").lower()
     is_douban = host in ("doubanio.com", "douban.com") or host.endswith(".doubanio.com") or host.endswith(".douban.com")
     if not is_douban:
+        return Response(status_code=400)
+    try:
+        validate_outbound_url(url, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
+    except ValueError:
         return Response(status_code=400)
     
     ua = str(_douban.session.headers.get("User-Agent") or "").strip()

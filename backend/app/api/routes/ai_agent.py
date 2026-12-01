@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.errors import bad_request
 from app.core.permissions import TASK_READ, TASK_WRITE
+from app.core.net_safety import get_client_ip
 from app.db.session import get_db
 from app.schemas.ai_agent import (
     AgentApprovalRejectIn,
@@ -63,7 +64,7 @@ def put_agent_settings(
         action="ai_agent.settings_update",
         target_type="system_config",
         target_id="ai_agent_settings",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -137,7 +138,7 @@ def post_agent_chat(
     return send_chat_message(db, current, session_id=session_id, content=payload.content)
 
 
-@router.post("/approvals/{approval_id:int}/approve", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/approvals/{approval_id:int}/approve", dependencies=[Depends(require_permissions(TASK_READ))])
 def post_agent_approval_approve(
     approval_id: int,
     request: Request,
@@ -148,7 +149,7 @@ def post_agent_approval_approve(
         db,
         current,
         approval_id=approval_id,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 
@@ -167,7 +168,7 @@ def post_agent_approval_reject(
         current,
         approval_id=approval_id,
         reason=reason,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 
@@ -181,6 +182,7 @@ class WecomAgentConfigIn(BaseModel):
     encoding_aes_key: str | None = Field(default=None, max_length=64)
     api_origin: str | None = Field(default=None, max_length=256)
     allowed_users: list[str] | str | None = None
+    allow_all_users: bool | None = None
     default_touser: str | None = Field(default=None, max_length=128)
     auto_save_links: bool | None = None
 
@@ -213,7 +215,7 @@ def put_wecom_agent_config_api(
         action="ai_agent.wecom_update",
         target_type="system_config",
         target_id="wecom_agent_config",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

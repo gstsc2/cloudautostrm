@@ -257,7 +257,7 @@ def _trigger_linked_organize_for_offline(db: Session, task: Task, account_name: 
 
         for ot in org_tasks:
             try:
-                org_runner.run_task(db, ot.id, trigger="offline_complete")
+                org_runner.run_task(db, ot, trigger="offline_complete")
                 triggered_task_ids.append(int(ot.id))
             except Exception as exc:
                 logger.warning("离线完成唤醒整理任务 #%s 失败: %s", ot.id, exc)
@@ -266,7 +266,7 @@ def _trigger_linked_organize_for_offline(db: Session, task: Task, account_name: 
         return {"triggered": False, "source_id": int(matched_source.id), "error": str(exc)}
 
     return {
-        "triggered": True,
+        "triggered": bool(triggered_task_ids),
         "source_id": int(matched_source.id),
         "source_name": matched_source.name,
         "organize_task_ids": triggered_task_ids,

@@ -7,6 +7,7 @@ import re
 import hashlib
 import json
 import logging
+import threading
 from typing import Any, Dict, List, Optional, Type
 
 from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
@@ -59,6 +60,7 @@ class AdapterFactory:
 
     # 实例缓存: (drive_type, config_hash) -> adapter_instance
     _instance_cache: Dict[str, BaseCloudDriveAdapter] = {}
+    _cache_lock: threading.RLock = threading.RLock()
 
     @classmethod
     def supports_move(cls, drive_type: str | None) -> bool:
@@ -138,33 +140,35 @@ class AdapterFactory:
 
         runtime_config = adapter_class.resolve_runtime_config(config=config, cookie=cookie)
 
-        # 查找缓存
+        # 查找缓存（线程安全）
         cache_key = cls._make_cache_key(drive_type, runtime_config, account_name, no_login=no_login)
-        cached = cls._instance_cache.get(cache_key)
-        if cached is not None:
-            setattr(cached, "account_name", account_name or "")
-            return cached
+        with cls._cache_lock:
+            cached = cls._instance_cache.get(cache_key)
+            if cached is not None:
+                setattr(cached, "account_name", account_name or "")
+                return cached
 
-        # 创建新实例并缓存
-        try:
-            adapter = adapter_class(
-                cookie=cookie,
-                index=index,
-                config=runtime_config,
-                account_name=account_name,
-                no_login=no_login,
-            )
-            setattr(adapter, "account_name", account_name or "")
-            cls._instance_cache[cache_key] = adapter
-            return adapter
-        except Exception as e:
-            logger.exception("创建适配器失败: %s", e)
-            return None
+            # 创建新实例并缓存
+            try:
+                adapter = adapter_class(
+                    cookie=cookie,
+                    index=index,
+                    config=runtime_config,
+                    account_name=account_name,
+                    no_login=no_login,
+                )
+                setattr(adapter, "account_name", account_name or "")
+                cls._instance_cache[cache_key] = adapter
+                return adapter
+            except Exception as e:
+                logger.exception("创建适配器失败: %s", e)
+                return None
 
     @classmethod
     def clear_cache(cls):
         """清空实例缓存（配置更新时调用）"""
-        cls._instance_cache.clear()
+        with cls._cache_lock:
+            cls._instance_cache.clear()
 
     @classmethod
     def get_drive_type_by_url(cls, url: str) -> Optional[str]:

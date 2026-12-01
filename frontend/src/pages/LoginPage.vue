@@ -139,7 +139,7 @@ async function handleLogin() {
     await authStore.login(username.value.trim(), password.value)
     router.replace('/')
   } catch (e: any) {
-    error.value = e?.response?.data?.detail || e?.message || '登录失败，请检查用户名或密码'
+    error.value = e?.response?.data?.message || e?.response?.data?.detail || e?.message || '登录失败，请检查用户名或密码'
   } finally {
     loading.value = false
   }

@@ -2,9 +2,31 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.36.2"
+    "version": "v2.38.0"
   },
   "paths": {
+    "/api/auth/login-background": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get Login Background",
+        "description": "登录页公开背景接口（免鉴权，默认返回缓存的豆瓣热门影视海报代理列表）。",
+        "operationId": "get_login_background_api_auth_login_background_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginBackgroundPublicOut"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/login": {
       "post": {
         "tags": [
@@ -2636,6 +2658,24 @@
               "type": "string",
               "title": "Session Id"
             }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 10,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait"
+            }
           }
         ],
         "responses": {
@@ -3541,6 +3581,24 @@
               "type": "string",
               "title": "Session Id"
             }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 10,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait"
+            }
           }
         ],
         "responses": {
@@ -3628,7 +3686,7 @@
           "drive-accounts"
         ],
         "summary": "Post Account Auth Sms Start",
-        "description": "v2.30.0: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 123 云盘 / 光鸭）。",
+        "description": "v2.30.0 / v2.37.13: 统一发起网盘「手机号 + 短信验证码」登录会话（支持天翼 189 / 移动 139 / 光鸭；123 云盘官方短信受滑块风控限制请用账密登录）。",
         "operationId": "post_account_auth_sms_start_api_drive_accounts__account_id__auth_sms_start_post",
         "security": [
           {
@@ -4076,7 +4134,7 @@
           "drive-accounts"
         ],
         "summary": "Get Drive Account Trash",
-        "description": "F-078: 获取指定网盘账号的回收站列表。",
+        "description": "F-078 / D-51: 获取指定网盘账号的回收站或软删隔离区列表（支持 scope=auto|soft_delete|native）。",
         "operationId": "get_drive_account_trash_api_drive_accounts__account_id__trash_get",
         "security": [
           {
@@ -4116,8 +4174,74 @@
               "default": 30,
               "title": "Size"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "auto",
+              "title": "Scope"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/drive-accounts/{account_id}/trash/native-clean": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Drive Account Native Trash Clean",
+        "description": "D-51: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复）。",
+        "operationId": "post_drive_account_native_trash_clean_api_drive_accounts__account_id__trash_native_clean_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriveNativeTrashCleanIn"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5044,6 +5168,16 @@
               "type": "boolean",
               "default": false,
               "title": "Refresh"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           }
         ],
@@ -9489,6 +9623,124 @@
         ]
       }
     },
+    "/api/system-settings/login-background": {
+      "get": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Get Login Background Settings",
+        "operationId": "get_login_background_settings_api_system_settings_login_background_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginBackgroundConfigOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Put Login Background Settings",
+        "operationId": "put_login_background_settings_api_system_settings_login_background_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginBackgroundUpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginBackgroundConfigOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/system-settings/login-background/preview": {
+      "get": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Preview Login Background Settings",
+        "operationId": "preview_login_background_settings_api_system_settings_login_background_preview_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginBackgroundPublicOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/system/overview": {
       "get": {
         "tags": [
@@ -13485,6 +13737,104 @@
         ]
       }
     },
+    "/api/library-repair/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "library-repair"
+        ],
+        "summary": "Get Job",
+        "operationId": "get_job_api_library_repair_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Job Api Library Repair Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library-repair/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "library-repair"
+        ],
+        "summary": "Post Cancel Job",
+        "operationId": "post_cancel_job_api_library_repair_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Post Cancel Job Api Library Repair Jobs  Job Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library-repair/preview": {
       "post": {
         "tags": [
@@ -13955,6 +14305,58 @@
         }
       }
     },
+    "/api/library-health/sync-mediainfo": {
+      "post": {
+        "tags": [
+          "library-health"
+        ],
+        "summary": "Post Library Health Sync Mediainfo",
+        "description": "v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。",
+        "operationId": "post_library_health_sync_mediainfo_api_library_health_sync_mediainfo_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LibraryMediainfoSyncIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/library-admin/delete": {
       "post": {
         "tags": [
@@ -14339,6 +14741,138 @@
             "schema": {
               "type": "string",
               "title": "Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbound/wecom": {
+      "get": {
+        "tags": [
+          "inbound"
+        ],
+        "summary": "Wecom Inbound Verify",
+        "description": "v2.37.13: 企业微信自建应用回调 URL 有效性校验（SHA1 验签 + AES-256-CBC 解密 echostr）。",
+        "operationId": "wecom_inbound_verify_api_inbound_wecom_get",
+        "parameters": [
+          {
+            "name": "msg_signature",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Msg Signature"
+            }
+          },
+          {
+            "name": "timestamp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Timestamp"
+            }
+          },
+          {
+            "name": "nonce",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Nonce"
+            }
+          },
+          {
+            "name": "echostr",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Echostr"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "inbound"
+        ],
+        "summary": "Wecom Inbound Message",
+        "description": "v2.37.13: 企业微信加密消息接收回调（验签解密 → 异步调用 AI 智能体回推，5 秒内立即返 success）。",
+        "operationId": "wecom_inbound_message_api_inbound_wecom_post",
+        "parameters": [
+          {
+            "name": "msg_signature",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Msg Signature"
+            }
+          },
+          {
+            "name": "timestamp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Timestamp"
+            }
+          },
+          {
+            "name": "nonce",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Nonce"
             }
           }
         ],
@@ -19629,6 +20163,53 @@
         }
       }
     },
+    "/api/health/version-check": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Check Github Version",
+        "description": "v2.37.11 / v2.37.12: 检查 GitHub 最新 Release / Tag 并与当前版本比对（10 分钟缓存，支持出站代理、可选 GITHUB_TOKEN 与零限额 Web/Atom 回退）。",
+        "operationId": "check_github_version_api_health_version_check_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/metrics": {
       "get": {
         "tags": [
@@ -20509,7 +21090,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/dl2/reverse-proxy/status": {
@@ -21165,6 +21751,138 @@
         }
       }
     },
+    "/api/ai-agent/wecom": {
+      "get": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Get Wecom Agent Config Api",
+        "description": "v2.37.13: 获取企业微信 AI 智能体回调配置（敏感字段脱敏，支持自动继承通知设置 QYWX_AM）。",
+        "operationId": "get_wecom_agent_config_api_api_ai_agent_wecom_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Wecom Agent Config Api Api Ai Agent Wecom Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Put Wecom Agent Config Api",
+        "description": "v2.37.13: 保存企业微信 AI 智能体回调配置（凭据经 Fernet 加密落库）。",
+        "operationId": "put_wecom_agent_config_api_api_ai_agent_wecom_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WecomAgentConfigIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Put Wecom Agent Config Api Api Ai Agent Wecom Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/ai-agent/wecom/test": {
+      "post": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Post Wecom Agent Test Api",
+        "description": "v2.37.13: 发送企业微信自建应用测试消息，验证 CorpID/Secret/AgentID 连通性。",
+        "operationId": "post_wecom_agent_test_api_api_ai_agent_wecom_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WecomAgentTestIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Wecom Agent Test Api Api Ai Agent Wecom Test Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/telegram/bot/config": {
       "get": {
         "tags": [
@@ -21293,6 +22011,59 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/telegram/logs": {
+      "get": {
+        "tags": [
+          "telegram"
+        ],
+        "summary": "Get Telegram Logs Api",
+        "description": "v2.37.13: 获取 Telegram 机器人与群组监控的运行与诊断日志（已脱敏，按时间倒序）。",
+        "operationId": "get_telegram_logs_api_api_telegram_logs_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Telegram Logs Api Api Telegram Logs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/telegram/user-monitor/config": {
@@ -23953,12 +24724,23 @@
             "enum": [
               "cache",
               "cross_account_cache",
+              "cross_account_verified",
               "input",
               "stream",
               "missing"
             ],
             "title": "Hash Source",
             "default": "missing"
+          },
+          "hash_confidence": {
+            "type": "string",
+            "enum": [
+              "high",
+              "low",
+              "none"
+            ],
+            "title": "Hash Confidence",
+            "default": "none"
           },
           "hashes": {
             "anyOf": [
@@ -27434,6 +28216,32 @@
         ],
         "title": "DriveMkdirOut"
       },
+      "DriveNativeTrashCleanIn": {
+        "properties": {
+          "record_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Ids"
+          },
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DriveNativeTrashCleanIn"
+      },
       "DriveTrashIn": {
         "properties": {
           "fids": {
@@ -29072,6 +29880,47 @@
         "type": "object",
         "title": "LibraryHealthScanIn"
       },
+      "LibraryMediainfoSyncIn": {
+        "properties": {
+          "root": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Root",
+            "default": "/媒体库"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": false
+          },
+          "probe_missing": {
+            "type": "boolean",
+            "title": "Probe Missing",
+            "default": false
+          },
+          "max_probe": {
+            "type": "integer",
+            "maximum": 30.0,
+            "minimum": 1.0,
+            "title": "Max Probe",
+            "default": 15
+          },
+          "rescan_health": {
+            "type": "boolean",
+            "title": "Rescan Health",
+            "default": true
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LibraryMediainfoSyncIn"
+      },
       "LibraryRepairApplyIn": {
         "properties": {
           "plan_id": {
@@ -29153,6 +30002,11 @@
             "type": "boolean",
             "title": "Force",
             "default": false
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
           }
         },
         "type": "object",
@@ -29227,6 +30081,16 @@
           "include_variety": {
             "type": "boolean",
             "title": "Include Variety",
+            "default": false
+          },
+          "ignore_path_prior": {
+            "type": "boolean",
+            "title": "Ignore Path Prior",
+            "default": false
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
             "default": false
           }
         },
@@ -29304,6 +30168,213 @@
           "message"
         ],
         "title": "LogEntryOut"
+      },
+      "LoginBackgroundConfigOut": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "douban"
+          },
+          "douban_category": {
+            "type": "string",
+            "title": "Douban Category",
+            "default": "movie_hot"
+          },
+          "custom_urls": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Custom Urls"
+          },
+          "blur_px": {
+            "type": "integer",
+            "title": "Blur Px",
+            "default": 0
+          },
+          "overlay_opacity": {
+            "type": "number",
+            "title": "Overlay Opacity",
+            "default": 0.32
+          },
+          "rotate_seconds": {
+            "type": "integer",
+            "title": "Rotate Seconds",
+            "default": 12
+          }
+        },
+        "type": "object",
+        "title": "LoginBackgroundConfigOut"
+      },
+      "LoginBackgroundItemOut": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "year": {
+            "type": "string",
+            "title": "Year",
+            "default": ""
+          },
+          "rating": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rating"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "LoginBackgroundItemOut"
+      },
+      "LoginBackgroundPublicOut": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "douban"
+          },
+          "douban_category": {
+            "type": "string",
+            "title": "Douban Category",
+            "default": "movie_hot"
+          },
+          "blur_px": {
+            "type": "integer",
+            "title": "Blur Px",
+            "default": 0
+          },
+          "overlay_opacity": {
+            "type": "number",
+            "title": "Overlay Opacity",
+            "default": 0.32
+          },
+          "rotate_seconds": {
+            "type": "integer",
+            "title": "Rotate Seconds",
+            "default": 12
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LoginBackgroundItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notice"
+          }
+        },
+        "type": "object",
+        "title": "LoginBackgroundPublicOut"
+      },
+      "LoginBackgroundUpdateIn": {
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "douban_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Douban Category"
+          },
+          "custom_urls": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Urls"
+          },
+          "blur_px": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 24.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blur Px"
+          },
+          "overlay_opacity": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 0.85,
+                "minimum": 0.1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Opacity"
+          },
+          "rotate_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 120.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rotate Seconds"
+          }
+        },
+        "type": "object",
+        "title": "LoginBackgroundUpdateIn"
       },
       "LoginOut": {
         "properties": {
@@ -36010,6 +37081,25 @@
             ],
             "title": "Last Checkin Result"
           },
+          "drive_scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Drive Scopes"
+          },
+          "default_drive_scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Default Drive Scopes"
+          },
+          "drive_scopes_source": {
+            "type": "string",
+            "title": "Drive Scopes Source",
+            "default": "default"
+          },
           "server": {
             "anyOf": [
               {
@@ -36114,6 +37204,31 @@
               }
             ],
             "title": "Checkin Is Gambler"
+          },
+          "drive_scopes": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drive Scopes"
+          },
+          "reset_drive_scopes": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reset Drive Scopes"
           },
           "server": {
             "anyOf": [
@@ -37722,6 +38837,11 @@
           "stopped": {
             "type": "integer",
             "title": "Stopped",
+            "default": 0
+          },
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted",
             "default": 0
           },
           "task_ids": {
@@ -41247,6 +42367,11 @@
             ],
             "title": "Tmdb Is Ended"
           },
+          "subscription_completed": {
+            "type": "boolean",
+            "title": "Subscription Completed",
+            "default": false
+          },
           "drama_update_progress": {
             "anyOf": [
               {
@@ -43284,6 +44409,164 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "WecomAgentConfigIn": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "corp_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corp Id"
+          },
+          "corp_secret": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corp Secret"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
+          },
+          "encoding_aes_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Encoding Aes Key"
+          },
+          "api_origin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Origin"
+          },
+          "allowed_users": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Users"
+          },
+          "allow_all_users": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow All Users"
+          },
+          "default_touser": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Touser"
+          },
+          "auto_save_links": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Save Links"
+          }
+        },
+        "type": "object",
+        "title": "WecomAgentConfigIn"
+      },
+      "WecomAgentTestIn": {
+        "properties": {
+          "to_user": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To User"
+          }
+        },
+        "type": "object",
+        "title": "WecomAgentTestIn"
       },
       "WorkflowCreateIn": {
         "properties": {

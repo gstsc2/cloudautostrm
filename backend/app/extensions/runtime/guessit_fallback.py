@@ -189,7 +189,7 @@ def _pick_leading_episode(base: str) -> int | None:
 
 
 _DEFAULT_STRICT_KNOWN_EP_PATTERNS = [
-    rf"^\s*(\d{{1,4}})(?:\s*{_RE_EPISODE_VERSION_MARKER})?\s*[\s._\-\\/／~]+\s*(?:4k|8k|2160p|1080p|720p)(?:[\s._\-\\/／].*)?$",
+    rf"^\s*(\d{{1,4}})(?:\s*{_RE_EPISODE_VERSION_MARKER})?[\s._\-\\/／~]+(?:4k|8k|2160p|1080p|720p)(?:$|[\s._\-\\/／].*$)",
     rf"^\s*(\d{{1,4}})(?:\s*{_RE_EPISODE_VERSION_MARKER})?\s*$",
 ]
 

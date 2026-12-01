@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -10,10 +10,13 @@ from app.db.base import Base
 
 class SyncExecutionFile(Base):
     __tablename__ = "sync_execution_files"
-    __table_args__ = (UniqueConstraint("sync_execution_id", "path", name="uq_sync_execution_files_execution_path"),)
+    __table_args__ = (
+        UniqueConstraint("sync_execution_id", "path", name="uq_sync_execution_files_execution_path"),
+        Index("ix_sync_execution_files_execution_id", "sync_execution_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    sync_execution_id: Mapped[int] = mapped_column(Integer, ForeignKey("sync_executions.id", ondelete="CASCADE"), nullable=False, index=True)
+    sync_execution_id: Mapped[int] = mapped_column(Integer, ForeignKey("sync_executions.id", ondelete="CASCADE"), nullable=False)
     path: Mapped[str] = mapped_column(Text().with_variant(String(740), "mysql"), nullable=False)
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)

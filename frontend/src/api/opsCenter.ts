@@ -1643,6 +1643,7 @@ export interface LibraryHealthLatestResult {
   ok: boolean
   has_report: boolean
   running: boolean
+  job_id?: string | null
   latest: LibraryHealthReport | null
   trend: LibraryHealthTrendPoint[]
 }

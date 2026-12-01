@@ -75,8 +75,47 @@ _DRIVE_REQUIRED_HASHES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _extract_fid_from_result(res: Any) -> str:
+    if isinstance(res, str):
+        return res.strip()
+    if not isinstance(res, dict):
+        return ""
+    fid = str(res.get("fid") or res.get("id") or res.get("file_id") or "").strip()
+    if fid:
+        return fid
+    data = res.get("data")
+    if isinstance(data, dict):
+        fid = str(data.get("fid") or data.get("id") or data.get("file_id") or "").strip()
+        if fid:
+            return fid
+    return ""
+
+
+def _fetch_bounded_range(url: str, headers: dict[str, str], start: int, end: int, *, timeout: int = 20) -> bytes:
+    """流式按 Range 限字节读取，防止上游忽略 Range 返回 200 整文件触发 OOM。"""
+    max_bytes = max(1, int(end) - int(start) + 1)
+    r_hdrs = dict(headers or {})
+    r_hdrs["Range"] = f"bytes={int(start)}-{int(end)}"
+    with requests.get(url, headers=r_hdrs, stream=True, timeout=timeout) as r_piece:
+        if r_piece.status_code == 206 or (r_piece.status_code == 200 and int(start) == 0):
+            chunks: list[bytes] = []
+            got = 0
+            for chunk in r_piece.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                need = max_bytes - got
+                if need <= 0:
+                    break
+                chunks.append(chunk[:need])
+                got += min(len(chunk), need)
+                if got >= max_bytes:
+                    break
+            return b"".join(chunks)
+    return b""
+
+
 def _ensure_remote_dir(adapter: Any, dir_path: str) -> str:
-    """确保目标网盘目录存在并返回其 fid（兼容各适配器 mkdir / get_fids 接口）。"""
+    """确保目标网盘目录存在并返回其 fid（兼容各适配器 mkdir / get_fids 接口，非根路径失败时显式报错不落根目录）。"""
     clean = "/" + str(dir_path or "").strip().strip("/")
     if clean == "/":
         return "-11" if "189" in type(adapter).__name__.lower() else "0"
@@ -84,12 +123,9 @@ def _ensure_remote_dir(adapter: Any, dir_path: str) -> str:
     if callable(mkdir_fn):
         try:
             res = mkdir_fn(clean)
-            if isinstance(res, dict):
-                fid = str(res.get("fid") or res.get("id") or res.get("file_id") or "").strip()
-                if fid:
-                    return fid
-            elif isinstance(res, str) and res.strip():
-                return res.strip()
+            fid = _extract_fid_from_result(res)
+            if fid:
+                return fid
         except Exception as exc:
             logger.debug("cas_rapid_upload mkdir(%s) failed: %s", clean, exc)
     get_fids = getattr(adapter, "get_fids", None)
@@ -97,14 +133,12 @@ def _ensure_remote_dir(adapter: Any, dir_path: str) -> str:
         try:
             rows = get_fids([clean])
             if isinstance(rows, list) and rows:
-                item = rows[0]
-                if isinstance(item, dict):
-                    fid = str(item.get("fid") or item.get("id") or "").strip()
-                    if fid:
-                        return fid
+                fid = _extract_fid_from_result(rows[0])
+                if fid:
+                    return fid
         except Exception as exc:
             logger.debug("cas_rapid_upload get_fids(%s) failed: %s", clean, exc)
-    return "-11" if "189" in type(adapter).__name__.lower() else "0"
+    raise RuntimeError(f"无法创建或定位目标目录 {clean}（为防止文件误落根目录已中止秒传）")
 
 
 def _rapid_cloud189(
@@ -298,6 +332,7 @@ def _rapid_115(
     hashes: FileHashes,
     source_url: str = "",
     source_headers: dict[str, str] | None = None,
+    source_url_resolver: Any = None,
 ) -> RapidUploadResult:
     from app.services import cloud115_upload
 
@@ -306,15 +341,23 @@ def _rapid_115(
         return RapidUploadResult(drive_type="115", matched=False, reason="115 缺少 cookie")
     parent_fid = _ensure_remote_dir(adapter, parent_path) or "0"
 
+    def _resolve_source() -> tuple[str, dict[str, str]]:
+        nonlocal source_url, source_headers
+        if not source_url and callable(source_url_resolver):
+            try:
+                u, h = source_url_resolver()
+                if u:
+                    source_url = u
+                    source_headers = dict(h or {})
+            except Exception as exc:
+                logger.debug("cas_rapid_upload 115 lazy source_url resolve failed: %s", exc)
+        return source_url, dict(source_headers or {})
+
     def _range_reader(start: int, end: int) -> bytes:
-        if not source_url:
+        u, hdrs = _resolve_source()
+        if not u:
             return b""
-        r_hdrs = dict(source_headers or {})
-        r_hdrs["Range"] = f"bytes={int(start)}-{int(end)}"
-        r_piece = requests.get(source_url, headers=r_hdrs, timeout=20)
-        if r_piece.status_code in (200, 206):
-            return r_piece.content or b""
-        return b""
+        return _fetch_bounded_range(u, hdrs, start, end, timeout=20)
 
     res = cloud115_upload.rapid_upload_file(
         adapter,
@@ -323,7 +366,7 @@ def _rapid_115(
         file_size=int(hashes.size or 0),
         file_sha1=hashes.sha1,
         pre_sha1=hashes.pre_sha1,
-        sign_range_reader=_range_reader if source_url else None,
+        sign_range_reader=_range_reader if (source_url or callable(source_url_resolver)) else None,
     )
     if res.get("matched"):
         return RapidUploadResult(
@@ -347,6 +390,7 @@ def _rapid_aliyun(
     hashes: FileHashes,
     source_url: str = "",
     source_headers: dict[str, str] | None = None,
+    source_url_resolver: Any = None,
 ) -> RapidUploadResult:
     token = str(getattr(adapter, "_access_token", "") or getattr(adapter, "access_token", "") or "").strip()
     drive_id = str(getattr(adapter, "default_drive_id", "") or getattr(adapter, "drive_id", "") or "").strip()
@@ -354,16 +398,22 @@ def _rapid_aliyun(
         return RapidUploadResult(drive_type="aliyun", matched=False, reason="阿里云盘缺少 access_token 或 drive_id")
     parent_fid = _ensure_remote_dir(adapter, parent_path) or "root"
     proof_code = ""
+    if not source_url and callable(source_url_resolver) and hashes.size > 0:
+        try:
+            u, h = source_url_resolver()
+            if u:
+                source_url = u
+                source_headers = dict(h or {})
+        except Exception as exc:
+            logger.debug("aliyun lazy source_url resolve failed: %s", exc)
     if source_url and hashes.size > 0:
         try:
             md5_int = int(hashlib.md5(token.encode("utf-8")).hexdigest()[:16], 16)
             offset = md5_int % hashes.size
             end = min(hashes.size - 1, offset + 7)
-            r_hdrs = dict(source_headers or {})
-            r_hdrs["Range"] = f"bytes={offset}-{end}"
-            r_piece = requests.get(source_url, headers=r_hdrs, timeout=15)
-            if r_piece.status_code in (200, 206):
-                proof_code = base64.b64encode(r_piece.content).decode("ascii")
+            piece = _fetch_bounded_range(source_url, dict(source_headers or {}), offset, end, timeout=15)
+            if piece:
+                proof_code = base64.b64encode(piece).decode("ascii")
         except Exception as exc:
             logger.debug("aliyun proof_code range fetch failed: %s", exc)
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -492,6 +542,7 @@ def attempt_rapid_upload(
     hashes: FileHashes,
     source_url: str = "",
     source_headers: dict[str, str] | None = None,
+    source_url_resolver: Any = None,
     overwrite: bool = False,
     dedupe: bool = True,
     dedupe_strict: bool = True,
@@ -527,9 +578,25 @@ def attempt_rapid_upload(
         if dt == "cloud139":
             return _rapid_cloud139(adapter, parent_path=parent_path, file_name=file_name, hashes=hashes)
         if dt == "115":
-            return _rapid_115(adapter, parent_path=parent_path, file_name=file_name, hashes=hashes, source_url=source_url, source_headers=source_headers)
+            return _rapid_115(
+                adapter,
+                parent_path=parent_path,
+                file_name=file_name,
+                hashes=hashes,
+                source_url=source_url,
+                source_headers=source_headers,
+                source_url_resolver=source_url_resolver,
+            )
         if dt == "aliyun":
-            return _rapid_aliyun(adapter, parent_path=parent_path, file_name=file_name, hashes=hashes, source_url=source_url, source_headers=source_headers)
+            return _rapid_aliyun(
+                adapter,
+                parent_path=parent_path,
+                file_name=file_name,
+                hashes=hashes,
+                source_url=source_url,
+                source_headers=source_headers,
+                source_url_resolver=source_url_resolver,
+            )
         return RapidUploadResult(drive_type=dt, matched=False, reason=f"驱动 {dt} 暂不支持原生秒传")
     except Exception as exc:
         logger.warning("cas_rapid_upload drive=%s name=%s failed: %s", dt, file_name, exc)

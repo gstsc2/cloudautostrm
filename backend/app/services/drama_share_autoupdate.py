@@ -1298,16 +1298,13 @@ def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
     return {"checked": checked, "updated": updated, "failed": failed}
 
 
-_ACTIVE_AUTO_SEARCH_LOCK = None
+import threading as _auto_search_threading
+
+_ACTIVE_AUTO_SEARCH_LOCK = _auto_search_threading.Lock()
 _ACTIVE_AUTO_SEARCH_TASKS: set[int] = set()
 
 
 def _get_active_auto_search_lock():
-    global _ACTIVE_AUTO_SEARCH_LOCK
-    if _ACTIVE_AUTO_SEARCH_LOCK is None:
-        import threading
-
-        _ACTIVE_AUTO_SEARCH_LOCK = threading.Lock()
     return _ACTIVE_AUTO_SEARCH_LOCK
 
 

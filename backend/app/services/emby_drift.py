@@ -207,6 +207,11 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
                 {"id": lib["id"], "name": lib["name"], "ok": True, "strm_items": counted, "ignored_items": ignored}
             )
 
+        lib_failures = [ls for ls in lib_stats if not ls.get("ok")]
+        if lib_failures:
+            entry["ok"] = False
+            entry["message"] = f"{len(lib_failures)} 个媒体库读取失败"
+
         strm_only = sorted(local - emby_rel)
         emby_only = sorted(emby_rel - local)
         entry.update(
@@ -222,14 +227,23 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
         strm_only_all.extend(strm_only)
         emby_only_all.extend(emby_only)
 
+    failed_targets = [t for t in report["targets"] if not t.get("ok")]
+    report["ok"] = len(failed_targets) == 0
     report["strm_only_total"] = len(set(strm_only_all))
     report["emby_only_total"] = len(set(emby_only_all))
     report["strm_only_samples"] = sorted(set(strm_only_all))[:sample_limit]
     report["emby_only_samples"] = sorted(set(emby_only_all))[:sample_limit]
-    report["message"] = (
-        f"Emby 对账完成：本地 {len(local)} 个 .strm，"
-        f"Emby 缺失 {report['strm_only_total']} 个、死条目 {report['emby_only_total']} 个"
-    )
+    if failed_targets:
+        err_names = "、".join(str(t.get("name") or f"#{t.get('target_id')}") for t in failed_targets[:3])
+        report["message"] = (
+            f"Emby 对账异常（{len(failed_targets)}/{len(report['targets'])} 个目标失败：{err_names}）；"
+            f"本地 {len(local)} 个 .strm，已比对目标缺失 {report['strm_only_total']} 个、死条目 {report['emby_only_total']} 个"
+        )
+    else:
+        report["message"] = (
+            f"Emby 对账完成：本地 {len(local)} 个 .strm，"
+            f"Emby 缺失 {report['strm_only_total']} 个、死条目 {report['emby_only_total']} 个"
+        )
     return report
 
 

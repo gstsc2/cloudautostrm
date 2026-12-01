@@ -12,6 +12,13 @@ import { detectDriveTypeByUrl, getDriveTypeLabel } from '@/utils/driveType'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
 import SharePreviewDialog, { type SharePreviewContext } from '@/components/business/drama/SharePreviewDialog.vue'
 
+function safeExternalShareUrl(raw?: string | null): string | undefined {
+  const s = String(raw || '').trim()
+  if (!s) return undefined
+  if (/^(https?:\/\/|magnet:)/i.test(s)) return s
+  return undefined
+}
+
 /** 多选模式下的底部动作按钮定义 */
 export interface ResourceSearchAction {
   key: string
@@ -655,12 +662,17 @@ watch(
                 </div>
               </div>
               <a
-                :href="item.shareurl"
+                v-if="safeExternalShareUrl(item.shareurl)"
+                :href="safeExternalShareUrl(item.shareurl)"
                 target="_blank"
-                rel="noopener"
+                rel="noopener noreferrer"
                 class="mt-0.5 block truncate text-xs text-[hsl(var(--primary))] hover:underline"
                 @click.stop
               >{{ item.shareurl }}</a>
+              <span
+                v-else
+                class="mt-0.5 block truncate text-xs text-[hsl(var(--muted-foreground))]"
+              >{{ item.shareurl }}</span>
               <div v-if="item.alternatives && item.alternatives.length" class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[hsl(var(--muted-foreground))]" @click.stop>
                 <span>同资源其他网盘：</span>
                 <button

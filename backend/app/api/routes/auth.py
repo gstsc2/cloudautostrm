@@ -55,9 +55,21 @@ def _check_login_rate_limit(key: str) -> None:
             )
 
 
+_LOGIN_FAILURES_MAX_KEYS = 2048
+
+
 def _record_login_failure(key: str) -> None:
     now = time.monotonic()
     with _LOGIN_RATE_LOCK:
+        if len(_LOGIN_FAILURES) >= _LOGIN_FAILURES_MAX_KEYS and key not in _LOGIN_FAILURES:
+            expired_keys = [
+                k for k, dq in list(_LOGIN_FAILURES.items()) if not dq or (now - dq[-1] > _LOGIN_WINDOW_SECONDS)
+            ]
+            for k in expired_keys:
+                _LOGIN_FAILURES.pop(k, None)
+            if len(_LOGIN_FAILURES) >= _LOGIN_FAILURES_MAX_KEYS:
+                oldest_key = min(_LOGIN_FAILURES.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
+                _LOGIN_FAILURES.pop(oldest_key, None)
         bucket = _LOGIN_FAILURES.setdefault(key, deque())
         while bucket and now - bucket[0] > _LOGIN_WINDOW_SECONDS:
             bucket.popleft()

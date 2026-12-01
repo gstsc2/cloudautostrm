@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.errors import bad_request, forbidden, not_found
-from app.core.permissions import TASK_READ, TASK_WRITE
+from app.core.net_safety import get_client_ip
+from app.core.permissions import SUBREQ_READ, SUBREQ_WRITE
 from app.db.session import get_db
 from app.models.subreq import SubreqRequest
 from app.schemas.subreq import (
@@ -37,13 +38,13 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
         action=action,
         target_type="subreq",
         target_id=target_id,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
 
 
-@router.get("/requests", response_model=SubreqListOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/requests", response_model=SubreqListOut, dependencies=[Depends(require_permissions(SUBREQ_READ))])
 def get_requests(
     status: str | None = None,
     channel: str | None = None,
@@ -61,7 +62,7 @@ def get_requests(
     )
 
 
-@router.post("/requests", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/requests", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def post_request(
     request: Request,
     payload: SubreqCreateIn,
@@ -75,7 +76,7 @@ def post_request(
     return SubreqRequestOut.model_validate(row)
 
 
-@router.post("/requests/{req_id:int}/approve", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/requests/{req_id:int}/approve", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def post_approve(
     req_id: int,
     request: Request,
@@ -101,7 +102,7 @@ def post_approve(
     return SubreqRequestOut.model_validate(row)
 
 
-@router.post("/requests/{req_id:int}/reject", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/requests/{req_id:int}/reject", response_model=SubreqRequestOut, dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def post_reject(
     req_id: int,
     request: Request,
@@ -124,7 +125,7 @@ def post_reject(
     return SubreqRequestOut.model_validate(row)
 
 
-@router.delete("/requests/{req_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.delete("/requests/{req_id:int}", dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def delete_request(
     req_id: int,
     request: Request,
@@ -153,14 +154,14 @@ def _channel_out(row) -> SubreqChannelOut:
     )
 
 
-@router.get("/settings", response_model=SubreqSettingsOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/settings", response_model=SubreqSettingsOut, dependencies=[Depends(require_permissions(SUBREQ_READ))])
 def get_settings_route(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     cfg = subreq_service.get_subreq_settings(db)
     db.commit()
     return SubreqSettingsOut(**cfg)
 
 
-@router.put("/settings", response_model=SubreqSettingsOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.put("/settings", response_model=SubreqSettingsOut, dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def put_settings_route(
     request: Request,
     payload: SubreqSettingsUpdateIn,
@@ -173,14 +174,14 @@ def put_settings_route(
     return SubreqSettingsOut(**cfg)
 
 
-@router.get("/channels", response_model=list[SubreqChannelOut], dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/channels", response_model=list[SubreqChannelOut], dependencies=[Depends(require_permissions(SUBREQ_READ))])
 def get_channels(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     rows = subreq_service.list_channels(db)
     db.commit()
     return [_channel_out(r) for r in rows]
 
 
-@router.put("/channels/{channel}", response_model=SubreqChannelOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.put("/channels/{channel}", response_model=SubreqChannelOut, dependencies=[Depends(require_permissions(SUBREQ_WRITE))])
 def put_channel(
     channel: str,
     request: Request,

@@ -18,6 +18,7 @@ import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useTasksQuery, useMagicRegexQuery } from '@/hooks/queries/tasks'
 import { detectDriveTypeByUrl } from '@/utils/driveType'
 import { parseServerDate } from '@/lib/datetime'
+import { extractErrorMessage } from '@/lib/driveAuth'
 import type { DramaTaskPreset } from '@/types/dramaLauncher'
 import type { TaskItem, SharePreviewItem, DriveBrowseItem, TaskShareUrlItem } from '@/types/tasks'
 import type { TMDBBrief } from '@/types/media'
@@ -1478,7 +1479,7 @@ async function handleSubmit() {
     }
     resetAndClose()
   } catch (e: any) {
-    toast.error(e?.message || '保存失败')
+    toast.error(extractErrorMessage(e, '保存失败'))
   } finally {
     submitting.value = false
   }

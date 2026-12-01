@@ -476,18 +476,39 @@ def _read_source_range(
             http_status=500,
         ) from exc
 
+    max_piece_bytes = max(1, int(end) - int(start) + 1)
+
+    def _read_bounded(resp: requests.Response) -> bytes:
+        chunks: list[bytes] = []
+        read_len = 0
+        for chunk in resp.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            need = max_piece_bytes - read_len
+            if need <= 0:
+                break
+            chunks.append(chunk[:need])
+            read_len += min(len(chunk), need)
+            if read_len >= max_piece_bytes:
+                break
+        return b"".join(chunks)
+
     for url in dl_urls:
         try:
-            resp = requests.get(url, headers=range_hdr, timeout=(15, 30))
-            if resp.status_code in (200, 206) and resp.content:
-                return resp.content
+            with requests.get(url, headers=range_hdr, stream=True, timeout=(15, 30)) as resp:
+                if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
+                    data = _read_bounded(resp)
+                    if data:
+                        return data
         except Exception as exc:
             logger.debug("migrate Range 读取 /dl/ 失败 path=%s err=%s", full_path, exc)
     direct_url = _resolve_adapter_direct_url(src_adapter, fid)
     if direct_url:
-        resp = requests.get(direct_url, headers=range_hdr, timeout=(15, 30))
-        if resp.status_code in (200, 206) and resp.content:
-            return resp.content
+        with requests.get(direct_url, headers=range_hdr, stream=True, timeout=(15, 30)) as resp:
+            if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
+                data = _read_bounded(resp)
+                if data:
+                    return data
     return b""
 
 
@@ -590,13 +611,13 @@ def _run_native_migrate_job(
             if not overwrite:
                 try:
                     existing = _list_entries(dst_adapter, dst_dir)
-                    if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
-                        done_items += 1
-                        done_bytes_base += size
-                        _flush_progress(0, rel, force=True)
-                        continue
                 except Exception as exc:
-                    logger.warning("migrate native 检查目标文件存在性失败 dir=%s: %s", dst_dir, exc)
+                    raise RuntimeError(f"检查目标目录存在性失败（为防误覆盖已中止）dir={dst_dir}：{exc}") from exc
+                if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
+                    done_items += 1
+                    done_bytes_base += size
+                    _flush_progress(0, rel, force=True)
+                    continue
 
             # D-37: 同盘同账号内整理直接走高速 move_files + 落地核验（零流量）
             if same_account_move:

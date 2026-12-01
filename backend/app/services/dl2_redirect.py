@@ -401,6 +401,22 @@ class _MemoryTTLCache:
         with self._lock:
             self._store.pop(key, None)
 
+    def evict_account_path(self, account_id: int, clean_path: str) -> int:
+        """仅逐出指定账号与路径对应的缓存键，避免单次上游 401/403 清空全站直链缓存。"""
+        aid = int(account_id or 0)
+        removed = 0
+        with self._lock:
+            to_remove = [
+                k
+                for k in self._store
+                if (len(k) >= 2 and k[0] == aid and k[1] == clean_path)
+                or (len(k) >= 3 and k[0] == "cas" and k[2] == clean_path)
+            ]
+            for k in to_remove:
+                self._store.pop(k, None)
+                removed += 1
+        return removed
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
@@ -930,36 +946,55 @@ def _resolve_189_final_cdn_url(url: str, *, user_agent: str = "") -> tuple[str, 
     return target, hop_ms, status_code
 
 
+_ADAPTER_INIT_LOCKS_GUARD = threading.Lock()
+_ADAPTER_INIT_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_adapter_init_lock(account_id: int) -> threading.Lock:
+    aid = int(account_id)
+    with _ADAPTER_INIT_LOCKS_GUARD:
+        lock = _ADAPTER_INIT_LOCKS.get(aid)
+        if lock is None:
+            lock = threading.Lock()
+            _ADAPTER_INIT_LOCKS[aid] = lock
+        return lock
+
+
 def _get_or_init_adapter(account: DriveAccount, drive_key: str, drive_type: str) -> Any:
-    """v2.30.0: 按 account_id 复用任意受支持真 302 网盘的已初始化适配器实例（TTLCache 300s），init 失败时驱逐缓存。"""
+    """v2.30.0 / v2.38.0: 按 account_id 加锁复用受支持真 302 网盘的已初始化适配器实例（TTLCache 300s），init 失败时驱逐缓存。"""
     account_id = int(account.id)
     cached = dl2_adapter_cache.get(account_id)
     if cached is not None and getattr(cached, "is_active", False):
         return cached
 
-    runtime_config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
-    runtime_cookie = AdapterRegistry.serialize_config(account.drive_type, runtime_config)
-    adapter = AdapterFactory.create_adapter(
-        drive_type,
-        runtime_cookie,
-        config=runtime_config,
-        account_name=account.name,
-    )
-    if adapter is None:
-        dl2_adapter_cache.pop(account_id)
-        raise Dl2NoAccountError(drive_key)
-    if not getattr(adapter, "is_active", False):
-        ok = False
-        try:
-            ok = bool(adapter.init())
-        except Exception as exc:
+    with _get_adapter_init_lock(account_id):
+        cached = dl2_adapter_cache.get(account_id)
+        if cached is not None and getattr(cached, "is_active", False):
+            return cached
+
+        runtime_config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+        runtime_cookie = AdapterRegistry.serialize_config(account.drive_type, runtime_config)
+        adapter = AdapterFactory.create_adapter(
+            drive_type,
+            runtime_cookie,
+            config=runtime_config,
+            account_name=account.name,
+        )
+        if adapter is None:
             dl2_adapter_cache.pop(account_id)
-            raise Dl2UpstreamError(_format_exc(exc)) from exc
-        if not ok:
-            dl2_adapter_cache.pop(account_id)
-            raise Dl2UpstreamError(getattr(adapter, "last_init_error", None) or f"{drive_key} 账号初始化失败")
-    dl2_adapter_cache.set(account_id, adapter, ttl_seconds=300.0)
-    return adapter
+            raise Dl2NoAccountError(drive_key)
+        if not getattr(adapter, "is_active", False):
+            ok = False
+            try:
+                ok = bool(adapter.init())
+            except Exception as exc:
+                dl2_adapter_cache.pop(account_id)
+                raise Dl2UpstreamError(_format_exc(exc)) from exc
+            if not ok:
+                dl2_adapter_cache.pop(account_id)
+                raise Dl2UpstreamError(getattr(adapter, "last_init_error", None) or f"{drive_key} 账号初始化失败")
+        dl2_adapter_cache.set(account_id, adapter, ttl_seconds=300.0)
+        return adapter
 
 
 def _get_or_init_189_adapter(account: DriveAccount) -> Any:
@@ -1162,7 +1197,7 @@ def _resolve_drive_link(
             up_hdrs = _to_header_tuple((result or {}).get("headers") if isinstance(result, dict) else None)
             info_size = int((result or {}).get("size") or cached_size or 0) if isinstance(result, dict) else cached_size
             if raw_url:
-                link = _finalize(raw_url, fid or cached_fid or "unknown", resolve_ms, upstream_headers=up_hdrs, file_size=info_size)
+                link = _finalize(raw_url, fid or cached_fid or "", resolve_ms, upstream_headers=up_hdrs, file_size=info_size)
                 if link is not None:
                     return link
                 return _resolve_drive_link(
@@ -1388,7 +1423,9 @@ def resolve_for_redirect(
         )
     )
     if is_cas_route or is_drive_cas_path:
-        cas_cache_key: tuple[Any, ...] = ("cas", drive_key, clean_path)
+        ua_norm = str(user_agent or "").strip()
+        cas_ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
+        cas_cache_key: tuple[Any, ...] = ("cas", drive_key, clean_path, cas_ua_bucket)
         cas_ttl = min(get_dl2_cache_ttl(), 600)
         if not nocache:
             cached_link, cache_state = dl2_link_cache.get_with_state(cas_cache_key, consume_prewarm=(not is_head and not from_prewarm))
@@ -1516,7 +1553,7 @@ def resolve_for_redirect(
         return link
 
     if nocache:
-        link = _do_resolve()
+        link, _shared = dl2_single_flight.do(("nocache",) + cache_key, _do_resolve)
         return link, "miss", link.resolve_ms, link.hop_ms
 
     link, shared = dl2_single_flight.do(cache_key, _do_resolve)

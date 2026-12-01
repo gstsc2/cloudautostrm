@@ -417,9 +417,14 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
     proxy_auth = push_config.get("TG_PROXY_AUTH")
 
     if proxy_host and proxy_port:
-        proxy_url = f"http://{proxy_host}:{proxy_port}"
+        host_raw = str(proxy_host).strip()
+        if "://" in host_raw:
+            scheme, host_only = host_raw.split("://", 1)
+        else:
+            scheme, host_only = "http", host_raw
+        proxy_url = f"{scheme}://{host_only}:{proxy_port}"
         if proxy_auth:
-            proxy_url = f"http://{proxy_auth}@{proxy_host}:{proxy_port}"
+            proxy_url = f"{scheme}://{proxy_auth}@{host_only}:{proxy_port}"
         proxies = {"http": proxy_url, "https": proxy_url}
     else:
         proxies = None
@@ -427,9 +432,11 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
     url = f"{tg_api_host}/bot{token}/sendMessage"
     data = {"chat_id": chat_id, "text": f"{title}\n\n{content}"}
     try:
-        response = requests.post(url=url, data=data, proxies=proxies, timeout=15).json()
+        response = requests.post(url=url, data=data, proxies=proxies, timeout=15, allow_redirects=False).json()
     except Exception as exc:
-        return _result("telegram", False, str(exc))
+        from app.core.net_safety import mask_secrets
+
+        return _result("telegram", False, mask_secrets(str(exc)))
     ok = bool(response.get("ok"))
     return _result("telegram", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
@@ -580,11 +587,23 @@ def custom_notify(title: str, content: str) -> dict[str, object]:
         "$content", urllib.parse.quote_plus(content)
     )
     try:
-        response = requests.request(method=WEBHOOK_METHOD, url=formatted_url, headers=headers, timeout=15, data=body)
+        from app.core.net_safety import mask_secrets, validate_outbound_url
+
+        validate_outbound_url(formatted_url, resolve_dns=True)
+        response = requests.request(
+            method=WEBHOOK_METHOD,
+            url=formatted_url,
+            headers=headers,
+            timeout=15,
+            data=body,
+            allow_redirects=False,
+        )
     except Exception as exc:
-        return _result("webhook", False, str(exc))
+        from app.core.net_safety import mask_secrets
+
+        return _result("webhook", False, mask_secrets(str(exc)))
     ok = response.status_code == 200
-    return _result("webhook", ok, None if ok else f"{response.status_code} {response.text}")
+    return _result("webhook", ok, None if ok else mask_secrets(f"{response.status_code} {response.text[:300]}"))
 
 
 def ntfy(title: str, content: str) -> dict[str, object]:
@@ -608,11 +627,23 @@ def ntfy(title: str, content: str) -> dict[str, object]:
         headers["Actions"] = push_config.get("NTFY_ACTIONS")
 
     try:
-        response = requests.post(url=url, data=content.encode("utf-8"), headers=headers, auth=auth, timeout=15)
+        from app.core.net_safety import mask_secrets, validate_outbound_url
+
+        validate_outbound_url(url, resolve_dns=True)
+        response = requests.post(
+            url=url,
+            data=content.encode("utf-8"),
+            headers=headers,
+            auth=auth,
+            timeout=15,
+            allow_redirects=False,
+        )
     except Exception as exc:
-        return _result("ntfy", False, str(exc))
+        from app.core.net_safety import mask_secrets
+
+        return _result("ntfy", False, mask_secrets(str(exc)))
     ok = response.status_code == 200
-    return _result("ntfy", ok, None if ok else f"{response.status_code} {response.text}")
+    return _result("ntfy", ok, None if ok else mask_secrets(f"{response.status_code} {response.text[:300]}"))
 
 
 def wxpusher_bot(title: str, content: str) -> dict[str, object]:

@@ -836,7 +836,7 @@ def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[
     for cand in candidates:
         try:
             resolved = cand.resolve()
-            if not str(resolved).startswith(str(store_root)):
+            if not resolved.is_relative_to(store_root):
                 continue
             if resolved.is_file():
                 data = json.loads(resolved.read_text(encoding="utf-8"))
@@ -1005,18 +1005,26 @@ def _execute_cas_task_worker(
                 source_url = ""
                 source_headers: dict[str, str] = {}
 
-                if hashes is None:
-                    # 通过自研 /dl2/ 解析直链并单遍流式计算多哈希（rel_path 未命中时回退完整云盘路径）
-                    def _resolve_link_for_item() -> dl2_redirect.DirectLink:
-                        with SessionLocal() as db:
-                            try:
-                                return dl2_redirect.resolve_direct_link(db, drive_key, rel_path)
-                            except dl2_redirect.Dl2PathNotFoundError:
-                                alt = file_path.lstrip("/")
-                                if alt and alt != rel_path:
-                                    return dl2_redirect.resolve_direct_link(db, drive_key, alt)
-                                raise
+                # 通过自研 /dl2/ 解析直链（供流式哈希计算及 115/阿里云秒传按需惰性取源直链复用）
+                def _resolve_link_for_item() -> dl2_redirect.DirectLink:
+                    with SessionLocal() as db:
+                        try:
+                            return dl2_redirect.resolve_direct_link(db, drive_key, rel_path)
+                        except dl2_redirect.Dl2PathNotFoundError:
+                            alt = file_path.lstrip("/")
+                            if alt and alt != rel_path:
+                                return dl2_redirect.resolve_direct_link(db, drive_key, alt)
+                            raise
 
+                def _lazy_resolve_source_url() -> tuple[str, dict[str, str]]:
+                    nonlocal source_url, source_headers
+                    if not source_url:
+                        lnk = _resolve_link_for_item()
+                        source_url = lnk.url
+                        source_headers = dict(lnk.upstream_headers)
+                    return source_url, dict(source_headers)
+
+                if hashes is None:
                     link = _resolve_link_for_item()
                     source_url = link.url
                     source_headers = dict(link.upstream_headers)
@@ -1081,6 +1089,7 @@ def _execute_cas_task_worker(
                             hashes=hashes,
                             source_url=source_url,
                             source_headers=source_headers,
+                            source_url_resolver=_lazy_resolve_source_url,
                         )
                         rapid_results.append(
                             {

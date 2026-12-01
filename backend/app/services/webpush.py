@@ -87,6 +87,12 @@ def subscribe_push(
     k_auth = str(auth or "").strip()
     if not ep.startswith(("https://", "http://")) or len(ep) > 512:
         raise bad_request("WEBPUSH_SUBSCRIPTION_INVALID", "推送 endpoint 必须为合法 URL 且长度不超过 512")
+    try:
+        from app.core.net_safety import validate_outbound_url
+
+        validate_outbound_url(ep, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
+    except ValueError as exc:
+        raise bad_request("WEBPUSH_SUBSCRIPTION_INVALID", f"推送 endpoint 地址不安全：{exc}") from exc
     if not k_p256 or not k_auth:
         raise bad_request("WEBPUSH_SUBSCRIPTION_INVALID", "缺少 Web Push 加密密钥（keys.p256dh / keys.auth）")
 

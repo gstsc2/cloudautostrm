@@ -5,6 +5,36 @@
 
 ---
 
+## [v2.38.0] - 2026-12-02（全量代码与安全审计 28 项缺陷清零版：P0 安全/必崩修复 + P1 SSRF/反代/BigInteger + P2 并发/CAS/Emby/Alembic 零差异 + OpenAPI 400 路由对齐）
+
+> **数据库迁移**：新增单一幂等迁移 `20260912_schema_align_bigint`（`down_revision = 20260911_ai_agent`），升级 `monitor_file_records.size` 为 64 位 `BigInteger`（适配 MySQL 8.0 `>= 2 GiB` 影片）并对齐 `sync_plugin_definitions.plugin_key` 唯一索引，与 `Base.metadata` 实测 **0 结构/索引差异**。
+>
+> **交付范围（28 项审计缺陷全数闭环）**：
+> 1. **P0 阻断级安全与必崩修复（3 项）**：
+>    - **企微 AI Agent 白名单默认拒绝 + IM 审批会话归属隔离**：[wecom_agent.py](./backend/app/services/wecom_agent.py) 新增 `allow_all_users`（默认 `False`），`allowed_users` 为空时默认拒绝，防全企业成员直通 admin；[im_agent_bridge.py](./backend/app/services/im_agent_bridge.py) 与 [runtime.py](./backend/app/services/ai_agent/runtime.py) 在审批/拒绝时强制核验 `ap.session_id == expected_session_id`，阻断跨会话枚举审批；
+>    - **4 处跨模块必崩签名/字段修正**：[telegram_capture.py](./backend/app/services/telegram_capture.py) 对齐 `Task` 加载、`am.init_for_tasks([...])`、`TaskExecutor(db)` 与 `executor.run_task(task, ...)`；[offline_downloads.py](./backend/app/services/offline_downloads.py) 传入 `MonitorOrganizeTask` 实例且仅在真实唤醒成功时返回 `triggered=True`；[ai_agent/tools.py](./backend/app/services/ai_agent/tools.py) 修正整理工具 `mode="dry_run"` 与 STRM 刮削 `it.rel_path`；
+>    - **配置导出提权封堵与全表脱敏**：[routes/backup.py](./backend/app/api/routes/backup.py) 限制 `config-export?include_secrets=true` 必须具备 `user:write`；[backup_restore.py](./backend/app/services/backup_restore.py) 对 `system_configs` 启用递归字段级脱敏（覆盖 `ai_agent_settings`/`outbound_proxy`/`emby_webhook`/`telegram_user_monitor`/`wecom_agent`/`webpush_vapid`），`_scrub_sqlite_snapshot_secrets` 补齐 `external_media_targets`/`users`/`refresh_tokens`/`workflows`/`push_subscriptions`/`tmdb_settings`/`openlist_settings`/`resource_search_sources`/`hdhive_accounts` 等全量凭据表清理。
+> 2. **P1 高危安全边界、播放与能力修复（9 项）**：
+>    - **AI Agent Fail-Closed 权限收口**：移除 [tools.py](./backend/app/services/ai_agent/tools.py) 与 [AgentSettingsPanel.vue](./frontend/src/components/business/agent/AgentSettingsPanel.vue) 的空权限集放行分支，审批接口按工具真实 `required_permission` 动态鉴权；
+>    - **`/api/dl2/health` 补齐 `TASK_READ` 鉴权**（[routes/dl2.py](./backend/app/api/routes/dl2.py)），阻断匿名账号名泄露与全盘 `init()` DoS；
+>    - **`/api/media/proxy-image` 防跳转 SSRF 与流控加固**（[media_discovery.py](./backend/app/api/routes/media_discovery.py)、[proxy_image_cache.py](./backend/app/services/proxy_image_cache.py)）：禁用自动跳转并逐跳校验豆瓣域名与出站安全，非 `image/*` 返 `415`，超限关流返 `413`，全局锁改为 128 分片固定锁池；
+>    - **Web Push 与通知出站 SSRF/脱敏加固**：[webpush.py](./backend/app/services/webpush.py)、[notifications/settings.py](./backend/app/services/notifications/settings.py)、[legacy_notify.py](./backend/app/services/notifications/legacy_notify.py)、[sender.py](./backend/app/services/notifications/sender.py)、[outbound.py](./backend/app/core/outbound.py) 补全出站校验、禁用通知重定向、脱敏路径令牌与代理密码；
+>    - **115 原生回收站清空补齐**：[cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) 补齐 `supports_recycle_clean = True`；
+>    - **`/dl2/` 流式反代与缓存健壮性**：[dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 与 [dl2_redirect.py](./backend/app/services/dl2_redirect.py) 改为先单键刷链重连、确认失效才逐出该账号路径缓存（不再清空全站缓存）且绝不返回已关流，续传段严格要求 `206`，补齐 HEAD 回退与小区间单次刷链，`.cas` 缓存纳入 `ua_bucket`，片头片尾快缓纳入 `account_id` 并移除 `"unknown"` 占位；
+>    - **`monitor_file_records.size` 升 `BigInteger`** 与 **`guessit_fallback` 默认严格集号正则 2/2 零告警加载**；
+>    - **登录报错与搜索外链 XSS 修复**：[LoginPage.vue](./frontend/src/pages/LoginPage.vue) 优先展示 `response.data.message` 中文报错；[ResourceSearchDialog.vue](./frontend/src/components/business/drama/ResourceSearchDialog.vue) 仅放行 `http/https/magnet` 外链并补齐 `rel="noopener noreferrer"`。
+> 3. **P2 / P3 并发、CAS、Emby、契约与前端细节收口（16 项）**：
+>    - `AdapterFactory` 与 `_get_or_init_adapter` 加锁防并发重初始化；光鸭与移动 139 接入 `set_config_saver` 刷新落库与刷新锁；修正 `aliyun_adapter.py` `return path.reverse()`；
+>    - `cas_rapid_upload` 兼容 `data.fid` 且非根路径失败不落根目录、流式限字节防 OOM、命中缓存时支持惰性取源直链供 115/阿里云校验；`pan123_adapter` 与 `library_migrate` 改 `stream=True` 限字节且目标检查失败止损；`?nocache=1` 走 `single_flight`；
+>    - `dl302_strm` 远端扫盘移出 `write_gate`；`workflows/engine.py` 锁清理改独立短事务；`im_agent_sessions` 加进程锁；`tasks.py` 去提前 `db.close()` 并校验链接协议；`login_background` 开 DNS 解析校验；`native_cas` 改用 `is_relative_to`；
+>    - `emby_drift` 由目标与库状态严格推导 `ok`（消除全失败伪绿）；`emby_webhook` 强制过滤 `library_ids`、精确匹配 `.strm` 文件名并转义 SQL `LIKE`；
+>    - `/api/subreq/*` 与求片 Agent 工具切齐 `SUBREQ_READ`/`SUBREQ_WRITE`；全站审计 IP 统一 `get_client_ip`；`library_health` CSV 防公式注入并向 `/latest` 返回活跃 `job_id`；`SubscriptionsHubPage`/`TasksPage`/`CreateTaskSheet`/`OfflineTasksSection`/`LibraryHealthSection` 修复静默异常、筛选空态错位与初载无限转圈；
+>    - 刷新 `frontend/openapi.json` 与 `frontend/src/types/api.gen.ts` 至全部 **400 路由**；修正 `backup_restore.py` 默认全加密状态回报与过时 Go 文案。
+> 4. **验证与基线**：
+>    - 新增 [test_v2380_audit_fixes.py](./backend/tests/test_v2380_audit_fixes.py)，单一 Alembic head `20260912_schema_align_bigint`（`compare_metadata` **0 差异**），OpenAPI **400** 路由，四道静态门禁（`SWALLOW baseline=223, current=223, new=0` / `CROSS_MODULE issues=0`）与 `pnpm build` 全绿。
+
+---
+
 ## [v2.37.19] - 2026-12-02（登录页豆瓣背景升级 1600px 高清横版剧照 + 默认 0 模糊清晰直出 + 移除登录卡顶部多余细线，零新迁移）
 
 > **交付范围**：

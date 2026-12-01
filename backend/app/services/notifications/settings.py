@@ -19,9 +19,15 @@ _NOTIFICATION_URL_KEYS: frozenset[str] = frozenset(
         "DEER_URL",
         "GOTIFY_URL",
         "QYWX_ORIGIN",
+        "QYWX_KEY",
         "WEBHOOK_URL",
         "CHRONOCAT_URL",
         "PUSHME_URL",
+        "GOBOT_URL",
+        "CHAT_URL",
+        "NTFY_URL",
+        "PUSH_PLUS_WEBHOOK",
+        "PUSH_PLUS_CALLBACKURL",
     }
 )
 
@@ -74,7 +80,7 @@ def update_notification_setting(
             val = str(merged.get(key) or "").strip()
             if val and (val.startswith("http://") or val.startswith("https://")):
                 try:
-                    validate_outbound_url(val)
+                    validate_outbound_url(val, resolve_dns=True)
                 except ValueError as exc:
                     raise bad_request("NOTIFY_URL_INVALID", f"{key} 地址不合法：{exc}") from exc
         item.config_json = json.dumps(merged, ensure_ascii=False)

@@ -535,8 +535,8 @@ def _run_drama_tasks_body() -> None:
                 logger.warning("追剧任务调度执行失败 task_id=%s err=%s", task_id, str(exc))
                 break
 
-    with SessionLocal() as db:
-        if sections:
+    if sections:
+        with SessionLocal() as db:
             try:
                 joined = "\n\n".join(sections)
                 send_runtime(
@@ -554,6 +554,7 @@ def _run_drama_tasks_body() -> None:
                 db.commit()
             except Exception:
                 db.rollback()
+    with SessionLocal() as db:
         try:
             logger.info("追剧任务调度阶段: 封禁修复")
             repair_result = repair_banned_drama_tasks(db)
@@ -784,8 +785,10 @@ def run_drive_account_probe() -> None:
                             lines.append(f"错误: {last_error}")
                         notify_content = "\n".join(lines)
                     if notify_content:
-                        send_runtime(db, DRAMA_NOTIFY_TITLE, notify_content)
                         db.commit()
+                        with SessionLocal() as ndb:
+                            send_runtime(ndb, DRAMA_NOTIFY_TITLE, notify_content)
+                            ndb.commit()
                     probed_status = str(new_status or "").strip() or None
                     ok += 1
                     break

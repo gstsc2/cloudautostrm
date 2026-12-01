@@ -190,6 +190,7 @@ def load_wecom_agent_config(db: Session) -> dict[str, Any]:
     encoding_aes_key = _dec("encoding_aes_key_enc", "")
     api_origin = (str(raw.get("api_origin") or "").strip() or qywx["api_origin"] or _WECOM_DEFAULT_ORIGIN).rstrip("/")
     allowed_users = [str(u).strip() for u in (raw.get("allowed_users") or []) if str(u).strip()]
+    allow_all_users = bool(raw.get("allow_all_users", False))
     default_touser = str(raw.get("default_touser") or "").strip() or qywx["default_touser"]
 
     return {
@@ -201,6 +202,7 @@ def load_wecom_agent_config(db: Session) -> dict[str, Any]:
         "encoding_aes_key": encoding_aes_key,
         "api_origin": api_origin,
         "allowed_users": allowed_users,
+        "allow_all_users": allow_all_users,
         "default_touser": default_touser,
         "auto_save_links": bool(raw.get("auto_save_links", True)),
         "inherited_from_notify": bool(qywx["corp_id"] and not str(raw.get("corp_id") or "").strip()),
@@ -214,6 +216,7 @@ def mask_wecom_agent_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "agent_id": str(cfg.get("agent_id") or ""),
         "api_origin": str(cfg.get("api_origin") or _WECOM_DEFAULT_ORIGIN),
         "allowed_users": list(cfg.get("allowed_users") or []),
+        "allow_all_users": bool(cfg.get("allow_all_users", False)),
         "default_touser": str(cfg.get("default_touser") or ""),
         "auto_save_links": bool(cfg.get("auto_save_links", True)),
         "has_corp_secret": bool(cfg.get("corp_secret")),
@@ -260,6 +263,8 @@ def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, A
             stored["allowed_users"] = [x.strip() for x in re.split(r"[\r\n,;，；]+", raw_u) if x.strip()]
         elif isinstance(raw_u, list):
             stored["allowed_users"] = [str(x).strip() for x in raw_u if str(x).strip()]
+    if "allow_all_users" in payload and payload["allow_all_users"] is not None:
+        stored["allow_all_users"] = bool(payload["allow_all_users"])
 
     for plain_k, enc_k in (
         ("corp_secret", "corp_secret_enc"),
@@ -536,8 +541,9 @@ def handle_wecom_callback_post(
         return {"ok": True, "action": "ignored", "msg_type": msg_type}
 
     allowed = list(cfg.get("allowed_users") or [])
-    if allowed and from_user not in allowed:
-        logger.info("wecom user %s not in allowed_users whitelist, skipped", from_user)
+    allow_all = bool(cfg.get("allow_all_users", False))
+    if not allow_all and (not allowed or from_user not in allowed):
+        logger.info("wecom user %s rejected by whitelist (allowed_count=%d allow_all=%s)", from_user, len(allowed), allow_all)
         return {"ok": True, "action": "forbidden_user", "from_user": from_user}
 
     if _mark_msg_seen(msg_id):

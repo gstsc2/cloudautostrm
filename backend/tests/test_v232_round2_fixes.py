@@ -12,6 +12,8 @@ from app.core.permissions import (
     SYNC_READ,
     TASK_READ,
     TASK_RUN,
+    SUBREQ_READ,
+    SUBREQ_WRITE,
     TASK_WRITE,
     USER_READ,
 )
@@ -42,6 +44,8 @@ def _client(db_session) -> TestClient:
                 DRIVE_ACCOUNT_WRITE,
                 AUDIT_READ,
                 SYNC_READ,
+                SUBREQ_READ,
+                SUBREQ_WRITE,
                 USER_READ,
             },
         )

@@ -337,20 +337,32 @@ def _send_with_retry(
 
 
 def _mask_notify_urls(text: str) -> str:
-    """R2-105: 脱敏内网/私网 host，仅保留 scheme、端口与路径，避免把内网 IP 暴露给前端。"""
+    """R2-105 / v2.38.0: 脱敏通知错误中的内网 host、路径令牌（如 /bot<token>/、webhook key）与查询参数凭据。"""
+    from app.core.net_safety import mask_secrets
+
+    def _mask_path(path: str) -> str:
+        if not path:
+            return ""
+        # 掩码 /bot<id>:<token>/... 以及 webhook/hook/send 后的密钥段和长随机令牌段
+        masked = re.sub(r"/bot[^/\s]+", "/bot***", path, flags=re.I)
+        masked = re.sub(r"(/(?:hook|webhook|send|key|token|notify)/)[^/\s]+", r"\1***", masked, flags=re.I)
+        masked = re.sub(r"/[A-Za-z0-9_-]{24,}", "/***", masked)
+        return masked
+
     def _repl(m: re.Match[str]) -> str:
         raw = m.group(0)
         try:
             p = urlparse(raw)
             port_part = f":{p.port}" if p.port else ""
-            path_part = p.path or ""
-            return f"{p.scheme}://***{port_part}{path_part}"
+            path_part = _mask_path(p.path or "")
+            query_part = "?***" if p.query else ""
+            return f"{p.scheme}://***{port_part}{path_part}{query_part}"
         except Exception:
             return "***"
 
     masked = re.sub(r"https?://[^\s'\"<>)\]]+", _repl, text)
     masked = re.sub(r"host=['\"][^'\"]+['\"]", "host='***'", masked)
-    return masked
+    return mask_secrets(masked)
 
 
 def _humanize_notify_error(raw_error: str | None) -> tuple[str | None, str | None]:

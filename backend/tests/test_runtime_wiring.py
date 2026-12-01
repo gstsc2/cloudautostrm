@@ -18,6 +18,8 @@ from app.core.deps import CurrentUser, get_current_user
 from app.core.permissions import (
     DRIVE_ACCOUNT_READ,
     DRIVE_ACCOUNT_WRITE,
+    SUBREQ_READ,
+    SUBREQ_WRITE,
     SYNC_READ,
     TASK_READ,
     TASK_RUN,
@@ -56,7 +58,7 @@ def _make_client(db_session):
         return CurrentUser(
             user=SimpleNamespace(id=1, username="tester", is_active=True),
             roles={"admin"},
-            permissions={TASK_READ, TASK_WRITE, TASK_RUN, SYNC_READ, DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE},
+            permissions={TASK_READ, TASK_WRITE, TASK_RUN, SYNC_READ, DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE, SUBREQ_READ, SUBREQ_WRITE},
         )
 
     fastapi_app.dependency_overrides[get_db] = _override_db

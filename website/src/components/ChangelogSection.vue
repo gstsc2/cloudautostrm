@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.38.0',
+    tag: '全仓 28 项审计清零 & BigInteger 迁移',
+    title: '全量代码与安全审计 28 项缺陷闭环：P0 企微/IM/导出脱敏 + P1 SSRF/反代/BigInteger + P2 并发/CAS/Emby/Alembic 零差异（新增 20260912_schema_align_bigint）',
+    highlights: [
+      'P0 安全与必崩收口：企微 AI 白名单默认拒绝 + IM 审批严格按 (channel, peer_id) 隔离防越权；修复 telegram_capture/offline_downloads/ai_agent 4 处签名字段；config-export?include_secrets=true 限制 user:write 并全表脱敏',
+      'P1 SSRF/反代/模型迁移：proxy-image 禁用自动跳转防 SSRF + 413/415 流控与 128 分片锁；/dl2/ 先刷链再单键逐出、续传严格 206、.cas 加 ua_bucket、快缓加 account_id；新增 20260912_schema_align_bigint 升 monitor_file_records.size 为 BigInteger 与 Base.metadata 0 差异',
+      'P2/P3 与全仓门禁：并发锁、CAS 限字节、Emby 去伪绿与防公式注入等 16 项全面收口；14 组回归、4 道静态门禁（SWALLOW new=0 / CROSS_MODULE issues=0）、OpenAPI/api.gen.ts 400 路由与前端构建全绿',
+    ],
+  },
+  {
     version: 'v2.37.19',
     tag: '1600px 高清剧照背景 & 卡片精修',
     title: '登录页豆瓣背景升级 1600px 高清横版剧照 + 默认 0 模糊清晰直出 + 移除登录卡顶部多余细线（零新迁移）',
@@ -230,7 +240,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.19）
+                更新记录（最新 v2.38.0）
               </h2>
             </div>
             <button

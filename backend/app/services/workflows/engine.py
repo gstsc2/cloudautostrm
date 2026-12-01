@@ -127,23 +127,14 @@ def is_workflow_running(
     max_run_seconds: float = 600.0,
 ) -> bool:
     wid = int(workflow_id)
-    # 先尝试检查并回收超过 max_run_seconds 的僵尸 run / 过期锁，避免工作流永久被跳过
+    # 使用独立短事务回收僵尸 run / 过期锁，绝不隐式 commit/rollback 调用方传入的 db
     try:
-        if db is not None:
-            recovered = recover_zombie_workflow_runs(db, workflow_id=wid, max_run_seconds=max_run_seconds)
+        with SessionLocal() as sess:
+            recovered = recover_zombie_workflow_runs(sess, workflow_id=wid, max_run_seconds=max_run_seconds)
             if recovered:
-                db.commit()
-        else:
-            with SessionLocal() as sess:
-                recovered = recover_zombie_workflow_runs(sess, workflow_id=wid, max_run_seconds=max_run_seconds)
-                if recovered:
-                    sess.commit()
-    except Exception:
-        if db is not None:
-            try:
-                db.rollback()
-            except Exception:
-                pass
+                sess.commit()
+    except Exception as exc:
+        logger.debug("workflow zombie recovery skipped wid=%s: %s", wid, exc)
     with _LOCK:
         if wid in _ACTIVE_WORKFLOWS:
             return True
@@ -151,10 +142,11 @@ def is_workflow_running(
         row = _db_get_active_lock(db, wid)
         if row is not None and (time.time() - float(row.locked_at_epoch or 0.0)) >= max(30.0, float(max_run_seconds or 600.0)):
             try:
-                db.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
-                db.commit()
-            except Exception:
-                db.rollback()
+                with SessionLocal() as sess:
+                    sess.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
+                    sess.commit()
+            except Exception as exc:
+                logger.debug("workflow stale lock cleanup failed wid=%s: %s", wid, exc)
             return False
         return row is not None
     try:

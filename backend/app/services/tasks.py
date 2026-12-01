@@ -327,7 +327,12 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
             setattr(task, key, value)
             continue
         if payload[key] is not None:
-            val = sanitize_shareurl(payload[key]) if key == "shareurl" else payload[key]
+            if key == "shareurl":
+                val = sanitize_shareurl(payload[key])
+                if val and not str(val).lower().startswith(("http://", "https://", "magnet:")):
+                    raise bad_request("TASK_SHAREURL_INVALID", "分享链接仅支持 http://、https:// 或 magnet: 协议")
+            else:
+                val = payload[key]
             setattr(task, key, val)
     if payload.get('addition') is not None:
         task.addition_json = json.dumps(payload['addition'], ensure_ascii=False)
@@ -407,7 +412,6 @@ def delete_task(db: Session, task_id: int) -> None:
 
 def run_task(db: Session, task_id: int):
     task = get_task(db, task_id)
-    db.close()
     executor = TaskExecutor(db)
     execution = executor.run_task(task)
     return execution

@@ -334,11 +334,11 @@ def test_outbound_proxy(
             return result
         except requests.exceptions.ProxyError as exc:
             error_code = "OUTBOUND_PROXY_UNREACHABLE"
-            last_err = f"出站代理不可达：{exc}"
+            last_err = f"出站代理不可达：{mask_secret_value(str(exc))}"
             break
         except requests.exceptions.RequestException as exc:
             error_code = "OUTBOUND_PROXY_UNREACHABLE" if use_proxy else "OUTBOUND_DIRECT_FAILED"
-            last_err = str(exc)
+            last_err = mask_secret_value(str(exc))
 
     latency_ms = int((time.monotonic() - started) * 1000)
     result = {
@@ -357,10 +357,13 @@ def test_outbound_proxy(
 
 def get_egress_status(db: Session) -> dict[str, Any]:
     cfg = load_outbound_proxy_config(db)
+    raw_url = str(cfg.get("url") or "")
+    masked_url = mask_secret_value(raw_url) if raw_url else ""
     return {
-        "mode": "proxy" if (cfg.get("enabled") and cfg.get("url")) else "direct",
+        "mode": "proxy" if (cfg.get("enabled") and raw_url) else "direct",
         "enabled": bool(cfg.get("enabled")),
-        "url": cfg.get("url") or "",
+        "url": masked_url,
+        "url_masked": masked_url,
         "scope": cfg.get("scope") or [],
         "no_proxy": cfg.get("no_proxy") or [],
         "timeout_s": cfg.get("timeout_s", 15.0),

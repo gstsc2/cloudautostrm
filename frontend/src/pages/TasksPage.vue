@@ -689,9 +689,18 @@ async function handleSaveTemplate(task: TaskItem) {
         <Skeleton v-for="i in 6" :key="i" class="h-52 rounded-[1.15rem]" />
       </div>
 
+      <!-- No results when filters active -->
+      <div
+        v-else-if="filteredTasks.length === 0 && hasActiveFilters"
+        class="glass-panel flex flex-col items-center justify-center gap-3 px-6 py-16"
+      >
+        <p class="text-sm text-[hsl(var(--muted-foreground))]">当前筛选条件下没有匹配的任务</p>
+        <Button size="sm" variant="outline" class="rounded-full" @click="clearFilters">清空筛选</Button>
+      </div>
+
       <!-- Empty state -->
       <div
-        v-else-if="filteredTasks.length === 0 && !searchQuery"
+        v-else-if="filteredTasks.length === 0"
         class="glass-panel flex flex-col items-center justify-center px-6 py-16"
       >
         <div class="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[hsl(var(--muted))]/70">
@@ -703,15 +712,6 @@ async function handleSaveTemplate(task: TaskItem) {
           <Plus class="mr-1 h-4 w-4" />
           创建任务
         </Button>
-      </div>
-
-      <!-- No results -->
-      <div
-        v-else-if="filteredTasks.length === 0 && hasActiveFilters"
-        class="glass-panel flex flex-col items-center justify-center gap-3 px-6 py-16"
-      >
-        <p class="text-sm text-[hsl(var(--muted-foreground))]">当前筛选条件下没有匹配的任务</p>
-        <Button size="sm" variant="outline" class="rounded-full" @click="clearFilters">清空筛选</Button>
       </div>
 
       <!-- Task grid grouped by category -->

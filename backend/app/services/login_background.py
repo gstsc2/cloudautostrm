@@ -102,7 +102,7 @@ def validate_background_image_url(raw: str) -> str:
         if text.startswith("//") or ".." in text or "\n" in text or "\r" in text:
             raise ValueError(f"非法站内路径：{text}")
         return text
-    return validate_outbound_url(text, resolve_dns=False)
+    return validate_outbound_url(text, resolve_dns=True)
 
 
 def normalize_login_background_config(raw: dict[str, Any] | None, *, strict: bool = False) -> dict[str, Any]:

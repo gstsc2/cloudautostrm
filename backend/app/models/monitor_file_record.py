@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -41,7 +41,7 @@ class MonitorFileRecord(Base):
     # 相对监控根目录的路径（不含文件名，包含文件名时看 rel_path）
     rel_path: Mapped[str] = mapped_column(Text, nullable=False)
     parent_rel: Mapped[str] = mapped_column(String(1024), nullable=False, server_default="")
-    size: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    size: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     # 网盘返回的更新时间原样保存（不同网盘字段不一致，只用于比对，不参与解析）
     updated_at_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 指纹：size + updated_at_raw 拼在一起，值变了就说明文件被替换/重传

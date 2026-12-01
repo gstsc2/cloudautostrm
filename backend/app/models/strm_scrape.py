@@ -19,7 +19,7 @@ class StrmScrapeItem(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     # 相对 StrmRootDir 的正斜杠路径（唯一键，512 兼容 MySQL utf8mb4 索引长度上限）
-    rel_path: Mapped[str] = mapped_column(String(512), nullable=False, unique=True, index=True)
+    rel_path: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     file_name: Mapped[str] = mapped_column(String(512), nullable=False)
     dir_rel: Mapped[str] = mapped_column(String(512), nullable=False, server_default="", index=True)
 

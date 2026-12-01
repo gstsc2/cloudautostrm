@@ -1,14 +1,18 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.37.19 登录页 1600px 豆瓣高清横版剧照与登录卡视觉精修版（零新迁移）**（Alembic Schema Head：`20260911_ai_agent`，OpenAPI 400 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.38.0 全量代码与安全审计 28 项缺陷清零版（含 `20260912_schema_align_bigint` 幂等对齐迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 400 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
 
+- **v2.38.0 全量代码与安全审计 28 项缺陷清零版（新增幂等迁移 `20260912_schema_align_bigint`，OpenAPI 400 路由，零新依赖）**：
+  - **P0（3 项）**：企微 AI Agent 白名单默认拒绝 + IM 审批按 `(channel, peer_id)` 校验会话归属；修复 `telegram_capture`/`offline_downloads`/`ai_agent` 4 处必崩签名/字段；`config-export?include_secrets=true` 要求 `user:write`，递归脱敏 `system_configs` 并补齐 SQLite 快照全凭据表清理；
+  - **P1（9 项）**：移除 AI Agent 空权限 Fail-Open；`/api/dl2/health` 补齐 `TASK_READ` 鉴权；`/api/media/proxy-image` 禁用自动跳转防 SSRF + `413`/`415` 流控与 128 分片锁；WebPush/通知出站校验与路径/代理脱敏；`Cloud115Adapter.supports_recycle_clean = True`；`/dl2/` 流式反代先刷链再单键逐出/续传严格 206/`.cas` UA 分桶/快缓加 `account_id`；`monitor_file_records.size` 升 `BigInteger`；`guessit_fallback` 默认正则零告警全加载；登录页中文报错与搜索外链协议过滤 + `noreferrer`；
+  - **P2 / P3（16 项）**：适配器缓存/初始化加锁、光鸭/139 刷新落库、`aliyun` 路径反转修正；CAS 目录 `data.fid` 兼容/流式限字节防 OOM/惰性取源直链；`write_gate` 移出远端扫盘、`is_workflow_running` 独立短事务、`tasks.py` 去提前关库；`emby_drift` 去伪绿、`emby_webhook` 过滤 `library_ids` 与 `LIKE` 转义；`/api/subreq/*` 切齐 `SUBREQ_READ/WRITE`；Alembic `compare_metadata` **0 差异**；OpenAPI & `api.gen.ts` 刷新至 400 路由；前端异常/筛选空态/库健康初载续接轮询及 CSV 防公式注入、审计 IP 代理头收口。
 - **v2.37.19 登录页 1600px 豆瓣高清横版剧照与登录卡视觉精修版（零新迁移，OpenAPI 400 路由，零新依赖）**：
   - 登录页豆瓣背景由 270px 缩略图升级为优先拉取 1600px 级横版高清剧照（`view/photo/l`，无横版剧照时升级 `l_ratio_poster`），默认模糊度降为 `0 px`（默认清晰直出，可在「设置 → 登录页外观」自行调模糊）；
   - 移除登录卡片「欢迎回来」上方多余的顶部 `h-1` 装饰细线。

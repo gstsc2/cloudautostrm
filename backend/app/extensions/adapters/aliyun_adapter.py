@@ -1227,7 +1227,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         "fid": item_id,
                         "name": item.get("name", ""),
                     })
-            return path.reverse()
+            path.reverse()
+            return path
         except Exception as e:
             logger.debug(f"[Aliyun] 获取文件路径失败: {e}")
             return []

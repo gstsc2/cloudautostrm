@@ -286,17 +286,18 @@ async def _proxy_windowed_stream_response(
         req_obj = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
         resp = await client.send(req_obj, stream=True)
         if resp.status_code in (401, 403, 412):
-            if callable(on_auth_error):
-                on_auth_error()
             if allow_refresh and callable(refresh_upstream):
-                await resp.aclose()
                 try:
                     new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
                     if new_url:
+                        await resp.aclose()
                         cur_url = new_url
                         cur_base_headers = {k: v for k, v in new_hdrs if k and v}
                         retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
-                        return await client.send(retry_req, stream=True)
+                        retry_resp = await client.send(retry_req, stream=True)
+                        if retry_resp.status_code in (401, 403, 412) and callable(on_auth_error):
+                            on_auth_error()
+                        return retry_resp
                 except Exception as refresh_exc:
                     logger.warning(
                         "dl2 windowed proxy refresh upstream failed drive=%s path=%s err=%s",
@@ -304,6 +305,8 @@ async def _proxy_windowed_stream_response(
                         clean_path[:120],
                         refresh_exc,
                     )
+            if callable(on_auth_error):
+                on_auth_error()
         return resp
 
     try:
@@ -420,7 +423,8 @@ async def _proxy_windowed_stream_response(
                     )
                     break
                 active_resp = seg_resp
-                if seg_resp.status_code not in (200, 206):
+                expected_statuses = (206,) if cursor > 0 else (200, 206)
+                if seg_resp.status_code not in expected_statuses:
                     logger.warning(
                         "dl2 windowed segment status=%s drive=%s path=%s range=%s-%s",
                         seg_resp.status_code,
@@ -475,6 +479,7 @@ async def proxy_stream_response(
     upstream_headers: tuple[tuple[str, str], ...],
     extra_headers: dict[str, str],
     is_head: bool,
+    account_id: int = 0,
     file_size: int | None = None,
     on_auth_error: Any = None,
     refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
@@ -483,10 +488,13 @@ async def proxy_stream_response(
     req_range = str(request.headers.get("range") or "").strip()
     req_if_range = str(request.headers.get("if-range") or "").strip()
 
-    # 1) 片头 2 MiB / 片尾 1 MiB 小块 206 快缓命中（1 ms 内存直出，保持不动）
+    # 1) 片头 2 MiB / 片尾 1 MiB 小块 206 快缓命中（1 ms 内存直出，纳入 account_id 防多号/无 fid 碰撞）
     cache_key: tuple[Any, ...] | None = None
+    eff_fid = str(fid or "").strip()
+    if eff_fid.lower() == "unknown":
+        eff_fid = ""
     if not is_head and req_range and _is_small_head_or_tail_request(req_range):
-        cache_key = (drive_key, fid or clean_path, req_range)
+        cache_key = (drive_key, int(account_id or 0), eff_fid or clean_path, req_range)
         cached = range_block_cache.get(cache_key)
         if cached is not None:
             resp_headers = dict(cached.headers)
@@ -538,46 +546,65 @@ async def proxy_stream_response(
             out_headers["X-DL2-Range-Cache"] = "bypass"
             return Response(status_code=up_resp.status_code, headers=out_headers)
 
-        # 上游拒绝 HEAD（如 UC CDN 返 502/403/405）或网络失败 → 回退 1 字节 GET Range 探测
-        probe_headers = dict(base_headers)
-        probe_headers["Range"] = req_range or "bytes=0-0"
-        if req_if_range:
-            probe_headers["If-Range"] = req_if_range
+        # 上游拒绝 HEAD（如 UC CDN 返 502/403/405）或网络失败 → 回退 1 字节 GET Range 探测（401/403/412 支持单次刷链重试）
+        probe_url = upstream_url
+        probe_base = dict(base_headers)
         probe_status = up_resp.status_code if up_resp is not None else 502
-        try:
-            async with client.stream("GET", upstream_url, headers=probe_headers) as probe_resp:
-                probe_status = probe_resp.status_code
-                if probe_status in (200, 206):
-                    out_headers = {}
-                    for h in _PASS_THROUGH_RESP_HEADERS:
-                        if h in probe_resp.headers:
-                            out_headers[h] = probe_resp.headers[h]
-                    if not req_range:
-                        parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
-                        if parsed_cr is not None and parsed_cr[2] > 0:
-                            out_headers["content-length"] = str(parsed_cr[2])
-                            out_headers.pop("content-range", None)
-                        elif known_size > 0:
-                            out_headers["content-length"] = str(known_size)
-                            out_headers.pop("content-range", None)
-                        final_status = 200
-                    else:
-                        final_status = probe_status
-                    out_headers.setdefault("accept-ranges", "bytes")
-                    out_headers.setdefault("content-type", guessed_ct)
-                    out_headers.update(extra_headers)
-                    out_headers["X-DL2-Mode"] = "proxy"
-                    out_headers["X-DL2-Range-Cache"] = "head_fallback"
-                    return Response(status_code=final_status, headers=out_headers)
-        except Exception as probe_exc:
-            logger.warning(
-                "dl2 proxy HEAD+fallback failed drive=%s path=%s head_err=%s probe_err=%s",
-                drive_key,
-                clean_path[:120],
-                head_exc or (up_resp.status_code if up_resp is not None else None),
-                probe_exc,
-            )
-            return Response(status_code=502, content=b"upstream head failed")
+        for attempt in range(2):
+            probe_headers = dict(probe_base)
+            probe_headers["Range"] = req_range or "bytes=0-0"
+            if req_if_range:
+                probe_headers["If-Range"] = req_if_range
+            try:
+                async with client.stream("GET", probe_url, headers=probe_headers) as probe_resp:
+                    probe_status = probe_resp.status_code
+                    if probe_status in (200, 206):
+                        out_headers = {}
+                        for h in _PASS_THROUGH_RESP_HEADERS:
+                            if h in probe_resp.headers:
+                                out_headers[h] = probe_resp.headers[h]
+                        if not req_range:
+                            parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
+                            if parsed_cr is not None and parsed_cr[2] > 0:
+                                out_headers["content-length"] = str(parsed_cr[2])
+                                out_headers.pop("content-range", None)
+                            elif known_size > 0:
+                                out_headers["content-length"] = str(known_size)
+                                out_headers.pop("content-range", None)
+                            final_status = 200
+                        else:
+                            final_status = probe_status
+                        out_headers.setdefault("accept-ranges", "bytes")
+                        out_headers.setdefault("content-type", guessed_ct)
+                        out_headers.update(extra_headers)
+                        out_headers["X-DL2-Mode"] = "proxy"
+                        out_headers["X-DL2-Range-Cache"] = "head_fallback"
+                        return Response(status_code=final_status, headers=out_headers)
+            except Exception as probe_exc:
+                logger.warning(
+                    "dl2 proxy HEAD+fallback failed drive=%s path=%s head_err=%s probe_err=%s",
+                    drive_key,
+                    clean_path[:120],
+                    head_exc or (up_resp.status_code if up_resp is not None else None),
+                    probe_exc,
+                )
+                return Response(status_code=502, content=b"upstream head failed")
+
+            if attempt == 0 and probe_status in (401, 403, 412) and callable(refresh_upstream):
+                try:
+                    new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
+                    if new_url:
+                        probe_url = new_url
+                        probe_base = {k: v for k, v in new_hdrs if k and v}
+                        continue
+                except Exception as refresh_exc:
+                    logger.warning(
+                        "dl2 proxy HEAD fallback refresh failed drive=%s path=%s err=%s",
+                        drive_key,
+                        clean_path[:120],
+                        refresh_exc,
+                    )
+            break
 
         if probe_status in (401, 403, 412) and callable(on_auth_error):
             on_auth_error()
@@ -605,7 +632,7 @@ async def proxy_stream_response(
             refresh_upstream=refresh_upstream,
         )
 
-    # 4) 小有界区间（<= 8 MiB，如 0-8388607、片头/片尾探测、后缀范围）直接单次拉取
+    # 4) 小有界区间（<= 8 MiB，如 0-8388607、片头/片尾探测、后缀范围）直接单次拉取（遇 401/403/412 支持单次刷链重试）
     send_headers = dict(base_headers)
     if req_range:
         send_headers["Range"] = req_range
@@ -618,6 +645,26 @@ async def proxy_stream_response(
     except Exception as exc:
         logger.warning("dl2 proxy GET connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
         return Response(status_code=502, content=b"upstream connect failed")
+
+    if up_resp.status_code in (401, 403, 412) and callable(refresh_upstream):
+        try:
+            new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
+            if new_url:
+                await up_resp.aclose()
+                retry_hdrs = {k: v for k, v in new_hdrs if k and v}
+                if req_range:
+                    retry_hdrs["Range"] = req_range
+                if req_if_range:
+                    retry_hdrs["If-Range"] = req_if_range
+                retry_req = client.build_request("GET", new_url, headers=retry_hdrs)
+                up_resp = await client.send(retry_req, stream=True)
+        except Exception as refresh_exc:
+            logger.warning(
+                "dl2 proxy small-range refresh failed drive=%s path=%s err=%s",
+                drive_key,
+                clean_path[:120],
+                refresh_exc,
+            )
 
     if up_resp.status_code in (401, 403, 412) and callable(on_auth_error):
         on_auth_error()

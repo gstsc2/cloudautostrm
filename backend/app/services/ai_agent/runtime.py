@@ -15,7 +15,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser
-from app.core.errors import bad_request, not_found
+from app.core.errors import bad_request, forbidden, not_found
 from app.models.ai_agent import AgentActionApproval, AgentMessage, AgentSession
 from app.services import audit
 from app.services.ai_agent.config import AgentConfig, load_agent_config
@@ -23,6 +23,7 @@ from app.services.ai_agent.tools import (
     TOOL_MAP,
     execute_tool,
     get_openai_tools_for_user,
+    has_tool_permission,
     truncate_tool_output,
 )
 
@@ -608,14 +609,24 @@ def approve_action(
     current: CurrentUser,
     *,
     approval_id: int,
+    expected_session_id: int | None = None,
     ip: str | None = None,
     user_agent: str | None = None,
 ) -> dict[str, Any]:
     ap = db.get(AgentActionApproval, int(approval_id))
     if ap is None or int(ap.user_id) != int(current.user.id):
         raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
+    if expected_session_id is not None and int(ap.session_id) != int(expected_session_id):
+        raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
     if ap.status != "pending":
         raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", f"该操作已处理（当前状态：{ap.status}）")
+
+    spec = TOOL_MAP.get(str(ap.tool_name or ""))
+    if spec is not None and not has_tool_permission(current, spec.required_permission):
+        raise forbidden(
+            "AUTH_FORBIDDEN",
+            f"当前账号缺少批准并执行 `{ap.tool_name}` 所需权限（{spec.required_permission}）",
+        )
 
     sess = _get_owned_session(db, current, int(ap.session_id))
     args = _safe_json_loads(ap.arguments_json, {})
@@ -693,11 +704,14 @@ def reject_action(
     *,
     approval_id: int,
     reason: str | None = None,
+    expected_session_id: int | None = None,
     ip: str | None = None,
     user_agent: str | None = None,
 ) -> dict[str, Any]:
     ap = db.get(AgentActionApproval, int(approval_id))
     if ap is None or int(ap.user_id) != int(current.user.id):
+        raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
+    if expected_session_id is not None and int(ap.session_id) != int(expected_session_id):
         raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
     if ap.status != "pending":
         raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", f"该操作已处理（当前状态：{ap.status}）")

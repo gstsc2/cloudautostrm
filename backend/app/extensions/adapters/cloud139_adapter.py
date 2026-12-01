@@ -9,10 +9,11 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
@@ -26,6 +27,13 @@ from app.extensions.adapters.drive_auth import DriveAuthRequired
 
 
 logger = logging.getLogger(__name__)
+
+_CONFIG_SAVER: Optional[Callable[[dict[str, Any] | str, Optional[str]], bool]] = None
+
+
+def set_config_saver(saver: Optional[Callable[[dict[str, Any] | str, Optional[str]], bool]]) -> None:
+    global _CONFIG_SAVER
+    _CONFIG_SAVER = saver
 
 
 class Cloud139Adapter(BaseCloudDriveAdapter):
@@ -643,6 +651,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         auth_raw = base64.b64encode(f"pc:{account}:{auth_token}".encode("utf-8")).decode("utf-8")
         self._authorization = self._normalize_basic_auth(auth_raw)
         self._apply_auth_headers()
+        self._persist_authorization()
         return self._authorization
 
     def _login_with_password(self) -> str:
@@ -833,7 +842,25 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._auth_state = None
         return True
 
+    def _persist_authorization(self) -> None:
+        if not self._authorization:
+            return
+        self.config["authorization"] = self._authorization
+        if _CONFIG_SAVER is not None:
+            try:
+                _CONFIG_SAVER(dict(self.config), getattr(self, "account_name", None) or self._account or None)
+            except Exception as exc:
+                logger.debug("[cloud139] 持久化刷新 authorization 失败: %s", exc)
+
     def _refresh_authorization_token(self) -> str:
+        lock = getattr(self, "_refresh_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._refresh_lock = lock
+        with lock:
+            return self._refresh_authorization_token_unlocked()
+
+    def _refresh_authorization_token_unlocked(self) -> str:
         parts = self._decode_basic_auth_parts(self._authorization)
         if len(parts) < 3:
             raise RuntimeError("authorization 格式无效")
@@ -889,6 +916,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     self._username = account
                     self._phone = account
                 self._apply_auth_headers()
+                self._persist_authorization()
                 return self._authorization
         except Exception as exc:
             self._debug_log_json("auth.refresh_new_failed", {"message": str(exc)})
@@ -922,6 +950,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             self._username = account
             self._phone = account
         self._apply_auth_headers()
+        self._persist_authorization()
         return self._authorization
 
     def _ensure_authenticated(self) -> None:

@@ -1160,14 +1160,7 @@ def run_strm_sync(
         from app.services.write_gate import write_gate
 
         label = "全量同步" if sync_mode == "full" else "增量同步"
-        with write_gate(
-            db,
-            task=f"STRM {label}",
-            module="strm_sync",
-            action=sync_mode,
-            register_heartbeat=False,
-            use_heavy_slot=True,
-        ), task_heartbeat.start_task(
+        with task_heartbeat.start_task(
             f"strm_sync:{sync_mode}:{lock_key}",
             kind="strm_sync",
             module="strm_sync",
@@ -1414,16 +1407,24 @@ def run_strm_sync(
                             prune_predicate = _flat_route_predicate
 
             hb.beat("write_files", progress=f"{len(tree)} 文件")
-            stats = _write_strm_files(
-                root_dir=root_dir,
-                mode=effective_mode,
-                tree=tree,
-                prune_orphans=effective_prune,
-                merge_manifest=(sync_mode == "incremental"),
-                dry_run=bool(dry_run),
-                protected_keys=protected_keys,
-                prune_predicate=prune_predicate,
-            )
+            with write_gate(
+                db,
+                task=f"STRM {label}",
+                module="strm_sync",
+                action=sync_mode,
+                register_heartbeat=False,
+                use_heavy_slot=True,
+            ):
+                stats = _write_strm_files(
+                    root_dir=root_dir,
+                    mode=effective_mode,
+                    tree=tree,
+                    prune_orphans=effective_prune,
+                    merge_manifest=(sync_mode == "incremental"),
+                    dry_run=bool(dry_run),
+                    protected_keys=protected_keys,
+                    prune_predicate=prune_predicate,
+                )
             duration_ms = int((time.monotonic() - started_mono) * 1000)
             orphan_note = (
                 f"，本次未刷新缓存已保护禁删（保留 {stats['skipped_orphans']} 个旧 .strm）"

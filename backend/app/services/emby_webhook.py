@@ -107,11 +107,11 @@ def _masked(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _find_strm_for_name(root: Path, name: str) -> Path | None:
-    if not name:
+    if not name or "/" in name or "\\" in name:
         return None
     try:
-        for p in root.rglob(name):
-            if p.is_file() and p.suffix == ".strm":
+        for p in root.rglob("*.strm"):
+            if p.is_file() and p.name == name:
                 return p
     except OSError as exc:  # pragma: no cover
         logger.warning("按文件名查 .strm 失败 name=%s err=%s", name, exc)
@@ -129,19 +129,25 @@ def _work_dir_of(root: Path, strm_path: Path) -> Path:
     return strm_path.parent
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[str, str] | None:
-    """用 lsdir 缓存把「分类/子类/作品」翻译成网盘绝对路径 + 账号名。"""
+    """用 lsdir 缓存把「分类/子类/作品」翻译成网盘绝对路径 + 账号名（防 SQL LIKE 通配符误匹配）。"""
     if not work_rel_parts:
         return None
     suffix = "/" + "/".join(work_rel_parts)
-    row = db.execute(
+    escaped_suffix = _escape_like(suffix)
+    rows = db.execute(
         select(DriveAccountLsdirCache)
         .where(
             DriveAccountLsdirCache.is_dir.is_(True),
-            DriveAccountLsdirCache.full_path.like("%" + suffix),
+            DriveAccountLsdirCache.full_path.like("%" + escaped_suffix, escape="\\"),
         )
-        .limit(1)
-    ).scalars().first()
+        .limit(10)
+    ).scalars().all()
+    row = next((r for r in rows if str(r.full_path or "").endswith(suffix)), None)
     if row is None:
         return None
     account = db.execute(select(DriveAccount).where(DriveAccount.id == int(row.account_id))).scalars().first()
@@ -181,6 +187,24 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
         return {"ok": True, "action": "ignored", "reason": f"非删除事件：{event or '(空)'}"}
 
     item = (payload or {}).get("Item") or {}
+    allowed_lib_ids = {str(x).strip() for x in (cfg.get("library_ids") or []) if str(x or "").strip()}
+    if allowed_lib_ids:
+        event_lib_ids: set[str] = set()
+        for k in ("LibraryId", "ParentId", "CollectionId", "FolderId"):
+            v = item.get(k) or (payload or {}).get(k)
+            if v is not None and str(v).strip():
+                event_lib_ids.add(str(v).strip())
+        for folder in ((payload or {}).get("Folders") or item.get("Folders") or []):
+            if isinstance(folder, dict) and folder.get("Id"):
+                event_lib_ids.add(str(folder["Id"]).strip())
+            elif folder:
+                event_lib_ids.add(str(folder).strip())
+        if not (event_lib_ids & allowed_lib_ids):
+            return {
+                "ok": True,
+                "action": "ignored",
+                "reason": "事件不属于允许的 library_ids 白名单，已跳过",
+            }
     raw_path = str(item.get("Path") or (payload or {}).get("Path") or "").strip()
     name = str(item.get("FileName") or (raw_path.rsplit("/", 1)[-1] if raw_path else "") or "").strip()
 

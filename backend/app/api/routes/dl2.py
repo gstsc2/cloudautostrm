@@ -148,7 +148,7 @@ async def dl2_redirect_endpoint(
                         drive_key,
                         "upstream_proxy_401_403",
                     )
-                dl2_link_cache.clear()
+                dl2_link_cache.evict_account_path(link.account_id, clean_path)
 
             def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
                 with SessionLocal() as fresh_db:
@@ -167,6 +167,7 @@ async def dl2_redirect_endpoint(
                 drive_key=drive_key,
                 clean_path=clean_path,
                 fid=link.fid,
+                account_id=int(link.account_id or 0),
                 upstream_url=link.url,
                 upstream_headers=link.upstream_headers,
                 extra_headers=headers,
@@ -207,7 +208,7 @@ def get_dl2_stats() -> dict[str, Any]:
     return dl2_stats.snapshot()
 
 
-@stats_router.get("/health")
+@stats_router.get("/health", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl2_health(db: Session = Depends(get_db)) -> dict[str, Any]:
     """自研 /dl2/ 通道健康探针并预热已配置网盘的适配器实例缓存。"""
     return warmup_dl2_adapters(db)
