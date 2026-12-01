@@ -5,6 +5,21 @@
 
 ---
 
+## [v2.37.8] - 2026-12-01（D-39 放开 115 离线下载 HTTP(S)/ed2k/FTP 直链 + 按网盘能力分协议校验，零新迁移）
+
+> **交付范围**：
+> 1. **115 离线下载放开 HTTP(S) / ed2k / FTP 直链（D-39）**：
+>    - [base_adapter.py](./backend/app/extensions/adapters/base_adapter.py) 新增 `offline_supported_schemes = ("magnet",)`，[cloud115_adapter.py](./backend/app/extensions/adapters/cloud115_adapter.py) 声明 `offline_supported_schemes = ("magnet", "http", "https", "ed2k", "ftp")`，同时 `query_offline` 兼容 `info_hash` 与 `url` 回退匹配；
+>    - [offline_downloads.py](./backend/app/services/offline_downloads.py) 新增 `get_offline_supported_schemes()` 与 `validate_offline_url()`，并在 `list_offline_capable_accounts()` 返回每个账号的 `supported_schemes`：115 账号放开 `magnet:?` / `http://` / `https://` / `ed2k://` / `ftp://` 并拦截空主机、含空白及 `localhost`/回环/链路本地地址（`400 OFFLINE_URL_INVALID`）；仅支持磁力的网盘保持 `400 OFFLINE_MAGNET_REQUIRED`，不支持离线的网盘返回 `400 OFFLINE_UNSUPPORTED`；
+>    - [offline_tasks.py](./backend/app/api/routes/offline_tasks.py)、[services/tasks.py](./backend/app/services/tasks.py) 与 [task_share_links.py](./backend/app/services/task_share_links.py) 统一接入 `validate_offline_url`，[error_catalog.py](./backend/app/core/error_catalog.py) 注册 `OFFLINE_URL_INVALID`；
+>    - 前端 [opsCenter.ts](./frontend/src/api/opsCenter.ts) 与 [OfflineTasksSection.vue](./frontend/src/components/business/drama/OfflineTasksSection.vue) 按所选账号 `supported_schemes` 动态放开 HTTP(S)/ed2k/FTP 校验与表单提示。
+> 2. **验证与门禁**：
+>    - `test_v2370_d37_to_d44.py`（含 `test_v2378_d39_offline_115_direct_links_and_scheme_isolation`）29/29 passed，`test_v2160_fixes.py` 6/6 passed；
+>    - 四道静态门禁全绿（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW current=232, new=0`）；前端 `pnpm build`（`vue-tsc -b` + `vite build`）0 错通过；
+>    - 数据库零新迁移（单一 Alembic head `20260911_ai_agent`，OpenAPI 390 路由）。
+
+---
+
 ## [v2.37.7] - 2026-12-01（追剧「已完结」精准口径 + 自建 CloudSaver 读超时放宽与短熔断 + 默认分类规则日韩剧统一，零新迁移）
 
 > **交付范围**：

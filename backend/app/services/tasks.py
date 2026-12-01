@@ -167,11 +167,21 @@ def create_task(db: Session, **payload) -> Task:
     payload["shareurl"] = shareurl_clean
     extra = dict(payload.get('extra') or {})
     if shareurl_clean:
-        drive_type = AdapterRegistry.detect_drive_type(shareurl_clean)
-        if drive_type is None:
-            raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
-        if drive_type == "magnet" and task_type != "offline":
-            raise bad_request('TASK_SHAREURL_INVALID', '磁力链接仅支持离线下载任务（task_type=offline）')
+        if task_type == "offline":
+            from app.services.offline_downloads import validate_offline_url
+
+            shareurl_clean = validate_offline_url(
+                db,
+                shareurl_clean,
+                account_name=(str(payload.get("account_name") or "").strip() or None),
+            )
+            payload["shareurl"] = shareurl_clean
+        else:
+            drive_type = AdapterRegistry.detect_drive_type(shareurl_clean)
+            if drive_type is None:
+                raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
+            if drive_type == "magnet":
+                raise bad_request('TASK_SHAREURL_INVALID', '磁力链接仅支持离线下载任务（task_type=offline）')
     else:
         # F-073: 追剧任务允许零链接创建，自动开启任务级自动搜源并在创建后异步回填链接
         # T10: 模板实例化生成的未启用草稿（force=True 且 enabled=False）允许先空链接占位，后续补填

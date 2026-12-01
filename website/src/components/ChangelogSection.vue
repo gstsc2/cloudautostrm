@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.37.8',
+    tag: '115 离线直链放开',
+    title: 'D-39 放开 115 离线下载 HTTP(S) / ed2k / FTP 直链与按网盘能力分协议校验（零新迁移）',
+    highlights: [
+      '115 网盘离线下载在原有磁力之外正式放开 http://、https://、ed2k:// 与 ftp:// 直链，query_offline 同步兼容 info_hash 与 URL 回退匹配',
+      '后端按账号 offline_supported_schemes 分盘隔离校验，拦截空主机及 localhost/回环/链路本地地址（400 OFFLINE_URL_INVALID）防 SSRF；纯磁力盘保持 OFFLINE_MAGNET_REQUIRED',
+      '前端 OfflineTasksSection 动态放开提示与校验规则，四道静态门禁全绿、回归 29/29 + 6/6 全通过、OpenAPI 保持 390 路由',
+    ],
+  },
+  {
     version: 'v2.37.7',
     tag: '已完结口径 & CloudSaver',
     title: '追剧「已完结」精准口径（绝不误停待搜源）+ CloudSaver 25s 读超时与 60s 短熔断 + 默认分类规则日韩剧统一',
@@ -110,7 +120,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.37.7）
+                更新记录（最新 v2.37.8）
               </h2>
             </div>
             <button

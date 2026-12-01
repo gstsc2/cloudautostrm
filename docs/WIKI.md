@@ -1,7 +1,7 @@
 # cloudautostrm 详细功能指南（Wiki）
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
-> 📌 **适用版本**：`v2.37.7`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.37.8`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见仓库根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -100,7 +100,7 @@ CloudSaver / PanSou / 聚影 / RE0     └─（可选）AI 兜底识别        
 
 ## 6. 115 磁力离线广告过滤 & Telegram 频道群组抓链
 
-- **Torznab & 磁力 RSS 订阅**：对接 Prowlarr / Jackett 或 DMHY / Nyaa / AcgnX 聚合 RSS，按正则关键词、大小上下限与 `info_hash` 去重，每 30 分钟自动推入 115 离线；
+- **Torznab & 磁力 / 直链离线订阅**：对接 Prowlarr / Jackett 或 DMHY / Nyaa / AcgnX 聚合 RSS，按正则关键词、大小上下限与 `info_hash` 去重，每 30 分钟自动推入 115 离线；`v2.37.8`（D-39）放开 115 离线 `http://`/`https://`/`ed2k://`/`ftp://` 直链，按账号 `offline_supported_schemes` 分盘隔离并拦截空主机与 `localhost`/回环 SSRF 地址；
 - **115 离线广告过滤**：离线完成后自动清理推广视频、宣传文字小文件、垃圾后缀及空广告目录（严格保护 `.srt`/`.ass`/`.ssa`/`.vtt`/`.nfo`，支持 `dry_run` 预览）；
 - **Telegram Bot + MTProto 个人号监控（`/telegram`）**：
   - **Bot 模式**：私聊、白名单群组、频道 `channel_post` 直接丢磁力或 8 大网盘分享链接即刻排队转存；

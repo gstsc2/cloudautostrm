@@ -35,7 +35,7 @@ _SHAREURL_EXTRACT_CODE_FRAG_RE = re.compile(r"^[A-Za-z0-9]{4,8}$")
 def sanitize_shareurl(raw_url: str | None) -> str:
     """DQ-01: 清洗分享链接中的网页前端路由片段（如 #/list/share/...），保留磁力链、天翼 #/t/... 路由及纯提取码 #abcd。"""
     url = str(raw_url or "").strip()
-    if not url or url.lower().startswith("magnet:") or "#" not in url:
+    if not url or url.lower().startswith(("magnet:", "ed2k:")) or "#" not in url:
         return url
     base, frag = url.split("#", 1)
     frag_stripped = frag.strip()

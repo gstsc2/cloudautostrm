@@ -1678,8 +1678,8 @@ def test_v2378_d39_offline_115_direct_links_and_scheme_isolation(db_session, mon
     assert ei_no_acc.value.code == "OFFLINE_MAGNET_REQUIRED"
 
     # 2) 新增 115 + 夸克 账号
-    acc_115 = DriveAccount(name="115测试", drive_type="115", credential="", enabled=True, priority=10, config_json="{}")
-    acc_quark = DriveAccount(name="夸克测试", drive_type="quark", credential="", enabled=True, priority=20, config_json="{}")
+    acc_115 = DriveAccount(name="115测试", drive_type="115", cookie="", enabled=True, priority=10, config_json="{}")
+    acc_quark = DriveAccount(name="夸克测试", drive_type="quark", cookie="", enabled=True, priority=20, config_json="{}")
     db_session.add_all([acc_115, acc_quark])
     db_session.commit()
 
