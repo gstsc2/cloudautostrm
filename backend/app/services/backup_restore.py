@@ -685,6 +685,26 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
         cols = _table_cols("subreq_requests")
         if "reply_token" in cols:
             cur.execute("UPDATE subreq_requests SET reply_token = NULL WHERE reply_token IS NOT NULL")
+    if "dl302_settings" in tables:
+        cols = _table_cols("dl302_settings")
+        if "config_kv" in cols:
+            from app.services.dl302_settings import (
+                DL302_DL2_URL_TOKEN_KEY,
+                parse_dl302_config_kv,
+                serialize_dl302_config_kv,
+            )
+
+            dl_rows = cur.execute("SELECT id, config_kv FROM dl302_settings").fetchall()
+            for dl_id, dl_kv in dl_rows:
+                if not dl_kv:
+                    continue
+                kv_map = parse_dl302_config_kv(str(dl_kv))
+                if DL302_DL2_URL_TOKEN_KEY in kv_map:
+                    kv_map.pop(DL302_DL2_URL_TOKEN_KEY, None)
+                    cur.execute(
+                        "UPDATE dl302_settings SET config_kv = ? WHERE id = ?",
+                        (serialize_dl302_config_kv(kv_map), dl_id),
+                    )
     conn.commit()
     try:
         conn.execute("VACUUM")

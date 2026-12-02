@@ -118,7 +118,13 @@ def _ensure_remote_dir(adapter: Any, dir_path: str) -> str:
     """确保目标网盘目录存在并返回其 fid（兼容各适配器 mkdir / get_fids 接口，非根路径失败时显式报错不落根目录）。"""
     clean = "/" + str(dir_path or "").strip().strip("/")
     if clean == "/":
-        return "-11" if "189" in type(adapter).__name__.lower() else "0"
+        adapter_cls_l = type(adapter).__name__.lower()
+        adapter_dt = str(getattr(adapter, "DRIVE_TYPE", "") or "").lower()
+        if "189" in adapter_cls_l or adapter_dt == "cloud189":
+            return "-11"
+        if "139" in adapter_cls_l or adapter_dt == "cloud139":
+            return "/"
+        return "0"
     mkdir_fn = getattr(adapter, "mkdir", None)
     if callable(mkdir_fn):
         try:
@@ -295,31 +301,47 @@ def _rapid_cloud139(
     file_name: str,
     hashes: FileHashes,
 ) -> RapidUploadResult:
-    ensure_login = getattr(adapter, "_ensure_login", None)
-    if callable(ensure_login):
-        ensure_login()
+    ensure_auth = getattr(adapter, "_ensure_authenticated", None) or getattr(adapter, "_ensure_login", None)
+    if callable(ensure_auth):
+        ensure_auth()
+    elif not getattr(adapter, "is_active", False):
+        init_fn = getattr(adapter, "init", None)
+        if callable(init_fn):
+            init_fn()
     parent_fid = _ensure_remote_dir(adapter, parent_path) or "/"
-    req_fn = getattr(adapter, "_personal_post", None) or getattr(adapter, "_post_hcy", None)
-    if not callable(req_fn):
+    if parent_fid in ("", "0"):
+        parent_fid = "/"
+    kd_post = getattr(adapter, "_personal_kd_post", None)
+    legacy_post = getattr(adapter, "_personal_post", None) or getattr(adapter, "_post_hcy", None)
+    if not callable(kd_post) and not callable(legacy_post):
         return RapidUploadResult(drive_type="cloud139", matched=False, reason="移动云盘适配器未开放 hcy 创建接口")
     payload = {
         "parentFileId": parent_fid,
         "name": file_name,
         "type": "file",
-        "size": hashes.size,
+        "size": int(hashes.size),
         "fileRenameMode": "auto_rename",
         "contentHash": hashes.sha256.lower(),
         "contentHashAlgorithm": "SHA256",
         "contentType": "application/octet-stream",
+        "parallelUpload": True,
     }
-    resp = req_fn("/hcy/file/create", payload)
+    if callable(kd_post):
+        resp = kd_post("/hcy/file/create", payload, parent_fid)
+    else:
+        resp = legacy_post("/hcy/file/create", payload)
     data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else (resp if isinstance(resp, dict) else {})
-    if data.get("rapidUpload") or data.get("exist"):
+    file_id = str(data.get("fileId") or data.get("file_id") or data.get("id") or "").strip()
+    if (data.get("rapidUpload") or data.get("exist")) and file_id:
+        actual_name = str(data.get("fileName") or data.get("name") or file_name).strip() or file_name
+        clean_parent = "/" + str(parent_path or "").strip().strip("/")
+        remote_path = f"/{actual_name}" if clean_parent == "/" else f"{clean_parent}/{actual_name}"
         return RapidUploadResult(
             drive_type="cloud139",
             matched=True,
-            file_id=str(data.get("fileId") or ""),
-            remote_path=f"{parent_path.rstrip('/')}/{file_name}",
+            file_id=file_id,
+            remote_path=remote_path,
+            reused=bool(data.get("exist")),
         )
     return RapidUploadResult(drive_type="cloud139", matched=False, reason="移动云盘未命中秒传")
 
@@ -740,7 +762,11 @@ def probe_rapid_upload_readonly(
                     reason="阿里云盘缺少 access_token 或 drive_id",
                 )
         elif dt == "cloud139":
-            req_fn = getattr(adapter, "_personal_post", None) or getattr(adapter, "_post_hcy", None)
+            req_fn = (
+                getattr(adapter, "_personal_kd_post", None)
+                or getattr(adapter, "_personal_post", None)
+                or getattr(adapter, "_post_hcy", None)
+            )
             if not callable(req_fn):
                 return RapidProbeResult(
                     drive_type=dt,

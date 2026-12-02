@@ -12,6 +12,7 @@ from app.services.telegram_bot.client import TelegramBotClient
 from app.services.telegram_bot.config import (
     TelegramBotConfig,
     humanize_telegram_error,
+    is_telegram_api_business_error,
     load_telegram_bot_config,
     sanitize_telegram_error,
 )
@@ -141,10 +142,11 @@ class TelegramBotManager:
             except Exception as exc:
                 safe_err = sanitize_telegram_error(str(exc))
                 logger.warning("telegram setMyCommands failed: %s", safe_err)
+                ctx_tag = "已连通 Telegram API" if is_telegram_api_business_error(safe_err) else f"出口：{config.proxy_summary}"
                 self._record_bot_log(
                     action="bot_connect",
                     status="failed",
-                    summary=f"初始化指令菜单失败（出口：{config.proxy_summary}）：{humanize_telegram_error(safe_err)}",
+                    summary=f"初始化指令菜单失败（{ctx_tag}）：{humanize_telegram_error(safe_err)}",
                     error_message=safe_err,
                     detail={"proxy_source": config.proxy_source, "proxy_summary": config.proxy_summary},
                 )
@@ -213,10 +215,11 @@ class TelegramBotManager:
                 if safe_err != self._last_logged_err or (now_mono - self._last_logged_err_at) >= 300.0:
                     self._last_logged_err = safe_err
                     self._last_logged_err_at = now_mono
+                    ctx_tag = "已连通 Telegram API" if is_telegram_api_business_error(safe_err) else f"出口：{config.proxy_summary}"
                     self._record_bot_log(
                         action="bot_poll",
                         status="failed",
-                        summary=f"机器人轮询失败（出口：{config.proxy_summary}）：{humanize_telegram_error(safe_err)}",
+                        summary=f"机器人轮询失败（{ctx_tag}）：{humanize_telegram_error(safe_err)}",
                         error_message=safe_err,
                         detail={"proxy_source": config.proxy_source, "proxy_summary": config.proxy_summary},
                     )

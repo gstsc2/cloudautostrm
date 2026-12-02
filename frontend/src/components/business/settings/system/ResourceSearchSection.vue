@@ -192,7 +192,7 @@ function saveSource(key: ResourceSearchSourceKey) {
   let payload: any = {}
   if (key === 'net') payload = { enabled: form.net.enabled, drive_scopes: [...form.net.drive_scopes] }
   else if (key === 'pansou') {
-    payload = { enabled: form.pansou.enabled, server: form.pansou.server.trim() || null, drive_scopes: [...form.pansou.drive_scopes] }
+    payload = { enabled: form.pansou.enabled, server: form.pansou.server.trim(), drive_scopes: [...form.pansou.drive_scopes] }
   } else if (key === 'juying') {
     const tk = form.juying.tokenInput.trim()
     const autoEnable = Boolean(tk && !form.juying.tokenConfigured)
@@ -201,7 +201,7 @@ function saveSource(key: ResourceSearchSourceKey) {
       checkin_enabled: form.juying.checkin_enabled,
       drive_scopes: [...form.juying.drive_scopes],
       server: form.juying.server.trim() || 'https://www.jying.top',
-      username: form.juying.username.trim() || null,
+      username: form.juying.username.trim(),
     }
     if (tk) payload.token = tk
   } else if (key === 're0') {
@@ -213,21 +213,22 @@ function saveSource(key: ResourceSearchSourceKey) {
       checkin_is_gambler: form.re0.checkin_is_gambler,
       drive_scopes: [...form.re0.drive_scopes],
       server: form.re0.server.trim() || 'https://re0.me',
-      username: form.re0.username.trim() || null,
+      username: form.re0.username.trim(),
     }
     if (tk) payload.token = tk
   } else {
     payload = {
       enabled: form.cloudsaver.enabled,
-      server: form.cloudsaver.server.trim() || null,
-      username: form.cloudsaver.username.trim() || null,
+      server: form.cloudsaver.server.trim(),
+      username: form.cloudsaver.username.trim(),
       drive_scopes: [...form.cloudsaver.drive_scopes],
     }
     const pw = form.cloudsaver.passwordInput.trim()
     if (pw) payload.password = pw
   }
   mutation.mutate({ key, payload }, {
-    onSuccess: () => {
+    onSuccess: (data) => {
+      if (data) syncFormFromSources(data)
       form.cloudsaver.passwordInput = ''
       form.juying.tokenInput = ''
       form.re0.tokenInput = ''
@@ -413,6 +414,9 @@ async function handleRe0Checkin() {
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">X-App-Id（可选，开发者聚合模式）</label>
             <Input v-model="form.juying.username" placeholder="个人 API Key 模式留空即可" />
+            <p v-if="form.juying.username.trim()" class="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+              已填 X-App-Id：将走开发者模式（X-App-Id + X-App-Key）；如使用个人 X-API-Key 请清空此栏后保存。
+            </p>
           </div>
         </div>
         <div class="space-y-1.5 rounded-lg border border-[hsl(var(--border))] px-3 py-2">

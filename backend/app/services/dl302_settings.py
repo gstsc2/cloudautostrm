@@ -34,7 +34,14 @@ DL302_CAS_WORKERS_KEY = "CASWorkers"
 DL302_DL2_STRM_DRIVES_KEY = "Dl2StrmDrives"
 DL302_DL2_ROUTE_STRATEGY_KEY = "Dl2RouteStrategy"
 DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
+DL302_QUARK_DOWNLOAD_API_KEY = "QuarkDownloadAPI"
+DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
+DL302_QUARK_WAN_QUALITY_KEY = "QuarkWanDefaultQuality"
+DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
 DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart")
+QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
+QUARK_STREAMING_QUALITIES = ("4k", "super", "high", "low")
+_DL2_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{4,128}$")
 DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
 DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY = "lsdir_cache_path"
 DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY = "static_lsdir_cache_path"
@@ -102,6 +109,10 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_DL2_STRM_DRIVES_KEY,
         DL302_DL2_ROUTE_STRATEGY_KEY,
         DL302_DL2_PREFER_CACHED_ACCOUNT_KEY,
+        DL302_QUARK_DOWNLOAD_API_KEY,
+        DL302_QUARK_WAN_STREAMING_KEY,
+        DL302_QUARK_WAN_QUALITY_KEY,
+        DL302_DL2_URL_TOKEN_KEY,
     ):
         value = payload.get(key)
         if value is None:
@@ -155,6 +166,15 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         dl2_route_strategy = "priority"
     prefer_cached_raw = str(payload.get(DL302_DL2_PREFER_CACHED_ACCOUNT_KEY, "") or "").strip().lower()
     dl2_prefer_cached_account = False if prefer_cached_raw in {"0", "false", "no", "off"} else True
+    quark_download_api = str(payload.get(DL302_QUARK_DOWNLOAD_API_KEY, "") or "").strip().lower() or "auto"
+    if quark_download_api not in QUARK_DOWNLOAD_APIS:
+        quark_download_api = "auto"
+    quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
+    quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
+    quark_wan_default_quality = str(payload.get(DL302_QUARK_WAN_QUALITY_KEY, "") or "").strip().lower() or "super"
+    if quark_wan_default_quality not in QUARK_STREAMING_QUALITIES:
+        quark_wan_default_quality = "super"
+    dl2_url_token = str(payload.get(DL302_DL2_URL_TOKEN_KEY, "") or "").strip()
     return {
         "proxy_url": proxy_url,
         "proxy_path_offset": proxy_path_offset,
@@ -173,6 +193,10 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "dl2_strm_drives": dl2_strm_drives,
         "dl2_route_strategy": dl2_route_strategy,
         "dl2_prefer_cached_account": dl2_prefer_cached_account,
+        "quark_download_api": quark_download_api,
+        "quark_wan_streaming_enabled": quark_wan_streaming_enabled,
+        "quark_wan_default_quality": quark_wan_default_quality,
+        "dl2_url_token": dl2_url_token,
         "proxy_targets": parse_proxy_targets_json(getattr(item, "proxy_targets_json", None)),
     }
 
@@ -728,6 +752,43 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
         else:
             current[DL302_DL2_PREFER_CACHED_ACCOUNT_KEY] = "true" if bool(value) else "false"
 
+    if "quark_download_api" in payload:
+        value = payload.get("quark_download_api")
+        if value is None:
+            current.pop(DL302_QUARK_DOWNLOAD_API_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in QUARK_DOWNLOAD_APIS:
+                raise bad_request("VALIDATION_ERROR", f"不支持的夸克播放取链模式：{value}（仅支持 auto/tv/web）")
+            current[DL302_QUARK_DOWNLOAD_API_KEY] = norm
+
+    if "quark_wan_streaming_enabled" in payload:
+        value = payload.get("quark_wan_streaming_enabled")
+        if value is None:
+            current.pop(DL302_QUARK_WAN_STREAMING_KEY, None)
+        else:
+            current[DL302_QUARK_WAN_STREAMING_KEY] = "true" if bool(value) else "false"
+
+    if "quark_wan_default_quality" in payload:
+        value = payload.get("quark_wan_default_quality")
+        if value is None:
+            current.pop(DL302_QUARK_WAN_QUALITY_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in QUARK_STREAMING_QUALITIES:
+                raise bad_request("VALIDATION_ERROR", f"不支持的夸克外网默认画质：{value}（仅支持 4k/super/high/low）")
+            current[DL302_QUARK_WAN_QUALITY_KEY] = norm
+
+    if "dl2_url_token" in payload:
+        value = payload.get("dl2_url_token")
+        tok = str(value or "").strip() if value is not None else ""
+        if not tok:
+            current.pop(DL302_DL2_URL_TOKEN_KEY, None)
+        else:
+            if not _DL2_URL_TOKEN_RE.match(tok):
+                raise bad_request("VALIDATION_ERROR", "播放鉴权 Token 仅支持 4–128 位字母、数字及 ._~- 字符")
+            current[DL302_DL2_URL_TOKEN_KEY] = tok
+
     if "proxy_targets" in payload:
         targets_raw = payload.get("proxy_targets")
         if targets_raw is None:
@@ -779,6 +840,11 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
             "supports_302": False,
             "supports_cas": False,
             "unsupported_reason": "tv_only_no_cookie" if has_tv else "cookie_missing",
+            "capability_note": (
+                "扫盘/STRM 生成需网页 Cookie，TV 令牌用于加速真 302 与外网转码播放；请补充网页 Cookie 或扫码绑定。"
+                if has_tv
+                else "缺少网页 Cookie，无法执行扫盘与 STRM/302 播放。"
+            ),
         }
     if drive_type in {"123pan", "aliyun"}:
         return {

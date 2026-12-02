@@ -57,10 +57,12 @@ def post_library_health_scan(
 ):
     """触发一次只读媒体库健康后台扫描（立即 202 返回 job_id，进度走 task_heartbeat）。"""
     body = payload or LibraryHealthScanIn()
+    root_matched_rows = health_service.validate_library_health_root(db, root=body.root)
     queued = health_service.start_library_health_scan_job(
         root=body.root,
         send_notify=bool(body.send_notify),
     )
+    queued["root_matched_rows"] = root_matched_rows
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -70,7 +72,7 @@ def post_library_health_scan(
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
-        detail=f"root={body.root}",
+        detail=f"root={body.root} root_matched_rows={root_matched_rows}",
     )
     db.commit()
     return JSONResponse(status_code=202, content=queued)

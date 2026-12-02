@@ -209,14 +209,22 @@ def build_template_values(
     period: int | None = None,
     part: str = "",
     variant: str = "",
+    slot_episode: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """返回 (零填充字符串版, 原始整型版) 两套模板变量。
 
     站点既有文件名模板用的是「已零填充的字符串」({season}→"01")，
     而现网目录模板用的是格式说明符（{season:02d}，需要整型），所以两套都要有。
+    槽位模式（slot_episode=True）下集号按至少 4 位零填充（如 S01E0001 / S01E0301 / S01E112601），
+    普通剧集维持 2 位零填充（S01E03）。
     """
     safe_title = sanitize_name(title)
     normalized_ext = ext if str(ext).startswith(".") or not ext else f".{ext}"
+    if isinstance(episode, int):
+        use_slot_pad = bool(slot_episode) or (episode >= 100 and period is not None)
+        ep_formatted = f"{episode:04d}" if use_slot_pad else f"{episode:02d}"
+    else:
+        ep_formatted = ""
     string_values: dict[str, Any] = {
         "title": safe_title,
         "title_dot": safe_title.replace(" ", "."),
@@ -224,7 +232,7 @@ def build_template_values(
         "year": str(year) if year else "",
         "ext": normalized_ext,
         "season": f"{season:02d}" if isinstance(season, int) else "",
-        "episode": f"{episode:02d}" if isinstance(episode, int) else "",
+        "episode": ep_formatted,
         "season_num": str(season) if isinstance(season, int) else "",
         "episode_num": str(episode) if isinstance(episode, int) else "",
         "tmdb_id": str(tmdb_id) if tmdb_id else "",
@@ -330,10 +338,11 @@ def build_name_plan(
     templates: NamingTemplates | None = None,
     identify_rules: Iterable[dict[str, str]] = (),
     suffix_tags: Iterable[str] = (),
-    # F-149：综艺多版本占位符来源（{period}/{part}/{variant}/{variant_suffix}）
+    # F-149 / v2.38.3：综艺多版本占位符来源（{period}/{part}/{variant}/{variant_suffix}）及 Emby 槽位 4 位补零
     period_no: int | None = None,
     part: str = "",
     variant: str = "",
+    slot_episode: bool = False,
 ) -> NamePlan:
     """生成「分类目录/作品目录/季目录/文件名」。
 
@@ -361,6 +370,7 @@ def build_name_plan(
         period=period_no,
         part=part,
         variant=variant,
+        slot_episode=slot_episode,
     )
 
     dir_template = tpl.tv_dir if media_type == "tv" else tpl.movie_dir

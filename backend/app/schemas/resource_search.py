@@ -11,6 +11,8 @@ class ResourceSearchSourceItemOut(BaseModel):
     password_configured: bool = False
     checkin_enabled: bool = False
     checkin_is_gambler: bool = False
+    checkin_auth_paused: bool = False
+    checkin_backoff_until: str | None = None
     last_checkin_at: str | None = None
     last_checkin_result: str | None = None
     drive_scopes: list[str] = Field(default_factory=list)

@@ -128,6 +128,7 @@ export type OrganizeTaskItem = {
   tv_rename_template: string | null
   ai_enabled: boolean
   period_tag: boolean
+  variety_episode_mode?: VarietyEpisodeMode | null
   words_replace: string | null
   refresh_config: string | null
   enabled: boolean
@@ -162,6 +163,7 @@ export type OrganizeTaskPayload = {
   tv_rename_template: string | null
   ai_enabled: boolean
   period_tag: boolean
+  variety_episode_mode?: VarietyEpisodeMode | null
   words_replace: string | null
   /**
    * 刷库钩子配置（JSON 字符串）。页面暂不提供编辑入口，且刻意不随保存提交：
@@ -169,6 +171,88 @@ export type OrganizeTaskPayload = {
    */
   refresh_config?: string | null
   enabled: boolean
+}
+
+export type VarietyEpisodeMode = 'per_period' | 'per_file' | 'slot'
+
+export type VarietyEpisodeModeOut = {
+  mode: VarietyEpisodeMode
+  source: string
+  supported: string[]
+  description: string
+}
+
+export type RenumberStrategy = 'slot' | 'sequential'
+
+export type RenumberPayload = {
+  root: string
+  account_name?: string | null
+  dry_run: boolean
+  strategy: RenumberStrategy
+  max_depth?: number
+  max_dirs?: number
+  stop_after?: number
+  async_mode?: boolean
+}
+
+export type RenumberResultItem = {
+  dir: string
+  old: string
+  new: string
+  fid: string
+  dst_path: string
+  error?: string
+}
+
+export type RenumberResult = {
+  ok: boolean
+  dry_run: boolean
+  strategy?: RenumberStrategy
+  root: string
+  account_name: string
+  dirs_scanned: number
+  files_seen: number
+  changed: number
+  skipped: number
+  failed: number
+  cancelled?: boolean
+  items: RenumberResultItem[]
+}
+
+export type RenumberJobStatus = {
+  ok?: boolean
+  async?: boolean
+  job_id: string
+  action: 'preview' | 'apply' | string
+  root: string
+  account_name: string
+  strategy: RenumberStrategy
+  dry_run: boolean
+  status: 'running' | 'success' | 'failed' | 'cancelled' | string
+  finished: boolean
+  stage: string
+  done: number
+  total: number
+  current_file: string
+  message: string
+  dirs_scanned: number
+  files_seen: number
+  changed: number
+  skipped: number
+  failed: number
+  cancelled: boolean
+  cancel_requested: boolean
+  recent_items?: RenumberResultItem[]
+  result?: RenumberResult | null
+  error?: string | null
+  started_at?: string | null
+  updated_at?: string | null
+  finished_at?: string | null
+}
+
+export type RenumberState = {
+  running: boolean
+  active_jobs: RenumberJobStatus[]
 }
 
 export type OrganizeTaskCreatePayload = OrganizeTaskPayload

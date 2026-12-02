@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { AlertTriangle, Bot, CheckCircle2, FileText, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
+import { AlertTriangle, Bot, CheckCircle2, FileText, Globe, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
 import {
   fetchTelegramBotConfig,
   fetchTelegramBotStatus,
@@ -36,10 +37,17 @@ import { useAuthStore } from '@/stores/auth'
 
 type TabKey = 'bot' | 'monitor' | 'captures' | 'logs'
 
+const router = useRouter()
 const auth = useAuthStore()
 const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE) || auth.permissions.includes(TASK_WRITE))
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
+
+const activeProxySummary = computed(
+  () => botStatus.value?.proxy_summary || monitorStatus.value?.proxy_summary || '直连（沿用容器/宿主机网络，兼容透明代理）',
+)
+const activeProxySource = computed(() => botStatus.value?.proxy_source || monitorStatus.value?.proxy_source || 'direct')
+const isUsingGlobalProxy = computed(() => activeProxySource.value === 'outbound_proxy' || activeProxySource.value === 'env_proxy')
 
 const activeTab = ref<TabKey>('bot')
 const loading = ref(false)
@@ -67,10 +75,6 @@ const botForm = reactive({
   token: '',
   user_id: '',
   api_host: 'https://api.telegram.org',
-  proxy_scheme: '',
-  proxy_host: '',
-  proxy_port: '',
-  proxy_auth: '',
   auto_save_enabled: true,
   allowedChatsText: '',
   includeKwText: '',
@@ -89,11 +93,6 @@ const monForm = reactive({
   api_id: '',
   api_hash: '',
   phone: '',
-  proxy_scheme: '',
-  proxy_host: '',
-  proxy_port: '',
-  proxy_username: '',
-  proxy_password: '',
   monitored_chats: [] as TelegramChatItem[],
   includeKwText: '',
   excludeKwText: '',
@@ -142,10 +141,6 @@ async function loadAll() {
     botForm.token = bCfg.token || ''
     botForm.user_id = bCfg.user_id || ''
     botForm.api_host = bCfg.api_host || 'https://api.telegram.org'
-    botForm.proxy_scheme = bCfg.proxy_scheme || ''
-    botForm.proxy_host = bCfg.proxy_host || ''
-    botForm.proxy_port = bCfg.proxy_port || ''
-    botForm.proxy_auth = bCfg.proxy_auth || ''
     botForm.auto_save_enabled = bCfg.auto_save_enabled
     botForm.allowedChatsText = (bCfg.allowed_chat_ids || []).join(', ')
     botForm.includeKwText = (bCfg.include_keywords || []).join(', ')
@@ -162,11 +157,6 @@ async function loadAll() {
     monForm.api_id = mCfg.api_id || ''
     monForm.api_hash = mCfg.api_hash || ''
     monForm.phone = mCfg.phone || ''
-    monForm.proxy_scheme = mCfg.proxy_scheme || ''
-    monForm.proxy_host = mCfg.proxy_host || ''
-    monForm.proxy_port = mCfg.proxy_port || ''
-    monForm.proxy_username = mCfg.proxy_username || ''
-    monForm.proxy_password = mCfg.proxy_password || ''
     monForm.monitored_chats = mCfg.monitored_chats || []
     monForm.includeKwText = (mCfg.include_keywords || []).join(', ')
     monForm.excludeKwText = (mCfg.exclude_keywords || []).join(', ')
@@ -196,10 +186,6 @@ async function handleSaveBot() {
       token: botForm.token,
       user_id: botForm.user_id,
       api_host: botForm.api_host,
-      proxy_scheme: botForm.proxy_scheme,
-      proxy_host: botForm.proxy_host,
-      proxy_port: botForm.proxy_port,
-      proxy_auth: botForm.proxy_auth,
       auto_save_enabled: botForm.auto_save_enabled,
       allowed_chat_ids: splitList(botForm.allowedChatsText),
       include_keywords: splitList(botForm.includeKwText),
@@ -244,11 +230,6 @@ async function handleSendCode() {
       api_id: monForm.api_id.trim(),
       api_hash: monForm.api_hash.trim(),
       phone: monForm.phone.trim(),
-      proxy_scheme: monForm.proxy_scheme.trim(),
-      proxy_host: monForm.proxy_host.trim(),
-      proxy_port: monForm.proxy_port.trim(),
-      proxy_username: monForm.proxy_username.trim(),
-      proxy_password: monForm.proxy_password.trim(),
     })
     authStep.sessionId = res.session_id
     authStep.needs2fa = false
@@ -340,11 +321,6 @@ async function handleSaveMonitor() {
       api_id: monForm.api_id.trim(),
       api_hash: monForm.api_hash.trim(),
       phone: monForm.phone.trim(),
-      proxy_scheme: monForm.proxy_scheme.trim(),
-      proxy_host: monForm.proxy_host.trim(),
-      proxy_port: monForm.proxy_port.trim(),
-      proxy_username: monForm.proxy_username.trim(),
-      proxy_password: monForm.proxy_password.trim(),
       monitored_chats: monForm.monitored_chats,
       include_keywords: splitList(monForm.includeKwText),
       exclude_keywords: splitList(monForm.excludeKwText),
@@ -467,6 +443,30 @@ onMounted(() => void loadAll())
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl space-y-5">
+    <!-- 统一网络出口提示栏（Bot / MTProto / 通知统一复用设置 → 出站代理） -->
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
+      :class="
+        isUsingGlobalProxy
+          ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+          : 'border-sky-500/30 bg-sky-500/8 text-sky-800 dark:text-sky-200'
+      "
+    >
+      <div class="flex items-center gap-2">
+        <Globe class="h-4 w-4 shrink-0" />
+        <span>
+          <strong>Telegram 统一网络出口：</strong>{{ activeProxySummary }}（在「设置 → 出站代理」开启「启用出站代理」后，机器人、个人号监控与 TG 通知均自动复用；如已配置宿主机/旁路由透明代理，保持直连即可）
+        </span>
+      </div>
+      <button
+        type="button"
+        class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+        @click="router.push('/settings?section=outbound_proxy')"
+      >
+        去「设置 → 出站代理」配置
+      </button>
+    </div>
+
     <!-- 顶部状态摘要 -->
     <div class="grid gap-3 sm:grid-cols-3">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
@@ -614,15 +614,7 @@ onMounted(() => void loadAll())
           <label class="text-[11px] text-[hsl(var(--muted-foreground))]">排除关键词（逗号分隔）</label>
           <Input v-model="botForm.excludeKwText" placeholder="广告, 抢先版, 宣传" class="text-xs" />
         </div>
-        <div class="space-y-1">
-          <label class="text-[11px] text-[hsl(var(--muted-foreground))]">独立代理（可选，留空自动继承「设置 → 出站代理」，如 http / 192.168.9.122 / 7890）</label>
-          <div class="grid grid-cols-3 gap-2">
-            <Input v-model="botForm.proxy_scheme" placeholder="http / socks5" class="text-xs" />
-            <Input v-model="botForm.proxy_host" placeholder="主机" class="text-xs" />
-            <Input v-model="botForm.proxy_port" placeholder="端口" class="text-xs" />
-          </div>
-        </div>
-        <div class="space-y-1">
+        <div class="space-y-1 md:col-span-2">
           <label class="text-[11px] text-[hsl(var(--muted-foreground))]">指定 115 离线账号名（留空自动）</label>
           <Input v-model="botForm.offline_account_name" placeholder="留空自动选启用中的 115 账号" class="text-xs" />
         </div>
@@ -675,9 +667,6 @@ onMounted(() => void loadAll())
           <Input v-model="monForm.api_id" placeholder="api_id（my.telegram.org 申请）" class="text-xs" />
           <Input v-model="monForm.api_hash" type="password" placeholder="api_hash（留空保持不变）" class="text-xs" />
           <Input v-model="monForm.phone" placeholder="手机号（含区号，如 +8613800138000）" class="text-xs" />
-          <Input v-model="monForm.proxy_scheme" placeholder="代理协议（socks5 / http，可选）" class="text-xs" />
-          <Input v-model="monForm.proxy_host" placeholder="代理主机（可选）" class="text-xs" />
-          <Input v-model="monForm.proxy_port" placeholder="代理端口（可选）" class="text-xs" />
         </div>
 
         <div class="flex flex-wrap items-center gap-2">

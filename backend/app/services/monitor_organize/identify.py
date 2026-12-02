@@ -38,9 +38,9 @@ _VIDEO_EXTS = {
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 
-# SxxExx / Sxx.Exx / 1x02
-_RE_SEASON_EPISODE = re.compile(r"[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,4})")
-_RE_SEASON_EPISODE_ALT = re.compile(r"(?<![\d])(\d{1,2})x(\d{1,4})(?![\d])")
+# SxxExx / Sxx.Exx / 1x02（支持 1–6 位集号，兼容 Emby 综艺槽位 S01E0301 / S01E112601）
+_RE_SEASON_EPISODE = re.compile(r"[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,6})")
+_RE_SEASON_EPISODE_ALT = re.compile(r"(?<![\d])(\d{1,2})x(\d{1,6})(?![\d])")
 # 多集区间：S01E02E03 / S03E01-E08 / S01E01-03 / EP01-EP03 / 第1-3集
 _RE_MULTI_SE_EPISODE = re.compile(
     r"[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,4})(?:[\s._\-]*[Ee]|[\s]*[-~～–][\s]*[Ee]?)(\d{1,4})(?![\d])"
@@ -87,13 +87,13 @@ _RE_PACK_KEYWORD = re.compile(r"COMPLETE|SEASON\s*\d+\s*COMPLETE|全集|全\s*\d
 # 不保留的话会把同一期的多个文件算成同一个目标名（互相覆盖/去重丢文件）。
 # 实测来源：/媒体库/电视剧/综艺/后会友期 下 34 个文件
 _VERSION_TAGS = (
-    "沉浸版", "加更版", "抢鲜版", "会员版", "超前版", "纯享版", "花絮版",
-    "加长版", "未播版", "舞台版", "加料版", "惊喜版", "彩蛋版", "精简版",
-    "导演剪辑版", "完整版",
+    "沉浸版", "加更版", "抢先版", "抢鲜版", "会员版", "超前版", "纯享版", "花絮版",
+    "未删减", "加长版", "未播版", "舞台版", "加料版", "惊喜版", "彩蛋版", "精简版",
+    "导演剪辑版", "完整版", "先导片",
 )
-# 分段标签：第3期（上）/ 第3期（下）/ 11.26上 / Movie 上
+# 分段标签：第3期（上）/ 第3期（下）/ 11.26上 / Movie 上 / 第3期.上
 _RE_PART_TAG = re.compile(
-    r"[（(]\s*(上|中|下)\s*[）)]|(?<=[0-9])(上|中|下)(?![\u4e00-\u9fff])|(?<=[\s._\-])(上|中|下)(?=\s*$)"
+    r"[（(]\s*(上|中|下)\s*[）)]|(?<=[0-9期集])[\s._\-]*(上|中|下)(?![\u4e00-\u9fff])|(?<=[\s._\-])(上|中|下)(?=$|[\s._\-])"
 )
 # 只有月日的日期（综艺期数）：11.26 / 11-26（避免误匹配「第1-3集」或 S01E03-04 里的 03-04）
 _RE_MMDD = re.compile(r"(?<![0-9第EeSsPp])([0-9]{1,2})[.\-]([0-9]{1,2})(?![0-9集话話期])")
@@ -106,9 +106,9 @@ _STRUCTURAL_DIR_RE = re.compile(
     r"|specials?|sp|extras?|bonus|ova|oad|花絮|字幕|subs?|scans?|预告|先导|trailer|teaser|制作特辑|彩蛋|访谈|发布会|behind)$",
     re.I,
 )
-# R2-100: 预告/花絮/制作特辑/彩蛋/访谈/幕后等非正片内容检测
+# R2-100: 预告/花絮/制作特辑/彩蛋/访谈/幕后等非正片内容检测（先导片纳入综艺第 0 期槽位，不归入杂项跳过）
 _RE_EXTRA_OR_TRAILER = re.compile(
-    r"(?:^|[\s._\-\[\(（【/])(?:预告片?|先导片?|花絮|制作特辑|特辑|彩蛋|访谈|发布会|幕后|片花|宣传片"
+    r"(?:^|[\s._\-\[\(（【/])(?:预告片?|花絮|制作特辑|特辑|彩蛋|访谈|发布会|幕后|片花|宣传片"
     r"|teasers?|trailers?|featurettes?|behind[\s._\-]*the[\s._\-]*scenes?|promos?|extras?|specials?|bonus)"
     r"(?=$|[\s._\-\]\)）】/]|[-_第0-9])",
     re.I,
@@ -522,6 +522,12 @@ def parse_media_name(
         if len(str(variety_value)) == 8:
             result.date_period = variety_value
         markers.append((variety_match.start(), variety_match.end(), "variety", ()))
+    elif result.version_tag == "先导片":
+        # 先导片归入综艺第 0 期（slot 模式下映射为 S01E0001，排在第 1 期之前）
+        result.is_variety = True
+        result.period_no = 0
+        result.episode = 0
+        result.has_explicit_episode = True
     for match in _RE_SEASON_ONLY.finditer(work):
         markers.append((match.start(), match.end(), "season", (int(match.group(1)),)))
     for match in _RE_EPISODE_ONLY.finditer(work):
@@ -1350,6 +1356,69 @@ def identify_file(
         except (TypeError, ValueError):
             pass
 
+    # v2.38.3: 综艺精确对应 TMDB 播出日期/期数（优先用已缓存的 TMDB seasons_full 反查真实 SxxEyy）
+    # 注意：若文件名已带显式 SxxExx（如已槽位编号的 `S01E0340.第3期.加更版.strm`），严禁被第3期倒灌覆盖回 3！
+    if (
+        db is not None
+        and result.media_type == "tv"
+        and result.is_variety
+        and result.tmdb_id
+        and str(result.tmdb_id).isdigit()
+        and not _RE_SEASON_EPISODE.search(str(file_name or ""))
+        and (parse.date_period is not None or (parse.period_no is not None and parse.period_no > 0))
+    ):
+        try:
+            from datetime import date as _date
+            from app.extensions.runtime.guessit_fallback import match_tmdb_episode_from_seasons_full
+            from app.services.tmdb_cache import get_tmdb_detail_cached
+
+            configured, detail, _uw, _ew, _row = get_tmdb_detail_cached(
+                db,
+                media_type="tv",
+                tmdb_id=int(result.tmdb_id),
+            )
+            seasons_full = detail.get("seasons_full") if (configured and isinstance(detail, dict)) else None
+            if isinstance(seasons_full, list) and seasons_full:
+                air_dt = None
+                short_mmdd = None
+                dp = parse.date_period
+                if dp is not None:
+                    if dp >= 10000000:
+                        try:
+                            air_dt = _date(dp // 10000, (dp // 100) % 100, dp % 100)
+                        except ValueError:
+                            air_dt = None
+                    elif 101 <= dp <= 1231:
+                        short_mmdd = (dp // 100, dp % 100)
+                pno = parse.period_no if (parse.period_no is not None and parse.period_no < 10000000) else None
+                matched_ep = match_tmdb_episode_from_seasons_full(
+                    seasons_full,
+                    air_date=air_dt,
+                    short_mmdd=short_mmdd,
+                    cn_season=result.season,
+                    period_no=pno,
+                )
+                if matched_ep is not None:
+                    result.season = int(matched_ep["season"])
+                    result.episode = int(matched_ep["episode"])
+                    result.has_explicit_episode = True
+                    # 日期精准命中 TMDB 真实 SxxEyy 后，不再因“缺集号日期分片”卡人工确认
+                    if date_only_variety:
+                        must_confirm = bool(parse.is_pack or parse.is_split or parse.episode_range or path_type_conflict)
+                        if not must_confirm and result.title:
+                            result.needs_confirm = False
+                    result.reason = "；".join(
+                        filter(
+                            None,
+                            (
+                                result.reason,
+                                f"TMDB 播出日期/期数命中 S{result.season:02d}E{result.episode:02d}（{matched_ep.get('match_source')}）",
+                            ),
+                        )
+                    )
+        except Exception as exc:
+            logger.debug("综艺 TMDB 播出日期反查跳过（降级沿用规则/序集）：%s", exc)
+
     # 剧集/综艺没有季信息时按第一季处理（综艺目录里的 Season 01 就是这么来的）
     if result.media_type == "tv" and result.season is None and not result.is_pack:
         result.season = 1
@@ -1367,6 +1436,66 @@ def identify_file(
     if not result.media_type or not result.title or must_confirm:
         result.needs_confirm = True
     return result
+
+
+def parse_variety_tags(file_name: str) -> dict[str, Any]:
+    """从文件名提取综艺期号 / 日期期号 / 上中下分段 / 版本词，供 nfo.py / scraper.py / renumber.py 共享。"""
+    raw = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem, ext = os.path.splitext(raw)
+    base = stem if ext.lower() in (_VIDEO_EXTS | {".strm", ".nfo"}) else raw
+    work = base
+
+    version_tag = ""
+    for tag in _VERSION_TAGS:
+        if tag in work:
+            version_tag = tag
+            work = work.replace(tag, " ")
+            break
+
+    part = ""
+    part_match = _RE_PART_TAG.search(work)
+    if part_match:
+        part = part_match.group(1) or part_match.group(2) or part_match.group(3) or ""
+        work = f"{work[:part_match.start()]} {work[part_match.end():]}"
+
+    period_no: int | None = None
+    date_period: int | None = None
+    m_pd = _RE_VARIETY_PERIOD_DATE.search(work)
+    if m_pd:
+        val = int(m_pd.group(1))
+        period_no = val
+        date_period = val
+    else:
+        m_p = _RE_VARIETY_PERIOD.search(work)
+        if m_p:
+            period_no = int(m_p.group(1))
+        elif version_tag == "先导片":
+            period_no = 0
+
+    if date_period is None:
+        m_full = _RE_FULL_DATE.search(work)
+        if m_full:
+            fy, fm, fd = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+            if 1 <= fm <= 12 and 1 <= fd <= 31:
+                date_period = fy * 10000 + fm * 100 + fd
+        elif _RE_DATE_PREFIX.match(base):
+            mmdd = _find_mmdd(work)
+            if mmdd is not None:
+                date_period = mmdd
+
+    is_variety_tagged = bool(
+        period_no is not None
+        or date_period is not None
+        or bool(part)
+        or bool(version_tag)
+    )
+    return {
+        "period_no": period_no,
+        "date_period": date_period,
+        "part": part,
+        "version_tag": version_tag,
+        "is_variety_tagged": is_variety_tagged,
+    }
 
 
 def suffix_tags(result: IdentifyResult) -> list[str]:

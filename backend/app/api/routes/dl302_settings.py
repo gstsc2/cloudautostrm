@@ -51,6 +51,8 @@ from app.services.dl302_strm import (
     ensure_strm_prefix_url,
     get_dl302_strm_summary,
     get_strm_sync_states,
+    preview_strm_directory,
+    preview_strm_file,
     rebuild_dl302_strm,
     rewrite_strm_prefix,
     run_strm_sync,
@@ -150,6 +152,7 @@ def patch_dl302_config(
                 "strm_include_cas_root_dir",
                 "strm_source_priority",
                 "cas_root_dir",
+                "dl2_url_token",
             }
         )
         if strm_config_changed and (
@@ -287,6 +290,41 @@ class DL302StrmSyncIn(BaseModel):
 def get_dl302_strm_prefix_audit(db: Session = Depends(get_db)):
     """F-057: 审计磁盘上现有 .strm 文件的播放地址前缀分布。"""
     return audit_strm_prefixes(db)
+
+
+@router.get("/strm/preview", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_preview(
+    request: Request,
+    dir_path: str = Query(default="", max_length=1024),
+    view: str = Query(default="disk", pattern="^(disk|planned)$"),
+    q: str = Query(default="", max_length=256),
+    limit: int = Query(default=100, ge=10, le=500),
+    db: Session = Depends(get_db),
+):
+    """只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。"""
+    from app.core.errors import bad_request
+
+    try:
+        return preview_strm_directory(
+            db,
+            request=request,
+            dir_path=dir_path,
+            view=view,
+            q=q,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise bad_request("STRM_ROOT_OUT_OF_BOUNDS", str(exc)) from exc
+
+
+@router.get("/strm/file-preview", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_file_preview(
+    request: Request,
+    rel_path: str = Query(..., min_length=1, max_length=1024),
+    db: Session = Depends(get_db),
+):
+    """只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。"""
+    return preview_strm_file(db, request=request, rel_path=rel_path)
 
 
 @router.post("/strm/rewrite-prefix", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -752,6 +790,42 @@ def post_dl302_cas_task_cancel(
 class DL302CasTaskPurgeIn(BaseModel):
     account_id: int | None = None
     statuses: list[str] | None = Field(default=None, description="默认清理全部终态（failed/done/success/cancelled），也可指定子集")
+
+
+class DL302CasLegacyMigrateIn(BaseModel):
+    dry_run: bool = True
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+@router.post("/cas/migrate-legacy", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_cas_migrate_legacy(
+    request: Request,
+    payload: DL302CasLegacyMigrateIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """扫描目录缓存中尚未被本地 cas_store 纳管的旧版 CASX `.cas` 侧车，支持预览统计或批量跨盘秒传转换。"""
+    from app.services import native_cas
+
+    body = payload or DL302CasLegacyMigrateIn()
+    res = native_cas.migrate_legacy_casx_files(
+        db,
+        dry_run=bool(body.dry_run),
+        limit=int(body.limit),
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.cas.migrate_legacy",
+        target_type="dl302_cas",
+        target_id="legacy_casx",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=f"dry_run={body.dry_run} unmanaged={res.get('unmanaged_count', 0)} converted={res.get('converted', 0)}",
+    )
+    db.commit()
+    return res
 
 
 @router.post("/cas/tasks/purge", dependencies=[Depends(require_permissions(TASK_WRITE))])

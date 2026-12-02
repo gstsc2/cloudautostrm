@@ -17,7 +17,7 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 
 const loading = ref(false)
@@ -29,7 +29,7 @@ const SCOPE_META: Array<{ key: string; label: string; desc: string }> = [
   { key: 'drive_api', label: '网盘 API', desc: '夸克/115/天翼等网盘接口' },
   { key: 'tmdb', label: 'TMDB', desc: '影视元数据与海报搜索' },
   { key: 'ai', label: 'AI 识别', desc: '外部大模型兜底接口' },
-  { key: 'notify', label: '通知推送', desc: 'Telegram / Webhook 等通知' },
+  { key: 'notify', label: '通知推送', desc: 'Webhook / Web Push 等通知' },
   { key: 'subreq', label: '订阅与求片', desc: '豆瓣 / MoviePilot / 订阅求片' },
   { key: 'juying', label: '聚影 (jying.top)', desc: '聚影 115 资源搜索与每日签到' },
   { key: 're0', label: 'RE0 / 影巢 (re0.me)', desc: 'RE0 资源搜索与每日签到' },
@@ -175,6 +175,9 @@ onMounted(() => void loadConfig())
             <span class="mt-0.5 text-[11px] opacity-80">{{ item.desc }}</span>
           </button>
         </div>
+        <p class="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+          Telegram 机器人、个人号 MTProto 监控与 Telegram 通知在开启上方「启用出站代理」后会自动复用此出口（支持通过下方直连白名单排除自建反代域名）。
+        </p>
       </div>
 
       <div class="grid gap-4 sm:grid-cols-3">

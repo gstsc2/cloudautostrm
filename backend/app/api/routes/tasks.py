@@ -2070,6 +2070,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     movie_tpl = str(tmdb_cfg.get("guessit_tmdb_movie_rename_template") or "").strip()
     tmdb_series_title = None
     tmdb_tv_seasons = None
+    tmdb_tv_seasons_full = None
     tmdb_year = None
     tmdb_id = int(payload.tmdb_id) if payload.tmdb_id is not None else 0
     tmdb_media_type = str(payload.tmdb_media_type or "").strip().lower()
@@ -2083,6 +2084,8 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 if tmdb_media_type == "tv":
                     raw_seasons = detail.get("seasons")
                     tmdb_tv_seasons = raw_seasons if isinstance(raw_seasons, list) else None
+                    raw_seasons_full = detail.get("seasons_full")
+                    tmdb_tv_seasons_full = raw_seasons_full if isinstance(raw_seasons_full, list) else None
                 if tmdb_media_type == "movie":
                     rd = str(detail.get("release_date") or "").strip()
                     if len(rd) >= 4 and rd[:4].isdigit():
@@ -2338,6 +2341,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                                 tmdb_title=(str(tmdb_series_title) if tmdb_series_title else None),
                                 tmdb_year=tmdb_year,
                                 tv_seasons=tmdb_tv_seasons,
+                                tv_seasons_full=tmdb_tv_seasons_full,
                                 tv_rename_template=tv_tpl or None,
                                 movie_rename_template=movie_tpl or None,
                                 trace_tag="preview",

@@ -1414,6 +1414,17 @@ def run_task(
         )
 
         # 第二遍：生成计划项并写回记录
+        # slot 模式同作品同季撞槽表（预载已持久化槽位，保证增量入库老文件集号零漂移）
+        used_slots: dict[tuple[str, int], set[int]] = {}
+        if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT:
+            for e0 in prepared:
+                if e0.get("media_type") != "tv":
+                    continue
+                persisted_s = _to_int(e0.get("seq"))
+                if persisted_s is not None and e0.get("key") and e0.get("key") == e0.get("episode_key"):
+                    sn0 = _to_int((e0.get("state") or {}).get("season")) or 1
+                    used_slots.setdefault((str(e0.get("work_key") or ""), sn0), set()).add(persisted_s)
+
         for entry in prepared:
             record = entry["record"]
             payload = entry["payload"]
@@ -1457,14 +1468,48 @@ def run_task(
             episode_value = _to_int(state.get("episode"))
             period_no = _to_int(state.get("period_no"))
             date_period = _to_int(state.get("date_period"))
+            part_value = str(state.get("part") or "").strip()
+            version_tag_value = str(state.get("version_tag") or "").strip()
             has_explicit_episode = bool(state.get("has_explicit_episode"))
+            is_slot_episode = False
             # 集号口径：
             # 1. 人工覆盖了 episode → 优先尊重人工值；
-            # 2. 有显式 SxxExx / 第N集 / EPxx / 第N期 / 第YYYYMMDD期 → E 段严格保留该显式值，绝不被组内序号覆盖；
-            # 3. 完全无显式集号与期号（如纯日期碎片 `11.26上.mp4`）→ 回落到组内稳定连续序号 ep_seq。
+            # 2. slot 模式且命中综艺特征 → 按「期号×100 + 档位偏移」计算 Emby 稳定槽位（同季撞槽顺延 +1），普通剧集零影响；
+            # 3. per_file 模式且命中综艺特征且 ep_seq 已分配 → 使用每文件独立顺延集号 ep_seq（修复旧版被 period_no 覆盖的 Bug）；
+            # 4. per_period / 普通剧集 → 保留显式集号/期号，完全无显式集号时回落到组内稳定连续序号 ep_seq。
             if media_type == "tv" and not state.get("is_pack"):
                 if locked_ov is None or locked_ov.episode is None:
-                    if has_explicit_episode:
+                    has_variety_sig = episode_seq.has_variety_slot_signal(state)
+                    if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT and has_variety_sig:
+                        slot_sn = season_value if season_value is not None else 1
+                        slot_bucket = used_slots.setdefault((str(entry.get("work_key") or ""), slot_sn), set())
+                        persisted_slot = (
+                            _to_int(entry.get("seq"))
+                            if (entry.get("key") and entry.get("key") == entry.get("episode_key"))
+                            else None
+                        )
+                        if persisted_slot is not None:
+                            slot_val = persisted_slot
+                        else:
+                            slot_val = episode_seq.compute_variety_slot_episode(
+                                period_no=period_no,
+                                date_period=date_period,
+                                part=part_value,
+                                version_tag=version_tag_value,
+                            )
+                            if slot_val is not None:
+                                while slot_val in slot_bucket:
+                                    slot_val += 1
+                        if slot_val is not None:
+                            slot_bucket.add(slot_val)
+                            episode_value = slot_val
+                            ep_seq = slot_val
+                            is_slot_episode = True
+                            state["episode"] = slot_val
+                    elif variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_PER_FILE and has_variety_sig and ep_seq is not None:
+                        episode_value = ep_seq
+                        state["episode"] = ep_seq
+                    elif has_explicit_episode:
                         if period_no:
                             episode_value = period_no
                         elif episode_value is None and date_period:
@@ -1476,10 +1521,11 @@ def run_task(
                             episode_value = ep_seq
                 if episode_value is not None and season_value is None:
                     season_value = 1
+                    state["season"] = 1
 
-            # 后缀固定顺序：第N期 → 版本词 → 上/下，避免同期多版本撞名
+            # 后缀固定顺序：第N期 → 版本词 → 上/下，避免同期多版本撞名（第 0 期先导片不拼「第0期」）
             tags: list[str] = []
-            if period_tag and period_no:
+            if period_tag and period_no is not None and period_no > 0:
                 tags.append(f"第{period_no}期")
             if payload is not None:
                 tags.extend(identify.suffix_tags(payload))
@@ -1498,6 +1544,10 @@ def run_task(
                     templates=templates,
                     identify_rules=identify_rules,
                     suffix_tags=tags,
+                    period_no=period_no,
+                    part=part_value,
+                    variant=version_tag_value,
+                    slot_episode=is_slot_episode,
                 )
 
             if locked_ov is not None:

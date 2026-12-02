@@ -462,6 +462,12 @@ def flush_pending_notifications(
         lines.append(f"[{hm}] {e_title} - {e_body}")
     content = "\n".join(lines)
 
+    try:
+        from app.core.outbound import load_outbound_proxy_config
+
+        load_outbound_proxy_config(db)
+    except Exception as exc:
+        logger.debug("warmup outbound proxy before flush_pending_notifications failed: %s", exc)
     merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
     merged.update(config or {})
     try:
@@ -598,6 +604,12 @@ def send_runtime(
         logger.info("重复通知已自动去重跳过：%s", eff_title[:60])
         return []
 
+    try:
+        from app.core.outbound import load_outbound_proxy_config
+
+        load_outbound_proxy_config(db)
+    except Exception as exc:
+        logger.debug("warmup outbound proxy before send_runtime failed: %s", exc)
     merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
     merged.update(config or {})
     try:

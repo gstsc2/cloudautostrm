@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+import { BookmarkPlus, Copy, History, ListChecks, ListOrdered, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
 
 import { createItemTemplate } from '@/api/opsCenter'
 
@@ -9,9 +9,11 @@ import {
   cloneOrganizeTask,
   createOrganizeTask,
   deleteOrganizeTask,
+  fetchEpisodeMode,
   fetchMonitorSources,
   fetchOrganizeTasks,
   planOrganizeTask,
+  updateEpisodeMode,
   updateOrganizeTask,
 } from '@/api/monitorOrganize'
 import { Button } from '@/components/ui/button'
@@ -39,11 +41,16 @@ import type {
   MonitorSourceItem,
   OrganizeTaskItem,
   OrganizeTaskPayload,
+  VarietyEpisodeMode,
 } from '@/types/monitorOrganize'
 
 import ConfirmDialog from './ConfirmDialog.vue'
 import MonitorModal from './MonitorModal.vue'
 import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
+
+const emit = defineEmits<{
+  'open-variety-renumber': []
+}>()
 
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -55,6 +62,64 @@ const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
   { value: 'move', label: '移动到目标库' },
   { value: 'rename', label: '原地重命名' },
 ]
+
+const VARIETY_EPISODE_MODE_OPTIONS: { value: '' | VarietyEpisodeMode; label: string }[] = [
+  { value: '', label: '继承全局策略' },
+  { value: 'slot', label: 'Emby 槽位编号 (slot · 推荐综艺)' },
+  { value: 'per_file', label: '每文件顺延 (per_file)' },
+  { value: 'per_period', label: '每期同号 (per_period)' },
+]
+
+const GLOBAL_EPISODE_MODE_OPTIONS: { value: VarietyEpisodeMode; label: string }[] = [
+  { value: 'slot', label: 'Emby 槽位编号 (slot · 推荐综艺)' },
+  { value: 'per_file', label: '每文件顺延 (per_file)' },
+  { value: 'per_period', label: '每期同号 (per_period · 默认)' },
+]
+
+const VARIETY_MODE_DETAIL_MAP: Record<
+  VarietyEpisodeMode,
+  { badge: string; title: string; summary: string; example: string; tip: string }
+> = {
+  slot: {
+    badge: '推荐综艺',
+    title: 'Emby 槽位编号（slot · 期号 × 100 + 档位）',
+    summary:
+      '同一期的上/中/下、沉浸版、抢先/抢鲜版、加更版、纯享/花絮各自落入固定 4 位槽位集号，乱序入库或事后补发绝不漂移；写 NFO 与 STRM 刮削时自动用「真实期号」拉取 TMDB 简介与剧照并写入 <lockdata>true</lockdata> 防止 Emby 覆盖。普通电视剧完全不受影响。',
+    example: '第3期上 → S01E0301 · 第3期中 → S01E0305 · 第3期下 → S01E0310 · 抢鲜版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
+    tip: '建议同时保持「文件名输出第N期」开启，便于 Emby 刮削与存量重编精准提取真实期号。',
+  },
+  per_file: {
+    badge: '独立集号',
+    title: '每文件顺延（per_file · S01E01, E02, E03…）',
+    summary:
+      '同季每个视频文件（含上/下、加更、花絮）按入库顺序各占一个连续集号，保证 Emby 独立展示不折叠；但若先入第 3 期后补第 2 期或事后补发加更，后续集号会顺延漂移且与 TMDB 集数错位（超过季总集数将无 TMDB 简介）。',
+    example: '第1期上 → S01E01 · 第1期下 → S01E02 · 第1期加更 → S01E03 · 第2期上 → S01E04',
+    tip: '适合习惯老版连续集号且基本按播出顺序单次入库的存量习惯；新追更综艺更推荐 slot。',
+  },
+  per_period: {
+    badge: '默认兼容',
+    title: '每期同号（per_period · 同一个期号共用集号）',
+    summary:
+      '同一期的上/下、沉浸版、加更版等共用同一个期号（如都编成 S01E03），能直接对应 TMDB 第 3 集；但 Emby 默认会把相同 S01E03 的多个文件折叠成「多版本下拉框」而非列表里的独立卡片，若不含区分词还可能同名冲突。',
+    example: '第3期上 / 第3期下 / 第3期加更版 → 全部编为 S01E03（在 Emby 内折叠为一个条目）',
+    tip: '适合仅保留每期单文件正片，或明确希望 Emby 将多版本合并为单一集卡片的场景。',
+  },
+}
+
+const globalEpisodeMode = ref<VarietyEpisodeMode>('per_period')
+const globalEpisodeModeDesc = ref('')
+const savingEpisodeMode = ref(false)
+
+const selectedTaskVarietyModeDetail = computed(() => {
+  const chosen = taskDialog.form.variety_episode_mode
+  const effective: VarietyEpisodeMode = chosen || globalEpisodeMode.value || 'per_period'
+  const base = VARIETY_MODE_DETAIL_MAP[effective]
+  return {
+    isInherit: !chosen,
+    effective,
+    ...base,
+  }
+})
 
 const selectClass =
   'h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]'
@@ -98,6 +163,7 @@ const taskDialog = reactive({
     tv_rename_template: '',
     ai_enabled: true,
     period_tag: true,
+    variety_episode_mode: '' as '' | VarietyEpisodeMode,
     words_replace: '',
     enabled: true,
   },
@@ -178,6 +244,7 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.tv_rename_template = row?.tv_rename_template || ''
   taskDialog.form.ai_enabled = row ? Boolean(row.ai_enabled) : true
   taskDialog.form.period_tag = row ? Boolean(row.period_tag) : true
+  taskDialog.form.variety_episode_mode = (row?.variety_episode_mode as VarietyEpisodeMode) || ''
   taskDialog.form.words_replace = row?.words_replace || ''
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
   taskDialog.visible = true
@@ -229,6 +296,7 @@ async function submitTask() {
     tv_rename_template: form.tv_rename_template.trim() || null,
     ai_enabled: Boolean(form.ai_enabled),
     period_tag: Boolean(form.period_tag),
+    variety_episode_mode: form.variety_episode_mode || null,
     words_replace: form.words_replace.trim() || null,
     enabled: Boolean(form.enabled),
   }
@@ -350,8 +418,33 @@ function handleApply(row: OrganizeTaskItem) {
   })
 }
 
+async function loadEpisodeMode() {
+  try {
+    const res = await fetchEpisodeMode()
+    globalEpisodeMode.value = res.mode
+    globalEpisodeModeDesc.value = res.description || ''
+  } catch {
+    // 非阻断
+  }
+}
+
+async function handleGlobalEpisodeModeChange(mode: VarietyEpisodeMode) {
+  if (!canWrite.value || savingEpisodeMode.value) return
+  savingEpisodeMode.value = true
+  try {
+    const res = await updateEpisodeMode(mode)
+    globalEpisodeMode.value = res.mode
+    globalEpisodeModeDesc.value = res.description || ''
+    toast.success(`全局综艺集号策略已切换为 ${res.mode}`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '保存全局综艺集号策略失败'))
+  } finally {
+    savingEpisodeMode.value = false
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([loadSources(), loadTasks()])
+  await Promise.all([loadSources(), loadTasks(), loadEpisodeMode()])
 })
 </script>
 
@@ -371,7 +464,11 @@ onMounted(async () => {
           <option value="apply">直接执行</option>
         </select>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" @click="emit('open-variety-renumber')">
+          <ListOrdered class="mr-1 h-4 w-4" />
+          存量综艺重编（去库内重整）
+        </Button>
         <Button variant="outline" size="sm" :disabled="tasksLoading" @click="loadTasks">
           <RefreshCw class="mr-1 h-4 w-4" :class="tasksLoading ? 'animate-spin' : ''" />
           刷新
@@ -380,6 +477,29 @@ onMounted(async () => {
           <Plus class="mr-1 h-4 w-4" />
           新建整理任务
         </Button>
+      </div>
+    </div>
+
+    <!-- 全局综艺集号策略（slot / per_file / per_period） -->
+    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs">
+      <div class="min-w-0 space-y-0.5">
+        <div class="font-medium text-[hsl(var(--foreground))]">全局综艺集号策略</div>
+        <p class="text-[hsl(var(--muted-foreground))]">
+          {{ globalEpisodeModeDesc || '控制未单独指定策略的整理任务如何给同期的上/下、抢先版、加更版分配集号；普通电视剧零影响。' }}
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <select
+          :value="globalEpisodeMode"
+          :disabled="!canWrite || savingEpisodeMode"
+          class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
+          @change="(e) => handleGlobalEpisodeModeChange((e.target as HTMLSelectElement).value as VarietyEpisodeMode)"
+        >
+          <option v-for="opt in GLOBAL_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
+        <Loader2 v-if="savingEpisodeMode" class="h-3.5 w-3.5 animate-spin text-[hsl(var(--muted-foreground))]" />
       </div>
     </div>
 
@@ -678,6 +798,37 @@ onMounted(async () => {
           <div>
             <span class="field-label">清理被搬空的源目录</span>
             <ToggleSwitch v-model="taskDialog.form.clean_empty_dirs" :disabled="isRename" />
+          </div>
+        </div>
+
+        <div class="space-y-2.5">
+          <label class="block">
+            <span class="field-label">综艺集号策略（普通电视剧零影响）</span>
+            <select v-model="taskDialog.form.variety_episode_mode" :class="selectClass">
+              <option v-for="opt in VARIETY_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </label>
+          <!-- 选中策略对应的实时详细介绍与命名示例 -->
+          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs space-y-1.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-medium text-[hsl(var(--foreground))]">
+                {{ selectedTaskVarietyModeDetail.isInherit ? `当前继承全局：${selectedTaskVarietyModeDetail.title}` : selectedTaskVarietyModeDetail.title }}
+              </span>
+              <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
+                {{ selectedTaskVarietyModeDetail.isInherit ? `跟随全局 (${selectedTaskVarietyModeDetail.effective})` : selectedTaskVarietyModeDetail.badge }}
+              </span>
+            </div>
+            <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
+              {{ selectedTaskVarietyModeDetail.summary }}
+            </p>
+            <p class="rounded bg-[hsl(var(--background)/0.85)] px-2.5 py-1.5 font-mono text-[11px] text-[hsl(var(--primary))]">
+              命名示例：{{ selectedTaskVarietyModeDetail.example }}
+            </p>
+            <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              💡 {{ selectedTaskVarietyModeDetail.tip }}
+            </p>
           </div>
         </div>
 

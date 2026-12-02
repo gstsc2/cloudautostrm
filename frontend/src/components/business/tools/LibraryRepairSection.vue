@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderSync,
+  ListOrdered,
   Loader2,
   Play,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
   Wrench,
   X,
 } from 'lucide-vue-next'
+import VarietyRenumberPanel from './VarietyRenumberPanel.vue'
 import {
   applyLibraryRepair,
   cancelLibraryRepairJob,
@@ -41,6 +43,20 @@ import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
+
+const props = defineProps<{
+  initialMode?: 'repair' | 'variety_renumber'
+}>()
+
+const repairSubMode = ref<'repair' | 'variety_renumber'>(props.initialMode || 'repair')
+watch(
+  () => props.initialMode,
+  (val) => {
+    if (val === 'repair' || val === 'variety_renumber') {
+      repairSubMode.value = val
+    }
+  },
+)
 
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
@@ -440,6 +456,44 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="space-y-5">
+    <!-- 库内重整工具切换：常规库内重整 / 存量综艺重编号 -->
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+          :class="
+            repairSubMode === 'repair'
+              ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs'
+              : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="repairSubMode = 'repair'"
+        >
+          <FolderSync class="h-3.5 w-3.5" />
+          常规库内重整（移动 / 合并 / TMDB）
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+          :class="
+            repairSubMode === 'variety_renumber'
+              ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs'
+              : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="repairSubMode = 'variety_renumber'"
+        >
+          <ListOrdered class="h-3.5 w-3.5" />
+          存量综艺重编号（Emby 槽位 / 连续编号）
+        </button>
+      </div>
+      <span class="px-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+        {{ repairSubMode === 'variety_renumber' ? '支持实时进度条与安全停止，专用于存量综艺集号重编' : '支持整库扫描归类、人工勾选执行与批次一键回滚' }}
+      </span>
+    </div>
+
+    <VarietyRenumberPanel v-show="repairSubMode === 'variety_renumber'" />
+
+    <div v-show="repairSubMode === 'repair'" class="space-y-5">
     <!-- 运行态互斥横幅 -->
     <div
       v-if="remoteRunning && !previewJob.running.value && !applyJob.running.value"
@@ -964,5 +1018,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Teleport>
+    </div>
   </div>
 </template>

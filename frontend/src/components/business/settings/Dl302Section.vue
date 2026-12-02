@@ -18,6 +18,7 @@ import {
 import {
   Activity,
   Save,
+  FolderOpen,
   FolderOutput,
   Play,
   Pause,
@@ -38,6 +39,7 @@ import {
   GitCompareArrows,
 } from 'lucide-vue-next'
 import ThreeWayReconcileCard from './ThreeWayReconcileCard.vue'
+import StrmDirectoryPreviewCard from './StrmDirectoryPreviewCard.vue'
 import {
   clearStreamHeadCache,
   fetchPlaybackSessions,
@@ -73,8 +75,10 @@ import {
   type NativeCasEngineInfo,
   fetchDl2Stats,
   fetchDl2Health,
+  migrateLegacyCasx,
   type Dl2StatsResult,
   type Dl2HealthResult,
+  type DL302CasLegacyMigrateResult,
 } from '@/api/dl302'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
@@ -114,7 +118,7 @@ const TABS = [
   { key: 'quality', label: '质量', icon: Activity },
 ] as const
 const activeTab = ref<'cas' | 'proxy' | 'dl302' | 'strm' | 'sessions' | 'quality'>('strm')
-const strmSubTab = ref<'migrate' | 'sync' | 'config' | 'health' | 'reconcile'>('migrate')
+const strmSubTab = ref<'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile'>('preview')
 
 // F-053: 会话化播放申请日志
 const sessionsLoading = ref(false)
@@ -257,6 +261,10 @@ const form = reactive({
   dl2_strm_drives: ['cloud189'] as string[],
   dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart',
   dl2_prefer_cached_account: true,
+  quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
+  quark_wan_streaming_enabled: false,
+  quark_wan_default_quality: 'super' as '4k' | 'super' | 'high' | 'low',
+  dl2_url_token: '',
   strm_enabled: false,
   strm_mode: 'auto' as 'auto' | 'independent',
   strm_layout: 'account' as 'account' | 'flat',
@@ -293,7 +301,7 @@ const DL2_DRIVE_OPTIONS = [
   { driveType: 'cloud139', route: '/dl2/139', mode: '302 直连', label: '中国移动云盘 (139)', note: 'hcy/file/getDownloadUrl 真 302 直链' },
   { driveType: '123pan', route: '/dl2/123', mode: '302 直连', label: '123 云盘 (123)', note: 'download_info 签名 + params 解包真 302' },
   { driveType: 'aliyun', route: '/dl2/aliyun', mode: '302 直连', label: '阿里云盘 (aliyun)', note: '优先 OpenAPI getDownloadUrl，回退 v2 直链' },
-  { driveType: 'quark', route: '/dl2/quark', mode: '流式反代', label: '夸克网盘 (quark)', note: '长连接池 Range 流式反代 + 片头 2MB/片尾 1MB 内存快缓' },
+  { driveType: 'quark', route: '/dl2/quark', mode: 'TV真302/反代', label: '夸克网盘 (quark)', note: '有 TV 凭据优先走高速真 302（支持外网多码率），缺失时回退网页流式反代' },
   { driveType: 'uc', route: '/dl2/uc', mode: '流式反代', label: 'UC 网盘 (uc)', note: '长连接池 Range 流式反代 + 片头 2MB/片尾 1MB 内存快缓' },
   { driveType: 'guangya', route: '/dl2/guangya', mode: '流式反代', label: '光鸭云盘 (guangya)', note: '长连接池 Range 流式反代 + 片头 2MB/片尾 1MB 内存快缓' },
 ] as const
@@ -410,6 +418,18 @@ function applyConfig(data: DL302Config) {
       ? data.dl2_route_strategy
       : 'priority'
   form.dl2_prefer_cached_account = data.dl2_prefer_cached_account !== false
+  form.quark_download_api =
+    data.quark_download_api === 'tv' || data.quark_download_api === 'web'
+      ? data.quark_download_api
+      : 'auto'
+  form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
+  form.quark_wan_default_quality =
+    data.quark_wan_default_quality === '4k'
+    || data.quark_wan_default_quality === 'high'
+    || data.quark_wan_default_quality === 'low'
+      ? data.quark_wan_default_quality
+      : 'super'
+  form.dl2_url_token = String(data.dl2_url_token || '')
   form.strm_enabled = Boolean(data.strm_enabled)
   form.strm_mode = data.strm_mode === 'independent' ? 'independent' : 'auto'
   form.strm_layout = data.strm_layout === 'flat' ? 'flat' : 'account'
@@ -712,6 +732,10 @@ async function saveDl302() {
       dl2_strm_drives: [...form.dl2_strm_drives],
       dl2_route_strategy: form.dl2_route_strategy,
       dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
+      quark_download_api: form.quark_download_api,
+      quark_wan_streaming_enabled: Boolean(form.quark_wan_streaming_enabled),
+      quark_wan_default_quality: form.quark_wan_default_quality,
+      dl2_url_token: form.dl2_url_token.trim(),
     })
     applyConfig(data)
     await loadDl2Stats()
@@ -722,6 +746,24 @@ async function saveDl302() {
     savingDl302.value = false
   }
 }
+const legacyCasMigrating = ref(false)
+const legacyCasResult = ref<DL302CasLegacyMigrateResult | null>(null)
+
+async function handleLegacyCasMigrate(dryRun: boolean) {
+  if (!canWrite.value) return
+  legacyCasMigrating.value = true
+  try {
+    const res = await migrateLegacyCasx({ dry_run: dryRun, limit: 100 })
+    legacyCasResult.value = res
+    toast.success(dryRun ? '旧版 CASX 扫描完成' : '旧版 CASX 迁移完成', { description: res.message })
+    if (!dryRun) await loadCasEngine()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, dryRun ? '扫描旧版 CASX 失败' : '迁移旧版 CASX 失败'))
+  } finally {
+    legacyCasMigrating.value = false
+  }
+}
+
 async function saveCas() {
   if (!canWrite.value) return
   savingCas.value = true
@@ -1047,10 +1089,30 @@ onBeforeUnmount(stopPoller)
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">并发数（1-32），与复制任务独立，默认 4。</p>
             </div>
           </div>
+          <div v-if="legacyCasResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-3 text-xs space-y-1">
+            <div class="font-medium text-[hsl(var(--foreground))]">{{ legacyCasResult.message }}</div>
+            <div v-if="legacyCasResult.sample_paths?.length" class="font-mono text-[11px] text-[hsl(var(--muted-foreground))] space-y-0.5 max-h-28 overflow-auto">
+              <div v-for="p in legacyCasResult.sample_paths.slice(0, 8)" :key="p" class="truncate">{{ p }}</div>
+            </div>
+          </div>
           <template #footer>
             <Button size="sm" :disabled="!canWrite || savingCas" @click="saveCas">
               <Save class="mr-1 h-4 w-4" />
               {{ savingCas ? '保存中...' : '保存 CAS 设置' }}
+            </Button>
+            <Button size="sm" variant="outline" :disabled="!canWrite || legacyCasMigrating" @click="handleLegacyCasMigrate(true)">
+              <RefreshCw class="mr-1 h-3.5 w-3.5" :class="legacyCasMigrating ? 'animate-spin' : ''" />
+              扫描旧版 CASX
+            </Button>
+            <Button
+              v-if="legacyCasResult && legacyCasResult.unmanaged_count > 0"
+              size="sm"
+              variant="outline"
+              :disabled="!canWrite || legacyCasMigrating"
+              @click="handleLegacyCasMigrate(false)"
+            >
+              <Zap class="mr-1 h-3.5 w-3.5" />
+              一键转换旧版 CASX（{{ Math.min(100, legacyCasResult.unmanaged_count) }} 条）
             </Button>
           </template>
         </SettingCard>
@@ -1413,6 +1475,56 @@ onBeforeUnmount(stopPoller)
               <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
             </div>
 
+            <!-- 夸克 TV API 提速 + 外网多码率 + /dl/ 鉴权 Token -->
+            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-3">
+              <div class="text-sm font-medium text-[hsl(var(--foreground))]">夸克播放加速（TV API 真 302 / 外网多码率）与直链鉴权</div>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放取链接口</label>
+                  <div class="mp-tabs flex w-full">
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'auto'">自动（TV 优先）</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'tv' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'tv'">仅 TV API</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
+                  </div>
+                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    账号具备 TV <code>refresh_token + device_id</code> 时自动走高速真 302（实测 30–39 MB/s），无凭据或失败时自动回退网页反代。
+                  </p>
+                </div>
+                <div>
+                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">播放直链鉴权 Token（可选，防公网裸露）</label>
+                  <Input
+                    v-model="form.dl2_url_token"
+                    placeholder="留空不鉴权；设置 4–128 位字母/数字后将强制校验 ?token="
+                    :disabled="!canWrite"
+                  />
+                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    保存后将自动写入新生成的 .strm 播放地址（<code>?token=...</code>），访问 <code>/dl/</code> 与 <code>/dl2/</code> 须携带一致 Token。
+                  </p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+                <div class="min-w-0 flex-1">
+                  <div class="text-xs font-medium text-[hsl(var(--foreground))]">夸克外网自动切换 TV 转码多码率（method=streaming）</div>
+                  <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    客户端 IP 位于「反代设置 → 内网网段」之外时，自动 302 到夸克 CDN 转码流（不占家里上传）；也可在任意链接后手动附加 <code>?q=4k|super|high|low|original</code> 临时指定画质。
+                  </p>
+                </div>
+                <div class="flex items-center gap-2">
+                  <select
+                    v-model="form.quark_wan_default_quality"
+                    :disabled="!canWrite || !form.quark_wan_streaming_enabled"
+                    class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] disabled:opacity-50"
+                  >
+                    <option value="4k">4K 原画 MP4</option>
+                    <option value="super">超清 HLS (super)</option>
+                    <option value="high">高清 HLS (high)</option>
+                    <option value="low">流畅 HLS (low)</option>
+                  </select>
+                  <ToggleSwitch v-model="form.quark_wan_streaming_enabled" :disabled="!canWrite" />
+                </div>
+              </div>
+            </div>
+
             <!-- 实时账号路由健康遥测 -->
             <div v-if="dl2Stats?.routing?.accounts?.length" class="space-y-2">
               <div class="flex items-center justify-between gap-2 text-xs">
@@ -1621,6 +1733,10 @@ onBeforeUnmount(stopPoller)
         <!-- STRM 运维首屏分栏开关 -->
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="mp-tabs">
+            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'preview' ? 'mp-tab--active' : ''" @click="strmSubTab = 'preview'">
+              <FolderOpen class="h-3.5 w-3.5" />
+              目录预览与缓存对照
+            </button>
             <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'migrate' ? 'mp-tab--active' : ''" @click="strmSubTab = 'migrate'">
               <Globe class="h-3.5 w-3.5" />
               播放地址迁移（换 IP / 换机 / 切域名）
@@ -1643,6 +1759,13 @@ onBeforeUnmount(stopPoller)
             </button>
           </div>
         </div>
+
+        <!-- 子卡 0：STRM 生成目录预览与缓存刷新对照 -->
+        <StrmDirectoryPreviewCard
+          v-if="strmSubTab === 'preview'"
+          @jump-sync="strmSubTab = 'sync'"
+          @jump-config="strmSubTab = 'config'"
+        />
 
         <!-- 子卡 1：播放地址迁移（首屏可见，3 步向导） -->
         <SettingCard
@@ -1776,6 +1899,10 @@ onBeforeUnmount(stopPoller)
               <Zap class="mr-1 h-4 w-4" />
               增量同步（日常新增）
             </Button>
+            <Button size="sm" variant="ghost" @click="strmSubTab = 'preview'">
+              <FolderOpen class="mr-1 h-4 w-4" />
+              查看目录预览与缓存对照
+            </Button>
           </template>
         </SettingCard>
 
@@ -1858,6 +1985,10 @@ onBeforeUnmount(stopPoller)
             <Button variant="outline" size="sm" :disabled="!canWrite || generatingStrm" @click="handleGenerateStrm">
               <FolderOutput class="mr-1 h-4 w-4" />
               {{ generatingStrm ? '生成中...' : '立即生成 STRM' }}
+            </Button>
+            <Button variant="ghost" size="sm" @click="strmSubTab = 'preview'">
+              <FolderOpen class="mr-1 h-4 w-4" />
+              预览生成目录与缓存
             </Button>
           </template>
         </SettingCard>

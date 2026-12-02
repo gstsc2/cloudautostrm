@@ -177,11 +177,19 @@ def update_user_monitor_config(db: Session, payload: dict[str, Any]) -> dict[str
     return mask_user_monitor_config(merged)
 
 
-def _build_telethon_proxy(cfg: dict[str, Any]) -> tuple | None:
-    scheme = str(cfg.get("proxy_scheme") or "").strip().lower()
-    host = str(cfg.get("proxy_host") or "").strip()
-    port_raw = str(cfg.get("proxy_port") or "").strip()
-    if not (scheme and host and port_raw.isdigit()):
+def _build_telethon_proxy(db: Session | None = None) -> tuple | None:
+    """统一读取全局「设置 → 出站代理」并转换为 Telethon PySocks 代理元组。"""
+    from urllib.parse import unquote, urlparse
+    from app.core.outbound import build_telegram_proxy_url
+
+    proxy_url = build_telegram_proxy_url(db, target_url="https://api.telegram.org")
+    if not proxy_url:
+        return None
+    parsed = urlparse(proxy_url)
+    scheme = (parsed.scheme or "").strip().lower()
+    host = (parsed.hostname or "").strip()
+    port = parsed.port
+    if not (scheme and host and port):
         return None
     import socks
 
@@ -190,13 +198,14 @@ def _build_telethon_proxy(cfg: dict[str, Any]) -> tuple | None:
         "socks5h": socks.SOCKS5,
         "socks4": socks.SOCKS4,
         "http": socks.HTTP,
+        "https": socks.HTTP,
     }
     proto = proto_map.get(scheme)
     if proto is None:
         return None
-    user = str(cfg.get("proxy_username") or "").strip() or None
-    pwd = str(cfg.get("proxy_password") or "").strip() or None
-    return (proto, host, int(port_raw), True, user, pwd)
+    user = unquote(parsed.username) if parsed.username else None
+    pwd = unquote(parsed.password) if parsed.password else None
+    return (proto, host, int(port), True, user, pwd)
 
 
 def _require_telethon():
@@ -259,7 +268,7 @@ def start_user_auth_send_code(
         )
         or "",
     }
-    proxy = _build_telethon_proxy(proxy_cfg)
+    proxy = _build_telethon_proxy(db)
 
     async def _send() -> tuple[str, str]:
         client = TelegramClient(StringSession(), int(eff_api_id), eff_api_hash, proxy=proxy, connection_retries=2)
@@ -310,7 +319,7 @@ def verify_user_auth_code(
     if not clean_code and not clean_pwd:
         raise bad_request("TG_USER_AUTH_INVALID", "请输入验证码或两步验证密码")
 
-    proxy = _build_telethon_proxy(pending["proxy_cfg"])
+    proxy = _build_telethon_proxy(db)
 
     async def _verify() -> tuple[str, dict[str, Any], bool]:
         client = TelegramClient(
@@ -388,7 +397,7 @@ def list_user_dialogs(db: Session, *, limit: int = 100) -> list[dict[str, Any]]:
     if not (str(cfg.get("api_id") or "").isdigit() and cfg.get("api_hash") and cfg.get("session_string")):
         raise bad_request("TG_USER_NOT_LOGGED_IN", "请先完成 Telegram 个人账号登录后再拉取群组与频道列表")
 
-    proxy = _build_telethon_proxy(cfg)
+    proxy = _build_telethon_proxy(db)
 
     async def _fetch() -> list[dict[str, Any]]:
         client = TelegramClient(
@@ -439,7 +448,7 @@ def scan_recent_monitored_messages(
     if not active_chats:
         raise bad_request("TG_USER_NO_CHATS", "请先勾选至少一个要监控的群组或频道")
 
-    proxy = _build_telethon_proxy(cfg)
+    proxy = _build_telethon_proxy(db)
     limit = max(1, min(100, int(limit_per_chat or 20)))
 
     async def _pull() -> list[dict[str, Any]]:
@@ -547,6 +556,8 @@ class TelegramUserMonitorManager:
             t.join(timeout=3.0)
 
     def get_status(self, db: Session | None = None) -> dict[str, Any]:
+        from app.core.outbound import describe_telegram_proxy
+
         logged_in = False
         enabled = False
         monitored = self._monitored_count
@@ -555,6 +566,7 @@ class TelegramUserMonitorManager:
             enabled = bool(cfg.get("enabled"))
             logged_in = bool(str(cfg.get("session_string") or "").strip())
             monitored = sum(1 for c in (cfg.get("monitored_chats") or []) if c.get("enabled", True))
+        proxy_source, proxy_summary = describe_telegram_proxy(db)
         return {
             "telethon_available": is_telethon_available(),
             "enabled": enabled,
@@ -565,6 +577,8 @@ class TelegramUserMonitorManager:
             "captured_count": self._captured_count,
             "last_event_at": self._last_event_at,
             "last_error": self._last_error,
+            "proxy_source": proxy_source,
+            "proxy_summary": proxy_summary,
         }
 
     def _run(self) -> None:
@@ -602,7 +616,8 @@ class TelegramUserMonitorManager:
 
     async def _listen_loop(self, cfg: dict[str, Any], active_chats: list[dict[str, Any]]) -> None:
         TelegramClient, events, StringSession, _ = _require_telethon()
-        proxy = _build_telethon_proxy(cfg)
+        with SessionLocal() as proxy_db:
+            proxy = _build_telethon_proxy(proxy_db)
         chat_targets: list[Any] = []
         chat_title_map: dict[str, str] = {}
         for c in active_chats:

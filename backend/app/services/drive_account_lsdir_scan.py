@@ -50,6 +50,8 @@ from app.services.dl302_settings import (
     extract_dl302_cache_base_path,
     extract_dl302_cache_base_paths,
     extract_dl302_static_cache_base_path,
+    extract_dl302_strm_scan_base_path,
+    extract_dl302_strm_scan_base_paths,
     get_or_create_dl302_setting,
     load_dl302_config,
 )
@@ -537,9 +539,17 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
                 "static_queued": False,
                 "static_skipped_reason": "account_not_found",
             }
-        base_paths = extract_dl302_cache_base_paths(account)
+        base_paths = extract_dl302_cache_base_paths(account) or extract_dl302_strm_scan_base_paths(account)
         base_path = base_paths[0] if base_paths else None
         static_base_path = extract_dl302_static_cache_base_path(account)
+        static_cache_empty = False
+        if static_base_path:
+            static_freshness = get_drive_account_lsdir_cache_subtree_freshness(
+                db,
+                account_id=account_key,
+                full_path=static_base_path,
+            )
+            static_cache_empty = int(static_freshness.get("total") or 0) == 0
         prev_paths = (
             _normalize_account_posix_paths(old_base_paths)
             if old_base_paths is not None
@@ -605,6 +615,7 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
         }
 
     request_static = bool(rescan_static or rebuild_static)
+    effective_allow_static = bool(request_static or static_cache_empty)
     queued = False
     if rebuild_dynamic and len(base_paths) > 1:
         # 多根目录统一走全量扫描入口，覆盖账号全部同步根目录
@@ -616,10 +627,10 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
             relative_dir_paths=None,
             recursive_savepath=True,
             source=source,
-            allow_static_path_rescan=request_static,
-            include_static_base=request_static,
+            allow_static_path_rescan=effective_allow_static,
+            include_static_base=effective_allow_static,
         )
-    elif request_static and static_base_path:
+    elif effective_allow_static and static_base_path:
         queued = trigger_drive_account_lsdir_targeted_scan(
             account_key,
             savepath=static_base_path,
@@ -1029,13 +1040,28 @@ def recover_incomplete_drive_account_lsdir_scans(source: str = "startup.recover_
     queued = 0
     skipped = 0
     for account in accounts:
-        base_path = extract_dl302_cache_base_path(account)
+        base_path = (
+            extract_dl302_cache_base_path(account)
+            or extract_dl302_strm_scan_base_path(account)
+            or extract_dl302_static_cache_base_path(account)
+        )
         if not base_path:
             continue
+        static_base_path = extract_dl302_static_cache_base_path(account)
         checked += 1
         state = load_lsdir_scan_state(int(account.id), str(account.drive_type or ""))
         with SessionLocal() as db:
             freshness = get_drive_account_lsdir_cache_subtree_freshness(db, account_id=int(account.id), full_path=base_path)
+            static_total = (
+                int(
+                    get_drive_account_lsdir_cache_subtree_freshness(
+                        db, account_id=int(account.id), full_path=static_base_path
+                    ).get("total")
+                    or 0
+                )
+                if static_base_path
+                else 0
+            )
         total = int(freshness.get("total") or 0)
         if state is None and total > 0:
             mark_lsdir_scan_completed(
@@ -1046,7 +1072,9 @@ def recover_incomplete_drive_account_lsdir_scans(source: str = "startup.recover_
             )
             skipped += 1
             continue
-        if not should_rescan_lsdir_path(
+        # 若目录缓存为空（首次部署或曾因 static_lsdir_cache_path==lsdir_cache_path 导致空扫），强制执行首次完整扫描
+        need_initial_static_scan = bool(total == 0 or (static_base_path and static_total == 0))
+        if not need_initial_static_scan and not should_rescan_lsdir_path(
             int(account.id),
             str(account.drive_type or ""),
             base_path=base_path,
@@ -1060,8 +1088,8 @@ def recover_incomplete_drive_account_lsdir_scans(source: str = "startup.recover_
             relative_dir_paths=None,
             source=source,
             recursive_savepath=True,
-            allow_static_path_rescan=False,
-            include_static_base=False,
+            allow_static_path_rescan=need_initial_static_scan,
+            include_static_base=bool(static_base_path and static_total == 0),
         )
         if ok:
             queued += 1
@@ -1270,6 +1298,43 @@ def _scan_drive_account_targeted_worker(
                 include_static_base=include_static_base,
                 include_cas_root_dir=True,
             )
+            if not target_specs and not allow_static_path_rescan:
+                # 兜底：若目标路径因与 static_lsdir_cache_path 重叠被全部过滤，且该路径当前缓存条目为 0，自动放行首次扫描
+                static_base = _normalize_optional_scan_path(context.lsdir_scope.get("static_cache_base_path"))
+                if static_base:
+                    with SessionLocal() as check_db:
+                        st_total = int(
+                            get_drive_account_lsdir_cache_subtree_freshness(
+                                check_db, account_id=context.account_id, full_path=static_base
+                            ).get("total")
+                            or 0
+                        )
+                    if st_total == 0:
+                        logger.info(
+                            "drive account lsdir targeted scan auto-enabled initial static scan account_id=%s source=%s static_path=%s",
+                            account_id,
+                            source,
+                            static_base,
+                        )
+                        target_specs = _build_requested_target_specs(
+                            savepath=savepath,
+                            relative_dir_paths=relative_dir_paths,
+                            recursive_savepath=recursive_savepath,
+                            lsdir_scope=context.lsdir_scope,
+                            allow_static_path_rescan=True,
+                            include_static_base=include_static_base,
+                            include_cas_root_dir=True,
+                        )
+            if not target_specs:
+                logger.warning(
+                    "drive account lsdir targeted scan has empty target_paths account_id=%s account_name=%s source=%s savepath=%s static_base=%s allow_static=%s",
+                    account_id,
+                    context.account_name,
+                    source,
+                    savepath,
+                    context.lsdir_scope.get("static_cache_base_path"),
+                    allow_static_path_rescan,
+                )
             stats = _refresh_account_paths(
                 account_id=context.account_id,
                 drive_type=context.drive_type,

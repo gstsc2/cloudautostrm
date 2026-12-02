@@ -270,6 +270,17 @@ def create_drive_account(db: Session, **payload) -> DriveAccount:
     account.config_json = json.dumps(config, ensure_ascii=False)
     db.add(account)
     db.flush()
+    _write_drive_account_oplog(
+        db,
+        action="create",
+        status="success",
+        account_id=int(account.id),
+        account_name=account.name,
+        drive_type=account.drive_type,
+        stage="create",
+        config=config,
+        extra={"enabled": bool(account.enabled), "is_default": bool(account.is_default), "priority": priority},
+    )
     if account.is_default:
         set_default_drive_account(db, account.id)
     return account
@@ -316,6 +327,18 @@ def update_drive_account(db: Session, account_id: int, **payload) -> DriveAccoun
             extra={"before": old_name, "after": new_name, "refs": refs_updated},
         )
     setattr(account, "_refs_updated", refs_updated)
+    changed_fields = sorted(str(k) for k, v in payload.items() if v is not None)
+    _write_drive_account_oplog(
+        db,
+        action="update",
+        status="success",
+        account_id=int(account.id),
+        account_name=account.name,
+        drive_type=account.drive_type,
+        stage="update",
+        config=resolve_drive_account_config(account),
+        extra={"changed_fields": changed_fields},
+    )
     db.flush()
     if payload.get('is_default'):
         set_default_drive_account(db, account.id)
@@ -325,6 +348,16 @@ def update_drive_account(db: Session, account_id: int, **payload) -> DriveAccoun
 def set_drive_account_enabled(db: Session, account_id: int, enabled: bool) -> DriveAccount:
     account = get_drive_account(db, account_id)
     account.enabled = enabled
+    _write_drive_account_oplog(
+        db,
+        action="set_status",
+        status="success",
+        account_id=int(account.id),
+        account_name=account.name,
+        drive_type=account.drive_type,
+        stage="status",
+        extra={"enabled": bool(enabled), "label": "启用账号" if enabled else "禁用账号"},
+    )
     return account
 
 
@@ -337,6 +370,16 @@ def set_default_drive_account(db: Session, account_id: int) -> DriveAccount:
     )
     for item in items:
         item.is_default = item.id == account.id
+    _write_drive_account_oplog(
+        db,
+        action="set_default",
+        status="success",
+        account_id=int(account.id),
+        account_name=account.name,
+        drive_type=account.drive_type,
+        stage="default",
+        extra={"drive_type": account.drive_type},
+    )
     return account
 
 
@@ -365,6 +408,16 @@ def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -
                 if cnt > 0:
                     disabled[label] = cnt
     db.execute(delete(DriveAccountLsdirCache).where(DriveAccountLsdirCache.account_id == account_id))
+    _write_drive_account_oplog(
+        db,
+        action="delete",
+        status="success",
+        account_id=int(account.id),
+        account_name=account.name,
+        drive_type=account.drive_type,
+        stage="delete",
+        extra={"force": bool(force), "disabled_refs": disabled},
+    )
     db.delete(account)
     return {"ok": True, "refs": refs, "disabled": disabled}
 
@@ -414,11 +467,31 @@ def probe_drive_account(db: Session, account_id: int) -> DriveAccount:
     return get_drive_account(db, account_id)
 
 
-def sign_in_drive_account(db: Session, account_id: int) -> dict[str, Any]:
+def sign_in_drive_account(db: Session, account_id: int, *, trigger: str = "api") -> dict[str, Any]:
     with SessionLocal() as rdb:
         snapshot = _load_drive_account_snapshot(rdb, account_id)
     runtime_config = AdapterRegistry.parse_config_json(snapshot.drive_type, snapshot.config_json, snapshot.cookie)
     runtime_cookie = AdapterRegistry.serialize_config(snapshot.drive_type, runtime_config)
+
+    def _log_signin(status: str, message: str, *, error_class: str = "", extra: dict[str, Any] | None = None) -> None:
+        with SessionLocal() as ldb:
+            _write_drive_account_oplog(
+                ldb,
+                action="sign_in",
+                status=status,
+                account_id=snapshot.id,
+                account_name=snapshot.name,
+                drive_type=snapshot.drive_type,
+                stage="sign_in",
+                trigger=trigger,
+                error_class=error_class,
+                error_message=message if status != "success" else None,
+                summary_override=f"[{snapshot.drive_type}] {snapshot.name} 签到{'成功' if status == 'success' else '失败'}：{message[:160]}",
+                config=runtime_config,
+                extra=extra,
+            )
+            ldb.commit()
+
     adapter = AdapterFactory.create_adapter(
         snapshot.drive_type,
         runtime_cookie,
@@ -426,12 +499,25 @@ def sign_in_drive_account(db: Session, account_id: int) -> dict[str, Any]:
         account_name=snapshot.name,
     )
     if adapter is None:
+        _log_signin("failed", "驱动实例创建失败", error_class="AdapterCreateFailed")
         raise bad_request("DRIVE_SIGNIN_FAILED", "驱动实例创建失败")
-    result = adapter.sign_in()
+    try:
+        result = adapter.sign_in()
+    except Exception as exc:
+        _log_signin("failed", str(exc) or "签到调用异常", error_class=type(exc).__name__)
+        raise bad_request("DRIVE_SIGNIN_FAILED", f"签到异常：{exc}") from exc
     if not isinstance(result, dict) or not result.get("supported"):
+        _log_signin("skipped", "该网盘暂不支持签到", error_class="Unsupported")
         raise bad_request("DRIVE_SIGNIN_UNSUPPORTED", "该网盘暂不支持签到")
     if not result.get("ok", True):
-        raise bad_request("DRIVE_SIGNIN_FAILED", result.get("message") or "签到失败", detail=str(result.get("reward") or result.get("message") or ""))
+        err_msg = str(result.get("message") or "签到失败")
+        _log_signin(
+            "failed",
+            err_msg,
+            error_class="SignInFailed",
+            extra={"reward": result.get("reward"), "raw_summary": (result.get("raw") or {}).get("summary_message") if isinstance(result.get("raw"), dict) else None},
+        )
+        raise bad_request("DRIVE_SIGNIN_FAILED", err_msg, detail=str(result.get("reward") or err_msg))
     config_snapshot = merge_runtime_account_config_values(snapshot.drive_type, snapshot.config_json, snapshot.cookie, adapter.export_runtime_config())
     if isinstance(config_snapshot, dict) and config_snapshot:
         with SessionLocal() as wdb:
@@ -440,6 +526,9 @@ def sign_in_drive_account(db: Session, account_id: int) -> dict[str, Any]:
             account.cookie = AdapterRegistry.serialize_config(snapshot.drive_type, config_snapshot)
             wdb.commit()
         db.expire_all()
+    raw_summary = (result.get("raw") or {}).get("summary_message") if isinstance(result.get("raw"), dict) else None
+    ok_msg = str(raw_summary or result.get("message") or "签到成功")
+    _log_signin("success", ok_msg, extra={"reward": result.get("reward"), "message": result.get("message")})
     return result
 
 
@@ -547,6 +636,21 @@ def _drive_secret_keys(drive_type: str) -> set[str]:
     return keys
 
 
+_DRIVE_ACTION_LABELS: dict[str, str] = {
+    "probe": "连通探测",
+    "sign_in": "账号签到",
+    "create": "新增账号",
+    "update": "更新配置",
+    "rename": "重命名账号",
+    "set_status": "启停状态",
+    "set_default": "设为默认",
+    "delete": "删除账号",
+    "auto_disable": "连续失败自动禁用",
+    "refresh_cache": "目录缓存刷新",
+    "dl2_cooldown": "302 播放冷却",
+}
+
+
 def _write_drive_account_oplog(
     db: Session,
     *,
@@ -559,6 +663,7 @@ def _write_drive_account_oplog(
     trigger: str = "api",
     error_class: str | None = None,
     error_message: str | None = None,
+    summary_override: str | None = None,
     config: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> None:
@@ -590,9 +695,16 @@ def _write_drive_account_oplog(
         if extra:
             detail.update(extra)
         clean_detail = scrub_account_log_detail(detail)
-        summary = f"[{drive_type or 'drive'}] {account_name or ('#' + str(account_id or 0))} {action} {status}"
-        if error_message:
-            summary = f"{summary}: {scrub_sensitive_text(error_message, max_len=140)}"
+        if summary_override:
+            summary = scrub_sensitive_text(summary_override, max_len=500)
+        else:
+            act_label = _DRIVE_ACTION_LABELS.get(action, action)
+            st_label = {"success": "成功", "failed": "失败", "skipped": "跳过"}.get(status, status)
+            summary = f"[{drive_type or 'drive'}] {account_name or ('#' + str(account_id or 0))} {act_label}{st_label}"
+            if extra and action == "set_status" and "label" in extra:
+                summary = f"[{drive_type or 'drive'}] {account_name or ('#' + str(account_id or 0))} {extra['label']}"
+            if error_message:
+                summary = f"{summary}：{scrub_sensitive_text(error_message, max_len=160)}"
         operation_logs.write_operation_log(
             db,
             module="drive_account",
@@ -606,8 +718,44 @@ def _write_drive_account_oplog(
             detail=clean_detail,
             error_message=scrub_sensitive_text(error_message, max_len=500) if status != "success" and error_message else None,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("write drive_account oplog failed action=%s account_id=%s err=%s", action, account_id, exc)
+
+
+def write_drive_account_log(
+    *,
+    action: str,
+    status: str,
+    account_id: int | None = None,
+    account_name: str | None = None,
+    drive_type: str | None = None,
+    stage: str = "runtime",
+    trigger: str = "api",
+    error_class: str | None = None,
+    error_message: str | None = None,
+    summary_override: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """独立短会话写入一条脱敏网盘账号日志，供缓存刷新/302 冷却等异步流程调用。"""
+    try:
+        with SessionLocal() as ldb:
+            _write_drive_account_oplog(
+                ldb,
+                action=action,
+                status=status,
+                account_id=account_id,
+                account_name=account_name,
+                drive_type=drive_type,
+                stage=stage,
+                trigger=trigger,
+                error_class=error_class,
+                error_message=error_message,
+                summary_override=summary_override,
+                extra=extra,
+            )
+            ldb.commit()
+    except Exception as exc:
+        logger.debug("write_drive_account_log failed action=%s err=%s", action, exc)
 
 
 def mask_drive_account_config(drive_type: str, config: dict[str, Any] | None) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import secrets
 import time
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import require_permissions
 from app.core.errors import ApiError
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import SessionLocal, get_db
 from app.services import dl2_reverse_proxy
@@ -26,7 +28,9 @@ from app.services.dl2_redirect import (
     dl2_link_cache,
     dl2_stats,
     get_dl2_cache_ttl,
+    get_dl2_playback_options,
     is_dl2_enabled,
+    is_ip_intranet,
     normalize_dl2_path,
     probe_redirect_head_meta,
     resolve_for_redirect,
@@ -68,6 +72,8 @@ async def dl2_redirect_endpoint(
     request: Request,
     nocache: int = Query(default=0),
     v: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    token: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     _ = v
@@ -77,6 +83,31 @@ async def dl2_redirect_endpoint(
     try:
         if not is_dl2_enabled():
             raise Dl2DisabledError()
+        playback_opts = get_dl2_playback_options(db)
+        expected_token = str(playback_opts.get("dl2_url_token") or "").strip()
+        if expected_token:
+            provided_token = str(token or request.headers.get("x-dl2-token") or "").strip()
+            if not provided_token or not secrets.compare_digest(provided_token, expected_token):
+                raise ApiError(
+                    code="DL2_TOKEN_INVALID",
+                    message="播放直链鉴权 Token 无效或缺失",
+                    http_status=403,
+                )
+
+        raw_q = str(q or "").strip().lower()
+        if raw_q in {"original", "raw", "source"}:
+            eff_quality = ""
+        elif raw_q:
+            eff_quality = raw_q
+        elif bool(playback_opts.get("quark_wan_streaming_enabled")) and drive_key in ("quark", "auto"):
+            client_ip = get_client_ip(request)
+            if not is_ip_intranet(client_ip, playback_opts.get("intranet_cidrs")):
+                eff_quality = str(playback_opts.get("quark_wan_default_quality") or "super").strip().lower()
+            else:
+                eff_quality = ""
+        else:
+            eff_quality = ""
+
         cache_ttl = get_dl2_cache_ttl()
         ua = str(request.headers.get("user-agent") or "")
         clean_path = normalize_dl2_path(path)
@@ -89,6 +120,7 @@ async def dl2_redirect_endpoint(
                 user_agent=ua,
                 nocache=(int(nocache or 0) == 1),
                 is_head=is_head,
+                quality=eff_quality,
             )
         else:
             def _resolve_in_thread():
@@ -100,6 +132,7 @@ async def dl2_redirect_endpoint(
                         user_agent=ua,
                         nocache=(int(nocache or 0) == 1),
                         is_head=is_head,
+                        quality=eff_quality,
                     )
 
             link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
@@ -124,6 +157,7 @@ async def dl2_redirect_endpoint(
                 clean_path=clean_path,
                 account_id=link.account_id,
                 user_agent=ua,
+                quality=eff_quality,
             )
         headers = {
             "Cache-Control": f"private, max-age={cache_ttl}",
@@ -136,6 +170,10 @@ async def dl2_redirect_endpoint(
             "X-DL2-Hop-Ms": f"{hop_ms:.2f}",
             "X-DL2-Account-Id": str(int(link.account_id or 0)),
         }
+        if link.quality:
+            headers["X-DL2-Quality"] = _safe_header_value(link.quality)
+        if link.api_source:
+            headers["X-DL2-Api-Source"] = _safe_header_value(link.api_source)
         if link.mode == "proxy":
             from app.services.dl2_redirect import record_dl2_auth_failure
 
@@ -165,6 +203,7 @@ async def dl2_redirect_endpoint(
                         user_agent=ua,
                         nocache=True,
                         is_head=False,
+                        quality=eff_quality,
                     )
                     active_account["id"] = int(refreshed.account_id or 0)
                     active_account["name"] = str(refreshed.account_name or "")
@@ -185,18 +224,22 @@ async def dl2_redirect_endpoint(
                 refresh_upstream=_refresh_upstream,
             )
         if is_head:
-            total_size, content_type = await asyncio.to_thread(
-                probe_redirect_head_meta,
-                link.url,
-                cached_size=link.size,
-                clean_path=clean_path,
-                user_agent=ua,
-            )
+            is_m3u8 = ".m3u8" in str(link.url or "").lower()
             head_headers = dict(headers)
-            head_headers["Accept-Ranges"] = "bytes"
-            head_headers["Content-Type"] = content_type
-            if total_size is not None and total_size > 0:
-                head_headers["Content-Length"] = str(total_size)
+            if is_m3u8:
+                head_headers["Content-Type"] = "application/vnd.apple.mpegurl"
+            else:
+                total_size, content_type = await asyncio.to_thread(
+                    probe_redirect_head_meta,
+                    link.url,
+                    cached_size=link.size,
+                    clean_path=clean_path,
+                    user_agent=ua,
+                )
+                head_headers["Accept-Ranges"] = "bytes"
+                head_headers["Content-Type"] = content_type
+                if total_size is not None and total_size > 0:
+                    head_headers["Content-Length"] = str(total_size)
             return Response(status_code=200, headers=head_headers)
         return RedirectResponse(url=link.url, status_code=307, headers=headers)
     except Dl2Error as exc:
@@ -275,6 +318,10 @@ def post_dl2_resolve(
         )
         encoded_path = "/".join(quote(seg, safe="-._~") for seg in clean_path.split("/"))
         proxy_url = f"/dl2/{drive_key}/{encoded_path}"
+        playback_opts = get_dl2_playback_options(db)
+        url_token = str(playback_opts.get("dl2_url_token") or "").strip()
+        if url_token:
+            proxy_url = f"{proxy_url}?token={quote(url_token, safe='')}"
         now_ts = time.time()
         spec = DL2_DRIVE_SPECS.get(drive_key)
         fallback_ttl = min(get_dl2_cache_ttl(), spec.default_ttl if spec else 600)

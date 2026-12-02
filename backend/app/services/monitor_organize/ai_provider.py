@@ -46,10 +46,13 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 
 def normalize_base_url(raw: str | None) -> str:
-    """规范化 OpenAI 兼容网关地址：去掉尾斜杠，并容忍用户误贴 `/chat/completions` 后缀。"""
+    """规范化 OpenAI 兼容网关地址：去掉尾斜杠，并容忍用户误贴 `/chat/completions` 或 `/responses` 后缀。"""
     text = str(raw or "").strip().rstrip("/")
-    if text.lower().endswith("/chat/completions"):
-        text = text[: -len("/chat/completions")].rstrip("/")
+    low = text.lower()
+    for suffix in ("/chat/completions", "/responses"):
+        if low.endswith(suffix):
+            text = text[: -len(suffix)].rstrip("/")
+            break
     return text
 
 
@@ -387,6 +390,389 @@ def _extract_json(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def extract_openai_error_detail(response: requests.Response) -> str:
+    """安全提取 OpenAI 兼容网关报错明细（仅取结构化 error.message/code/param，避免回显任意 HTML 响应体）。"""
+    from app.core.net_safety import mask_secrets
+
+    raw_text = str(getattr(response, "text", "") or "").strip()
+    detail = ""
+    body = None
+    json_fn = getattr(response, "json", None)
+    if callable(json_fn):
+        try:
+            body = json_fn()
+        except (ValueError, TypeError):
+            body = None
+    if isinstance(body, dict):
+        err_obj = body.get("error")
+        if isinstance(err_obj, dict):
+            msg = str(err_obj.get("message") or "").strip()
+            code = str(err_obj.get("code") or err_obj.get("type") or "").strip()
+            param = str(err_obj.get("param") or "").strip()
+            parts = [p for p in (msg, f"param={param}" if param else "", f"code={code}" if code else "") if p]
+            detail = " | ".join(parts)
+        elif isinstance(err_obj, str) and err_obj.strip():
+            detail = err_obj.strip()
+        if not detail:
+            for key in ("message", "detail", "msg"):
+                val = body.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail = val.strip()
+                    break
+    elif raw_text and not raw_text.lstrip().startswith("<"):
+        # 非 HTML 短文本（如纯文本网关错误）安全截断
+        detail = re.sub(r"\s+", " ", raw_text)[:180]
+    detail = mask_secrets(detail).strip()
+    if len(detail) > 220:
+        detail = detail[:220] + "..."
+    return detail
+
+
+def _needs_responses_endpoint(status_code: int, err_lower: str, base_url: str) -> bool:
+    if status_code in (400, 404, 422):
+        markers = (
+            "/responses",
+            "responses api",
+            "responses endpoint",
+            "use the responses",
+            "not a chat model",
+            "not supported in the v1/chat/completions",
+            "does not support chat completions",
+            "only supported in v1/responses",
+        )
+        if any(m in err_lower for m in markers):
+            return True
+    if status_code == 404 and "opencode.ai/zen" in base_url.lower():
+        return True
+    return False
+
+
+def _messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """将标准 OpenAI chat messages 转换为 OpenAI Responses API 的 (instructions, input)。"""
+    system_parts: list[str] = []
+    items: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        text = content if isinstance(content, str) else (json.dumps(content, ensure_ascii=False) if content else "")
+        if role == "system":
+            if text.strip():
+                system_parts.append(text.strip())
+            continue
+        if role == "tool":
+            call_id = str(msg.get("tool_call_id") or "").strip()
+            if call_id:
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": text or "{}",
+                    }
+                )
+            else:
+                items.append({"role": "user", "content": text})
+            continue
+        if role == "assistant":
+            if text.strip():
+                items.append({"role": "assistant", "content": text})
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "").strip()
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
+                    items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": str(tc.get("id") or f"call_{len(items)}"),
+                            "name": name,
+                            "arguments": args_str,
+                        }
+                    )
+            continue
+        items.append({"role": "user", "content": text})
+    return "\n\n".join(system_parts), items
+
+
+def _chat_tools_to_responses_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            fn = t["function"]
+            out.append(
+                {
+                    "type": "function",
+                    "name": str(fn.get("name") or ""),
+                    "description": str(fn.get("description") or ""),
+                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+            )
+        elif t.get("type") == "function" and t.get("name"):
+            out.append(dict(t))
+    return out
+
+
+def _normalize_responses_body(body: dict[str, Any], *, fallback_model: str) -> dict[str, Any]:
+    """将 OpenAI Responses API 响应统一转换为标准 Chat Completions `choices` 结构。"""
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+
+    output = body.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip().lower()
+            if itype == "message":
+                for part in item.get("content") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = str(part.get("type") or "").strip().lower()
+                    if ptype in ("output_text", "text") and part.get("text"):
+                        text_parts.append(str(part.get("text")))
+            elif itype == "function_call":
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                raw_args = item.get("arguments")
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
+                tool_calls.append(
+                    {
+                        "id": str(item.get("call_id") or item.get("id") or f"call_{len(tool_calls)}"),
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_str},
+                    }
+                )
+    if not text_parts and isinstance(body.get("output_text"), str) and body["output_text"].strip():
+        text_parts.append(body["output_text"].strip())
+
+    return {
+        "model": str(body.get("model") or fallback_model),
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "\n".join(text_parts).strip(),
+                    "tool_calls": tool_calls,
+                }
+            }
+        ],
+        "usage": body.get("usage") if isinstance(body.get("usage"), dict) else {},
+        "_api_mode": "responses",
+    }
+
+
+def post_openai_compatible(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    timeout: float = DEFAULT_TIMEOUT,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    use_response_format: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    post_fn: Any = None,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """统一 OpenAI 兼容请求器（兼容 OpenCode Zen / 推理模型 / `/responses` 端点）。
+
+    自动处理常见 HTTP 400/404 兼容差异：
+    1. `response_format` 不支持 → 自动移除后重试；
+    2. `max_tokens` 不支持 → 自动切换 `max_completion_tokens`（或移除）重试；
+    3. `temperature` 不支持（如推理模型拒绝 `0.0`）→ 自动移除后重试；
+    4. `tool_choice` 不支持 → 自动移除后重试；`tools` 本身不支持时标记 `meta["tools_unsupported"]=True`；
+    5. 模型强制 `/responses` 端点（如 OpenCode Zen / OpenAI 推理模型）→ 自动转换并回退至 `POST {base_url}/responses`。
+    """
+    meta: dict[str, Any] = {
+        "api_mode": "chat_completions",
+        "status_code": 0,
+        "tools_unsupported": False,
+        "error_detail": "",
+        "adapted": [],
+    }
+    try:
+        safe_base = validate_base_url(base_url)
+    except ValueError as exc:
+        return None, str(exc), meta
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    http_post = post_fn or requests.post
+
+    def _do_post(target_url: str, body_json: dict[str, Any]):
+        try:
+            return http_post(target_url, headers=headers, json=body_json, timeout=timeout, allow_redirects=False)
+        except TypeError as exc:
+            if "allow_redirects" in str(exc):
+                return http_post(target_url, headers=headers, json=body_json, timeout=timeout)
+            raise
+
+    def _call_responses(
+        *,
+        include_temp: bool,
+        include_tools: bool,
+    ) -> tuple[dict[str, Any] | None, str]:
+        resp_url = f"{safe_base}/responses"
+        instructions, inp = _messages_to_responses_input(messages)
+        r_payload: dict[str, Any] = {
+            "model": model,
+            "input": inp if inp else [{"role": "user", "content": "ping"}],
+        }
+        if instructions:
+            r_payload["instructions"] = instructions
+        if max_tokens is not None and max_tokens > 0:
+            r_payload["max_output_tokens"] = int(max_tokens)
+        if include_temp and temperature is not None:
+            r_payload["temperature"] = temperature
+        if include_tools and tools:
+            r_tools = _chat_tools_to_responses_tools(tools)
+            if r_tools:
+                r_payload["tools"] = r_tools
+                if tool_choice is not None:
+                    r_payload["tool_choice"] = tool_choice
+
+        for _attempt in range(3):
+            try:
+                r = _do_post(resp_url, r_payload)
+            except Exception as exc:
+                logger.warning("AI /responses 请求失败：%s", exc)
+                return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
+            meta["status_code"] = r.status_code
+            if 300 <= r.status_code < 400:
+                return None, f"目标接口返回重定向 HTTP {r.status_code}（安全策略已禁止自动跳转）"
+            if r.status_code < 400:
+                try:
+                    raw_body = r.json()
+                    if not isinstance(raw_body, dict):
+                        raise ValueError("non-dict")
+                except (ValueError, TypeError) as exc:
+                    logger.debug("AI /responses JSON 解析失败：%s", exc)
+                    return None, "目标响应不是合法的 OpenAI Responses JSON 格式"
+                meta["api_mode"] = "responses"
+                return _normalize_responses_body(raw_body, fallback_model=model), ""
+
+            detail = extract_openai_error_detail(r)
+            meta["error_detail"] = detail
+            err_low = (detail or r.text or "").lower()
+            retried = False
+            if r.status_code == 400 and "temperature" in r_payload and "temperature" in err_low:
+                r_payload.pop("temperature", None)
+                meta["adapted"].append("drop_temperature")
+                retried = True
+            elif r.status_code == 400 and "max_output_tokens" in r_payload and ("max_output_tokens" in err_low or "max_tokens" in err_low):
+                r_payload.pop("max_output_tokens", None)
+                meta["adapted"].append("drop_max_output_tokens")
+                retried = True
+            elif r.status_code == 400 and "tool_choice" in r_payload and "tool_choice" in err_low:
+                r_payload.pop("tool_choice", None)
+                meta["adapted"].append("drop_tool_choice")
+                retried = True
+            elif r.status_code == 400 and "tools" in r_payload and ("tool" in err_low or "function" in err_low):
+                meta["tools_unsupported"] = True
+                break
+            if not retried:
+                break
+        suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
+        return None, f"网关返回 HTTP {meta['status_code']}{suffix}"
+
+    url = f"{safe_base}/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if max_tokens is not None and max_tokens > 0:
+        payload["max_tokens"] = int(max_tokens)
+    if use_response_format:
+        payload["response_format"] = {"type": "json_object"}
+    if tools:
+        payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+    response: requests.Response | None = None
+    for _attempt in range(5):
+        try:
+            response = _do_post(url, payload)
+        except Exception as exc:
+            logger.warning("AI chat/completions 请求失败：%s", exc)
+            return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）", meta
+
+        meta["status_code"] = response.status_code
+        if 300 <= response.status_code < 400:
+            return None, f"目标接口返回重定向 HTTP {response.status_code}（安全策略已禁止自动跳转）", meta
+
+        if response.status_code < 400:
+            try:
+                body = response.json()
+                if not isinstance(body, dict) or not isinstance(body.get("choices"), list):
+                    raise ValueError("缺少 choices 字段")
+            except (ValueError, TypeError) as exc:
+                logger.debug("AI chat/completions JSON 解析失败：%s", exc)
+                return None, "目标响应不是合法的 OpenAI Chat Completions JSON 格式", meta
+            return body, "", meta
+
+        detail = extract_openai_error_detail(response)
+        meta["error_detail"] = detail
+        err_low = (detail or response.text or "").lower()
+
+        # 优先检测是否需要切换到 /responses 端点（OpenCode Zen / OpenAI 新推理模型）
+        if _needs_responses_endpoint(response.status_code, err_low, safe_base):
+            meta["adapted"].append("responses_api")
+            norm_data, resp_err = _call_responses(
+                include_temp=("temperature" in payload),
+                include_tools=bool(tools),
+            )
+            return norm_data, resp_err, meta
+
+        if response.status_code in (400, 422):
+            if "response_format" in payload and "response_format" in err_low:
+                payload.pop("response_format", None)
+                meta["adapted"].append("drop_response_format")
+                continue
+            if "max_tokens" in payload and ("max_tokens" in err_low or "max_completion_tokens" in err_low):
+                val = payload.pop("max_tokens")
+                if "max_completion_tokens" in err_low:
+                    payload["max_completion_tokens"] = val
+                    meta["adapted"].append("max_completion_tokens")
+                else:
+                    meta["adapted"].append("drop_max_tokens")
+                continue
+            if "max_completion_tokens" in payload and "max_completion_tokens" in err_low:
+                payload.pop("max_completion_tokens", None)
+                meta["adapted"].append("drop_max_completion_tokens")
+                continue
+            if "temperature" in payload and "temperature" in err_low:
+                payload.pop("temperature", None)
+                meta["adapted"].append("drop_temperature")
+                continue
+            if "tool_choice" in payload and "tool_choice" in err_low:
+                payload.pop("tool_choice", None)
+                meta["adapted"].append("drop_tool_choice")
+                continue
+            if "tools" in payload and ("tool" in err_low or "function" in err_low):
+                meta["tools_unsupported"] = True
+                break
+        break
+
+    suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
+    return None, f"网关返回 HTTP {meta['status_code']}{suffix}", meta
+
+
 def _post_chat_completions(
     cfg: AIConfig,
     messages: list[dict[str, str]],
@@ -395,7 +781,7 @@ def _post_chat_completions(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     use_response_format: bool = True,
 ) -> tuple[requests.Response | None, str]:
-    """发一次 OpenAI 兼容 chat/completions；若网关报 response_format 不支持则自动不带它重试一次。"""
+    """保留旧内部签名兼容；新逻辑统一走 `post_openai_compatible`。"""
     try:
         safe_base = validate_base_url(cfg.base_url)
     except ValueError as exc:
@@ -445,17 +831,21 @@ def chat_json(
     if not cfg.available:
         return None
 
-    response, err = _post_chat_completions(cfg, messages, temperature=temperature, max_tokens=max_tokens)
-    if response is None:
+    body, err, _meta = post_openai_compatible(
+        base_url=cfg.base_url,
+        api_key=cfg.api_key,
+        model=cfg.model,
+        messages=messages,
+        timeout=cfg.timeout,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        use_response_format=True,
+    )
+    if body is None:
         logger.warning("AI %s（降级继续）", err)
         return None
 
-    if response.status_code >= 400:
-        logger.warning("AI 返回 %s（降级继续）：%s", response.status_code, (response.text or "")[:300])
-        return None
-
     try:
-        body = response.json()
         content = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     except Exception as exc:
         logger.warning("AI 响应解析失败（降级继续）：%s", exc)
@@ -483,66 +873,41 @@ def test_ai_connection(config: AIConfig) -> dict[str, Any]:
         msg = "请先填写 API Key（或配置对应环境变量）"
         return {"ok": False, "latency_ms": 0, "model": model, "sample": "", "error": msg, "message": msg, "raw_reply": "", "parsed": None}
 
-    probe_cfg = AIConfig(
-        enabled=True,
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        timeout=min(float(config.timeout or 20.0), 20.0),
-    )
     probe_messages = [{"role": "user", "content": '只回 JSON：{"ping":1}'}]
     started = time.perf_counter()
-    response, err = _post_chat_completions(
-        probe_cfg,
-        probe_messages,
+    body, err, meta = post_openai_compatible(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        messages=probe_messages,
+        timeout=min(float(config.timeout or 20.0), 20.0),
         temperature=0.0,
         max_tokens=32,
         use_response_format=False,
     )
     latency_ms = int((time.perf_counter() - started) * 1000)
 
-    if response is None:
-        return {"ok": False, "latency_ms": latency_ms, "model": model, "sample": "", "error": err, "message": err, "raw_reply": "", "parsed": None}
-
-    if response.status_code >= 400:
-        # 不直接回显任意远端响应体，避免被利用为 SSRF 响应读取器
-        msg = f"网关返回 HTTP {response.status_code}（请检查 API Key、模型名与接口权限）"
+    if body is None:
         return {
             "ok": False,
             "latency_ms": latency_ms,
             "model": model,
             "sample": "",
-            "error": msg,
-            "message": msg,
+            "error": err,
+            "message": err,
             "raw_reply": "",
             "parsed": None,
         }
 
-    try:
-        body = response.json()
-        if not isinstance(body, dict) or not isinstance(body.get("choices"), list):
-            raise ValueError("缺少 choices 字段")
-        content = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-    except Exception:
-        msg = "目标响应不是合法的 OpenAI Chat Completions JSON 格式"
-        return {
-            "ok": False,
-            "latency_ms": latency_ms,
-            "model": model,
-            "sample": "",
-            "error": msg,
-            "message": msg,
-            "raw_reply": "",
-            "parsed": None,
-        }
-
+    content = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     parsed = _extract_json(content)
+    actual_model = str(body.get("model") or model)
     if parsed is None:
         msg = "接口已连通，但模型未返回合法 JSON 对象"
         return {
             "ok": False,
             "latency_ms": latency_ms,
-            "model": str(body.get("model") or model),
+            "model": actual_model,
             "sample": content[:120],
             "error": msg,
             "message": msg,
@@ -550,14 +915,14 @@ def test_ai_connection(config: AIConfig) -> dict[str, Any]:
             "parsed": None,
         }
 
-    actual_model = str(body.get("model") or model)
+    mode_note = "，已自动适配 /responses 接口" if meta.get("api_mode") == "responses" else ""
     return {
         "ok": True,
         "latency_ms": latency_ms,
         "model": actual_model,
         "sample": content[:120],
         "error": None,
-        "message": f"连接成功（耗时 {latency_ms} ms，模型 {actual_model}）",
+        "message": f"连接成功（耗时 {latency_ms} ms，模型 {actual_model}{mode_note}）",
         "raw_reply": content[:120],
         "parsed": parsed,
     }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -8,6 +9,8 @@ from sqlalchemy.orm import Session
 from app.core.errors import bad_request
 from app.core.net_safety import mask_dict_secrets, merge_preserved_secrets, validate_outbound_url
 from app.models.notification_setting import NotificationSetting
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_NOTIFICATION_SETTING_ID = 1
@@ -20,6 +23,7 @@ _NOTIFICATION_URL_KEYS: frozenset[str] = frozenset(
         "GOTIFY_URL",
         "QYWX_ORIGIN",
         "QYWX_KEY",
+        "FSKEY",
         "WEBHOOK_URL",
         "CHRONOCAT_URL",
         "PUSHME_URL",
@@ -52,7 +56,8 @@ def load_notification_config(item: NotificationSetting) -> dict[str, Any]:
         return {}
     try:
         payload = json.loads(item.config_json)
-    except Exception:
+    except Exception as exc:
+        logger.debug("load_notification_config json parse failed: %s", exc)
         return {}
     if not isinstance(payload, dict):
         return {}
@@ -60,9 +65,26 @@ def load_notification_config(item: NotificationSetting) -> dict[str, Any]:
     return payload
 
 
-def get_runtime_notification_config(db: Session) -> dict[str, Any]:
+def get_runtime_notification_config(db: Session, *, include_wecom_agent_fallback: bool = True) -> dict[str, Any]:
     item = get_or_create_notification_setting(db)
-    return load_notification_config(item)
+    cfg = load_notification_config(item)
+    if include_wecom_agent_fallback and not str(cfg.get("QYWX_AM") or "").strip():
+        try:
+            from app.services.wecom_agent import load_wecom_agent_config
+
+            wcfg = load_wecom_agent_config(db)
+            cid = str(wcfg.get("corp_id") or "").strip()
+            sec = str(wcfg.get("corp_secret") or "").strip()
+            aid = str(wcfg.get("agent_id") or "").strip()
+            if cid and sec and aid:
+                touser = str(wcfg.get("default_touser") or "").strip() or "@all"
+                cfg["QYWX_AM"] = f"{cid},{sec},{aid},{touser}"
+                origin = str(wcfg.get("api_origin") or "").strip()
+                if origin and not str(cfg.get("QYWX_ORIGIN") or "").strip():
+                    cfg["QYWX_ORIGIN"] = origin
+        except Exception as exc:  # noqa: BLE001 兜底复用失败不影响通知主流程
+            logger.debug("wecom_agent fallback into notification config skipped: %s", exc)
+    return cfg
 
 
 def update_notification_setting(

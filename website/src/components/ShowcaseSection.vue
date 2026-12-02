@@ -292,7 +292,7 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2 text-sm font-semibold text-[#fffaf0]">
               <Bot class="h-4 w-4 text-[#e6bf73]" />
-              AI 智能体助手 · 24 项真实业务工具调用演示
+              AI 智能体助手 · 32 项真实业务工具调用演示
             </div>
             <span class="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">● Agent Ready</span>
           </div>

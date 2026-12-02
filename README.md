@@ -6,7 +6,7 @@
 
 **10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
 
-[![Version](https://img.shields.io/badge/Version-v2.38.2-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.38.3-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -24,10 +24,10 @@
 >
 > 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
 >
-> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.38.2`**）：
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.38.3`**）：
 > - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302 与 8 MiB 有界窗口流式反代引擎、纯 Python CAS 秒传与 115 原生上传、天翼流式分片直传全面替代；
 > - **云盘 / 本地监控整理 + 后处理链**：规则 / TMDB / AI 三阶识别、`dry_run` 预演强校验、洗版/冗余清理、`.strm → NFO → 刷库 → 通知` 四步闭环；
-> - **效率与运维闭环**：AI 智能体助手（`/agent`，24 工具 + 三档审批）、Telegram Bot & MTProto 监控（`/telegram`）、115 磁力订阅与广告过滤、工作流编排、库内重整（`/tools/library-repair`）、三方差集对账、全站 Fernet 加密与 11 项系统一键自检。
+> - **效率与运维闭环**：AI 智能体助手（`/agent`，32 工具 + 三档审批，支持 OpenCode Zen）、Telegram Bot & MTProto 监控（`/telegram`，统一复用全局出站代理）与企业微信双向收发/菜单合一、115 磁力订阅与广告过滤、工作流编排、库内重整与综艺 Emby 槽位重编（`/tools/library-repair`）、三方差集对账、网盘账号全链路日志抽屉、全站 Fernet 加密与系统一键自检。
 
 > [!CAUTION]
 > ## 免责声明（Disclaimer）
@@ -93,7 +93,7 @@
 - **🗂️ 云盘 & 本地监控整理**：监控网盘暂存目录或宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别后分类重命名；硬校验先 `dry_run` 预演再 `apply` 执行，整理完联动 `strm → nfo → Emby/Plex/飞牛刷库 → 20+ 渠道通知`。
 - **⚡ 纯 Python `/dl2/` 播放 & 原生 CAS 秒传**：移除 Go 二进制，容器瘦身且不锁死内存；真 302 盘零流量走 NAS，夸克/UC 采用 8 MiB 窗口流式反代告别 CDN 限速卡顿；内置 `.cas` 跨盘多源故障转移与 115 / 天翼原生流式跨盘搬运。
 - **🧲 115 磁力/直链离线 + Telegram 抓链**：支持 Torznab（Prowlarr/Jackett）& 磁力 RSS 定时离线并自动过滤广告视频/推广文本（绝不误删字幕与 NFO），`v2.37.8`（D-39）同步放开 115 离线下载 `http`/`https`/`ed2k`/`ftp` 直链与按盘协议隔离校验；支持 Bot（10 键控制台、`/ai` 对话、诊断日志）与个人账号 MTProto（`/telegram`，Session 持久化保活）实时捕获群组频道磁力与网盘链。
-- **🤖 内置 AI 智能体 `/agent` & 企业微信/工作流**：对接 OpenAI 兼容模型即可通过 Web、Telegram Bot 或企业微信自建应用加密回调（`v2.37.13`）远程调度全站 24 项业务工具（删除操作强制确认审批）；可视化画布串联 9 大动作节点自动化编排。
+- **🤖 内置 AI 智能体 `/agent` & 企业微信/工作流**：对接 OpenAI / DeepSeek / OpenCode Zen 等兼容模型即可通过 Web、Telegram Bot 或企业微信自建应用（推送/双向对话收发合一 + 底部自定义菜单）远程调度全站 32 项业务工具（删除操作强制确认审批）；可视化画布串联 9 大动作节点自动化编排。
 - **🛡️ 安全、版本检查与媒体库健康运维**：全网盘凭据 Fernet 加密、RBAC 权限隔离、出站代理分作用域走直连/代理、顶栏 GitHub 直达与零限额版本检查（`/api/health/version-check`）、媒体库健康巡检与 Emby 一键零流量补齐 MediaInfo（`v2.37.13`）、11 项系统探针自检（`/api/health/probes`）与每日 `04:50` 自动快照备份。
 
 ---
@@ -135,7 +135,7 @@ docker run -d \
   -v ~/cloudautostrm/strm:/strm \
   ghcr.io/hufangchao123/cloudautostrm:latest
 ```
-> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.38.2`。
+> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.38.3`。
 
 ### 方式 3：Docker Compose + MySQL 8.0 生产版（大库高并发推荐）
 
@@ -157,7 +157,7 @@ cd cloudautostrm
 # 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
 docker build -t cloudautostrm:latest .
 # 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.38.2
+# sh deploy/build-image.sh --tag v2.38.3
 # 如需使用本地自建镜像启动，在 deploy/.env 中设置 CLOUDAUTOSTRM_IMAGE=cloudautostrm:latest
 ```
 
@@ -203,7 +203,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、声明、功能首页图与使用入口
 ├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.38.2 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.38.3 全版本详细变更日志
 ├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
 ├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

@@ -15,14 +15,14 @@ RUN pnpm build
 
 # ---------- backend deps ----------
 FROM python:3.13-alpine AS backend-builder
-ARG APK_MIRROR=mirrors.aliyun.com
+ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && ok=0 \
-    && for mirror in "${APK_MIRROR}" mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn dl-cdn.alpinelinux.org; do \
+    && for mirror in "${APK_MIRROR}" mirrors.tuna.tsinghua.edu.cn mirrors.aliyun.com dl-cdn.alpinelinux.org; do \
          sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
          && apk add --no-cache build-base libffi-dev openssl-dev && ok=1 && break || true; \
        done \
@@ -50,7 +50,7 @@ CMD ["python", "-m", "pytest", "-q"]
 # ---------- runtime (nginx + uvicorn) ----------
 FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
-ARG APK_MIRROR=mirrors.aliyun.com
+ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ENV TZ=Asia/Shanghai \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -59,7 +59,7 @@ WORKDIR /app
 
 RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && ok=0 \
-    && for mirror in "${APK_MIRROR}" mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn dl-cdn.alpinelinux.org; do \
+    && for mirror in "${APK_MIRROR}" mirrors.tuna.tsinghua.edu.cn mirrors.aliyun.com dl-cdn.alpinelinux.org; do \
          sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
          && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix && ok=1 && break || true; \
        done \
@@ -70,7 +70,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.38.2
+ARG BUILD_TAG=v2.38.3
 LABEL org.opencontainers.image.title="cloudautostrm" \
       org.opencontainers.image.description="网盘自动转存、监控整理、工作流编排、NFO 刮削与 302/STRM 媒体库管理系统" \
       org.opencontainers.image.revision="$BUILD_SHA" \

@@ -87,8 +87,10 @@ function save() {
 
       <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
         <div class="min-w-0">
-          <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用 Guessit 兜底重命名</div>
-          <p class="mt-0.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">当 TMDB 无法命中时，使用 Guessit 解析结果按下方模板兜底重命名。</p>
+          <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用 TMDB 智能兜底重命名</div>
+          <p class="mt-0.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            当追剧任务已关联 TMDB 且未配置自定义正则时生效：常规剧集用 Guessit + 中文季集解析；<strong>综艺优先按 TMDB 播出日期（±2 天容差）与期数精准映射真实 SxxEyy</strong>，并对上/下/加更/纯享自动附加 Emby 多版本后缀（<code class="rounded bg-[hsl(var(--muted))] px-1">- 上</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">- 加更版</code>）防止同集覆盖。
+          </p>
         </div>
         <ToggleSwitch v-model="form.enableGuessitFallbackRename" />
       </div>

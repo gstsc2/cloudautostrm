@@ -153,14 +153,16 @@ def check_workflow_conflicts(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。"""
+    """v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险（O-4: 同步执行步骤参数校验）。"""
     _ = current
+    steps_data = [s.model_dump() for s in payload.steps]
+    engine.validate_workflow_steps(steps_data)
     conflicts = engine.detect_workflow_conflicts(
         db,
         enabled=bool(payload.enabled),
         trigger_type=payload.trigger_type,
         crontab=payload.crontab,
-        steps=[s.model_dump() for s in payload.steps],
+        steps=steps_data,
         include_disabled=True,
     )
     return [WorkflowConflictOut(**c) for c in conflicts]

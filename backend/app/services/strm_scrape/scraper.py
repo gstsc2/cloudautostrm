@@ -328,12 +328,17 @@ def _scrape_single(
 
     parent_dir = full_strm.parent
     stem = full_strm.stem
+    vtags = identify.parse_variety_tags(item.file_name)
+    tmdb_ep = vtags["period_no"] if (isinstance(vtags.get("period_no"), int) and vtags["period_no"] > 0) else item.episode
     proxy_item = SimpleNamespace(
         title=item.title,
         year=item.year,
         season=item.season,
         episode=item.episode,
         tmdb_id=tmdb_id,
+        file_name=item.file_name,
+        target_name=item.file_name,
+        origin_name=item.file_name,
     )
     overwrite = mode == "overwrite"
 
@@ -366,6 +371,7 @@ def _scrape_single(
                         download_episode_thumb=True,
                         season=item.season,
                         episode=item.episode,
+                        tmdb_episode=tmdb_ep,
                         episode_stem=stem,
                     )
     except OSError as exc:

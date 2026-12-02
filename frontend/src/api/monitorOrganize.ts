@@ -25,9 +25,15 @@ import type {
   OrganizeTaskItem,
   OrganizeTaskUpdatePayload,
   PlanItemOverridePayload,
+  RenumberJobStatus,
+  RenumberPayload,
+  RenumberResult,
+  RenumberState,
   RunBoardResult,
   ScanPreviewResult,
   StopTaskResult,
+  VarietyEpisodeMode,
+  VarietyEpisodeModeOut,
 } from '@/types/monitorOrganize'
 
 /** 写操作交给页面自己提示，避免 http 拦截器重复弹错 */
@@ -169,6 +175,54 @@ export async function fetchTaskOverrides(taskId: number) {
 
 export async function deleteTaskOverride(taskId: number, overrideId: number) {
   const { data } = await http.delete<{ ok: boolean }>(`/monitor-organize/tasks/${taskId}/overrides/${overrideId}`, SILENT)
+  return data
+}
+
+// ---------------------------------------------------------------- 综艺集号策略 & 存量重编
+
+export async function fetchEpisodeMode() {
+  const { data } = await http.get<VarietyEpisodeModeOut>('/monitor-organize/episode-mode')
+  return data
+}
+
+export async function updateEpisodeMode(mode: VarietyEpisodeMode) {
+  const { data } = await http.put<VarietyEpisodeModeOut>('/monitor-organize/episode-mode', { mode }, SILENT)
+  return data
+}
+
+export async function renumberVarietyLibrary(payload: RenumberPayload) {
+  const { data } = await http.post<RenumberResult>('/monitor-organize/renumber', payload, {
+    ...SILENT,
+    timeout: SCAN_TIMEOUT_MS,
+  })
+  return data
+}
+
+export async function submitRenumberVarietyJob(payload: RenumberPayload) {
+  const { data } = await http.post<RenumberJobStatus>(
+    '/monitor-organize/renumber',
+    { ...payload, async_mode: true },
+    { ...SILENT, timeout: 30000 },
+  )
+  return data
+}
+
+export async function fetchRenumberState() {
+  const { data } = await http.get<RenumberState>('/monitor-organize/renumber/state', SILENT)
+  return data
+}
+
+export async function fetchRenumberJob(jobId: string) {
+  const { data } = await http.get<RenumberJobStatus>(`/monitor-organize/renumber/jobs/${encodeURIComponent(jobId)}`, SILENT)
+  return data
+}
+
+export async function cancelRenumberJob(jobId: string) {
+  const { data } = await http.post<RenumberJobStatus>(
+    `/monitor-organize/renumber/jobs/${encodeURIComponent(jobId)}/cancel`,
+    {},
+    SILENT,
+  )
   return data
 }
 

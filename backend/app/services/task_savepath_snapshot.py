@@ -205,6 +205,7 @@ def resolve_saved_latest_progress(
         return None, None, None
 
     tv_seasons = _pick_tv_seasons(detail)
+    tv_seasons_full = detail.get("seasons_full") if isinstance(detail.get("seasons_full"), list) else None
     best_key: tuple[int, int] | None = None
     best_name: str | None = None
     for item in files:
@@ -213,7 +214,7 @@ def resolve_saved_latest_progress(
         name = str(item.get("file_name") or "").strip()
         if not name or not _is_video_name(name):
             continue
-        season, episode = guessit_episode_numbers(name, tv_seasons=tv_seasons)
+        season, episode = guessit_episode_numbers(name, tv_seasons=tv_seasons, tv_seasons_full=tv_seasons_full)
         if season is None or episode is None:
             continue
         try:

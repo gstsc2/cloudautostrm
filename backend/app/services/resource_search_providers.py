@@ -1207,7 +1207,13 @@ class JuyingProvider(SearchProvider):
         if not _provider_drive_allowed(drive_type, drive_types, scopes):
             return ProviderResult(items=[], elapsed_ms=0)
         cfg = config or {}
-        server = str(cfg.get("server") or DEFAULT_JUYING_SERVER).strip().rstrip("/") or DEFAULT_JUYING_SERVER
+        raw_server = str(cfg.get("server") or DEFAULT_JUYING_SERVER).strip().rstrip("/") or DEFAULT_JUYING_SERVER
+        try:
+            from app.core.net_safety import validate_outbound_url
+
+            server = validate_outbound_url(raw_server, resolve_dns=True).rstrip("/")
+        except ValueError as exc:
+            return ProviderResult(error=f"聚影站点地址不合法：{exc}", error_class="InvalidConfig", elapsed_ms=0)
         app_id = str(cfg.get("username") or "").strip()
         api_key = str(cfg.get("token") or "").strip()
         if not api_key:
@@ -1253,6 +1259,7 @@ class JuyingProvider(SearchProvider):
                     headers=headers,
                     proxies=proxies,
                     timeout=EXTERNAL_TIMEOUT,
+                    allow_redirects=False,
                 )
                 if r.status_code == 429:
                     return ProviderResult(
@@ -1278,7 +1285,13 @@ class JuyingProvider(SearchProvider):
                         ok_sub, _ = _throttle_authenticated_site("juying")
                         if not ok_sub:
                             break
-                        rr = requests.get(f"{server}/api/dev/movie/{mid}/resources/", headers=headers, proxies=proxies, timeout=(8, 12))
+                        rr = requests.get(
+                            f"{server}/api/dev/movie/{mid}/resources/",
+                            headers=headers,
+                            proxies=proxies,
+                            timeout=(8, 12),
+                            allow_redirects=False,
+                        )
                         if rr.status_code in (401, 403, 429):
                             logger.warning("juying dev detail hit status=%s, aborting fan-out", rr.status_code)
                             break
@@ -1296,6 +1309,7 @@ class JuyingProvider(SearchProvider):
                         headers=headers,
                         proxies=proxies,
                         timeout=EXTERNAL_TIMEOUT,
+                        allow_redirects=False,
                     )
                     if r.status_code == 429:
                         return ProviderResult(
@@ -1337,6 +1351,7 @@ class JuyingProvider(SearchProvider):
                             headers=headers,
                             proxies=proxies,
                             timeout=(8, 12),
+                            allow_redirects=False,
                         )
                         if rr.status_code in (401, 403, 429):
                             logger.warning("juying read detail hit status=%s, aborting fan-out", rr.status_code)
@@ -1475,7 +1490,13 @@ class Re0Provider(SearchProvider):
         if not _provider_drive_allowed(drive_type, drive_types, scopes):
             return ProviderResult(items=[], elapsed_ms=0)
         cfg = config or {}
-        server = str(cfg.get("server") or DEFAULT_RE0_SERVER).strip().rstrip("/") or DEFAULT_RE0_SERVER
+        raw_server = str(cfg.get("server") or DEFAULT_RE0_SERVER).strip().rstrip("/") or DEFAULT_RE0_SERVER
+        try:
+            from app.core.net_safety import validate_outbound_url
+
+            server = validate_outbound_url(raw_server, resolve_dns=True).rstrip("/")
+        except ValueError as exc:
+            return ProviderResult(error=f"RE0 站点地址不合法：{exc}", error_class="InvalidConfig", elapsed_ms=0)
         cred = str(cfg.get("token") or "").strip()
         if not cred:
             return ProviderResult(
@@ -1513,6 +1534,7 @@ class Re0Provider(SearchProvider):
                     headers=headers,
                     proxies=proxies,
                     timeout=EXTERNAL_TIMEOUT,
+                    allow_redirects=False,
                 )
                 if is_cloudflare_challenge_response(r):
                     return ProviderResult(
@@ -1567,6 +1589,7 @@ class Re0Provider(SearchProvider):
                 headers=headers,
                 proxies=proxies,
                 timeout=EXTERNAL_TIMEOUT,
+                allow_redirects=False,
             )
             if is_cloudflare_challenge_response(r):
                 return ProviderResult(
@@ -1602,7 +1625,13 @@ class Re0Provider(SearchProvider):
                 ok_sub, _ = _throttle_authenticated_site("re0")
                 if not ok_sub:
                     break
-                dr = requests.get(f"{server}{dp}", headers=headers, proxies=proxies, timeout=(8, 12))
+                dr = requests.get(
+                    f"{server}{dp}",
+                    headers=headers,
+                    proxies=proxies,
+                    timeout=(8, 12),
+                    allow_redirects=False,
+                )
                 if is_cloudflare_challenge_response(dr) or dr.status_code in (401, 403, 429):
                     logger.warning("re0 detail hit status=%s/cf, aborting fan-out", getattr(dr, "status_code", 0))
                     break

@@ -106,7 +106,9 @@ const runningAsOf = ref<string | null>(null)
 let runningPollTimer: ReturnType<typeof setInterval> | null = null
 const logFilters = reactive({
   module: '',
+  action: '',
   status: '',
+  target_id: '',
   q: '',
   hours: null as number | null,
   page: 1,
@@ -255,7 +257,9 @@ async function loadLogs() {
       const [listRes, sumRes, runRes] = await Promise.all([
         fetchOperationLogs({
           module: logFilters.module || undefined,
+          action: logFilters.action || undefined,
           status: logFilters.status || undefined,
+          target_id: logFilters.target_id.trim() || undefined,
           q: logFilters.q.trim() || undefined,
           hours: logFilters.hours || undefined,
           page: logFilters.page,
@@ -606,9 +610,11 @@ function switchTab(tab: OpsTab) {
 
 function applyRouteQueryFilters() {
   const q = route.query
-  if (typeof q.module === 'string') logFilters.module = q.module
-  if (typeof q.status === 'string') logFilters.status = q.status
-  if (typeof q.q === 'string') logFilters.q = q.q
+  logFilters.module = typeof q.module === 'string' ? q.module : ''
+  logFilters.action = typeof q.action === 'string' ? q.action : ''
+  logFilters.status = typeof q.status === 'string' ? q.status : ''
+  logFilters.target_id = typeof q.target_id === 'string' ? q.target_id : ''
+  logFilters.q = typeof q.q === 'string' ? q.q : ''
   if (typeof q.hours === 'string' && /^\d+$/.test(q.hours.trim())) {
     logFilters.hours = Math.max(1, Math.min(2160, Number(q.hours.trim())))
   } else {
@@ -617,6 +623,22 @@ function applyRouteQueryFilters() {
   if (typeof q.tab === 'string' && (['logs', 'quota', 'probes', 'backup'] as OpsTab[]).includes(q.tab as OpsTab)) {
     activeTab.value = q.tab as OpsTab
   }
+}
+
+function quickSelectModule(mod: string, status = '') {
+  logFilters.module = mod
+  logFilters.status = status
+  logFilters.target_id = ''
+  logFilters.action = ''
+  logFilters.page = 1
+  void loadLogs()
+}
+
+function clearTargetFilter() {
+  logFilters.target_id = ''
+  logFilters.q = ''
+  logFilters.page = 1
+  void loadLogs()
 }
 
 async function maybeAutoAckFromRoute() {
@@ -708,6 +730,41 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="mp-card p-4 space-y-4">
+          <!-- 快捷板块筛选（含一键切到网盘账号日志） -->
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              v-for="pill in [
+                { key: 'all', label: '全部日志', mod: '', st: '' },
+                { key: 'drive', label: '💽 网盘账号', mod: 'drive_account', st: '' },
+                { key: 'organize', label: '📂 监控整理', mod: 'monitor_organize', st: '' },
+                { key: 'notify', label: '🔔 通知推送', mod: 'notify', st: '' },
+                { key: 'failed', label: '⚠️ 仅看失败', mod: logFilters.module, st: 'failed' },
+              ]"
+              :key="pill.key"
+              type="button"
+              class="rounded-full border px-3 py-1 transition-colors cursor-pointer"
+              :class="
+                (pill.key === 'failed'
+                  ? logFilters.status === 'failed'
+                  : logFilters.module === pill.mod && logFilters.status === pill.st)
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] font-medium text-[hsl(var(--primary))]'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+              "
+              @click="quickSelectModule(pill.mod, pill.st)"
+            >
+              {{ pill.label }}
+            </button>
+            <span
+              v-if="logFilters.target_id"
+              class="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-600 dark:text-sky-300"
+            >
+              已限定对象 #{{ logFilters.target_id }}{{ logFilters.q ? ` (${logFilters.q})` : '' }}
+              <button type="button" class="ml-0.5 hover:opacity-75 cursor-pointer" @click="clearTargetFilter">
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+          </div>
+
           <div class="flex flex-wrap items-center gap-2.5">
             <select
               v-model="logFilters.module"

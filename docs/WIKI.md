@@ -2,7 +2,7 @@
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
 > 💬 **官方 Telegram 交流群**：[https://t.me/cloudautostrm](https://t.me/cloudautostrm)  
-> 📌 **适用版本**：`v2.38.2`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260911_ai_agent`）  
+> 📌 **适用版本**：`v2.38.3`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260912_schema_align_bigint`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -17,7 +17,7 @@
 - [06. 纯 Python /dl2/ 8 盘播放引擎、原生 CAS 秒传与 .cas 容灾](#wiki-dl2)（⚡ 302 播放与 CAS 秒传）
 - [07. 网盘三路径区别 · 全流程扫码短信 · 软删隔离与 115 回收站](#wiki-drives)（☁️ 网盘账号与 115 离线）
 - [08. 115 磁力/直链离线（v2.37.8） · 广告清洗 · Telegram 双模监控](#wiki-offline-tg)（🤖 AI、TG 与扩展插件）
-- [09. 内置 AI 智能体（24 工具） · 工作流 · 自定义 Python 插件开发与 5 层护栏](#wiki-agent-plugin)（🤖 AI、TG 与扩展插件）
+- [09. 内置 AI 智能体（32 工具） · 工作流 · 自定义 Python 插件开发与 5 层护栏](#wiki-agent-plugin)（🤖 AI、TG 与扩展插件）
 - [10. 三类本地缓存 · TMDB 定时刷新 · 18 种通知渠道与 OpenList 对接](#wiki-cache-notify)（⚙️ 缓存、通知与搜索配置）
 - [11. 5 段式 Crontab 定时表达式语法、常见例表与 24h 调度日历](#wiki-cron)（⚙️ 缓存、通知与搜索配置）
 - [12. 12 表加密 · D-12 媒体库健康方案 B · 双库迁移与 11 项系统自检](#wiki-ops-security)（🛡️ 安全、双库与运维排障）
@@ -305,13 +305,13 @@ v2.37.8（D-39）起 115 离线下载不再局限于磁力链接！正式按账�
 ---
 
 <a id="wiki-agent-plugin"></a>
-## 09. 内置 AI 智能体（24 工具） · 工作流 · 自定义 Python 插件开发与 5 层护栏
+## 09. 内置 AI 智能体（32 工具） · 工作流 · 自定义 Python 插件开发与 5 层护栏
 
 > 所属分组：**🤖 AI、TG 与扩展插件**
 
-可通过「AI 助手（/agent）」或顶栏悬浮抽屉对话调用 24 项系统能力，也可通过可视化工作流或「设置 → 插件管理」下载模板上传自己的 Python 扩展。
+可通过「AI 助手（/agent）」或顶栏悬浮抽屉对话调用 32 项系统能力，也可通过可视化工作流或「设置 → 插件管理」下载模板上传自己的 Python 扩展。
 
-- AI 智能体 24 项真实工具 & Telegram/企微双向远程调度：支持在 Web /agent、Telegram Bot（/ai 命令与 inline 按钮审批）或企业微信自建应用（v2.37.13 新增纯 Python WXBizMsgCrypt 加密回调，零新依赖）远程调起 24 项工具，涵盖监控整理、库内重整、STRM 刮削/三方对账、/dl2/ 与 CAS 试算、跨盘搬运、追剧审批与 11 项系统自检。
+- AI 智能体 32 项真实工具 & Telegram/企微双向远程调度：支持在 Web /agent、Telegram Bot（/ai 命令与 inline 按钮审批）或企业微信自建应用（支持推送/接收合一配置与底部自定义菜单回调）远程调起 32 项工具，涵盖监控整理、库内重整/综艺槽位重编、STRM 刮削/三方对账、/dl2/ 与 CAS 试算、跨盘搬运、追剧审批、通知与企微双向配置、网盘账号日志/运维及 11 项系统自检。
 - AI 三档安全审批：① read 只读查询与 dry_run=true 始终自动执行；② medium 常规写入（刷缓存/建 STRM/刮削/重命名整理/不删源搬运）可在设置选自动或确认；③ high 高危删除（删片源、搬运删源）强制弹窗人工点击「批准执行」并写审计日志。
 - 自定义插件开发规范：文件名小写字母/数字/下划线（如 my_webhook.py），顶层主类大驼峰（如 MyWebhook），至少实现 task_before / run / task_after 之一；default_config 每行结尾 # 注释自动生成前端配置表单字段，键名含 token/password/secret/cookie 自动加密脱敏；持久化于 data/custom_plugins/ 升级保留。
 - 可视化工作流编排（/workflows）：拖拽串联 9 大模块（扫盘/搜源/转存/整理/STRM/NFO/刷库/CAS/通知），内置 6 层防死循环护栏、10 分钟僵尸锁回收与 lsdir 等待超时平滑降级 partial 继续走后续 STRM。

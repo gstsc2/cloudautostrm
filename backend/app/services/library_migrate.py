@@ -392,6 +392,18 @@ _STREAM_USER_AGENT = (
 )
 
 
+def _load_local_dl2_token() -> str:
+    try:
+        from app.db.session import SessionLocal
+        from app.services.dl2_redirect import get_dl2_playback_options
+
+        with SessionLocal() as s:
+            return str((get_dl2_playback_options(s) or {}).get("dl2_url_token") or "").strip()
+    except Exception as exc:
+        logger.debug("migrate load local dl2_url_token skipped: %s", exc)
+        return ""
+
+
 def _resolve_adapter_direct_url(src_adapter: Any, fid: str) -> str:
     get_dl = getattr(src_adapter, "get_download_url_by_fid", None)
     if not callable(get_dl) or not fid:
@@ -424,20 +436,27 @@ def _open_source_stream(
         ) from exc
 
     stream_headers = {"User-Agent": _STREAM_USER_AGENT}
+    local_dl_headers = dict(stream_headers)
+    dl2_token = _load_local_dl2_token()
+    if dl2_token:
+        local_dl_headers["X-DL2-Token"] = dl2_token
     req_hdr_kwargs: dict[str, Any] = {}
+    local_hdr_kwargs: dict[str, Any] = {}
     try:
         get_sig = inspect.signature(requests.get)
         if "headers" in get_sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values()
         ):
             req_hdr_kwargs["headers"] = stream_headers
+            local_hdr_kwargs["headers"] = local_dl_headers
     except (TypeError, ValueError) as sig_exc:
         logger.debug("inspect requests.get signature skipped: %s", sig_exc)
         req_hdr_kwargs["headers"] = stream_headers
+        local_hdr_kwargs["headers"] = local_dl_headers
 
     for url in dl_urls:
         try:
-            resp = requests.get(url, stream=True, timeout=(15, 180), **req_hdr_kwargs)
+            resp = requests.get(url, stream=True, timeout=(15, 180), **local_hdr_kwargs)
             if resp.status_code == 200:
                 return resp
             last_err = f"HTTP {resp.status_code} ({url})"
@@ -467,6 +486,10 @@ def _read_source_range(
 ) -> bytes:
     """按 HTTP Range 读取源文件指定字节区间（用于 115 initupload status=7 二次校验）。"""
     range_hdr = {"Range": f"bytes={int(start)}-{int(end)}", "User-Agent": _STREAM_USER_AGENT}
+    local_range_hdr = dict(range_hdr)
+    dl2_token = _load_local_dl2_token()
+    if dl2_token:
+        local_range_hdr["X-DL2-Token"] = dl2_token
     try:
         dl_urls = _build_source_dl_urls(src_row, full_path)
     except DetachedInstanceError as exc:
@@ -495,7 +518,7 @@ def _read_source_range(
 
     for url in dl_urls:
         try:
-            with requests.get(url, headers=range_hdr, stream=True, timeout=(15, 30)) as resp:
+            with requests.get(url, headers=local_range_hdr, stream=True, timeout=(15, 30)) as resp:
                 if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
                     data = _read_bounded(resp)
                     if data:

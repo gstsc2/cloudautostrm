@@ -14,25 +14,38 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import logging
 import os
 import re
-from typing import Any
+import threading
+import time
+import uuid
+from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
 from app.extensions.runtime.account_manager import DatabaseAccountManager
-from app.services.monitor_organize import applier
+from app.services.monitor_organize import applier, episode_seq, identify
 
 logger = logging.getLogger(__name__)
 
-# 已带 SxxExx 的文件才参与重编（其它命名交给人）
-_SE_RE = re.compile(r"^(?P<prefix>.*?)[\s._-]*[Ss](?P<season>\d{1,2})[\s._-]*[Ee](?P<ep>\d{1,4})(?P<tail>.*?)(?P<ext>\.[A-Za-z0-9]{2,5})$")
+RENUMBER_STRATEGIES = ("sequential", "slot")
+
+_RENUMBER_LOCK = threading.Lock()
+_RENUMBER_JOBS: dict[str, dict[str, Any]] = {}
+_RENUMBER_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_RENUMBER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="variety-renumber")
+_MAX_RETAINED_RENUMBER_JOBS = 30
+
+# 已带 SxxExx 的文件才参与重编（支持 1–6 位集号，兼容 Emby 槽位如 S01E0301 / S01E112601）
+_SE_RE = re.compile(r"^(?P<prefix>.*?)[\s._-]*[Ss](?P<season>\d{1,2})[\s._-]*[Ee](?P<ep>\d{1,6})(?P<tail>.*?)(?P<ext>\.[A-Za-z0-9]{2,5})$")
 _PERIOD_CN_RE = re.compile(r"第\s*(\d{1,4})\s*期")
 _PERIOD_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[.\-_月](\d{1,2})(?:日)?(?!\d)")
 # 同一「期」内多版本的排序（与 v2.25.1 人工整库时的口径一致）：
-#   有上/下的期：上正片 → 上·沉浸 → 中正片 → 中·沉浸 → 下正片 → 下·沉浸 → 抢鲜 → 加更
-#   无上/下的期：正片 → 沉浸 → 抢鲜 → 加更 → 未删减 → 加长版
+#   有上/下的期：上正片 → 上·沉浸 → 中正片 → 中·沉浸 → 下正片 → 下·沉浸 → 抢先/抢鲜 → 加更
+#   无上/下的期：正片 → 沉浸 → 抢先/抢鲜 → 加更 → 未删减 → 加长版
 _RANK_WITH_PARTS = {
     ("上", ""): 0,
     ("上", "沉浸版"): 1,
@@ -40,15 +53,20 @@ _RANK_WITH_PARTS = {
     ("中", "沉浸版"): 3,
     ("下", ""): 4,
     ("下", "沉浸版"): 5,
+    ("", "抢先版"): 6,
     ("", "抢鲜版"): 6,
     ("", "加更版"): 7,
 }
-_RANK_NO_PARTS = {"": 0, "沉浸版": 1, "抢鲜版": 2, "加更版": 3, "未删减": 4, "加长版": 5}
-_VARIANT_TOKENS = ("抢鲜版", "加更版", "沉浸版", "未删减", "加长版")
+_RANK_NO_PARTS = {"": 0, "沉浸版": 1, "抢先版": 2, "抢鲜版": 2, "加更版": 3, "未删减": 4, "加长版": 5}
+_VARIANT_TOKENS = (
+    "抢先版", "抢鲜版", "加更版", "沉浸版", "纯享版", "会员版", "超前版",
+    "未删减", "加长版", "完整版", "导演剪辑版", "未播版", "舞台版",
+    "加料版", "惊喜版", "彩蛋版", "精简版", "花絮版", "先导片",
+)
 
 
 def _variant_rank(period_items: list[dict[str, Any]], item: dict[str, Any]) -> int:
-    """按「该期是否存在上/下分段」决定版本档位，避免抢鲜/加更插到上/下之前。"""
+    """按「该期是否存在上/下分段」决定版本档位，避免抢先/抢鲜/加更插到上/下之前。"""
     has_parts = any(x["part"] for x in period_items)
     if has_parts:
         if item["part"]:
@@ -58,7 +76,7 @@ def _variant_rank(period_items: list[dict[str, Any]], item: dict[str, Any]) -> i
             # 未覆盖的组合（如「上·抢鲜版」）排在该分段正片之后
             return {"上": 0, "中": 2, "下": 4}.get(item["part"], 6)
         # 同一期里的「整期」文件（无上/下）排在所有分段之后
-        return {("", ""): 6, ("", "沉浸版"): 7, ("", "抢鲜版"): 8, ("", "加更版"): 9}.get(
+        return {("", ""): 6, ("", "沉浸版"): 7, ("", "抢先版"): 8, ("", "抢鲜版"): 8, ("", "加更版"): 9}.get(
             (item["part"], item["variant"]), 9
         )
     return _RANK_NO_PARTS.get(item["variant"], 9)
@@ -115,8 +133,13 @@ def _part_of(name: str) -> str:
     return ""
 
 
-def _plan_dir(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """单个目录内的重编号计划。files: [{fid,name}]；返回 [{fid,old,new,changed}]。"""
+def _plan_dir(files: list[dict[str, Any]], *, strategy: str = "sequential") -> list[dict[str, Any]]:
+    """单个目录内的重编号计划。files: [{fid,name}]；返回 [{fid,old,new,changed}]。
+
+    strategy:
+      - "sequential": 历史连续重编（S01E01..E0N）
+      - "slot": Emby 综艺槽位重编（期号×100 + 档位偏移，如 S01E0301/0310/0330/0340，普通剧集保持原样）
+    """
     parsed: list[dict[str, Any]] = []
     for item in files:
         name = item["name"]
@@ -126,6 +149,7 @@ def _plan_dir(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
         m = _SE_RE.match(name)
         if not m:
             continue
+        vtags = identify.parse_variety_tags(name)
         parsed.append(
             {
                 "fid": item["fid"],
@@ -136,15 +160,70 @@ def _plan_dir(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "tail": m.group("tail"),
                 "ext": m.group("ext"),
                 "period": _period_of(name),
-                "part": _part_of(name),
-                "variant": _variant_of(name),
+                "period_no": vtags["period_no"],
+                "date_period": vtags["date_period"],
+                "part": vtags["part"] or _part_of(name),
+                "variant": vtags["version_tag"] or _variant_of(name),
+                "is_variety_tagged": bool(vtags["is_variety_tagged"]),
             }
         )
     plan: list[dict[str, Any]] = []
     by_season: dict[int, list[dict[str, Any]]] = {}
     for item in parsed:
         by_season.setdefault(item["season"], []).append(item)
+
     for season, group in by_season.items():
+        if strategy == "slot":
+            used_slots: set[int] = set()
+            ordered = sorted(group, key=lambda x: (x["period"], x["ep"], x["old"]))
+            for item in ordered:
+                if not item["is_variety_tagged"]:
+                    plan.append(
+                        {
+                            "fid": item["fid"],
+                            "old": item["old"],
+                            "new": item["old"],
+                            "changed": False,
+                            "reason": "无综艺期号/分段/版本特征，保持原样",
+                        }
+                    )
+                    continue
+                pno = item["period_no"]
+                # 若文件名仅带分段/版本词而无显式「第N期」，回退用原 SxxExx（1..99）作期号
+                if pno is None and item["date_period"] is None and 0 < item["ep"] < 100:
+                    pno = item["ep"]
+                slot = episode_seq.compute_variety_slot_episode(
+                    period_no=pno,
+                    date_period=item["date_period"],
+                    part=item["part"],
+                    version_tag=item["variant"],
+                )
+                if slot is None:
+                    plan.append(
+                        {
+                            "fid": item["fid"],
+                            "old": item["old"],
+                            "new": item["old"],
+                            "changed": False,
+                            "reason": "无法推导槽位集号，跳过",
+                        }
+                    )
+                    continue
+                while slot in used_slots:
+                    slot += 1
+                used_slots.add(slot)
+                new_name = f"{item['prefix']}.S{season:02d}E{slot:04d}{item['tail']}{item['ext']}"
+                plan.append(
+                    {
+                        "fid": item["fid"],
+                        "old": item["old"],
+                        "new": new_name,
+                        "changed": new_name != item["old"],
+                        "reason": "",
+                    }
+                )
+            continue
+
         if len(group) < 2:
             for item in group:
                 plan.append({"fid": item["fid"], "old": item["old"], "new": item["old"], "changed": False, "reason": "同季只有一个文件，跳过"})
@@ -188,21 +267,38 @@ def renumber_variety(
     root: str,
     account_name: str = "",
     dry_run: bool = True,
+    strategy: str = "sequential",
     max_depth: int = 5,
     max_dirs: int = 200,
     stop_after: int = 0,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """扫描 root 下的目录，对「同目录同季 ≥2 个 SxxExx 文件」按 (期号, 上/下, 版本) 重编集号。
+    """扫描 root 下的目录，对存量综艺文件按 sequential（连续重编）或 slot（Emby 槽位编号）重新编号。
 
     dry_run=True（默认）只返回预览，不调用 rename。
+    支持 progress_cb 实时汇报阶段/done/total/当前文件与 cancel_event 安全中止。
     """
     root = str(root or "").strip()
     if not root:
         raise ValueError("root 不能为空")
+    strat = str(strategy or "sequential").strip().lower()
+    if strat not in RENUMBER_STRATEGIES:
+        raise ValueError(f"不支持的重编策略：{strategy}（可选 {'/'.join(RENUMBER_STRATEGIES)}）")
+
+    def _emit(payload: dict[str, Any]) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(payload)
+            except Exception as cb_exc:  # noqa: BLE001 进度回调异常不影响主流程
+                logger.debug("renumber progress_cb error: %s", cb_exc)
+
+    _emit({"stage": "init", "done": 0, "total": 0, "current_file": "", "message": "正在初始化网盘账号连接..."})
+
     name = (account_name or "").strip()
     mgr = DatabaseAccountManager(db, no_login=True)
     if name:
-        adapter = mgr.get_adapter(name) or mgr.get_adapter_for_task({"account_name": name}, allow_inactive=True)
+        adapter = mgr.manager.get_adapter(name) or mgr.get_adapter_for_task({"account_name": name}, allow_inactive=True)
         if adapter is None:
             raise RuntimeError(f"账号不存在或未启用：{name}")
     else:
@@ -222,6 +318,7 @@ def renumber_variety(
             f"网盘账号登录失败：{resolved}（{getattr(adapter, 'last_init_error', '') or '原因未知'}）"
         )
 
+    _emit({"stage": "scan", "done": 0, "total": 0, "current_file": root, "message": f"正在定位网盘目录：{root}"})
     root_fid = applier.path_to_fid(adapter, root)
     if not root_fid:
         raise RuntimeError(f"目录不存在或不可访问：{root}")
@@ -231,12 +328,30 @@ def renumber_variety(
     changed = 0
     skipped = 0
     failed = 0
-    items: list[dict[str, Any]] = []
+    cancelled = False
+    pending: list[dict[str, Any]] = []
 
+    # 阶段 1：扫描目录并计算待改名计划（先算清总待改数，以便阶段 2 展示精确 done/total 进度条）
     queue: list[tuple[str, str, int]] = [(root_fid, root, 0)]
     while queue and dirs_scanned < max_dirs:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         fid, path, depth = queue.pop(0)
         dirs_scanned += 1
+        _emit(
+            {
+                "stage": "scan",
+                "done": dirs_scanned,
+                "total": 0,
+                "current_file": path,
+                "dirs_scanned": dirs_scanned,
+                "files_seen": files_seen,
+                "skipped": skipped,
+                "failed": failed,
+                "message": f"正在扫描目录 ({dirs_scanned})：{path}（已发现待改 {len(pending)} 个）",
+            }
+        )
         try:
             entries = _entries_from_ls(adapter.ls_dir(fid))
         except Exception as exc:  # noqa: BLE001 网盘侧异常逐目录跳过
@@ -246,40 +361,129 @@ def renumber_variety(
         sub_dirs = [e for e in entries if e["is_dir"]]
         plain_files = [{"fid": e["fid"], "name": e["name"]} for e in entries if not e["is_dir"]]
         files_seen += len(plain_files)
-        plan = _plan_dir(plain_files)
+        plan = _plan_dir(plain_files, strategy=strat)
         for row in plan:
             if not row["changed"]:
                 skipped += 1
                 continue
             target = applier.norm_join(path, row["new"])
-            entry = {"dir": path, "old": row["old"], "new": row["new"], "fid": row["fid"], "dst_path": target}
-            if dry_run:
-                items.append(entry)
-                changed += 1
-                continue
-            try:
-                res = adapter.rename(row["fid"], row["new"]) or {}
-                code = res.get("code") if isinstance(res, dict) else 0
-                if code not in (None, 0, "0"):
-                    entry["error"] = str(res.get("message") or res)[:200]
-                    failed += 1
-                else:
-                    changed += 1
-            except Exception as exc:  # noqa: BLE001 单条失败不影响整批
-                entry["error"] = str(exc)[:200]
-                failed += 1
-            items.append(entry)
-            if stop_after and (changed + failed) >= stop_after:
+            pending.append({"dir": path, "old": row["old"], "new": row["new"], "fid": row["fid"], "dst_path": target})
+            if stop_after and len(pending) >= stop_after:
                 break
-        if depth < max_depth:
+        if depth < max_depth and not (stop_after and len(pending) >= stop_after):
             for sub in sub_dirs:
                 queue.append((sub["fid"], applier.norm_join(path, sub["name"]), depth + 1))
-        if stop_after and (changed + failed) >= stop_after:
+        if stop_after and len(pending) >= stop_after:
             break
+
+    if dry_run:
+        changed = len(pending)
+        _emit(
+            {
+                "stage": "done",
+                "done": changed,
+                "total": changed,
+                "current_file": "",
+                "dirs_scanned": dirs_scanned,
+                "files_seen": files_seen,
+                "changed": changed,
+                "skipped": skipped,
+                "failed": failed,
+                "cancelled": cancelled,
+                "message": f"预览完成：扫描 {dirs_scanned} 个目录 / {files_seen} 个文件，待改 {changed} 个",
+            }
+        )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "strategy": strat,
+            "root": root,
+            "account_name": resolved,
+            "dirs_scanned": dirs_scanned,
+            "files_seen": files_seen,
+            "changed": changed,
+            "skipped": skipped,
+            "failed": failed,
+            "cancelled": cancelled,
+            "items": pending[:500],
+        }
+
+    # 阶段 2：逐条执行网盘重命名并实时汇报进度
+    items: list[dict[str, Any]] = []
+    total_to_rename = len(pending)
+    for idx, entry in enumerate(pending, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        pair_text = f"{entry['old']} → {entry['new']}"
+        _emit(
+            {
+                "stage": "rename",
+                "done": idx - 1,
+                "total": total_to_rename,
+                "current_file": pair_text,
+                "dirs_scanned": dirs_scanned,
+                "files_seen": files_seen,
+                "changed": changed,
+                "skipped": skipped,
+                "failed": failed,
+                "message": f"正在重命名 ({idx}/{total_to_rename})：{pair_text}",
+            }
+        )
+        try:
+            res = adapter.rename(entry["fid"], entry["new"]) or {}
+            code = res.get("code") if isinstance(res, dict) else 0
+            if code not in (None, 0, "0"):
+                entry["error"] = str(res.get("message") or res)[:200]
+                failed += 1
+            else:
+                changed += 1
+        except Exception as exc:  # noqa: BLE001 单条失败不影响整批
+            entry["error"] = str(exc)[:200]
+            failed += 1
+        items.append(entry)
+        _emit(
+            {
+                "stage": "rename",
+                "done": idx,
+                "total": total_to_rename,
+                "current_file": pair_text,
+                "dirs_scanned": dirs_scanned,
+                "files_seen": files_seen,
+                "changed": changed,
+                "skipped": skipped,
+                "failed": failed,
+                "recent_items": items[-50:],
+                "message": f"已完成 ({idx}/{total_to_rename})：{pair_text}",
+            }
+        )
+
+    final_msg = (
+        f"已安全停止：已改名 {changed}/{total_to_rename}，跳过 {skipped}，失败 {failed}"
+        if cancelled
+        else f"重编号完成：已改名 {changed}，跳过 {skipped}，失败 {failed}"
+    )
+    _emit(
+        {
+            "stage": "done",
+            "done": len(items),
+            "total": total_to_rename,
+            "current_file": "",
+            "dirs_scanned": dirs_scanned,
+            "files_seen": files_seen,
+            "changed": changed,
+            "skipped": skipped,
+            "failed": failed,
+            "cancelled": cancelled,
+            "recent_items": items[-50:],
+            "message": final_msg,
+        }
+    )
 
     return {
         "ok": True,
-        "dry_run": bool(dry_run),
+        "dry_run": False,
+        "strategy": strat,
         "root": root,
         "account_name": resolved,
         "dirs_scanned": dirs_scanned,
@@ -287,5 +491,222 @@ def renumber_variety(
         "changed": changed,
         "skipped": skipped,
         "failed": failed,
+        "cancelled": cancelled,
         "items": items[:500],
     }
+
+
+def _prune_renumber_jobs_locked() -> None:
+    if len(_RENUMBER_JOBS) <= _MAX_RETAINED_RENUMBER_JOBS:
+        return
+    finished_keys = [
+        (jid, float(job.get("updated_mono") or 0.0))
+        for jid, job in _RENUMBER_JOBS.items()
+        if job.get("finished")
+    ]
+    finished_keys.sort(key=lambda pair: pair[1])
+    overflow = len(_RENUMBER_JOBS) - _MAX_RETAINED_RENUMBER_JOBS
+    for jid, _ in finished_keys[:overflow]:
+        _RENUMBER_JOBS.pop(jid, None)
+        _RENUMBER_CANCEL_EVENTS.pop(jid, None)
+
+
+def _update_renumber_job(job_id: str, **fields: Any) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    now_mono = time.monotonic()
+    with _RENUMBER_LOCK:
+        job = _RENUMBER_JOBS.get(job_id)
+        if job is None:
+            return
+        job.update(fields)
+        job["updated_at"] = now_iso
+        job["updated_mono"] = now_mono
+        _prune_renumber_jobs_locked()
+
+
+def _serialize_renumber_job(job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "job_id": job["job_id"],
+        "action": job["action"],
+        "root": job["root"],
+        "account_name": job.get("account_name") or "",
+        "strategy": job.get("strategy") or "slot",
+        "dry_run": bool(job.get("dry_run")),
+        "status": job["status"],
+        "finished": bool(job.get("finished")),
+        "stage": str(job.get("stage") or ""),
+        "done": int(job.get("done") or 0),
+        "total": int(job.get("total") or 0),
+        "current_file": str(job.get("current_file") or ""),
+        "message": str(job.get("message") or ""),
+        "dirs_scanned": int(job.get("dirs_scanned") or 0),
+        "files_seen": int(job.get("files_seen") or 0),
+        "changed": int(job.get("changed") or 0),
+        "skipped": int(job.get("skipped") or 0),
+        "failed": int(job.get("failed") or 0),
+        "cancelled": bool(job.get("cancelled")),
+        "cancel_requested": bool(job.get("cancel_requested")),
+        "recent_items": list(job.get("recent_items") or []),
+        "error": job.get("error"),
+        "started_at": job.get("started_at"),
+        "updated_at": job.get("updated_at"),
+        "finished_at": job.get("finished_at"),
+    }
+    if include_result:
+        out["result"] = job.get("result")
+    return out
+
+
+def get_renumber_state() -> dict[str, Any]:
+    with _RENUMBER_LOCK:
+        active = [
+            _serialize_renumber_job(j, include_result=False)
+            for j in _RENUMBER_JOBS.values()
+            if not j.get("finished")
+        ]
+    return {"running": bool(active), "active_jobs": active}
+
+
+def get_renumber_job(job_id: str) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    clean_id = str(job_id or "").strip()
+    with _RENUMBER_LOCK:
+        job = _RENUMBER_JOBS.get(clean_id)
+        if job is None:
+            raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
+        return _serialize_renumber_job(job, include_result=True)
+
+
+def cancel_renumber_job(job_id: str) -> dict[str, Any]:
+    from app.core.errors import not_found
+
+    clean_id = str(job_id or "").strip()
+    with _RENUMBER_LOCK:
+        job = _RENUMBER_JOBS.get(clean_id)
+        if job is None:
+            raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
+        ev = _RENUMBER_CANCEL_EVENTS.get(clean_id)
+        if ev is not None:
+            ev.set()
+        if not job.get("finished"):
+            job["cancel_requested"] = True
+            job["message"] = "正在安全停止（当前文件改名完成后中止）..."
+            job["updated_at"] = datetime.now(timezone.utc).isoformat()
+            job["updated_mono"] = time.monotonic()
+        return _serialize_renumber_job(job, include_result=False)
+
+
+def submit_renumber_job(
+    *,
+    root: str,
+    account_name: str = "",
+    dry_run: bool = True,
+    strategy: str = "slot",
+    max_depth: int = 5,
+    max_dirs: int = 200,
+    stop_after: int = 0,
+) -> dict[str, Any]:
+    """提交后台存量综艺重编号任务，立即返回 job_id 供前端实时轮询进度与安全停止。"""
+    from app.core.errors import bad_request, conflict
+    from app.db.session import SessionLocal
+
+    clean_root = str(root or "").strip()
+    if not clean_root:
+        raise bad_request("MONITOR_RENUMBER_INVALID", "root 不能为空")
+    strat = str(strategy or "sequential").strip().lower()
+    if strat not in RENUMBER_STRATEGIES:
+        raise bad_request("MONITOR_RENUMBER_INVALID", f"不支持的重编策略：{strategy}（可选 {'/'.join(RENUMBER_STRATEGIES)}）")
+    clean_acct = str(account_name or "").strip()
+    action = "preview" if dry_run else "apply"
+
+    with _RENUMBER_LOCK:
+        for existing in _RENUMBER_JOBS.values():
+            if not existing.get("finished") and existing.get("root") == clean_root and existing.get("account_name") == clean_acct:
+                raise conflict(
+                    "MONITOR_RENUMBER_BUSY",
+                    f"目录 {clean_root} 已有存量综艺重编号任务正在运行（job #{existing.get('job_id')}）",
+                )
+        job_id = uuid.uuid4().hex[:12]
+        cancel_ev = threading.Event()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _RENUMBER_CANCEL_EVENTS[job_id] = cancel_ev
+        _RENUMBER_JOBS[job_id] = {
+            "job_id": job_id,
+            "action": action,
+            "root": clean_root,
+            "account_name": clean_acct,
+            "strategy": strat,
+            "dry_run": bool(dry_run),
+            "status": "running",
+            "finished": False,
+            "stage": "init",
+            "done": 0,
+            "total": 0,
+            "current_file": "",
+            "message": "任务已提交，准备扫描目录...",
+            "dirs_scanned": 0,
+            "files_seen": 0,
+            "changed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "cancelled": False,
+            "cancel_requested": False,
+            "recent_items": [],
+            "result": None,
+            "error": None,
+            "started_at": now_iso,
+            "updated_at": now_iso,
+            "updated_mono": time.monotonic(),
+            "finished_at": None,
+        }
+        _prune_renumber_jobs_locked()
+
+    def _on_progress(payload: dict[str, Any]) -> None:
+        _update_renumber_job(job_id, **payload)
+
+    def _worker() -> None:
+        with SessionLocal() as bg_db:
+            try:
+                res = renumber_variety(
+                    bg_db,
+                    root=clean_root,
+                    account_name=clean_acct,
+                    dry_run=bool(dry_run),
+                    strategy=strat,
+                    max_depth=int(max_depth),
+                    max_dirs=int(max_dirs),
+                    stop_after=int(stop_after),
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_ev,
+                )
+                is_cancelled = bool(res.get("cancelled"))
+                _update_renumber_job(
+                    job_id,
+                    status="cancelled" if is_cancelled else "success",
+                    finished=True,
+                    stage="done",
+                    account_name=str(res.get("account_name") or clean_acct),
+                    dirs_scanned=int(res.get("dirs_scanned") or 0),
+                    files_seen=int(res.get("files_seen") or 0),
+                    changed=int(res.get("changed") or 0),
+                    skipped=int(res.get("skipped") or 0),
+                    failed=int(res.get("failed") or 0),
+                    cancelled=is_cancelled,
+                    result=res,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:  # noqa: BLE001 后台任务异常收敛到 job.error 供前端展示
+                logger.warning("renumber async job failed job_id=%s err=%s", job_id, exc)
+                _update_renumber_job(
+                    job_id,
+                    status="failed",
+                    finished=True,
+                    stage="done",
+                    error=f"重编号失败：{exc}",
+                    message=f"重编号失败：{exc}",
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+    _RENUMBER_EXECUTOR.submit(_worker)
+    return {"ok": True, "async": True, **get_renumber_job(job_id)}

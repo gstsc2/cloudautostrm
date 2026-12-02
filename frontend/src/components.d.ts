@@ -92,6 +92,7 @@ declare module 'vue' {
     Sidebar: typeof import('./components/layout/Sidebar.vue')['default']
     Skeleton: typeof import('./components/ui/skeleton/Skeleton.vue')['default']
     StreamLogDialog: typeof import('./components/business/common/StreamLogDialog.vue')['default']
+    StrmDirectoryPreviewCard: typeof import('./components/business/settings/StrmDirectoryPreviewCard.vue')['default']
     StrmScrapeSection: typeof import('./components/business/scrape/StrmScrapeSection.vue')['default']
     SubreqSection: typeof import('./components/business/settings/SubreqSection.vue')['default']
     SyncFileRow: typeof import('./components/business/sync/SyncFileRow.vue')['default']
@@ -105,6 +106,7 @@ declare module 'vue' {
     Toaster: typeof import('./components/ui/toast/Toaster.vue')['default']
     ToggleSwitch: typeof import('./components/ui/toggle-switch/ToggleSwitch.vue')['default']
     TransferSection: typeof import('./components/business/settings/system/TransferSection.vue')['default']
+    VarietyRenumberPanel: typeof import('./components/business/tools/VarietyRenumberPanel.vue')['default']
     WebPushCard: typeof import('./components/business/settings/WebPushCard.vue')['default']
   }
 }

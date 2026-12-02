@@ -75,7 +75,41 @@ def _serialize_message(row: AgentMessage) -> dict[str, Any]:
     }
 
 
+_SENSITIVE_APPROVAL_TOOLS = frozenset({"update_notification_config", "update_wecom_agent_config"})
+_SENSITIVE_ARG_KEYWORDS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+    "qywx_am",
+    "cookie",
+    "authorization",
+    "aes",
+)
+
+
+def _mask_approval_args(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k or "").strip().lower()
+            if isinstance(v, (dict, list)):
+                out[k] = _mask_approval_args(v)
+            elif any(kw in kl for kw in _SENSITIVE_ARG_KEYWORDS) and str(v or "").strip():
+                out[k] = "***"
+            else:
+                out[k] = v
+        return out
+    if isinstance(value, list):
+        return [_mask_approval_args(item) for item in value]
+    return value
+
+
 def _serialize_approval(row: AgentActionApproval) -> dict[str, Any]:
+    raw_args = _safe_json_loads(row.arguments_json, {})
+    safe_args = _mask_approval_args(raw_args) if str(row.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS else raw_args
     return {
         "id": int(row.id),
         "session_id": int(row.session_id),
@@ -84,7 +118,7 @@ def _serialize_approval(row: AgentActionApproval) -> dict[str, Any]:
         "risk_level": str(row.risk_level),
         "title": str(row.title),
         "summary": row.summary or "",
-        "arguments": _safe_json_loads(row.arguments_json, {}),
+        "arguments": safe_args,
         "status": str(row.status),
         "result": _safe_json_loads(row.result_json, None),
         "decided_at": _utc_iso(row.decided_at),
@@ -302,45 +336,47 @@ def _call_llm_completion(
     messages: list[dict[str, Any]],
     tools_schema: list[dict[str, Any]],
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any], bool]:
-    """调用 OpenAI 兼容 `/chat/completions`，返回 (content, tool_calls, usage_meta, used_fallback)。"""
-    endpoint = f"{cfg.effective_base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {cfg.effective_api_key}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
-        "model": cfg.effective_model,
-        "messages": messages,
-        "temperature": cfg.temperature,
-    }
-    if tools_schema:
-        payload["tools"] = tools_schema
-        payload["tool_choice"] = "auto"
+    """调用 OpenAI 兼容接口（自动适配 `/chat/completions`、`/responses` 及 400 参数差异），返回 (content, tool_calls, usage_meta, used_fallback)。"""
+    from app.services.monitor_organize.ai_provider import post_openai_compatible
 
     started = time.monotonic()
-    resp = requests.post(endpoint, headers=headers, json=payload, timeout=cfg.timeout)
+    data, err, meta_info = post_openai_compatible(
+        base_url=cfg.effective_base_url,
+        api_key=cfg.effective_api_key,
+        model=cfg.effective_model,
+        messages=messages,
+        timeout=cfg.timeout,
+        temperature=cfg.temperature,
+        tools=tools_schema or None,
+        tool_choice="auto" if tools_schema else None,
+        post_fn=requests.post,
+    )
     used_fallback = False
-    if resp.status_code == 400 and tools_schema and "tool" in resp.text.lower():
+    if data is None and tools_schema and meta_info.get("tools_unsupported"):
         # 自动降级到纯文本 JSON 工具调用兼容模式
         logger.warning("AI Agent 网关不支持原生 tools 字段，降级为 JSON 工具调用兼容模式")
         used_fallback = True
         fb_msgs = [dict(m) for m in messages]
         if fb_msgs and fb_msgs[0].get("role") == "system":
             fb_msgs[0]["content"] = _build_system_prompt(cfg, fallback_json_mode=True, tools_schema=tools_schema)
-        fb_payload = {
-            "model": cfg.effective_model,
-            "messages": fb_msgs,
-            "temperature": cfg.temperature,
-        }
-        resp = requests.post(endpoint, headers=headers, json=fb_payload, timeout=cfg.timeout)
+        data, err, meta_info = post_openai_compatible(
+            base_url=cfg.effective_base_url,
+            api_key=cfg.effective_api_key,
+            model=cfg.effective_model,
+            messages=fb_msgs,
+            timeout=cfg.timeout,
+            temperature=cfg.temperature,
+            tools=None,
+            tool_choice=None,
+            post_fn=requests.post,
+        )
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    if resp.status_code >= 400:
+    if data is None:
         raise bad_request(
             "AI_AGENT_UPSTREAM_ERROR",
-            f"大模型接口返回 HTTP {resp.status_code}：{resp.text[:300]}",
+            err or f"大模型接口返回 HTTP {meta_info.get('status_code') or 0}",
         )
-    data = resp.json()
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
         raise bad_request("AI_AGENT_UPSTREAM_ERROR", "大模型返回结果缺少 choices")
@@ -644,6 +680,8 @@ def approve_action(
     if ap is not None:
         ap.status = "executed" if ok_flag else "failed"
         ap.result_json = truncate_tool_output(result)
+        if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS:
+            ap.arguments_json = json.dumps(_mask_approval_args(args), ensure_ascii=False)
 
     audit.write_audit_log(
         db,
@@ -722,6 +760,8 @@ def reject_action(
     ap.decided_by = int(current.user.id)
     ap.decided_at = datetime.utcnow()
     ap.result_json = json.dumps({"ok": False, "rejected": True, "reason": clean_reason}, ensure_ascii=False)
+    if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS:
+        ap.arguments_json = json.dumps(_mask_approval_args(_safe_json_loads(ap.arguments_json, {})), ensure_ascii=False)
 
     audit.write_audit_log(
         db,

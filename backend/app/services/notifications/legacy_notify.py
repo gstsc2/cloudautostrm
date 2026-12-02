@@ -221,17 +221,38 @@ def dingding_bot(title: str, content: str) -> dict[str, object]:
     return _result("dingding", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
 
+def _mask_notify_error(exc: Exception, secret: str = "") -> str:
+    from app.core.net_safety import mask_secrets
+
+    text = mask_secrets(str(exc))
+    sec = str(secret or "").strip()
+    if len(sec) >= 6 and sec in text:
+        text = text.replace(sec, "***")
+    return text
+
+
+def _resolve_feishu_bot_url(raw_key: str) -> str:
+    raw = str(raw_key or "").strip()
+    if raw.lower().startswith(("http://", "https://")):
+        return raw
+    return f"https://open.feishu.cn/open-apis/bot/v2/hook/{urllib.parse.quote(raw, safe='')}"
+
+
 def feishu_bot(title: str, content: str) -> dict[str, object]:
-    if not push_config.get("FSKEY"):
+    raw_key = str(push_config.get("FSKEY") or "").strip()
+    if not raw_key:
         return _result("feishu", False, "not_configured")
 
-    url = f"https://open.feishu.cn/open-apis/bot/v2/hook/{push_config.get('FSKEY')}"
+    url = _resolve_feishu_bot_url(raw_key)
+    err = _check_outbound_url(url)
+    if err:
+        return _result("feishu", False, err)
     headers = {"Content-Type": "application/json"}
     data = {"msg_type": "text", "content": {"text": f"{title}\n\n{content}"}}
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
-        return _result("feishu", False, str(exc))
+        return _result("feishu", False, _mask_notify_error(exc, raw_key))
     ok = response.get("StatusCode") == 0 or response.get("code") == 0
     return _result("feishu", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
@@ -440,11 +461,20 @@ def wecom_app(title: str, content: str) -> dict[str, object]:
     return _result("wecom_app", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
 
+def _resolve_wecom_bot_url(raw_key: str, origin: str = "") -> str:
+    raw = str(raw_key or "").strip()
+    if raw.lower().startswith(("http://", "https://")):
+        return raw
+    base_origin = str(origin or "https://qyapi.weixin.qq.com").strip().rstrip("/") or "https://qyapi.weixin.qq.com"
+    return f"{base_origin}/cgi-bin/webhook/send?key={urllib.parse.quote(raw, safe='')}"
+
+
 def wecom_bot(title: str, content: str) -> dict[str, object]:
-    if not push_config.get("QYWX_KEY"):
+    raw_key = str(push_config.get("QYWX_KEY") or "").strip()
+    if not raw_key:
         return _result("wecom_bot", False, "not_configured")
 
-    url = push_config.get("QYWX_KEY")
+    url = _resolve_wecom_bot_url(raw_key, str(push_config.get("QYWX_ORIGIN") or ""))
     err = _check_outbound_url(url)
     if err:
         return _result("wecom_bot", False, err)
@@ -453,7 +483,7 @@ def wecom_bot(title: str, content: str) -> dict[str, object]:
     try:
         response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
-        return _result("wecom_bot", False, str(exc))
+        return _result("wecom_bot", False, _mask_notify_error(exc, raw_key))
     ok = response.get("errcode") == 0
     return _result("wecom_bot", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
@@ -468,31 +498,11 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
         return _result("telegram", False, err)
     token = push_config.get("TG_BOT_TOKEN")
     chat_id = push_config.get("TG_USER_ID")
-    proxy_host = push_config.get("TG_PROXY_HOST")
-    proxy_port = push_config.get("TG_PROXY_PORT")
-    proxy_auth = push_config.get("TG_PROXY_AUTH")
 
-    if proxy_host and proxy_port:
-        host_raw = str(proxy_host).strip()
-        if "://" in host_raw:
-            scheme, host_only = host_raw.split("://", 1)
-        else:
-            scheme, host_only = "http", host_raw
-        if scheme.lower() not in ("http", "https", "socks5", "socks5h"):
-            return _result("telegram", False, f"不支持的代理协议：{scheme}")
-        try:
-            port_int = int(str(proxy_port).strip())
-        except (TypeError, ValueError):
-            return _result("telegram", False, "代理端口无效")
-        perr = _check_host_port(f"{host_only}:{port_int}", default_port=port_int)
-        if perr:
-            return _result("telegram", False, perr)
-        proxy_url = f"{scheme}://{host_only}:{port_int}"
-        if proxy_auth:
-            proxy_url = f"{scheme}://{proxy_auth}@{host_only}:{port_int}"
-        proxies = {"http": proxy_url, "https": proxy_url}
-    else:
-        proxies = None
+    from app.core.outbound import build_telegram_proxy_url
+
+    global_proxy_url = build_telegram_proxy_url(None, target_url=str(tg_api_host))
+    proxies = {"http": global_proxy_url, "https": global_proxy_url} if global_proxy_url else None
 
     url = f"{tg_api_host}/bot{token}/sendMessage"
     data = {"chat_id": chat_id, "text": f"{title}\n\n{content}"}
@@ -871,6 +881,25 @@ def normalize_channel_id(raw: str | None) -> str:
     if upper in CHANNEL_CODE_TO_ID:
         return CHANNEL_CODE_TO_ID[upper]
     return _func_channel_id(text.lower())
+
+
+def list_configured_channel_ids(config: dict[str, object] | None) -> list[str]:
+    """返回给定配置下已填写凭据的内部 channel_id 列表（不受 __channel_enabled 开关限制，用于单渠道显式测试）。"""
+    with _send_lock:
+        global push_config
+        snapshot = dict(push_config)
+        try:
+            merged = dict(DEFAULT_PUSH_CONFIG)
+            merged.update(config or {})
+            push_config = merged
+            out: list[str] = []
+            for mode in add_notify_function():
+                cid = _func_channel_id(mode.__name__)
+                if cid not in out:
+                    out.append(cid)
+            return out
+        finally:
+            push_config = snapshot
 
 
 def list_enabled_channel_ids(config: dict[str, object] | None) -> list[str]:

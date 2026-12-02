@@ -78,6 +78,16 @@ def put_outbound_proxy(
         detail={"enabled": saved.get("enabled"), "scope": saved.get("scope"), "no_proxy_count": len(saved.get("no_proxy") or [])},
     )
     db.commit()
+    try:
+        from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
+        from app.services.telegram_user_monitor import telegram_user_monitor_manager
+
+        telegram_bot_manager.reload()
+        telegram_user_monitor_manager.reload()
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("outbound proxy reload telegram managers failed: %s", exc)
     return outbound.mask_outbound_proxy_config(saved)
 
 

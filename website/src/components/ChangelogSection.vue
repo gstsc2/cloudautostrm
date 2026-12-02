@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.38.3',
+    tag: '夸克 TV 302 · TG/企微统一 · 综艺槽位 · OpenCode · AI 32 工具',
+    title: '夸克 TV 真 302 与内外网多码率 + /dl/ Token 鉴权 + 旧版 CASX 139 秒传 + STRM 预览 + TG 出站代理/企微菜单合一 + 综艺 Emby 槽位编号 & NFO + OpenCode Zen + 账号日志 + 移动 2026 签到 + 22 项审计（零新迁移）',
+    highlights: [
+      '播放与 CAS / STRM：QuarkAdapter 新增 TV OpenAPI 真 302 与多码率转码流（外网降级原画）、空静态缓存首扫与 _tv_refresh_lock；打通 dl2_url_token 全链路鉴权、Nginx $uri 脱敏与旧版 CASX 迁移 139 本盘 SHA256 秒传；新增 STRM 磁盘 vs 计划目录预览（/api/dl302/strm/preview）',
+      'TG/企微/通知 & AI 32 工具 & OpenCode：TG Bot/MTProto/通知统一复用「设置 → 出站代理」并优化 409 诊断文案；通知页常用置顶并收发合一企微应用与自定义菜单；AI 智能体扩至 32 项工具（新增通知/企微/账号日志与运维）；Issue #3 新增 OpenCode Zen 预设与 /responses + max_completion_tokens 自动回退',
+      '综艺槽位 NFO + 账号日志 + 移动签到 + 验证：新增 variety_episode_mode="slot"（期号×100+档位）与真实期号 NFO/STRM 刮削双链路、修复 Issue #4 renumber_variety 崩溃并支持异步进度与安全停止；补全网盘账号全生命周期日志抽屉与移动 2026 新版签到；关联回归、4 门禁（F823=0/SWALLOW new=0）、OpenAPI 409 路由与 pnpm build 全绿',
+    ],
+  },
+  {
     version: 'v2.38.2',
     tag: '全量复审 20 项缺陷清零收口',
     title: 'v2.38.1 全量复审闭环（5 P1 + 7 P2 + 8 P3）：/dl2/ Failover 缓存键与热链亲和 + SSRF/Fake-IP/脱敏全面加固（零新迁移）',
@@ -260,7 +270,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.38.2）
+                更新记录（最新 v2.38.3）
               </h2>
             </div>
             <button

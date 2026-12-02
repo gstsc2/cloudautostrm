@@ -10,7 +10,7 @@ from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import get_client_ip
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.schemas.drive_account import DriveAccountCreateIn, DriveAccountLsdirCacheRefreshIn, DriveAccountLsdirCacheRefreshOut, DriveAccountLsdirCacheStatusListOut, DriveAccountLsdirCacheStatusOut, DriveAccountOut, DriveAccountStatusIn, DriveAccountUpdateIn, DriveTypeOut
 from app.schemas.drive_account_auth import (
     DriveAccountCaptchaSubmitIn,
@@ -230,6 +230,39 @@ def _request_lsdir_cache_rebuild(
         result.get("static_queued"),
         result.get("static_skipped_reason"),
     )
+    try:
+        with SessionLocal() as ldb:
+            acc = ldb.get(DriveAccount, int(account_id))
+            acc_name = str(acc.name) if acc is not None else f"#{account_id}"
+            acc_type = str(acc.drive_type) if acc is not None else "drive"
+        queued = bool(result.get("queued") or result.get("static_queued"))
+        reason = str(result.get("reason") or result.get("static_skipped_reason") or "")
+        from app.services.drive_accounts import write_drive_account_log
+
+        write_drive_account_log(
+            action="refresh_cache",
+            status="success" if queued else "skipped",
+            account_id=int(account_id),
+            account_name=acc_name,
+            drive_type=acc_type,
+            stage="lsdir_cache",
+            trigger=str(source or "api")[:32],
+            summary_override=(
+                f"[{acc_type}] {acc_name} 目录缓存刷新已入队（目录：{result.get('base_path') or '-'}）"
+                if queued
+                else f"[{acc_type}] {acc_name} 目录缓存刷新已跳过：{reason or '无需重建'}"
+            ),
+            extra={
+                "source": source,
+                "base_path": result.get("base_path"),
+                "cleared": result.get("cleared"),
+                "queued": result.get("queued"),
+                "static_queued": result.get("static_queued"),
+                "reason": reason,
+            },
+        )
+    except Exception as exc:
+        logger.debug("log lsdir cache rebuild skipped account_id=%s err=%s", account_id, exc)
 
 
 def _resolve_qrcode_auth_adapter(drive_type: str):

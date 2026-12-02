@@ -192,6 +192,15 @@ export async function rejectAgentAction(approvalId: number, reason?: string) {
   return data
 }
 
+export interface WecomCallbackDiag {
+  at: string
+  method: string
+  status: string
+  from_user: string
+  msg_preview: string
+  detail: string
+}
+
 export interface WecomAgentConfig {
   enabled: boolean
   corp_id: string
@@ -209,6 +218,7 @@ export interface WecomAgentConfig {
   encoding_aes_key: string
   callback_path: string
   inherited_from_notify: boolean
+  last_callback?: WecomCallbackDiag | null
 }
 
 export async function fetchWecomAgentConfig() {
@@ -228,6 +238,8 @@ export async function updateWecomAgentConfig(payload: {
   allow_all_users?: boolean
   default_touser?: string
   auto_save_links?: boolean
+  sync_notify?: boolean
+  notify_enabled?: boolean
 }) {
   const { data } = await http.put<WecomAgentConfig>('/ai-agent/wecom', payload)
   return data
@@ -237,5 +249,30 @@ export async function testWecomAgentSend(toUser?: string) {
   const { data } = await http.post<{ ok: boolean; message: string }>('/ai-agent/wecom/test', {
     to_user: toUser || undefined,
   })
+  return data
+}
+
+export interface WecomMenuResponse {
+  ok: boolean
+  default_buttons: Array<Record<string, any>>
+  remote_buttons: Array<Record<string, any>> | null
+  remote_error?: string | null
+}
+
+export async function fetchWecomAgentMenu() {
+  const { data } = await http.get<WecomMenuResponse>('/ai-agent/wecom/menu')
+  return data
+}
+
+export async function syncWecomAgentMenu(buttons?: Array<Record<string, any>>) {
+  const { data } = await http.post<{ ok: boolean; buttons: Array<Record<string, any>>; message: string }>(
+    '/ai-agent/wecom/menu/sync',
+    buttons ? { buttons } : {},
+  )
+  return data
+}
+
+export async function deleteWecomAgentMenu() {
+  const { data } = await http.delete<{ ok: boolean; message: string }>('/ai-agent/wecom/menu')
   return data
 }

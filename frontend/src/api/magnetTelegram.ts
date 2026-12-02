@@ -206,6 +206,8 @@ export interface TelegramUserMonitorStatus {
   captured_count: number
   last_event_at: string | null
   last_error: string | null
+  proxy_source?: string
+  proxy_summary?: string
 }
 
 export interface TelegramCaptureItem {

@@ -143,6 +143,7 @@ def test_d7_windowed_proxy_open_range_full_get_416_and_midstream_refresh(monkeyp
 def test_dl2_failover_backup_account_and_dedup_auth_alert(db_session):
     dl2_redirect.dl2_link_cache.clear()
     dl2_redirect.dl2_adapter_cache.clear()
+    dl2_redirect.dl2_account_router.reset()
     dl2_redirect.dl2_stats.reset()
     dl2_redirect.reset_dl2_auth_alert_state()
 

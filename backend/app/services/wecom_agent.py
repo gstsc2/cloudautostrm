@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import base64
 from collections import deque
 import hashlib
@@ -52,9 +53,78 @@ _DEDUP_LOCK = threading.Lock()
 _SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
 _SEEN_MSG_SET: set[str] = set()
 
+_CALLBACK_DIAG_LOCK = threading.Lock()
+_LAST_CALLBACK_DIAG: dict[str, Any] | None = None
+
+
+def _record_wecom_callback(
+    *,
+    method: str,
+    status: str,
+    detail: str,
+    from_user: str = "",
+    msg_preview: str = "",
+) -> None:
+    global _LAST_CALLBACK_DIAG
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "method": str(method or "POST").upper(),
+        "status": str(status or "unknown"),
+        "from_user": str(from_user or ""),
+        "msg_preview": str(msg_preview or "")[:80],
+        "detail": mask_secrets(str(detail or ""))[:260],
+    }
+    with _CALLBACK_DIAG_LOCK:
+        _LAST_CALLBACK_DIAG = entry
+
+
+def get_last_wecom_callback() -> dict[str, Any] | None:
+    with _CALLBACK_DIAG_LOCK:
+        return dict(_LAST_CALLBACK_DIAG) if isinstance(_LAST_CALLBACK_DIAG, dict) else None
+
 _APPROVE_CMD_RE = re.compile(r"^(?:同意|批准|确认|approve)\s*#?(\d+)$", re.I)
 _REJECT_CMD_RE = re.compile(r"^(?:拒绝|取消|reject)\s*#?(\d+)(?:\s+(.*))?$", re.I)
 _RESET_CMDS = {"/new", "/reset", "新对话", "重置对话", "清空对话"}
+
+# 企业微信自建应用默认底部自定义菜单（最多 3 个一级菜单，每个最多 5 个二级菜单）
+DEFAULT_WECOM_MENU_BUTTONS: list[dict[str, Any]] = [
+    {
+        "name": "系统概览",
+        "sub_button": [
+            {"type": "click", "name": "健康检查", "key": "cas_health"},
+            {"type": "click", "name": "媒体库概览", "key": "cas_library"},
+            {"type": "click", "name": "网盘账号空间", "key": "cas_drives"},
+            {"type": "click", "name": "最近运行日志", "key": "cas_logs"},
+        ],
+    },
+    {
+        "name": "追剧整理",
+        "sub_button": [
+            {"type": "click", "name": "我的追剧任务", "key": "cas_drama_tasks"},
+            {"type": "click", "name": "监控整理任务", "key": "cas_organize_tasks"},
+            {"type": "click", "name": "STRM 状态", "key": "cas_strm_status"},
+        ],
+    },
+    {
+        "name": "AI 助手",
+        "sub_button": [
+            {"type": "click", "name": "开始新对话", "key": "cas_new_chat"},
+            {"type": "click", "name": "查看所有能力", "key": "cas_help"},
+        ],
+    },
+]
+
+WECOM_MENU_EVENT_PROMPTS: dict[str, str] = {
+    "cas_health": "请帮我检查当前 cloudautostrm 系统健康状态和各探针是否正常。",
+    "cas_library": "请帮我查看当前媒体库与 Emby/STRM 概览统计。",
+    "cas_drives": "请帮我查看所有已启用的网盘账号状态、剩余空间，以及最近的网盘账号运行日志和异常。",
+    "cas_logs": "请帮我查看最近几条运行日志和是否有报错。",
+    "cas_drama_tasks": "请列出当前正在追更的追剧任务和最近执行状态。",
+    "cas_organize_tasks": "请列出当前的监控整理任务列表及运行状态。",
+    "cas_strm_status": "请查看当前 STRM 生成与 302 播放通道状态。",
+    "cas_new_chat": "/new",
+    "cas_help": "请简明列出你在企业微信里能帮我做的全部操作与常用指令示例。",
+}
 
 
 # =============================================================================
@@ -137,7 +207,7 @@ def decrypt_wecom_message(encoding_aes_key: str, corp_id: str, encrypted_b64: st
 
 
 def _parse_qywx_am(db: Session) -> dict[str, str]:
-    notif = get_runtime_notification_config(db)
+    notif = get_runtime_notification_config(db, include_wecom_agent_fallback=False)
     origin = str(notif.get("QYWX_ORIGIN") or "").strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
     raw_am = str(notif.get("QYWX_AM") or "").strip()
     parts = [p.strip() for p in raw_am.split(",")] if raw_am else []
@@ -227,6 +297,7 @@ def mask_wecom_agent_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "encoding_aes_key": "***" if cfg.get("encoding_aes_key") else "",
         "callback_path": "/api/inbound/wecom",
         "inherited_from_notify": bool(cfg.get("inherited_from_notify")),
+        "last_callback": get_last_wecom_callback(),
     }
 
 
@@ -286,7 +357,31 @@ def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, A
     else:
         row.config_json = data_json
     db.flush()
-    return load_wecom_agent_config(db)
+    merged = load_wecom_agent_config(db)
+
+    # 统一企微应用配置：按需同步凭据到通知设置 QYWX_AM / QYWX_ORIGIN 及 wecom_app 推送开关，消除两处重复填写
+    should_sync_notify = bool(payload.get("sync_notify")) or ("notify_enabled" in payload and payload["notify_enabled"] is not None)
+    if should_sync_notify:
+        from app.services.notifications.settings import update_notification_setting
+
+        notif_cfg = get_runtime_notification_config(db, include_wecom_agent_fallback=False)
+        cid = str(merged.get("corp_id") or "").strip()
+        sec = str(merged.get("corp_secret") or "").strip()
+        aid = str(merged.get("agent_id") or "").strip()
+        touser = str(merged.get("default_touser") or "").strip() or "@all"
+        origin = str(merged.get("api_origin") or "").strip().rstrip("/")
+        if cid and sec and aid:
+            notif_cfg["QYWX_AM"] = f"{cid},{sec},{aid},{touser}"
+        if origin:
+            notif_cfg["QYWX_ORIGIN"] = origin
+        if "notify_enabled" in payload and payload["notify_enabled"] is not None:
+            ch_map = notif_cfg.get("__channel_enabled")
+            ch_map = dict(ch_map) if isinstance(ch_map, dict) else {}
+            ch_map["wecom_app"] = bool(payload["notify_enabled"])
+            notif_cfg["__channel_enabled"] = ch_map
+        update_notification_setting(db, config=notif_cfg)
+
+    return merged
 
 
 # =============================================================================
@@ -413,10 +508,34 @@ def verify_wecom_callback_url(
 ) -> str:
     cfg = load_wecom_agent_config(db)
     if not (cfg.get("token") and cfg.get("encoding_aes_key") and cfg.get("corp_id")):
+        _record_wecom_callback(
+            method="GET",
+            status="not_configured",
+            detail="企微后台发起 URL 校验，但系统尚未完整填写 CorpID / Token / EncodingAESKey",
+        )
         raise ValueError("企业微信回调尚未配置 Token / EncodingAESKey / CorpID")
     if not verify_wecom_signature(cfg["token"], timestamp, nonce, echostr, msg_signature):
+        _record_wecom_callback(
+            method="GET",
+            status="signature_failed",
+            detail="企微后台 URL 校验签名失败（请核对两边填写的 Token 是否完全一致）",
+        )
         raise PermissionError("企业微信回调签名校验失败")
-    return decrypt_wecom_message(cfg["encoding_aes_key"], cfg["corp_id"], echostr)
+    try:
+        plain = decrypt_wecom_message(cfg["encoding_aes_key"], cfg["corp_id"], echostr)
+    except Exception as exc:
+        _record_wecom_callback(
+            method="GET",
+            status="decrypt_failed",
+            detail=f"企微后台 URL 校验解密失败（请核对 EncodingAESKey 与 CorpID）：{exc}",
+        )
+        raise
+    _record_wecom_callback(
+        method="GET",
+        status="verified",
+        detail="企微后台接收消息服务器 URL 校验通过（SHA1 验签与 AES 解密成功）",
+    )
+    return plain
 
 
 def _mark_msg_seen(msg_id: str) -> bool:
@@ -485,6 +604,13 @@ def _process_wecom_text_background(cfg: dict[str, Any], from_user: str, content:
                 reply_text = format_im_agent_reply(res, channel="wecom")
 
             send_wecom_app_text(cfg, to_user=from_user, content=reply_text)
+            _record_wecom_callback(
+                method="POST",
+                status="replied",
+                from_user=from_user,
+                msg_preview=text,
+                detail=f"AI 智能体已处理并成功回推消息给 {from_user}",
+            )
             operation_logs.write_operation_log(
                 db,
                 module="telegram",
@@ -500,10 +626,33 @@ def _process_wecom_text_background(cfg: dict[str, Any], from_user: str, content:
     except Exception as exc:
         safe = mask_secrets(str(exc))[:240]
         logger.warning("wecom agent background process failed user=%s err=%s", from_user, safe)
+        _record_wecom_callback(
+            method="POST",
+            status="reply_failed",
+            from_user=from_user,
+            msg_preview=content.strip(),
+            detail=f"AI 处理或回推企微失败：{safe}",
+        )
+        try:
+            with SessionLocal() as err_db:
+                operation_logs.write_operation_log(
+                    err_db,
+                    module="telegram",
+                    action="wecom_agent",
+                    status="failed",
+                    trigger="webhook",
+                    target_type="wecom_user",
+                    target_id=from_user,
+                    target_name=f"企业微信({from_user})",
+                    summary=f"企微智能体处理/回推失败：{safe[:160]}",
+                )
+                err_db.commit()
+        except Exception as log_exc:
+            logger.debug("wecom failure operation_log write failed: %s", log_exc)
         try:
             send_wecom_app_text(cfg, to_user=from_user, content=f"❌ 处理失败：{safe}")
         except Exception as send_exc:
-            logger.debug("wecom error reply failed: %s", send_exc)
+            logger.warning("wecom error reply send failed user=%s err=%s", from_user, mask_secrets(str(send_exc))[:200])
 
 
 def handle_wecom_callback_post(
@@ -518,8 +667,20 @@ def handle_wecom_callback_post(
     """校验并解密企业微信加密 XML，去重后异步调用 AI 智能体并立即返回 success。"""
     cfg = load_wecom_agent_config(db)
     if not cfg.get("enabled"):
+        logger.warning("wecom callback ignored: wecom_agent_config is disabled")
+        _record_wecom_callback(
+            method="POST",
+            status="disabled",
+            detail="收到企微消息回调，但「双向 AI 对话」开关未开启，已忽略",
+        )
         return {"ok": False, "action": "disabled", "message": "企业微信智能体回调未启用"}
     if not (cfg.get("token") and cfg.get("encoding_aes_key") and cfg.get("corp_id")):
+        logger.warning("wecom callback ignored: missing token/encoding_aes_key/corp_id")
+        _record_wecom_callback(
+            method="POST",
+            status="not_configured",
+            detail="收到企微消息回调，但 CorpID / Token / EncodingAESKey 未填写完整",
+        )
         return {"ok": False, "action": "not_configured", "message": "企业微信回调凭据不完整"}
 
     try:
@@ -527,9 +688,15 @@ def handle_wecom_callback_post(
         enc_el = outer.find("Encrypt")
         encrypt_text = (enc_el.text or "").strip() if enc_el is not None else ""
     except Exception as exc:
+        _record_wecom_callback(method="POST", status="bad_xml", detail=f"解析加密 XML 失败：{exc}")
         raise ValueError(f"解析企业微信加密 XML 失败：{exc}") from exc
 
     if not verify_wecom_signature(cfg["token"], timestamp, nonce, encrypt_text, msg_signature):
+        _record_wecom_callback(
+            method="POST",
+            status="signature_failed",
+            detail="消息签名校验失败（请核对两边 Token 是否一致）",
+        )
         raise PermissionError("企业微信消息签名校验失败")
 
     inner_xml = decrypt_wecom_message(cfg["encoding_aes_key"], cfg["corp_id"], encrypt_text)
@@ -538,19 +705,74 @@ def handle_wecom_callback_post(
     from_user = (inner.findtext("FromUserName") or "").strip()
     content = (inner.findtext("Content") or "").strip()
     msg_id = (inner.findtext("MsgId") or "").strip()
+    create_time = (inner.findtext("CreateTime") or "").strip()
 
-    if msg_type != "text" or not content or not from_user:
+    # 支持企业微信自定义菜单点击事件（MsgType=event, Event=click, EventKey=...）
+    if msg_type == "event":
+        event_name = (inner.findtext("Event") or "").strip().lower()
+        event_key = (inner.findtext("EventKey") or "").strip()
+        if event_name == "click" and event_key and from_user:
+            content = WECOM_MENU_EVENT_PROMPTS.get(event_key, event_key)
+            msg_id = msg_id or f"event:{from_user}:{create_time}:{event_key}"
+        else:
+            _record_wecom_callback(
+                method="POST",
+                status="ignored",
+                from_user=from_user,
+                detail=f"收到企业微信事件（Event={event_name or 'unknown'}），非菜单点击，已忽略",
+            )
+            return {"ok": True, "action": "ignored", "msg_type": msg_type, "event": event_name}
+    elif msg_type != "text" or not content or not from_user:
+        _record_wecom_callback(
+            method="POST",
+            status="ignored",
+            from_user=from_user,
+            detail=f"收到非文本或空消息（MsgType={msg_type or 'unknown'}），已忽略",
+        )
         return {"ok": True, "action": "ignored", "msg_type": msg_type}
 
-    allowed = list(cfg.get("allowed_users") or [])
+    allowed = [str(u).strip() for u in (cfg.get("allowed_users") or []) if str(u).strip()]
+    allowed_lower = {u.lower() for u in allowed}
     allow_all = bool(cfg.get("allow_all_users", False))
-    if not allow_all and (not allowed or from_user not in allowed):
-        logger.info("wecom user %s rejected by whitelist (allowed_count=%d allow_all=%s)", from_user, len(allowed), allow_all)
+    if not allow_all and (not allowed_lower or from_user.lower() not in allowed_lower):
+        detail = (
+            f"用户 {from_user} 未在白名单中且未勾选「允许所有企业成员」（当前白名单 {len(allowed)} 人），消息已安全拦截"
+        )
+        logger.warning("wecom user %s rejected by whitelist (allowed_count=%d allow_all=%s)", from_user, len(allowed), allow_all)
+        _record_wecom_callback(
+            method="POST",
+            status="forbidden_user",
+            from_user=from_user,
+            msg_preview=content,
+            detail=detail,
+        )
+        try:
+            operation_logs.write_operation_log(
+                db,
+                module="telegram",
+                action="wecom_agent",
+                status="failed",
+                trigger="webhook",
+                target_type="wecom_user",
+                target_id=from_user,
+                target_name=f"企业微信({from_user})",
+                summary=detail[:200],
+            )
+            db.commit()
+        except Exception as log_exc:
+            logger.debug("wecom whitelist log write failed: %s", log_exc)
         return {"ok": True, "action": "forbidden_user", "from_user": from_user}
 
     if _mark_msg_seen(msg_id):
         return {"ok": True, "action": "duplicate", "msg_id": msg_id}
 
+    _record_wecom_callback(
+        method="POST",
+        status="queued",
+        from_user=from_user,
+        msg_preview=content,
+        detail=f"已收到 {from_user} 的消息，正在调用 AI 智能体处理...",
+    )
     if sync_for_test:
         _process_wecom_text_background(cfg, from_user, content, msg_id)
     else:
@@ -561,3 +783,100 @@ def handle_wecom_callback_post(
             daemon=True,
         ).start()
     return {"ok": True, "action": "queued", "from_user": from_user, "msg_id": msg_id}
+
+
+# =============================================================================
+# 企业微信自建应用自定义菜单管理（/cgi-bin/menu/create|get|delete）
+# =============================================================================
+
+
+def _require_wecom_menu_creds(cfg: dict[str, Any]) -> tuple[str, str, str, str]:
+    origin = str(cfg.get("api_origin") or _WECOM_DEFAULT_ORIGIN).rstrip("/")
+    corp_id = str(cfg.get("corp_id") or "").strip()
+    corp_secret = str(cfg.get("corp_secret") or "").strip()
+    agent_id = str(cfg.get("agent_id") or "").strip()
+    if not (corp_id and corp_secret and agent_id):
+        raise ValueError("请先填写并保存企业微信应用的 CorpID、AgentId 与 Secret")
+    return origin, corp_id, corp_secret, agent_id
+
+
+def get_wecom_agent_menu(db: Session) -> dict[str, Any]:
+    """返回内置默认菜单模板及当前企业微信应用线上的自定义菜单。"""
+    cfg = load_wecom_agent_config(db)
+    remote_buttons: list[dict[str, Any]] | None = None
+    remote_error: str | None = None
+    if cfg.get("corp_id") and cfg.get("corp_secret") and cfg.get("agent_id"):
+        try:
+            origin, corp_id, corp_secret, agent_id = _require_wecom_menu_creds(cfg)
+            access_token = _get_wecom_access_token(origin, corp_id, corp_secret)
+            resp = requests.get(
+                f"{origin}/cgi-bin/menu/get",
+                params={"access_token": access_token, "agentid": agent_id},
+                timeout=(8, 15),
+                allow_redirects=False,
+            )
+            resp.raise_for_status()
+            data = resp.json() if resp.text else {}
+            if isinstance(data, dict):
+                errcode = int(data.get("errcode") or 0)
+                if errcode == 0 and isinstance(data.get("button"), list):
+                    remote_buttons = data["button"]
+                elif errcode in (46003, 60011):  # 菜单不存在属正常空态
+                    remote_buttons = []
+                else:
+                    remote_error = mask_secrets(str(data.get("errmsg") or f"errcode={errcode}"))[:200]
+        except Exception as exc:
+            remote_error = mask_secrets(str(exc))[:200]
+    return {
+        "ok": True,
+        "default_buttons": DEFAULT_WECOM_MENU_BUTTONS,
+        "remote_buttons": remote_buttons,
+        "remote_error": remote_error,
+    }
+
+
+def sync_wecom_agent_menu(db: Session, *, buttons: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """将默认或自定义菜单下发同步至企业微信自建应用底部菜单栏。"""
+    cfg = load_wecom_agent_config(db)
+    origin, corp_id, corp_secret, agent_id = _require_wecom_menu_creds(cfg)
+    target_buttons = buttons if (isinstance(buttons, list) and len(buttons) > 0) else DEFAULT_WECOM_MENU_BUTTONS
+    if len(target_buttons) > 3:
+        raise ValueError("企业微信自定义菜单最多支持 3 个一级菜单")
+    access_token = _get_wecom_access_token(origin, corp_id, corp_secret)
+    resp = requests.post(
+        f"{origin}/cgi-bin/menu/create",
+        params={"access_token": access_token, "agentid": agent_id},
+        json={"button": target_buttons},
+        timeout=(8, 15),
+        allow_redirects=False,
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.text else {}
+    if not isinstance(data, dict) or int(data.get("errcode") or 0) != 0:
+        errmsg = mask_secrets(str((data or {}).get("errmsg") or f"errcode={(data or {}).get('errcode')}"))[:200]
+        raise RuntimeError(f"同步企业微信菜单失败：{errmsg}")
+    return {
+        "ok": True,
+        "buttons": target_buttons,
+        "message": f"已成功同步 {len(target_buttons)} 组自定义菜单至企业微信应用（若微信端未立即刷新，退出应用聊天窗口重新进入即可看到）",
+    }
+
+
+def delete_wecom_agent_menu(db: Session) -> dict[str, Any]:
+    """清空企业微信自建应用的自定义菜单。"""
+    cfg = load_wecom_agent_config(db)
+    origin, corp_id, corp_secret, agent_id = _require_wecom_menu_creds(cfg)
+    access_token = _get_wecom_access_token(origin, corp_id, corp_secret)
+    resp = requests.get(
+        f"{origin}/cgi-bin/menu/delete",
+        params={"access_token": access_token, "agentid": agent_id},
+        timeout=(8, 15),
+        allow_redirects=False,
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.text else {}
+    errcode = int((data or {}).get("errcode") or 0) if isinstance(data, dict) else -1
+    if errcode not in (0, 46003):
+        errmsg = mask_secrets(str((data or {}).get("errmsg") or f"errcode={errcode}"))[:200]
+        raise RuntimeError(f"清空企业微信菜单失败：{errmsg}")
+    return {"ok": True, "message": "已清空企业微信应用自定义菜单"}

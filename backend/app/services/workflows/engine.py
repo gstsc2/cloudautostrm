@@ -366,6 +366,18 @@ def _validate_step_config(idx: int, mod: str, cfg: Any) -> None:
             raise bad_request("WORKFLOW_WEBHOOK_SELF_CYCLE", f"第 {idx + 1} 步通知配置禁止指向本系统工作流 Webhook，避免回调死循环")
 
 
+def validate_workflow_steps(steps: list[dict[str, Any]]) -> None:
+    """O-4: 独立复用步骤参数校验（供 check-conflicts 预检与创建/更新工作流保持完全一致）。"""
+    if len(steps) > WORKFLOW_MAX_STEPS:
+        raise bad_request("WORKFLOW_STEPS_LIMIT", f"单个工作流最多允许 {WORKFLOW_MAX_STEPS} 个步骤")
+    for idx, step in enumerate(steps):
+        mod = str((step or {}).get("module") or "").strip()
+        cfg = (step or {}).get("config")
+        if mod not in VALID_MODULE_KEYS:
+            raise bad_request("WORKFLOW_MODULE_INVALID", f"第 {idx + 1} 步模块不支持：{mod}")
+        _validate_step_config(idx, mod, cfg)
+
+
 def validate_workflow_spec(
     *,
     trigger_type: str,

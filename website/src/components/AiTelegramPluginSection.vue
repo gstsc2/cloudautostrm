@@ -168,14 +168,14 @@ async function copyCode(text: string) {
             <span class="apple-gradient-text">用自然语言与沙盒驱动片库</span>
           </h2>
           <p class="t-muted mt-4 text-sm leading-relaxed sm:text-base">
-            懒得翻十几页菜单时，直接对话 AI 助手让它调 24 项真实工具；右边还能现场试玩「乱文件名秒拆 <code class="t-accent-text font-mono font-semibold">.strm</code> + NFO」以及自定义 Python 插件 AST 安全检查。
+            懒得翻十几页菜单时，直接对话 AI 助手让它调 32 项真实工具；右边还能现场试玩「乱文件名秒拆 <code class="t-accent-text font-mono font-semibold">.strm</code> + NFO」以及自定义 Python 插件 AST 安全检查。
           </p>
 
           <div class="mt-7 space-y-3">
             <div class="liquid-glass-panel flex items-start gap-3 rounded-2xl p-4">
               <CheckCircle2 class="t-accent-text mt-0.5 h-4 w-4 shrink-0" />
               <div>
-                <div class="t-ink text-sm font-bold">AI 智能体 · 24 项业务工具 + 三档审批</div>
+                <div class="t-ink text-sm font-bold">AI 智能体 · 32 项业务工具 + 三档审批</div>
                 <p class="t-muted mt-0.5 text-xs">支持 DeepSeek / OpenAI / 百炼 / Ollama。只读与预览自动直出，删除高危操作必须人工点批。</p>
               </div>
             </div>

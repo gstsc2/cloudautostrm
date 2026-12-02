@@ -18,6 +18,9 @@ export interface OperationLogItem {
   target_id: string | null
   target_name: string | null
   summary: string | null
+  message?: string | null
+  detail?: unknown
+  error_message?: string | null
   duration_ms: number
   created_at: string
   finished_at: string | null
@@ -101,7 +104,9 @@ export async function fetchRunningOperations() {
 
 export async function fetchOperationLogs(params?: {
   module?: string
+  action?: string
   status?: string
+  target_id?: string
   q?: string
   hours?: number
   page?: number

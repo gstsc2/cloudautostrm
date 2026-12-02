@@ -17,6 +17,7 @@ import { useDriveAccountsQuery, usePluginsQuery } from '@/hooks/queries/extensio
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useTasksQuery, useMagicRegexQuery } from '@/hooks/queries/tasks'
 import { detectDriveTypeByUrl } from '@/utils/driveType'
+import { buildSubdirShareurl } from '@/utils/shareUrl'
 import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type { DramaTaskPreset } from '@/types/dramaLauncher'
@@ -167,10 +168,10 @@ const resourceSearchOrigin = ref<'main' | 'backup' | `replace:${number}`>('main'
 
 const RESOURCE_ACTIONS_MAIN: ResourceSearchAction[] = [
   { key: 'replace_main', label: '替换主链接', min: 1, max: 1 },
-  { key: 'append_backup', label: '追加为备用链接', min: 1 },
+  { key: 'append_backup', label: '添加到备用链接', min: 1 },
 ]
 const RESOURCE_ACTIONS_BACKUP: ResourceSearchAction[] = [
-  { key: 'append_backup', label: '追加为备用链接', min: 1 },
+  { key: 'append_backup', label: '添加到备用链接', min: 1 },
 ]
 const RESOURCE_ACTIONS_REPLACE: ResourceSearchAction[] = [
   { key: 'replace_one', label: '替换此链接', min: 1, max: 1 },
@@ -483,8 +484,12 @@ function appendBackupLinks(urls: string[]): number {
   if (added) {
     backupOpen.value = true
     toast.success(`已添加 ${added} 个备用链接`)
-    // 与主链接一致：新增后自动定位到实际文件夹
-    for (const row of addedRows) locateBackupLink(row).catch(() => {})
+    // 与主链接一致：新增后自动定位到实际文件夹（若用户在预览详情已手动选定子目录则尊重所选目录）
+    for (const row of addedRows) {
+      if (!/[?&#]fid=/i.test(row.url) && !/#\/list\/share\//i.test(row.url)) {
+        locateBackupLink(row).catch(() => {})
+      }
+    }
   }
   return added
 }
@@ -815,42 +820,8 @@ watch(() => state.savepath, (newVal) => {
 })
 
 // ===== Share URL Helpers =====
-function isCloud139HashShareurl(shareurl: string) {
-  return /^https?:\/\/(?:yun|caiyun)\.139\.com/i.test(String(shareurl || '').trim())
-}
-
 function getShareurl(shareurl: string, dir?: { fid?: string; name?: string }) {
-  const raw = String(shareurl || '').trim()
-  const fid = String(dir?.fid || '').trim()
-  // 路径型 fid（如百度网盘的 '/'、'/我的资源'）无法嵌入 URL 定位，直接返回原链接，避免正则拼接把链接截断成裸域名
-  if (fid.includes('/')) return raw
-  if (isCloud139HashShareurl(raw)) {
-    const [head, fragment = ''] = raw.split('#', 2)
-    if (fragment) {
-      const [fragPath, fragQuery = ''] = fragment.split('?', 2)
-      const parts = fragQuery.split('&').map(x => String(x || '').trim()).filter(x => x && !x.startsWith('fid='))
-      if (fid && !['0', 'root'].includes(fid)) parts.push(`fid=${encodeURIComponent(fid)}`)
-      return `${head}#${parts.length ? `${fragPath}?${parts.join('&')}` : fragPath}`
-    }
-    let nextHead = head.replace(/([?&])fid=[^&#]*/g, '$1').replace(/[?&]+$/, '').replace('?&', '?')
-    if (fid && !['0', 'root'].includes(fid)) {
-      nextHead = `${nextHead}${nextHead.includes('?') ? '&' : '?'}fid=${encodeURIComponent(fid)}`
-    }
-    return nextHead
-  }
-  if (!fid || fid === '0') {
-    const match = raw.match(/.*s\/[a-zA-Z0-9\-_]+(\?[^#]*)?/)
-    return (match ? match[0] : raw.split('#')[0]).trim()
-  }
-  if (raw.includes(fid)) {
-    const escapedFid = fid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const m = raw.match(new RegExp(`.*/${escapedFid}[^/]*`))
-    if (m?.[0]) return m[0]
-  }
-  if (raw.includes('#/list/share')) {
-    return `${raw.split('#')[0]}#/list/share/${fid}`
-  }
-  return `${raw.split('#')[0]}#/list/share/${fid}`
+  return buildSubdirShareurl(shareurl, dir)
 }
 
 function normalizeSavepath(value: string) {
@@ -1594,6 +1565,9 @@ function onResourceAction(key: string, items: TaskSuggestionItem[]) {
     const url = urls[0]
     // 旧主链接降为备用（同盘时），避免直接丢弃已配置链接
     const oldMain = String(state.shareurl || '').trim()
+    if (/[?&#]fid=/i.test(url) || /#\/list\/share\//i.test(url)) {
+      skipNextShareurlAutoLocate.value = true
+    }
     state.shareurl = url
     // 换主链接后原链接内的起始文件已失效
     state.startfid = ''

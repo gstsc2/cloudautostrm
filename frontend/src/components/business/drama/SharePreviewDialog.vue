@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { Button } from '@/components/ui/button'
-import { X, Folder, FileText, ArrowUp, RefreshCw, ChevronLeft, ChevronRight, Loader2 } from 'lucide-vue-next'
+import { Badge } from '@/components/ui/badge'
+import { X, Folder, FileText, ArrowUp, RefreshCw, ChevronLeft, ChevronRight, Loader2, CheckSquare, Square } from 'lucide-vue-next'
 import { previewShare } from '@/api/tasks'
 import type { SharePreviewItem } from '@/types/tasks'
 
@@ -20,18 +21,36 @@ export interface SharePreviewContext {
   account_name?: string | null
 }
 
+/** 预览详情弹窗底部直达动作（如：替换主链接 / 添加到备用链接） */
+export interface SharePreviewAction {
+  key: string
+  label: string
+  variant?: 'default' | 'outline' | 'secondary'
+}
+
 interface Props {
   visible: boolean
   shareurl: string
+  /** 可选标题（如资源搜索条目名），便于用户确认当前正在查看哪条链接 */
+  title?: string
   /** 只读模式：隐藏"使用当前文件夹"，仅浏览内容与重命名结果 */
   readonly?: boolean
   previewContext?: SharePreviewContext | null
+  /** 可选：详情底部直达按钮（例如：替换主链接 / 添加到备用链接） */
+  shareActions?: SharePreviewAction[] | null
+  /** 可选：在详情底部展示多选勾选切换按钮 */
+  showSelectToggle?: boolean
+  selected?: boolean
   zIndex?: number
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  title: '',
   readonly: false,
   previewContext: null,
+  shareActions: null,
+  showSelectToggle: false,
+  selected: false,
   zIndex: 100,
 })
 
@@ -41,6 +60,10 @@ const emit = defineEmits<{
   'pick-folder': [payload: { root: boolean; pdir_fid?: string; name?: string }]
   /** 首次加载完成（供调用方做任务名回填等） */
   loaded: [items: SharePreviewItem[]]
+  /** 详情页直达动作：自动携带当前进入的子目录 fid（若有） */
+  'share-action': [payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }]
+  /** 切换当前链接勾选态 */
+  'toggle-select': []
 }>()
 
 const PAGE_SIZE = 20
@@ -170,6 +193,18 @@ function close() {
   emit('update:visible', false)
 }
 
+function triggerShareAction(key: string) {
+  const current = dirStack.value.at(-1)
+  emit('share-action', {
+    key,
+    shareurl: String(props.shareurl || '').trim(),
+    pdir_fid: current?.pdir_fid || null,
+    dir_name: current?.name || null,
+  })
+}
+
+const hasFooterActions = computed(() => Boolean((props.shareActions && props.shareActions.length) || props.showSelectToggle))
+
 watch(
   () => props.visible,
   (val) => {
@@ -191,9 +226,12 @@ watch(
     <div v-if="visible" class="fixed inset-0 flex items-center justify-center" :style="{ zIndex }">
       <div class="absolute inset-0 bg-black/60" @click="close" />
       <div class="modal-surface relative z-10 flex max-h-[80vh] w-[720px] flex-col overflow-hidden">
-        <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">分享链接预览（共 {{ total }} 个文件）</h3>
-          <button class="icon-action" @click="close">
+        <div class="modal-bar flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3">
+          <div class="min-w-0">
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">分享链接预览（共 {{ total }} 个文件）</h3>
+            <p v-if="title" class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]" :title="title">{{ title }}</p>
+          </div>
+          <button class="icon-action shrink-0" @click="close">
             <X class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
           </button>
         </div>
@@ -255,7 +293,7 @@ watch(
           </div>
         </div>
         <!-- Pagination -->
-        <div v-if="totalPages > 1" class="modal-bar flex items-center justify-center gap-3 border-t border-[hsl(var(--border))] px-5 py-3">
+        <div v-if="totalPages > 1" class="modal-bar flex items-center justify-center gap-3 border-t border-[hsl(var(--border))] px-5 py-2.5">
           <button class="icon-action" :disabled="page <= 1" @click="page--">
             <ChevronLeft class="h-4 w-4 text-[hsl(var(--foreground))]" />
           </button>
@@ -263,6 +301,40 @@ watch(
           <button class="icon-action" :disabled="page >= totalPages" @click="page++">
             <ChevronRight class="h-4 w-4 text-[hsl(var(--foreground))]" />
           </button>
+        </div>
+        <!-- 详情底部直达动作条：查看分享内容后直接替换主链接或添加到备用链接，不必退回列表再找 -->
+        <div
+          v-if="hasFooterActions"
+          class="modal-bar flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-5 py-3"
+        >
+          <div class="flex min-w-0 items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+            <Badge v-if="dirStack.length > 0" variant="outline" class="shrink-0 border-[hsl(var(--primary)/0.4)] text-[10px] text-[hsl(var(--primary))]">
+              定位子目录：/ {{ dirStack.map(d => d.name).join(' / ') }}
+            </Badge>
+            <span v-else class="truncate max-w-[240px]" :title="shareurl">{{ shareurl }}</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              v-if="showSelectToggle"
+              size="sm"
+              variant="ghost"
+              class="h-8 gap-1 text-xs"
+              @click="emit('toggle-select')"
+            >
+              <component :is="selected ? CheckSquare : Square" class="h-3.5 w-3.5" :class="selected ? 'text-[hsl(var(--primary))]' : ''" />
+              {{ selected ? '已勾选' : '勾选' }}
+            </Button>
+            <Button
+              v-for="act in (shareActions || [])"
+              :key="act.key"
+              size="sm"
+              :variant="act.variant || 'default'"
+              class="h-8 text-xs"
+              @click="triggerShareAction(act.key)"
+            >
+              {{ act.label }}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

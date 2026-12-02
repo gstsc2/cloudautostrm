@@ -74,6 +74,13 @@ const PRESETS: ProviderPreset[] = [
     hint: '支持多种开源大模型聚合调用',
   },
   {
+    key: 'opencode_zen',
+    label: 'OpenCode Zen',
+    baseUrl: 'https://opencode.ai/zen/v1',
+    model: 'kimi-k2.5-free',
+    hint: 'OpenCode Zen 官方网关（已自动适配 /chat/completions、/responses 与 max_completion_tokens；请勿填本地 OpenCode 服务端口）',
+  },
+  {
     key: 'openrouter',
     label: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',

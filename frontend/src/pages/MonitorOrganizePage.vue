@@ -37,11 +37,20 @@ function resolveTab(val: unknown): TabKey {
 }
 
 const activeTab = ref<TabKey>(resolveTab(route.query.tab))
+const repairInitialMode = ref<'repair' | 'variety_renumber'>(
+  String(route.query.sub || '') === 'variety' ? 'variety_renumber' : 'repair',
+)
 watch(
   () => route.query.tab,
   (val) => {
     const t = String(val || '') as TabKey
     if (validTabs.includes(t)) activeTab.value = t
+  },
+)
+watch(
+  () => route.query.sub,
+  (val) => {
+    if (String(val || '') === 'variety') repairInitialMode.value = 'variety_renumber'
   },
 )
 
@@ -55,6 +64,11 @@ function refreshActive() {
 
 function switchTab(tab: TabKey) {
   activeTab.value = tab
+}
+
+function openVarietyRenumber() {
+  repairInitialMode.value = 'variety_renumber'
+  activeTab.value = 'repair'
 }
 </script>
 
@@ -92,11 +106,19 @@ function switchTab(tab: TabKey) {
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <MonitorSourcesSection v-show="activeTab === 'sources'" :key="`sources-${refreshKeys.sources}`" />
-        <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
+        <OrganizeTasksSection
+          v-show="activeTab === 'tasks'"
+          :key="`tasks-${refreshKeys.tasks}`"
+          @open-variety-renumber="openVarietyRenumber"
+        />
         <ItemTemplatesSection v-if="activeTab === 'templates'" :key="`templates-${refreshKeys.templates}`" />
         <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
         <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
-        <LibraryRepairSection v-if="activeTab === 'repair'" :key="`repair-${refreshKeys.repair}`" />
+        <LibraryRepairSection
+          v-if="activeTab === 'repair'"
+          :key="`repair-${refreshKeys.repair}`"
+          :initial-mode="repairInitialMode"
+        />
         <CategoryRulesSection v-show="activeTab === 'rules'" :key="`rules-${refreshKeys.rules}`" />
         <IdentifyTestSection v-show="activeTab === 'identify'" :key="`identify-${refreshKeys.identify}`" @open-ai-config="switchTab('ai')" />
         <AiConfigSection v-show="activeTab === 'ai'" :key="`ai-${refreshKeys.ai}`" />

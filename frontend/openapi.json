@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.38.2"
+    "version": "v2.38.3"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -594,6 +594,136 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/dl302/strm/preview": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Preview",
+        "description": "只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。",
+        "operationId": "get_dl302_strm_preview_api_dl302_strm_preview_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dir_path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024,
+              "default": "",
+              "title": "Dir Path"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(disk|planned)$",
+              "default": "disk",
+              "title": "View"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 10,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/file-preview": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm File Preview",
+        "description": "只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。",
+        "operationId": "get_dl302_strm_file_preview_api_dl302_strm_file_preview_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "rel_path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "title": "Rel Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/dl302/strm/rewrite-prefix": {
@@ -1539,6 +1669,62 @@
             }
           }
         }
+      }
+    },
+    "/api/dl302/cas/migrate-legacy": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Migrate Legacy",
+        "description": "扫描目录缓存中尚未被本地 cas_store 纳管的旧版 CASX `.cas` 侧车，支持预览统计或批量跨盘秒传转换。",
+        "operationId": "post_dl302_cas_migrate_legacy_api_dl302_cas_migrate_legacy_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DL302CasLegacyMigrateIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Migrate Legacy Api Dl302 Cas Migrate Legacy Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/dl302/cas/tasks/purge": {
@@ -18312,13 +18498,142 @@
         ]
       }
     },
+    "/api/monitor-organize/renumber/state": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Renumber State",
+        "description": "查询存量综艺重编号运行态（用于切页/刷新自动恢复进度条）。",
+        "operationId": "get_renumber_state_api_monitor_organize_renumber_state_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Renumber State Api Monitor Organize Renumber State Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/renumber/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Renumber Job",
+        "description": "轮询存量综艺重编号异步任务进度（阶段/done/total/当前文件名/结果）。",
+        "operationId": "get_renumber_job_api_monitor_organize_renumber_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Renumber Job Api Monitor Organize Renumber Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/monitor-organize/renumber/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Cancel Renumber Job",
+        "description": "安全停止正在执行中的存量综艺重编号任务（当前文件改完后中止）。",
+        "operationId": "cancel_renumber_job_api_monitor_organize_renumber_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Cancel Renumber Job Api Monitor Organize Renumber Jobs  Job Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/monitor-organize/renumber": {
       "post": {
         "tags": [
           "monitor-organize"
         ],
         "summary": "Renumber Library",
-        "description": "把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号。\n\n默认 dry_run=True 只预览；apply 时逐条 `rename`，失败不影响其它文件，整批幂等。",
+        "description": "把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号（支持 sequential 连续重编 与 slot Emby 槽位重编）。\n\n默认 dry_run=True 只预览；apply 时逐条 `rename`，失败不影响其它文件，整批幂等。\n传 async_mode=True 时提交到后台线程池并返回 job_id，前端可实时轮询进度与安全停止。",
         "operationId": "renumber_library_api_monitor_organize_renumber_post",
         "requestBody": {
           "content": {
@@ -18397,7 +18712,7 @@
           "workflows"
         ],
         "summary": "Check Workflow Conflicts",
-        "description": "v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。",
+        "description": "v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险（O-4: 同步执行步骤参数校验）。",
         "operationId": "check_workflow_conflicts_api_workflows_check_conflicts_post",
         "requestBody": {
           "content": {
@@ -19125,6 +19440,22 @@
                 }
               ],
               "title": "Trigger"
+            }
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Id"
             }
           },
           {
@@ -21912,6 +22243,118 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Post Wecom Agent Test Api Api Ai Agent Wecom Test Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/ai-agent/wecom/menu": {
+      "get": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Get Wecom Agent Menu Api",
+        "description": "获取企业微信自建应用默认菜单模板及当前线上自定义菜单。",
+        "operationId": "get_wecom_agent_menu_api_api_ai_agent_wecom_menu_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Wecom Agent Menu Api Api Ai Agent Wecom Menu Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Delete Wecom Agent Menu Api",
+        "description": "清空企业微信自建应用的自定义菜单。",
+        "operationId": "delete_wecom_agent_menu_api_api_ai_agent_wecom_menu_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Delete Wecom Agent Menu Api Api Ai Agent Wecom Menu Delete"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/ai-agent/wecom/menu/sync": {
+      "post": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Post Wecom Agent Menu Sync Api",
+        "description": "将默认或自定义菜单下发同步到企业微信自建应用底部菜单栏。",
+        "operationId": "post_wecom_agent_menu_sync_api_api_ai_agent_wecom_menu_sync_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WecomMenuSyncIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Wecom Agent Menu Sync Api Api Ai Agent Wecom Menu Sync Post"
                 }
               }
             }
@@ -25304,6 +25747,24 @@
         ],
         "title": "DL302CasGenerateOut"
       },
+      "DL302CasLegacyMigrateIn": {
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 50
+          }
+        },
+        "type": "object",
+        "title": "DL302CasLegacyMigrateIn"
+      },
       "DL302CasTaskPurgeIn": {
         "properties": {
           "account_id": {
@@ -25465,6 +25926,37 @@
             "type": "boolean",
             "title": "Dl2 Prefer Cached Account",
             "default": true
+          },
+          "quark_download_api": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "tv",
+              "web"
+            ],
+            "title": "Quark Download Api",
+            "default": "auto"
+          },
+          "quark_wan_streaming_enabled": {
+            "type": "boolean",
+            "title": "Quark Wan Streaming Enabled",
+            "default": false
+          },
+          "quark_wan_default_quality": {
+            "type": "string",
+            "enum": [
+              "4k",
+              "super",
+              "high",
+              "low"
+            ],
+            "title": "Quark Wan Default Quality",
+            "default": "super"
+          },
+          "dl2_url_token": {
+            "type": "string",
+            "title": "Dl2 Url Token",
+            "default": ""
           },
           "strm_summary": {
             "$ref": "#/components/schemas/DL302StrmSummaryOut"
@@ -25696,6 +26188,62 @@
             ],
             "title": "Dl2 Prefer Cached Account"
           },
+          "quark_download_api": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "tv",
+                  "web"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Download Api"
+          },
+          "quark_wan_streaming_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Wan Streaming Enabled"
+          },
+          "quark_wan_default_quality": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "4k",
+                  "super",
+                  "high",
+                  "low"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Wan Default Quality"
+          },
+          "dl2_url_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Url Token"
+          },
           "proxy_targets": {
             "anyOf": [
               {
@@ -25840,6 +26388,57 @@
         ],
         "title": "DL302SkippedAccountOut"
       },
+      "DL302StrmAccountBreakdownOut": {
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "drive_type": {
+            "type": "string",
+            "title": "Drive Type",
+            "default": ""
+          },
+          "scan_base_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Scan Base Paths"
+          },
+          "cached_items": {
+            "type": "integer",
+            "title": "Cached Items",
+            "default": 0
+          },
+          "generated": {
+            "type": "integer",
+            "title": "Generated",
+            "default": 0
+          },
+          "warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_id"
+        ],
+        "title": "DL302StrmAccountBreakdownOut"
+      },
       "DL302StrmGenerateIn": {
         "properties": {
           "mode": {
@@ -25927,6 +26526,11 @@
             "title": "Collisions",
             "default": 0
           },
+          "skipped_unmanaged_cas_count": {
+            "type": "integer",
+            "title": "Skipped Unmanaged Cas Count",
+            "default": 0
+          },
           "reason": {
             "anyOf": [
               {
@@ -25944,6 +26548,20 @@
             },
             "type": "array",
             "title": "Cookie Missing Accounts"
+          },
+          "empty_cache_accounts": {
+            "items": {
+              "$ref": "#/components/schemas/DL302StrmAccountBreakdownOut"
+            },
+            "type": "array",
+            "title": "Empty Cache Accounts"
+          },
+          "account_breakdown": {
+            "items": {
+              "$ref": "#/components/schemas/DL302StrmAccountBreakdownOut"
+            },
+            "type": "array",
+            "title": "Account Breakdown"
           },
           "message": {
             "type": "string",
@@ -36903,6 +37521,15 @@
             "title": "Dry Run",
             "default": true
           },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "sequential",
+              "slot"
+            ],
+            "title": "Strategy",
+            "default": "sequential"
+          },
           "max_depth": {
             "type": "integer",
             "maximum": 8.0,
@@ -36923,6 +37550,11 @@
             "minimum": 0.0,
             "title": "Stop After",
             "default": 0
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
           }
         },
         "type": "object",
@@ -37156,6 +37788,22 @@
             "type": "boolean",
             "title": "Checkin Is Gambler",
             "default": false
+          },
+          "checkin_auth_paused": {
+            "type": "boolean",
+            "title": "Checkin Auth Paused",
+            "default": false
+          },
+          "checkin_backoff_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkin Backoff Until"
           },
           "last_checkin_at": {
             "anyOf": [
@@ -44643,6 +45291,28 @@
               }
             ],
             "title": "Auto Save Links"
+          },
+          "sync_notify": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Notify"
+          },
+          "notify_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notify Enabled"
           }
         },
         "type": "object",
@@ -44665,6 +45335,27 @@
         },
         "type": "object",
         "title": "WecomAgentTestIn"
+      },
+      "WecomMenuSyncIn": {
+        "properties": {
+          "buttons": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Buttons"
+          }
+        },
+        "type": "object",
+        "title": "WecomMenuSyncIn"
       },
       "WorkflowConflictCheckIn": {
         "properties": {

@@ -34,7 +34,7 @@ _EMBY_STREAM_RE = re.compile(
     r"^(?:/emby|/jellyfin)?/(?:Videos|Items)/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?|Download)$",
     re.IGNORECASE,
 )
-_STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/(.+)$")
+_STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 _HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
@@ -75,6 +75,8 @@ def is_client_intranet(client_ip: str, networks: list[Any]) -> bool:
     except ValueError as exc:
         logger.debug("reverse_proxy invalid client_ip=%s: %s", client_ip, exc)
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in networks)
 
 

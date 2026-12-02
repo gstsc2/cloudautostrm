@@ -153,6 +153,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         "Mobile Safari/537.36 MCloudApp/10.0.1"
     )
     MARKET_BASE_URL = "https://m.mcloud.139.com"
+    MARKET_AUTH_SIGN_SALT = "sekaMdYYLIZfbCfm"
+    MARKET_APP_VERSION = "12.1.0"
     MARKET_SOURCE_ID = "1097"
     SIGNIN_ACTIVITY_ID = "sign_in_3"
     MAIL_SIGNIN_ACTIVITY_ID = "newsign_139mail"
@@ -1214,9 +1216,11 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     def _market_headers(self, *, include_jwt: bool = False, jwt_token: str = "") -> dict[str, str]:
         headers = {
             "User-Agent": self.MARKET_USER_AGENT,
-            "Accept": "*/*",
+            "Accept": "application/json, text/plain, */*",
             "X-Requested-With": "com.chinamobile.mcloud",
             "Referer": self._build_market_page_url(),
+            "activityId": self.SIGNIN_ACTIVITY_ID,
+            "appVersion": self.MARKET_APP_VERSION,
         }
         if include_jwt and jwt_token:
             headers["jwtToken"] = jwt_token
@@ -1518,12 +1522,58 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             raise RuntimeError("签到 ssoToken 为空")
         return token
 
-    def _query_market_jwt_token(self, sso_token: str) -> str:
+    def _query_market_server_timestamp(self) -> int:
+        try:
+            payload = self._market_request_json(
+                "GET",
+                f"{self.MARKET_BASE_URL}/ycloud/api/timestamp",
+                headers={
+                    "User-Agent": self.MARKET_USER_AGENT,
+                    "Accept": "application/json, text/plain, */*",
+                    "Origin": self.MARKET_BASE_URL,
+                    "Referer": self._build_market_page_url(),
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=10,
+            )
+            if isinstance(payload, dict) and payload.get("result"):
+                return int(payload["result"])
+        except Exception as exc:
+            logger.debug("cloud139 query market timestamp failed, fallback local clock: %s", exc)
+        return self._current_millis()
+
+    def _query_market_jwt_token_v2(self, sso_token: str) -> str:
+        """2026 新版移动云盘营销认证：POST /ycloud/auth-service/auth/tyrzLogin（带 MD5 签名与 activityId/appVersion）。"""
+        ts_str = str(self._query_market_server_timestamp())
+        req_id = str(uuid.uuid4())
+        nonce = str(uuid.uuid4())
+        sig = hashlib.md5(
+            f"{self.MARKET_AUTH_SIGN_SALT}{req_id}{ts_str}{nonce}{self.MARKET_AUTH_SIGN_SALT}".encode("utf-8")
+        ).hexdigest()
+        headers = {
+            "User-Agent": self.MARKET_USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "Origin": self.MARKET_BASE_URL,
+            "Referer": self._build_market_page_url(),
+            "X-Requested-With": "XMLHttpRequest",
+            "x-request-id": req_id,
+            "x-timestamp": ts_str,
+            "x-nonce": nonce,
+            "x-signature": sig,
+            "activityId": self.SIGNIN_ACTIVITY_ID,
+            "appVersion": self.MARKET_APP_VERSION,
+        }
         payload = self._market_request_json(
             "POST",
-            "https://caiyun.feixin.10086.cn/portal/auth/tyrzLogin.action",
-            headers=self._market_headers(),
-            params={"ssoToken": sso_token},
+            f"{self.MARKET_BASE_URL}/ycloud/auth-service/auth/tyrzLogin",
+            headers=headers,
+            json_body={
+                "token": sso_token,
+                "openAccount": 0,
+                "marketName": self.SIGNIN_ACTIVITY_ID,
+                "sourceId": "1059",
+            },
             timeout=20,
         )
         code = -1
@@ -1533,11 +1583,45 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             except Exception:
                 code = -1
         if not isinstance(payload, dict) or code != 0:
-            raise RuntimeError(str((payload or {}).get("msg") or "获取签到 jwtToken 失败"))
-        token = str(((payload.get("result") or {}).get("token")) or "")
+            raise RuntimeError(str((payload or {}).get("msg") or f"ycloud tyrzLogin 返回 code={code}"))
+        res_obj = payload.get("result") or {}
+        if isinstance(res_obj, dict) and res_obj.get("userDomainId"):
+            self._user_domain_id = str(res_obj["userDomainId"])
+        token = str((res_obj.get("token") if isinstance(res_obj, dict) else "") or self._market_session.cookies.get("jwtToken") or "")
         if not token:
-            raise RuntimeError("签到 jwtToken 为空")
+            raise RuntimeError("ycloud tyrzLogin 返回 jwtToken 为空")
         return token
+
+    def _query_market_jwt_token(self, sso_token: str) -> str:
+        v2_err: Exception | None = None
+        try:
+            return self._query_market_jwt_token_v2(sso_token)
+        except Exception as exc:
+            v2_err = exc
+            logger.warning("[cloud139] ycloud tyrzLogin 换取 jwtToken 失败，回退旧认证接口: %s", exc)
+
+        try:
+            payload = self._market_request_json(
+                "POST",
+                "https://caiyun.feixin.10086.cn/portal/auth/tyrzLogin.action",
+                headers=self._market_headers(),
+                params={"ssoToken": sso_token},
+                timeout=20,
+            )
+            code = -1
+            if isinstance(payload, dict):
+                try:
+                    code = int(payload.get("code", -1))
+                except Exception:
+                    code = -1
+            if not isinstance(payload, dict) or code != 0:
+                raise RuntimeError(str((payload or {}).get("msg") or "获取签到 jwtToken 失败"))
+            token = str(((payload.get("result") or {}).get("token")) or "")
+            if not token:
+                raise RuntimeError("签到 jwtToken 为空")
+            return token
+        except Exception as legacy_exc:
+            raise RuntimeError(f"新接口失败({v2_err})，旧接口失败({legacy_exc})") from legacy_exc
 
     def _query_market_signin_info(self, jwt_token: str) -> dict[str, Any]:
         self._build_market_context(jwt_token)
@@ -1557,11 +1641,15 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     def _do_market_signin(self, jwt_token: str) -> dict[str, Any]:
         self._build_market_context(jwt_token)
         self._prepare_signin_center_session()
+        params: dict[str, Any] = {"client": "app"}
+        device_id = self._get_market_device_id()
+        if device_id:
+            params["deviceId"] = device_id
         payload = self._market_request_json(
             "GET",
             f"{self.MARKET_BASE_URL}/ycloud/signin/page/startSignIn",
             headers=self._market_headers(include_jwt=True, jwt_token=jwt_token),
-            params={"client": "app"},
+            params=params,
             cookies=self._market_cookies(jwt_token),
             timeout=20,
         )
@@ -2821,12 +2909,17 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         success_count = sum(1 for item in stages.values() if item.get("ok"))
         skipped_count = sum(1 for item in stages.values() if item.get("skipped"))
         reward = sum(int(item.get("reward") or 0) for item in stages.values())
-        sign_message = str((stages.get("signin") or {}).get("message") or ("签到上下文初始化失败" if context_error else "签到阶段已跳过"))
+        signin_stage = stages.get("signin") or {}
+        if context_error and signin_stage.get("skipped"):
+            sign_message = f"签到上下文初始化失败：{context_error[:200]}"
+        else:
+            sign_message = str(signin_stage.get("message") or ("签到上下文初始化失败" if context_error else "签到阶段已跳过"))
         remaining = self._remaining_sign_in_seconds()
         summary_message = f"{sign_message}；链路执行完成，成功 {success_count} 项，跳过 {skipped_count} 项"
+        overall_ok = bool(success_count > 0 or not context_error)
         return {
             "supported": True,
-            "ok": True,
+            "ok": overall_ok,
             "reward": reward,
             "message": sign_message,
             "raw": {

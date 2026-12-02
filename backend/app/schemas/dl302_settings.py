@@ -145,6 +145,10 @@ class DL302ConfigOut(BaseModel):
     dl2_strm_drives: list[str] = Field(default_factory=lambda: ["cloud189"])
     dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] = "priority"
     dl2_prefer_cached_account: bool = True
+    quark_download_api: Literal["auto", "tv", "web"] = "auto"
+    quark_wan_streaming_enabled: bool = False
+    quark_wan_default_quality: Literal["4k", "super", "high", "low"] = "super"
+    dl2_url_token: str = ""
     strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
     proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
 
@@ -167,12 +171,26 @@ class DL302ConfigUpdateIn(BaseModel):
     dl2_strm_drives: list[str] | None = Field(default=None)
     dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] | None = Field(default=None)
     dl2_prefer_cached_account: bool | None = Field(default=None)
+    quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
+    quark_wan_streaming_enabled: bool | None = Field(default=None)
+    quark_wan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
+    dl2_url_token: str | None = Field(default=None, max_length=128)
     proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
 
 
 class DL302StrmGenerateIn(BaseModel):
     mode: Literal["auto", "independent"] | None = Field(default=None)
     persist_prefix_if_empty: bool = Field(default=True)
+
+
+class DL302StrmAccountBreakdownOut(BaseModel):
+    account_id: int
+    name: str = ""
+    drive_type: str = ""
+    scan_base_paths: list[str] = Field(default_factory=list)
+    cached_items: int = 0
+    generated: int = 0
+    warning: str | None = None
 
 
 class DL302StrmGenerateOut(BaseModel):
@@ -187,8 +205,11 @@ class DL302StrmGenerateOut(BaseModel):
     unchanged_files: int = 0
     skipped_accounts: int = 0
     collisions: int = 0
+    skipped_unmanaged_cas_count: int = 0
     reason: str | None = None
     cookie_missing_accounts: list[DL302SkippedAccountOut] = Field(default_factory=list)
+    empty_cache_accounts: list[DL302StrmAccountBreakdownOut] = Field(default_factory=list)
+    account_breakdown: list[DL302StrmAccountBreakdownOut] = Field(default_factory=list)
     message: str = ""
 
 

@@ -34,6 +34,10 @@ export async function patchDL302Config(payload: {
   dl2_strm_drives?: string[] | null
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | null
   dl2_prefer_cached_account?: boolean | null
+  quark_download_api?: 'auto' | 'tv' | 'web' | null
+  quark_wan_streaming_enabled?: boolean | null
+  quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
+  dl2_url_token?: string | null
   proxy_targets?: Omit<ProxyTarget, 'id'> & { id?: string | null }[] | null
 }) {
   const { data } = await http.patch<DL302Config>('/dl302/config', payload)
@@ -223,7 +227,169 @@ export async function deleteDL302CasTask(taskId: string) {
   return data
 }
 
+export interface DL302CasLegacyMigrateResult {
+  ok: boolean
+  dry_run: boolean
+  total_cas_in_cache: number
+  already_managed: number
+  unmanaged_count: number
+  processed?: number
+  converted: number
+  failed: number
+  sample_paths?: string[]
+  items?: Array<{ path: string; ok: boolean; format?: string; reason?: string }>
+  message: string
+}
+
+export async function migrateLegacyCasx(payload?: { dry_run?: boolean; limit?: number }) {
+  const { data } = await http.post<DL302CasLegacyMigrateResult>('/dl302/cas/migrate-legacy', {
+    dry_run: payload?.dry_run ?? true,
+    limit: payload?.limit ?? 100,
+  })
+  return data
+}
+
 export async function purgeDL302CasTasks(payload?: { account_id?: number; statuses?: string[] }) {
   const { data } = await http.post<DL302CasTaskPurgeResult>('/dl302/cas/tasks/purge', payload || {})
+  return data
+}
+
+// ---------------- STRM 目录预览与缓存刷新诊断 ----------------
+export interface StrmPreviewAccountCacheItem {
+  account_id: number
+  account_name: string
+  drive_type: string
+  route_tag: string
+  supports_302: boolean
+  unsupported_reason: string | null
+  scan_base_paths: string[]
+  cache_total_entries: number
+  cache_media_count: number
+  last_scanned_at: string | null
+  refresh_status: {
+    status: string
+    finished_at: string | null
+    updated_at: string | null
+    scanned_dirs: number
+    cached_items: number
+    current_path: string
+    duration_ms: number
+    last_error: string | null
+  }
+  status: 'ready' | 'empty_cache' | 'no_scan_path' | 'unsupported_cookie' | 'refreshing' | 'refresh_failed' | string
+  status_message: string
+}
+
+export interface StrmPreviewDirItem {
+  name: string
+  rel_path: string
+  strm_count: number
+  child_count: number
+  pending_add_count: number
+  pending_update_count: number
+}
+
+export interface StrmPreviewFileItem {
+  name: string
+  rel_path: string
+  kind: 'strm' | 'nfo' | 'mediainfo' | 'image' | 'subtitle' | 'sidecar' | 'other' | string
+  size: number | null
+  mtime: string | null
+  url: string | null
+  decoded_url: string | null
+  planned_url: string | null
+  disk_url: string | null
+  route_tag: string
+  prefix_ok: boolean
+  sync_state: 'matched' | 'pending_add' | 'pending_update' | 'disk_only' | 'sidecar' | string
+  previewable: boolean
+  has_nfo: boolean
+  has_poster: boolean
+  has_mediainfo: boolean
+}
+
+export interface StrmDirectoryPreviewResult {
+  view: 'disk' | 'planned'
+  dir_path: string
+  q: string
+  breadcrumbs: Array<{ name: string; path: string }>
+  config_snapshot: {
+    strm_enabled: boolean
+    strm_mode: 'auto' | 'independent'
+    strm_layout: 'account' | 'flat'
+    strm_root_dir: string
+    root_exists: boolean
+    strm_prefix_url: string
+    effective_prefix_url: string
+    prefix_ready: boolean
+    dl2_strm_drives: string[]
+    strm_source_priority: string
+    strm_include_cas_root_dir: boolean
+  }
+  diff_summary: {
+    planned_total: number
+    disk_total: number
+    matched_count: number
+    pending_add_count: number
+    pending_update_count: number
+    disk_only_count: number
+    collisions: number
+    in_sync: boolean
+    disk_scan_truncated: boolean
+  }
+  accounts_cache: StrmPreviewAccountCacheItem[]
+  directories: StrmPreviewDirItem[]
+  files: StrmPreviewFileItem[]
+  total_files_in_dir: number
+  truncated: boolean
+}
+
+export interface StrmFilePreviewResult {
+  rel_path: string
+  name: string
+  kind: string
+  ext: string
+  size: number
+  mtime: string | null
+  truncated: boolean
+  content: string
+  strm_url: string | null
+  decoded_url: string | null
+  route_tag: string
+  configured_prefix: string
+  prefix_ok: boolean
+  planned_url: string | null
+  sync_state: string
+  siblings: Array<{
+    name: string
+    rel_path: string
+    kind: string
+    size: number | null
+    previewable: boolean
+    is_current: boolean
+  }>
+}
+
+export async function fetchStrmDirectoryPreview(params?: {
+  dir_path?: string
+  view?: 'disk' | 'planned'
+  q?: string
+  limit?: number
+}) {
+  const { data } = await http.get<StrmDirectoryPreviewResult>('/dl302/strm/preview', {
+    params: {
+      dir_path: params?.dir_path || '',
+      view: params?.view || 'disk',
+      q: params?.q || '',
+      limit: params?.limit || 100,
+    },
+  })
+  return data
+}
+
+export async function fetchStrmFilePreview(relPath: string) {
+  const { data } = await http.get<StrmFilePreviewResult>('/dl302/strm/file-preview', {
+    params: { rel_path: relPath },
+  })
   return data
 }

@@ -230,7 +230,7 @@ onMounted(() => void load())
             <span>启用 AI 智能体助手</span>
           </div>
           <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-            接入大模型 API 后，可通过自然语言自动调用全站 24 项业务工具（刮削、重命名、STRM、搬运、排障等）。
+            接入大模型 API 后，可通过自然语言自动调用全站 30 项业务工具（刮削、重命名、STRM、搬运、通知与企微配置、排障等）。
           </p>
         </div>
         <ToggleSwitch v-model="form.enabled" :disabled="!canWrite" />

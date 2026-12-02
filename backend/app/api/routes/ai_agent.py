@@ -185,10 +185,16 @@ class WecomAgentConfigIn(BaseModel):
     allow_all_users: bool | None = None
     default_touser: str | None = Field(default=None, max_length=128)
     auto_save_links: bool | None = None
+    sync_notify: bool | None = None
+    notify_enabled: bool | None = None
 
 
 class WecomAgentTestIn(BaseModel):
     to_user: str | None = Field(default=None, max_length=128)
+
+
+class WecomMenuSyncIn(BaseModel):
+    buttons: list[dict[str, Any]] | None = None
 
 
 @router.get("/wecom", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -230,3 +236,32 @@ def post_wecom_agent_test_api(
 ) -> dict[str, Any]:
     """v2.37.13: 发送企业微信自建应用测试消息，验证 CorpID/Secret/AgentID 连通性。"""
     return wecom_agent.test_wecom_agent_send(db, to_user=payload.to_user if payload else None)
+
+
+@router.get("/wecom/menu", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_wecom_agent_menu_api(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """获取企业微信自建应用默认菜单模板及当前线上自定义菜单。"""
+    return wecom_agent.get_wecom_agent_menu(db)
+
+
+@router.post("/wecom/menu/sync", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_wecom_agent_menu_sync_api(
+    payload: WecomMenuSyncIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """将默认或自定义菜单下发同步到企业微信自建应用底部菜单栏。"""
+    try:
+        return wecom_agent.sync_wecom_agent_menu(db, buttons=payload.buttons if payload else None)
+    except ValueError as exc:
+        raise bad_request("AI_AGENT_CONFIG_INVALID", str(exc))
+    except Exception as exc:
+        raise bad_request("AI_AGENT_CONFIG_INVALID", str(exc))
+
+
+@router.delete("/wecom/menu", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def delete_wecom_agent_menu_api(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """清空企业微信自建应用的自定义菜单。"""
+    try:
+        return wecom_agent.delete_wecom_agent_menu(db)
+    except Exception as exc:
+        raise bad_request("AI_AGENT_CONFIG_INVALID", str(exc))

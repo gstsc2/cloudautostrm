@@ -1,0 +1,498 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { CheckCircle2, ListOrdered, Loader2, Play, RefreshCw, Search, TriangleAlert } from 'lucide-vue-next'
+
+import {
+  cancelRenumberJob,
+  fetchRenumberJob,
+  fetchRenumberState,
+  submitRenumberVarietyJob,
+} from '@/api/monitorOrganize'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { useLongJob } from '@/composables/useLongJob'
+import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
+import { extractErrorMessage } from '@/lib/driveAuth'
+import { useAuthStore } from '@/stores/auth'
+import type {
+  RenumberJobStatus,
+  RenumberResult,
+  RenumberResultItem,
+  RenumberStrategy,
+} from '@/types/monitorOrganize'
+
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const { toast } = useToast()
+const { data: accountsData } = useDriveAccountsQuery()
+const accounts = computed(() => (accountsData.value || []).filter((a) => a.enabled))
+
+const form = reactive({
+  account_name: '',
+  root: '/媒体库',
+  strategy: 'slot' as RenumberStrategy,
+  max_depth: 5,
+  stop_after: 0,
+})
+
+const STRATEGY_INFO: Record<
+  RenumberStrategy,
+  { title: string; summary: string; example: string; note: string }
+> = {
+  slot: {
+    title: 'Emby 槽位编号（slot · 推荐综艺）',
+    summary: '按「期号 × 100 + 档位偏移」生成固定 4 位集号，乱序补发下集/加更不漂移，Emby 每条独立显示且配合 NFO 锁真实期号元数据。',
+    example: '第3期上 → S01E0301 · 第3期中 → S01E0305 · 第3期下 → S01E0310 · 沉浸版 → S01E0320 · 抢鲜/抢先版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
+    note: '普通电视剧（无期号/分段/版本词）会自动跳过保持原样；仅改名不删移，重复运行幂等跳过。',
+  },
+  sequential: {
+    title: '历史连续编号（sequential · S01E01..E0N）',
+    summary: '将同目录同季的所有版本按「期号 → 上/下 → 版本」依次顺延编为 S01E01、E02、E03…，兼容老库习惯。',
+    example: '第1期上/下/加更 → S01E01 / S01E02 / S01E03（注意：若后续补发早期加更，连续编号会相对 TMDB 错位）',
+    note: '同季仅有 1 个文件时自动跳过；重复运行保持幂等。',
+  },
+}
+
+const currentStrategyInfo = computed(() => STRATEGY_INFO[form.strategy])
+
+const STAGE_LABELS: Record<string, string> = {
+  init: '初始化',
+  scan: '扫描目录',
+  rename: '执行重命名',
+  done: '已完成',
+}
+
+function stageText(st: string) {
+  return STAGE_LABELS[String(st || '').toLowerCase()] || st || '运行中'
+}
+
+const result = ref<RenumberResult | null>(null)
+const liveStats = reactive({
+  dirs_scanned: 0,
+  files_seen: 0,
+  changed: 0,
+  skipped: 0,
+  failed: 0,
+  recent_items: [] as RenumberResultItem[],
+})
+const confirmApplyOpen = ref(false)
+const remoteRunning = ref(false)
+let statePollTimer: ReturnType<typeof setInterval> | null = null
+
+async function pollRenumberAdapter(jobId: string) {
+  const j: RenumberJobStatus = await fetchRenumberJob(jobId)
+  liveStats.dirs_scanned = j.dirs_scanned || 0
+  liveStats.files_seen = j.files_seen || 0
+  liveStats.changed = j.changed || 0
+  liveStats.skipped = j.skipped || 0
+  liveStats.failed = j.failed || 0
+  if (Array.isArray(j.recent_items) && j.recent_items.length > 0) {
+    liveStats.recent_items = j.recent_items
+  }
+  return {
+    finished: Boolean(j.finished),
+    status: j.status,
+    stage: j.stage,
+    done: j.done,
+    total: j.total,
+    currentFile: j.current_file,
+    message: j.message,
+    result: j.result ?? undefined,
+    error: j.error,
+    cancelRequested: j.cancel_requested,
+  }
+}
+
+const previewJob = useLongJob<RenumberResult>({
+  storageKey: 'variety-renumber-preview',
+  label: '存量综艺重编预览',
+  pollIntervalMs: 600,
+  pollJob: (id) => pollRenumberAdapter(id),
+  onCancel: async (id) => {
+    if (id) await cancelRenumberJob(id)
+  },
+  onFinish: (res) => {
+    result.value = res
+    confirmApplyOpen.value = false
+    toast.success(`预览完成：扫描 ${res.dirs_scanned} 个目录 / ${res.files_seen} 个文件，待改 ${res.changed} 个`)
+    void refreshState()
+  },
+  onError: (msg) => {
+    toast.error(msg || '存量综艺重编预览失败')
+    void refreshState()
+  },
+})
+
+const applyJob = useLongJob<RenumberResult>({
+  storageKey: 'variety-renumber-apply',
+  label: '存量综艺重编执行',
+  pollIntervalMs: 500,
+  pollJob: (id) => pollRenumberAdapter(id),
+  onCancel: async (id) => {
+    if (id) await cancelRenumberJob(id)
+  },
+  onFinish: (res) => {
+    result.value = res
+    confirmApplyOpen.value = false
+    if (res.cancelled) {
+      toast.info(`已安全停止：已改名 ${res.changed}，跳过 ${res.skipped}，失败 ${res.failed}`)
+    } else if (res.failed > 0) {
+      toast.error(`重编号完成（存在失败）：成功 ${res.changed}，跳过 ${res.skipped}，失败 ${res.failed}`)
+    } else {
+      toast.success(`重编号完成：已改名 ${res.changed}，跳过 ${res.skipped}`)
+    }
+    void refreshState()
+  },
+  onError: (msg) => {
+    toast.error(msg || '执行存量综艺重编号失败')
+    void refreshState()
+  },
+})
+
+const activeJob = computed(() => (applyJob.running.value ? applyJob : previewJob.running.value ? previewJob : null))
+const isBusy = computed(() => previewJob.running.value || applyJob.running.value || remoteRunning.value)
+
+async function refreshState() {
+  try {
+    const st = await fetchRenumberState()
+    remoteRunning.value = Boolean(st?.running)
+    const jobs = Array.isArray(st?.active_jobs) ? st.active_jobs : []
+    for (const j of jobs) {
+      const startedMs = j.started_at ? Date.parse(j.started_at) : Date.now()
+      const meta = {
+        startedAtMs: Number.isFinite(startedMs) ? startedMs : Date.now(),
+        stage: j.stage,
+        done: j.done,
+        total: j.total,
+        message: j.message,
+      }
+      if (j.action === 'preview' && !previewJob.running.value) {
+        previewJob.attachJob(j.job_id, meta)
+      } else if (j.action === 'apply' && !applyJob.running.value) {
+        applyJob.attachJob(j.job_id, meta)
+      }
+    }
+  } catch {
+    // 忽略瞬时轮询抖动
+  }
+}
+
+function resetLiveStats() {
+  liveStats.dirs_scanned = 0
+  liveStats.files_seen = 0
+  liveStats.changed = 0
+  liveStats.skipped = 0
+  liveStats.failed = 0
+  liveStats.recent_items = []
+}
+
+async function handlePreview() {
+  const root = form.root.trim()
+  if (!root) {
+    toast.error('请填写要重编号的网盘目录路径')
+    return
+  }
+  confirmApplyOpen.value = false
+  result.value = null
+  resetLiveStats()
+  try {
+    await previewJob.run(() =>
+      submitRenumberVarietyJob({
+        root,
+        account_name: form.account_name.trim() || null,
+        dry_run: true,
+        strategy: form.strategy,
+        max_depth: form.max_depth,
+        stop_after: form.stop_after,
+        async_mode: true,
+      }) as Promise<any>,
+    )
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '提交重编号预览失败'))
+  }
+}
+
+function requestApply() {
+  if (!result.value || result.value.changed === 0) return
+  confirmApplyOpen.value = true
+}
+
+async function confirmAndStartApply() {
+  const root = form.root.trim()
+  if (!root) return
+  confirmApplyOpen.value = false
+  resetLiveStats()
+  try {
+    await applyJob.run(() =>
+      submitRenumberVarietyJob({
+        root,
+        account_name: form.account_name.trim() || null,
+        dry_run: false,
+        strategy: form.strategy,
+        max_depth: form.max_depth,
+        stop_after: form.stop_after,
+        async_mode: true,
+      }) as Promise<any>,
+    )
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '提交真实重编号失败'))
+  }
+}
+
+onMounted(() => {
+  previewJob.restoreIfActive()
+  applyJob.restoreIfActive()
+  void refreshState()
+  statePollTimer = setInterval(() => void refreshState(), 6000)
+})
+
+onBeforeUnmount(() => {
+  if (statePollTimer !== null) {
+    clearInterval(statePollTimer)
+    statePollTimer = null
+  }
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <!-- 实时进度条（后台异步执行，展示当前阶段、done/total、正在改的文件、ETA 与安全停止） -->
+    <div
+      v-if="activeJob"
+      class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--primary)/0.08)] p-4 text-xs space-y-2.5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2 font-medium">
+        <span class="flex items-center gap-2 min-w-0">
+          <Loader2 class="h-4 w-4 shrink-0 animate-spin text-[hsl(var(--primary))]" />
+          <span class="shrink-0 rounded bg-[hsl(var(--primary)/0.15)] px-1.5 py-0.5 text-[10px] font-semibold text-[hsl(var(--primary))]">
+            {{ stageText(activeJob.stage.value) }}
+          </span>
+          <span class="truncate text-[hsl(var(--foreground))]">
+            {{ activeJob.message.value || '正在处理中...' }}
+          </span>
+        </span>
+        <div class="flex shrink-0 items-center gap-2.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+          <span v-if="activeJob.total.value > 0" class="font-mono font-semibold text-[hsl(var(--foreground))]">
+            {{ activeJob.done.value }}/{{ activeJob.total.value }}
+          </span>
+          <span v-if="activeJob.percent.value !== null" class="font-mono font-semibold text-[hsl(var(--primary))]">
+            {{ activeJob.percent.value }}%
+          </span>
+          <span>已用 {{ activeJob.elapsedSec.value }}s</span>
+          <span v-if="activeJob.etaSec.value">预计剩余 {{ activeJob.etaSec.value }}s</span>
+          <button
+            type="button"
+            class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-400 cursor-pointer"
+            :disabled="activeJob.cancelRequested.value"
+            @click="activeJob.cancel()"
+          >
+            {{ activeJob.cancelRequested.value ? '正在停止...' : '安全停止' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+        <div
+          v-if="activeJob.percent.value !== null"
+          class="h-full rounded-full bg-[hsl(var(--primary))] transition-all duration-300"
+          :style="{ width: `${activeJob.percent.value}%` }"
+        />
+        <div v-else class="h-full w-2/5 animate-pulse rounded-full bg-[hsl(var(--primary)/0.75)]" />
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+        <span v-if="activeJob.currentFile.value" class="truncate font-mono text-[hsl(var(--foreground))]">
+          当前：{{ activeJob.currentFile.value }}
+        </span>
+        <div class="flex flex-wrap items-center gap-3">
+          <span>目录：{{ liveStats.dirs_scanned }}</span>
+          <span>文件：{{ liveStats.files_seen }}</span>
+          <span class="text-emerald-600 dark:text-emerald-400">已改：{{ liveStats.changed }}</span>
+          <span>跳过：{{ liveStats.skipped }}</span>
+          <span v-if="liveStats.failed" class="text-rose-600 dark:text-rose-400">失败：{{ liveStats.failed }}</span>
+        </div>
+      </div>
+
+      <!-- 执行中的实时最近改名流水 -->
+      <div
+        v-if="applyJob.running.value && liveStats.recent_items.length > 0"
+        class="max-h-36 overflow-y-auto rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.85)] p-2 font-mono text-[11px] space-y-1"
+      >
+        <div
+          v-for="(it, idx) in [...liveStats.recent_items].reverse().slice(0, 12)"
+          :key="`${it.fid}-${idx}`"
+          class="flex items-center justify-between gap-2 truncate"
+        >
+          <span class="truncate text-[hsl(var(--muted-foreground))]">{{ it.old }}</span>
+          <span class="shrink-0">→</span>
+          <span :class="it.error ? 'truncate text-rose-500' : 'truncate text-emerald-600 dark:text-emerald-400'">
+            {{ it.error ? `${it.new} (${it.error})` : it.new }}
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1. 参数配置卡片 -->
+    <div class="mp-card p-4 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="flex items-center gap-1.5 text-sm font-semibold text-[hsl(var(--foreground))]">
+            <ListOrdered class="h-4 w-4 text-[hsl(var(--primary))]" />
+            存量综艺一键重编号（Emby 槽位 / 连续编号）
+          </h3>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            专用于整理已入库的存量综艺目录（仅改名不搬移、不删文件、重复执行幂等）；普通剧集库请切换到「常规库内重整」。
+          </p>
+        </div>
+        <Button size="sm" variant="ghost" @click="refreshState">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" />
+          刷新状态
+        </Button>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">网盘账号</label>
+          <select
+            v-model="form.account_name"
+            class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          >
+            <option value="">默认可用账号</option>
+            <option v-for="acc in accounts" :key="acc.id" :value="acc.name">
+              {{ acc.name }}（{{ acc.drive_type }}）
+            </option>
+          </select>
+        </div>
+        <div class="space-y-1 sm:col-span-2">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">网盘目录路径</label>
+          <Input v-model="form.root" placeholder="例如：/媒体库/电视剧/综艺/后会友期" class="h-9 text-xs" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">重编策略</label>
+          <select
+            v-model="form.strategy"
+            class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          >
+            <option value="slot">Emby 槽位编号 (slot · 推荐)</option>
+            <option value="sequential">历史连续编号 (sequential)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- 动态策略说明卡片 -->
+      <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs space-y-1">
+        <div class="font-medium text-[hsl(var(--foreground))]">{{ currentStrategyInfo.title }}</div>
+        <p class="text-[hsl(var(--muted-foreground))]">{{ currentStrategyInfo.summary }}</p>
+        <p class="font-mono text-[11px] text-[hsl(var(--primary))]">示例：{{ currentStrategyInfo.example }}</p>
+        <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ currentStrategyInfo.note }}</p>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div class="flex flex-wrap items-center gap-3 text-xs text-[hsl(var(--muted-foreground))]">
+          <label class="inline-flex items-center gap-1.5">
+            <span>最大扫描深度</span>
+            <Input v-model.number="form.max_depth" type="number" min="1" max="8" class="h-8 w-16 text-xs" />
+          </label>
+          <label class="inline-flex items-center gap-1.5" title="0 表示不限制；可先填 5~10 小步试跑">
+            <span>最多处理条数（0=不限）</span>
+            <Input v-model.number="form.stop_after" type="number" min="0" max="5000" class="h-8 w-20 text-xs" />
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" :disabled="isBusy" @click="handlePreview">
+            <Loader2 v-if="previewJob.running.value" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            <Search v-else class="mr-1.5 h-3.5 w-3.5" />
+            {{ previewJob.running.value ? '预览扫描中...' : '试运行预览' }}
+          </Button>
+          <Button
+            size="sm"
+            :disabled="!canWrite || isBusy || !result || !result.dry_run || result.changed === 0"
+            @click="requestApply"
+          >
+            <Loader2 v-if="applyJob.running.value" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            <Play v-else class="mr-1.5 h-3.5 w-3.5" />
+            {{ applyJob.running.value ? '重编号执行中...' : '执行真实重编号' }}
+          </Button>
+        </div>
+      </div>
+
+      <!-- 内联安全二次确认条（彻底杜绝多层模态弹窗遮挡假死） -->
+      <div
+        v-if="confirmApplyOpen && result"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs"
+      >
+        <div class="flex items-start gap-2 text-amber-800 dark:text-amber-200">
+          <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <div class="font-semibold">
+              确认对目录「{{ form.root }}」真实重命名 {{ result.changed }} 个文件？
+            </div>
+            <p class="mt-0.5 opacity-90">
+              策略：{{ form.strategy === 'slot' ? 'Emby 槽位编号 (slot)' : '连续编号 (sequential)' }}，执行过程中会实时展示进度条与当前文件，可随时点「安全停止」。
+            </p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <Button size="sm" variant="outline" @click="confirmApplyOpen = false">取消</Button>
+          <Button size="sm" variant="destructive" @click="confirmAndStartApply">确认开始重命名</Button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. 预览/执行结果明细 -->
+    <div v-if="result" class="mp-card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3 text-xs">
+        <div class="flex flex-wrap items-center gap-3 text-[hsl(var(--muted-foreground))]">
+          <span class="inline-flex items-center gap-1 font-medium text-[hsl(var(--foreground))]">
+            <CheckCircle2 v-if="!result.dry_run && result.failed === 0" class="h-3.5 w-3.5 text-emerald-500" />
+            模式：{{ result.dry_run ? '预览（未改动网盘）' : result.cancelled ? '已安全停止' : '已真实执行' }}
+          </span>
+          <span>账号：<strong class="text-[hsl(var(--foreground))]">{{ result.account_name || '默认' }}</strong></span>
+          <span>扫描目录：{{ result.dirs_scanned }}</span>
+          <span>扫描文件：{{ result.files_seen }}</span>
+          <span class="font-medium text-emerald-600 dark:text-emerald-400">
+            {{ result.dry_run ? '待改' : '已改' }}：{{ result.changed }}
+          </span>
+          <span>跳过：{{ result.skipped }}</span>
+          <span v-if="result.failed" class="font-medium text-rose-600 dark:text-rose-400">失败：{{ result.failed }}</span>
+        </div>
+        <span v-if="!result.dry_run" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          提示：重编号后在 Emby 对该综艺点「刷新元数据 → 替换所有元数据」即可生效
+        </span>
+      </div>
+
+      <div v-if="!result.items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
+        当前目录下没有需要改名的文件（均已符合目标命名规范）。
+      </div>
+      <div v-else class="max-h-[460px] overflow-auto">
+        <table class="w-full text-xs">
+          <thead class="sticky top-0 bg-[hsl(var(--muted)/0.8)] text-left text-[hsl(var(--muted-foreground))] backdrop-blur">
+            <tr>
+              <th class="px-3 py-2 font-medium w-10">#</th>
+              <th class="px-3 py-2 font-medium">所在目录</th>
+              <th class="px-3 py-2 font-medium">原文件名</th>
+              <th class="px-3 py-2 font-medium">新文件名</th>
+              <th class="px-3 py-2 font-medium w-24">状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(it, idx) in result.items" :key="`${it.fid}-${idx}`" class="border-t border-[hsl(var(--border)/0.7)] hover:bg-[hsl(var(--muted)/0.2)]">
+              <td class="px-3 py-2 font-mono text-[hsl(var(--muted-foreground))]">{{ idx + 1 }}</td>
+              <td class="px-3 py-2 text-[hsl(var(--muted-foreground))] max-w-[200px] truncate" :title="it.dir">{{ it.dir }}</td>
+              <td class="px-3 py-2 font-mono text-[hsl(var(--muted-foreground))]">{{ it.old }}</td>
+              <td class="px-3 py-2 font-mono text-emerald-700 dark:text-emerald-300">{{ it.new }}</td>
+              <td class="px-3 py-2">
+                <span v-if="it.error" class="text-rose-600 dark:text-rose-400" :title="it.error">失败：{{ it.error }}</span>
+                <span v-else-if="result.dry_run" class="text-[hsl(var(--muted-foreground))]">待改</span>
+                <span v-else class="text-emerald-600 dark:text-emerald-400">已改名</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>

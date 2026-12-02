@@ -288,6 +288,36 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请确保操作目录位于当前配置的 strm_root_dir 之内。",
         retryable=False,
     ),
+    "STRM_PREVIEW_FILE_NOT_FOUND": _entry(
+        "指定的 STRM 预览文件不存在",
+        "文件可能尚未生成或已被移除，请刷新目录预览后重试。",
+        retryable=False,
+    ),
+    "STRM_PREVIEW_UNSUPPORTED_FILE": _entry(
+        "该文件类型不支持在线文本预览",
+        "当前仅支持预览 .strm、.nfo、.json、.txt 及常见字幕文件。",
+        retryable=False,
+    ),
+    "DL2_TOKEN_INVALID": _entry(
+        "播放直链鉴权 Token 无效或缺失",
+        "请在播放链接中携带正确的 ?token= 参数，或在「302 设置与加速」中核对访问 Token。",
+        retryable=False,
+    ),
+    "DL2_QUARK_TV_REQUIRED": _entry(
+        "夸克 TV API / 转码多码率需要 TV 凭据",
+        "请先为该夸克账号补充 TV 扫码登录（含 refresh_token 与 device_id），或切换为自动/网页模式。",
+        retryable=False,
+    ),
+    "DL2_CAS_LEGACY_UNCONVERTED": _entry(
+        "检测到旧版 CASX 哈希侧车（尚未转换为多源播放清单）",
+        "该 .cas 仅包含 sha256/size 哈希信息且缺少 sources 播放源，请先在「CAS 管理」执行旧版 CASX 迁移转换。",
+        retryable=False,
+    ),
+    "LIBRARY_HEALTH_ROOT_NOT_FOUND": _entry(
+        "指定的媒体库健康扫描目录不存在或无缓存记录",
+        "请核对传入的 root 目录路径是否与网盘目录缓存或本地 STRM 目录一致。",
+        retryable=False,
+    ),
     "OUTBOUND_PROXY_UNREACHABLE": _entry(
         "出站代理服务器无法连通",
         "请检查代理地址、端口、认证信息及容器网络是否可达。",
@@ -639,7 +669,7 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "INVALID_MEDIA_TYPE": _entry("媒体类型不合法（仅支持 movie 或 tv）", "请检查请求路径中的 media_type 参数。", retryable=False),
     "MONITOR_EPISODE_MODE_INVALID": _entry(
         "综艺集号策略取值不合法",
-        "可选值为 per_period（每期一集，默认）或 per_file（每文件一集）。",
+        "可选值为 slot（Emby 槽位编号，推荐综艺）、per_file（每文件顺延）或 per_period（每期同号，默认）。",
         retryable=False,
     ),
     "MONITOR_RENUMBER_INVALID": _entry(
@@ -650,6 +680,16 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "MONITOR_RENUMBER_FAILED": _entry(
         "存量库重编号失败（网盘侧异常）",
         "请确认账号在线、目录存在；可先用 dry_run=true 预览，再分小步 apply。",
+        retryable=True,
+    ),
+    "MONITOR_RENUMBER_JOB_NOT_FOUND": _entry(
+        "存量综艺重编号后台任务不存在或已过期",
+        "任务记录仅在进程内存保留最近 30 条，重启容器或过期后请重新发起。",
+        retryable=False,
+    ),
+    "MONITOR_RENUMBER_BUSY": _entry(
+        "同一目录已有存量综艺重编号任务正在运行",
+        "请等待当前进度完成或点击「安全停止」后再发起新任务。",
         retryable=True,
     ),
     "DL2_PATH_NOT_FOUND": _entry("旁路 302 目标路径不存在或为目录", "请核对网盘内文件路径是否已被移动或删除。", retryable=False),

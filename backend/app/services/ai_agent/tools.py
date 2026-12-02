@@ -1,14 +1,15 @@
-"""v2.33.0 AI 智能体（Agent）全项目业务工具注册表与真实执行器。
+"""v2.38.3 AI 智能体（Agent）全项目业务工具注册表与真实执行器。
 
-覆盖 4 大业务领域共 24 个真实工具：
+覆盖 5 大业务领域共 32 个真实工具：
 1. 媒体库整理、刮削 NFO、重命名与库内重整
 2. STRM、302、三方对账、跨盘搬运与 Emby 刷库
 3. 追剧任务、资源搜索、工作流与订阅求片
-4. 网盘浏览、系统概览/自检、日志排障与安全软删除
+4. 网盘浏览、网盘账号日志与运维管理、系统概览/自检、日志排障与安全软删除
+5. 通知渠道与企业微信双向智能体配置及连通性测试
 
 三档风险级别：
 - read  : 只读查询或 dry_run 预演，始终自动执行；
-- medium: 常规写入（刷缓存/重建 STRM/刮削 NFO/重命名/整理/工作流/搬运不删源等），依 `auto_execute_medium` 决定自动或确认；
+- medium: 常规写入（刷缓存/重建 STRM/刮削 NFO/重命名/整理/工作流/搬运不删源/通知与企微配置等），依 `auto_execute_medium` 决定自动或确认；
 - high  : 高危操作（删除网盘作品或单集、搬运并删源等），强制生成待审批卡片，须人工点击「批准执行」。
 """
 
@@ -26,6 +27,8 @@ from app.core.deps import CurrentUser
 from app.core.permissions import (
     DRIVE_ACCOUNT_READ,
     DRIVE_ACCOUNT_WRITE,
+    NOTIFY_READ,
+    NOTIFY_WRITE,
     SUBREQ_WRITE,
     TASK_READ,
     TASK_RUN,
@@ -276,11 +279,15 @@ def _tool_apply_library_repair(db: Session, _current: CurrentUser, args: dict[st
 def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
     from app.services.monitor_organize.renumber import renumber_variety
 
+    strategy = str(args.get("strategy") or "slot").strip().lower()
+    if strategy not in ("slot", "sequential"):
+        strategy = "slot"
     res = renumber_variety(
         db,
         root=str(args.get("root") or "/媒体库"),
-        account_name=str(args.get("account_name") or "").strip() or None,
+        account_name=str(args.get("account_name") or "").strip(),
         dry_run=bool(args.get("dry_run", True)),
+        strategy=strategy,
     )
     return {"ok": True, "result": res}
 
@@ -747,8 +754,22 @@ def _tool_query_operation_logs(db: Session, _current: CurrentUser, args: dict[st
 
     status = str(args.get("status") or "").strip() or None
     module = str(args.get("module") or "").strip() or None
-    limit = max(1, min(30, int(args.get("limit") or 15)))
-    res = operation_logs.list_operation_logs(db, status=status, module=module, page=1, page_size=limit)
+    action = str(args.get("action") or "").strip() or None
+    target_id = str(args.get("target_id") or "").strip() or None
+    q = str(args.get("q") or "").strip() or None
+    hours = int(args["hours"]) if args.get("hours") is not None else None
+    limit = max(1, min(50, int(args.get("limit") or 15)))
+    res = operation_logs.list_operation_logs(
+        db,
+        status=status,
+        module=module,
+        action=action,
+        target_id=target_id,
+        q=q,
+        hours=hours,
+        page=1,
+        page_size=limit,
+    )
     rows = list(res.get("items") or []) if isinstance(res, dict) else []
     total = int(res.get("total") or len(rows)) if isinstance(res, dict) else len(rows)
     items_out: list[dict[str, Any]] = []
@@ -758,6 +779,8 @@ def _tool_query_operation_logs(db: Session, _current: CurrentUser, args: dict[st
                 "id": r.get("id"),
                 "module": r.get("module"),
                 "action": r.get("action"),
+                "target_id": r.get("target_id"),
+                "target_name": r.get("target_name"),
                 "status": r.get("status"),
                 "summary": r.get("summary"),
                 "error_message": r.get("error_message"),
@@ -768,6 +791,8 @@ def _tool_query_operation_logs(db: Session, _current: CurrentUser, args: dict[st
                 "id": int(r.id),
                 "module": r.module,
                 "action": r.action,
+                "target_id": getattr(r, "target_id", None),
+                "target_name": getattr(r, "target_name", None),
                 "status": r.status,
                 "summary": r.summary,
                 "error_message": getattr(r, "error_message", None),
@@ -778,6 +803,210 @@ def _tool_query_operation_logs(db: Session, _current: CurrentUser, args: dict[st
         "total": total,
         "items": items_out,
     }
+
+
+def _resolve_drive_account_for_agent(
+    db: Session,
+    *,
+    account_id: Any = None,
+    account_name: str = "",
+) -> DriveAccount | None:
+    if account_id is not None and str(account_id).strip().isdigit():
+        found = db.get(DriveAccount, int(str(account_id).strip()))
+        if found is not None:
+            return found
+    clean_name = str(account_name or "").strip()
+    if clean_name:
+        exact = db.execute(select(DriveAccount).where(DriveAccount.name == clean_name)).scalars().first()
+        if exact is not None:
+            return exact
+        # 宽松匹配（如用户只说“移动”或“夸克”）
+        all_rows = list(db.execute(select(DriveAccount).order_by(DriveAccount.id.asc())).scalars().all())
+        low = clean_name.lower()
+        for row in all_rows:
+            if low in str(row.name or "").lower() or low == str(row.drive_type or "").lower():
+                return row
+    return None
+
+
+def _tool_query_drive_account_logs(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services import operation_logs
+
+    account_name = str(args.get("account_name") or "").strip()
+    account_id = args.get("account_id")
+    action = str(args.get("action") or "").strip() or None
+    status = str(args.get("status") or "").strip() or None
+    hours = int(args["hours"]) if args.get("hours") is not None else None
+    limit = max(1, min(50, int(args.get("limit") or 20)))
+
+    target_account: DriveAccount | None = None
+    target_id: str | None = None
+    q: str | None = None
+    if account_id is not None or account_name:
+        target_account = _resolve_drive_account_for_agent(db, account_id=account_id, account_name=account_name)
+        if target_account is not None:
+            target_id = str(target_account.id)
+        elif account_name:
+            q = account_name
+        else:
+            return {"ok": False, "error": f"未找到指定的网盘账号（account_id={account_id}）"}
+
+    res = operation_logs.list_operation_logs(
+        db,
+        module="drive_account",
+        action=action,
+        status=status,
+        target_id=target_id,
+        q=q,
+        hours=hours,
+        page=1,
+        page_size=limit,
+    )
+    rows = list(res.get("items") or []) if isinstance(res, dict) else []
+    items_out: list[dict[str, Any]] = []
+    for r in rows:
+        detail_obj = None
+        raw_detail = getattr(r, "detail_json", None)
+        if raw_detail:
+            try:
+                detail_obj = json.loads(raw_detail)
+            except Exception as exc:
+                logger.debug("parse drive_account log detail failed id=%s err=%s", getattr(r, "id", None), exc)
+        items_out.append({
+            "id": int(r.id),
+            "action": r.action,
+            "status": r.status,
+            "trigger": r.trigger,
+            "account_id": r.target_id,
+            "account_name": r.target_name,
+            "summary": r.summary,
+            "error_message": r.error_message,
+            "detail": detail_obj,
+            "started_at": r.started_at.isoformat() + "Z" if getattr(r, "started_at", None) else None,
+        })
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "total": int(res.get("total") or len(items_out)),
+        "items": items_out,
+    }
+    if target_account is not None:
+        out["account"] = {
+            "id": int(target_account.id),
+            "name": target_account.name,
+            "drive_type": target_account.drive_type,
+            "enabled": bool(target_account.enabled),
+            "is_default": bool(target_account.is_default),
+            "runtime_status": target_account.runtime_status,
+            "last_error": target_account.last_error,
+            "probe_fail_count": int(target_account.probe_fail_count or 0),
+        }
+    return out
+
+
+def _tool_manage_drive_account(db: Session, current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.core.errors import ApiError
+    from app.services import audit
+    from app.services.drive_account_lsdir_scan import rebuild_drive_account_lsdir_cache_for_current_302_path
+    from app.services.drive_accounts import (
+        probe_drive_account,
+        set_default_drive_account,
+        set_drive_account_enabled,
+        sign_in_drive_account,
+        write_drive_account_log,
+    )
+
+    op = str(args.get("operation") or "").strip().lower()
+    if op not in {"probe", "sign_in", "enable", "disable", "set_default", "refresh_cache"}:
+        return {"ok": False, "error": f"不支持的操作类型：{op}（支持 probe / sign_in / enable / disable / set_default / refresh_cache）"}
+
+    account = _resolve_drive_account_for_agent(
+        db,
+        account_id=args.get("account_id"),
+        account_name=str(args.get("account_name") or "").strip(),
+    )
+    if account is None:
+        return {"ok": False, "error": "未找到匹配的网盘账号，请先调用 browse_drive_files 查看账号名称与 ID"}
+
+    aid = int(account.id)
+    aname = str(account.name)
+    atype = str(account.drive_type)
+
+    try:
+        if op == "probe":
+            updated = probe_drive_account(db, aid)
+            return {
+                "ok": updated.runtime_status == "active",
+                "operation": "probe",
+                "account_id": aid,
+                "account_name": aname,
+                "drive_type": atype,
+                "runtime_status": updated.runtime_status,
+                "enabled": bool(updated.enabled),
+                "last_error": updated.last_error,
+            }
+        if op == "sign_in":
+            res = sign_in_drive_account(db, aid, trigger="ai_agent")
+            return {
+                "ok": bool(res.get("ok", True)),
+                "operation": "sign_in",
+                "account_id": aid,
+                "account_name": aname,
+                "drive_type": atype,
+                "message": res.get("message"),
+                "reward": res.get("reward"),
+                "summary": (res.get("raw") or {}).get("summary_message") if isinstance(res.get("raw"), dict) else None,
+            }
+        if op in {"enable", "disable"}:
+            enabled_val = op == "enable"
+            set_drive_account_enabled(db, aid, enabled_val)
+            audit.write_audit_log(
+                db,
+                actor_user_id=int(current.user.id),
+                action="ai_agent.drive_account.status",
+                target_type="drive_account",
+                target_id=str(aid),
+                success=True,
+                detail=f"name={aname} enabled={enabled_val}",
+            )
+            db.commit()
+            return {"ok": True, "operation": op, "account_id": aid, "account_name": aname, "enabled": enabled_val}
+        if op == "set_default":
+            set_default_drive_account(db, aid)
+            audit.write_audit_log(
+                db,
+                actor_user_id=int(current.user.id),
+                action="ai_agent.drive_account.default",
+                target_type="drive_account",
+                target_id=str(aid),
+                success=True,
+                detail=f"name={aname} drive_type={atype}",
+            )
+            db.commit()
+            return {"ok": True, "operation": op, "account_id": aid, "account_name": aname, "is_default": True}
+        # refresh_cache
+        rebuild = rebuild_drive_account_lsdir_cache_for_current_302_path(aid, source="ai_agent", rebuild_dynamic=True)
+        queued = bool(rebuild.get("queued") or rebuild.get("static_queued"))
+        write_drive_account_log(
+            action="refresh_cache",
+            status="success" if queued else "skipped",
+            account_id=aid,
+            account_name=aname,
+            drive_type=atype,
+            stage="lsdir_cache",
+            trigger="ai_agent",
+            summary_override=(
+                f"[{atype}] {aname} 目录缓存刷新已入队（AI 智能体触发）"
+                if queued
+                else f"[{atype}] {aname} 目录缓存刷新已跳过：{rebuild.get('reason') or '无需重建'}"
+            ),
+            extra=rebuild,
+        )
+        return {"ok": True, "operation": op, "account_id": aid, "account_name": aname, "result": rebuild}
+    except ApiError as ae:
+        return {"ok": False, "operation": op, "account_id": aid, "account_name": aname, "error_code": ae.code, "error": ae.message}
+    except Exception as exc:
+        return {"ok": False, "operation": op, "account_id": aid, "account_name": aname, "error": str(exc)[:240]}
 
 
 def _tool_run_system_selfcheck(_db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -809,7 +1038,206 @@ def _tool_delete_library_media(db: Session, current: CurrentUser, args: dict[str
 
 
 # =============================================================================
-# 工具注册表
+# 5. 通知渠道与企业微信双向智能体配置及连通性测试
+# =============================================================================
+
+
+def _tool_get_notification_config(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
+    from app.services.notifications.settings import get_runtime_notification_config, mask_notification_config
+
+    raw = get_runtime_notification_config(db)
+    masked = mask_notification_config(raw)
+    channel_enabled = raw.get("__channel_enabled") if isinstance(raw.get("__channel_enabled"), dict) else {}
+    event_enabled = raw.get("__event_enabled") if isinstance(raw.get("__event_enabled"), dict) else {}
+    configured_keys = [
+        k for k, v in raw.items()
+        if not str(k).startswith("__") and str(v or "").strip()
+    ]
+    return {
+        "ok": True,
+        "configured_keys": sorted(configured_keys),
+        "channel_enabled": channel_enabled,
+        "event_enabled": event_enabled,
+        "config_masked": masked,
+    }
+
+
+def _tool_update_notification_config(db: Session, current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
+    from app.services import audit
+    from app.services.notifications.settings import (
+        get_runtime_notification_config,
+        mask_notification_config,
+        update_notification_setting,
+    )
+
+    existing = get_runtime_notification_config(db)
+    merged = dict(existing)
+    updates = args.get("updates")
+    changed_keys: list[str] = []
+    if isinstance(updates, dict):
+        for k, v in updates.items():
+            key_name = str(k or "").strip()
+            if not key_name or key_name.startswith("__"):
+                continue
+            merged[key_name] = "" if v is None else str(v).strip()
+            changed_keys.append(key_name)
+
+    ch_map = args.get("channel_enabled")
+    if isinstance(ch_map, dict):
+        cur_ch = dict(merged.get("__channel_enabled") or {}) if isinstance(merged.get("__channel_enabled"), dict) else {}
+        for ck, cv in ch_map.items():
+            ck_clean = str(ck or "").strip()
+            if ck_clean:
+                cur_ch[ck_clean] = bool(cv)
+                changed_keys.append(f"channel:{ck_clean}")
+        merged["__channel_enabled"] = cur_ch
+
+    ev_map = args.get("event_enabled")
+    if isinstance(ev_map, dict):
+        cur_ev = dict(merged.get("__event_enabled") or {}) if isinstance(merged.get("__event_enabled"), dict) else {}
+        for ek, ev in ev_map.items():
+            ek_clean = str(ek or "").strip()
+            if ek_clean:
+                cur_ev[ek_clean] = bool(ev)
+                changed_keys.append(f"event:{ek_clean}")
+        merged["__event_enabled"] = cur_ev
+
+    if not changed_keys:
+        return {"ok": False, "error": "未提供任何要更新的通知配置项（请传 updates / channel_enabled / event_enabled）"}
+
+    update_notification_setting(db, config=merged)
+    audit.write_audit_log(
+        db,
+        actor_user_id=int(current.user.id),
+        action="ai_agent.notifications.update",
+        target_type="notification_settings",
+        target_id="default",
+        success=True,
+        detail=f"keys={','.join(sorted(set(changed_keys)))[:240]}",
+    )
+    db.commit()
+
+    if any(k.startswith("TG_") or k == "channel:telegram" for k in changed_keys):
+        try:
+            telegram_bot_manager.reload()
+        except Exception as exc:
+            logger.debug("ai_agent reload telegram_bot_manager skipped: %s", exc)
+
+    fresh = get_runtime_notification_config(db)
+    return {
+        "ok": True,
+        "updated_keys": sorted(set(changed_keys)),
+        "config_masked": mask_notification_config(fresh),
+        "message": f"已更新通知配置（{len(set(changed_keys))} 项），敏感密钥已自动脱敏保护。",
+    }
+
+
+def _tool_test_notification_channel(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.core.outbound import load_outbound_proxy_config
+    from app.services.notifications.sender import send_test
+    from app.services.notifications.settings import get_runtime_notification_config
+
+    load_outbound_proxy_config(db)
+    cfg = get_runtime_notification_config(db)
+    raw_channels = args.get("channels")
+    channels: list[str] | None = None
+    if isinstance(raw_channels, list):
+        cleaned = [str(x or "").strip() for x in raw_channels if str(x or "").strip()]
+        channels = cleaned or None
+    elif isinstance(raw_channels, str) and raw_channels.strip():
+        channels = [x.strip() for x in raw_channels.split(",") if x.strip()] or None
+    title = str(args.get("title") or "cloudautostrm AI 智能体通知测试").strip()[:120]
+    content = str(args.get("content") or "这是一条由 cloudautostrm AI 智能体发出的通知渠道连通性测试消息。").strip()[:500]
+    results = send_test(title, content, config=cfg, channels=channels)
+    ok_cnt = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+    return {
+        "ok": ok_cnt > 0,
+        "sent_count": len(results),
+        "success_count": ok_cnt,
+        "results": results,
+    }
+
+
+def _tool_get_wecom_agent_config(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
+    from app.services import wecom_agent
+
+    cfg = wecom_agent.load_wecom_agent_config(db)
+    return {"ok": True, "config": wecom_agent.mask_wecom_agent_config(cfg)}
+
+
+def _tool_update_wecom_agent_config(db: Session, current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services import audit, wecom_agent
+
+    allowed_fields = (
+        "enabled",
+        "corp_id",
+        "agent_id",
+        "corp_secret",
+        "token",
+        "encoding_aes_key",
+        "api_origin",
+        "allowed_users",
+        "allow_all_users",
+        "default_touser",
+        "auto_save_links",
+    )
+    payload = {k: args[k] for k in allowed_fields if k in args and args[k] is not None}
+    if not payload:
+        return {"ok": False, "error": "未提供任何企业微信双向智能体配置字段"}
+    saved = wecom_agent.save_wecom_agent_config(db, payload)
+    audit.write_audit_log(
+        db,
+        actor_user_id=int(current.user.id),
+        action="ai_agent.wecom.update",
+        target_type="wecom_agent_config",
+        target_id="wecom_agent_config",
+        success=True,
+        detail=f"fields={','.join(sorted(payload.keys()))[:240]}",
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "updated_fields": sorted(payload.keys()),
+        "config": wecom_agent.mask_wecom_agent_config(saved),
+        "message": "已保存企业微信双向智能体配置（Secret/Token/EncodingAESKey 已加密存储），请确认企微后台回调地址为 https://<你的公网域名>/api/inbound/wecom。",
+    }
+
+
+def _tool_test_wecom_agent_connection(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services import wecom_agent
+
+    to_user = str(args.get("to_user") or "").strip() or None
+    return wecom_agent.test_wecom_agent_send(db, to_user=to_user)
+
+
+def _summarize_notify_update(args: dict[str, Any]) -> tuple[str, str]:
+    keys: list[str] = []
+    if isinstance(args.get("updates"), dict):
+        keys.extend(str(k) for k in args["updates"].keys())
+    if isinstance(args.get("channel_enabled"), dict):
+        keys.extend(f"启停:{k}={bool(v)}" for k, v in args["channel_enabled"].items())
+    if isinstance(args.get("event_enabled"), dict):
+        keys.extend(f"事件:{k}={bool(v)}" for k, v in args["event_enabled"].items())
+    preview = "、".join(keys[:12]) if keys else "（空）"
+    return "更新通知渠道配置", f"将更新以下通知配置项（敏感密钥已脱敏不展示）：{preview}"
+
+
+def _summarize_wecom_update(args: dict[str, Any]) -> tuple[str, str]:
+    secret_keys = {"corp_secret", "token", "encoding_aes_key"}
+    parts: list[str] = []
+    for k, v in (args or {}).items():
+        if v is None:
+            continue
+        if k in secret_keys:
+            parts.append(f"{k}=***")
+        else:
+            parts.append(f"{k}={v}")
+    return "更新企业微信双向智能体配置", f"将保存以下字段（密钥已脱敏）：{', '.join(parts[:12])}"
+
+
+# =============================================================================
+# 工具注册表（共 30 项）
 # =============================================================================
 
 
@@ -920,7 +1348,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category="organize",
             category_label="整理与刮削",
             label="综艺存量库一键重编号",
-            description="按综艺期号/版本对存量剧集重新编号。dry_run=true 为只读预览，dry_run=false 为真实网盘重命名。",
+            description="按综艺期号/版本对存量剧集重新编号（默认 strategy='slot' 生成 Emby 稳定槽位 S01E0301/0310/0330/0340，也可传 'sequential' 连续重编）。dry_run=true 为只读预览，dry_run=false 为真实网盘重命名。",
             default_risk="medium",
             required_permission=TASK_WRITE,
             parameters={
@@ -928,6 +1356,7 @@ def _build_registry() -> list[AgentToolSpec]:
                 "properties": {
                     "root": {"type": "string", "default": "/媒体库", "description": "待重编号目录"},
                     "account_name": {"type": "string", "description": "可选网盘账号名"},
+                    "strategy": {"type": "string", "enum": ["slot", "sequential"], "default": "slot", "description": "重编策略：slot=Emby 槽位编号（推荐），sequential=连续编号"},
                     "dry_run": {"type": "boolean", "default": True, "description": "true=只读预览，false=真实重命名"},
                 },
             },
@@ -935,7 +1364,7 @@ def _build_registry() -> list[AgentToolSpec]:
             risk_resolver=lambda a: "read" if bool(a.get("dry_run", True)) else "medium",
             summary_builder=lambda a: (
                 f"执行综艺库重编号：{a.get('root') or '/媒体库'}",
-                f"将对账号 {a.get('account_name') or '默认账号'} 目录 {a.get('root') or '/媒体库'} 执行真实重编号重命名。",
+                f"将对账号 {a.get('account_name') or '默认账号'} 目录 {a.get('root') or '/媒体库'} 按 {a.get('strategy') or 'slot'} 策略执行真实重编号重命名。",
             ),
         ),
         AgentToolSpec(
@@ -1239,18 +1668,75 @@ def _build_registry() -> list[AgentToolSpec]:
             category="system_drive",
             category_label="系统与网盘运维",
             label="查询运行与异常日志",
-            description="按状态（failed/success/partial）和模块检索最近运行日志，用于排查错误根因（只读）。",
+            description="按状态（failed/success/partial）、模块（含 drive_account / monitor_organize / notify / library_repair 等）、动作或关键词检索最近运行日志，用于排查错误根因（只读）。",
             default_risk="read",
             required_permission=TASK_READ,
             parameters={
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["failed", "success", "partial", "running"]},
-                    "module": {"type": "string", "description": "可选模块名，如 library_migrate / monitor_organize / workflows"},
+                    "status": {"type": "string", "enum": ["failed", "success", "partial", "running", "skipped"]},
+                    "module": {"type": "string", "description": "可选模块名，如 drive_account / monitor_organize / notify / library_repair / workflow"},
+                    "action": {"type": "string", "description": "可选动作名，如 sign_in / probe / refresh_cache"},
+                    "target_id": {"type": "string", "description": "可选目标对象 ID（如网盘账号 ID）"},
+                    "q": {"type": "string", "description": "可选搜索关键词（匹配摘要/目标名/报错）"},
+                    "hours": {"type": "integer", "description": "可选时间范围（小时），如 24 / 168"},
                     "limit": {"type": "integer", "default": 15},
                 },
             },
             handler=_tool_query_operation_logs,
+        ),
+        AgentToolSpec(
+            name="query_drive_account_logs",
+            category="system_drive",
+            category_label="系统与网盘运维",
+            label="查询网盘账号日志",
+            description="查看单个或全部网盘账号的专属运行日志（含账号签到、连通探测、目录缓存刷新、配置更新、启停、设默认、自动禁用与 302 冷却记录，全部已脱敏，只读）。",
+            default_risk="read",
+            required_permission=DRIVE_ACCOUNT_READ,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "account_name": {"type": "string", "description": "可选网盘账号名（支持模糊或驱动名，如 移动 / 夸克）；留空查全部网盘账号日志"},
+                    "account_id": {"type": "integer", "description": "可选网盘账号 ID（精确筛选）"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["sign_in", "probe", "refresh_cache", "create", "update", "rename", "set_status", "set_default", "delete", "auto_disable", "dl2_cooldown"],
+                        "description": "可选按动作筛选",
+                    },
+                    "status": {"type": "string", "enum": ["success", "failed", "skipped"], "description": "可选按结果状态筛选"},
+                    "hours": {"type": "integer", "description": "可选近 N 小时，如 24 / 72"},
+                    "limit": {"type": "integer", "default": 20, "description": "返回条数（1–50）"},
+                },
+            },
+            handler=_tool_query_drive_account_logs,
+        ),
+        AgentToolSpec(
+            name="manage_drive_account",
+            category="system_drive",
+            category_label="系统与网盘运维",
+            label="管理与运维网盘账号",
+            description="对指定网盘账号执行运维操作：probe（连通探测）、sign_in（立即签到）、refresh_cache（刷新目录缓存）、enable（启用）、disable（禁用）、set_default（设为默认账号）；所有操作都会自动写入网盘账号日志。",
+            default_risk="medium",
+            required_permission=DRIVE_ACCOUNT_WRITE,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["probe", "sign_in", "refresh_cache", "enable", "disable", "set_default"],
+                        "description": "操作类型：probe 探测连通、sign_in 签到、refresh_cache 刷目录缓存、enable 启用、disable 禁用、set_default 设为默认",
+                    },
+                    "account_name": {"type": "string", "description": "网盘账号名（如 移动 / 夸克）"},
+                    "account_id": {"type": "integer", "description": "可选网盘账号 ID"},
+                },
+                "required": ["operation"],
+            },
+            handler=_tool_manage_drive_account,
+            risk_resolver=lambda a: "read" if str(a.get("operation") or "").strip().lower() in {"probe", "sign_in"} else "medium",
+            summary_builder=lambda a: (
+                f"网盘账号运维：{a.get('operation')}（{a.get('account_name') or a.get('account_id')}）",
+                f"将对网盘账号「{a.get('account_name') or a.get('account_id')}」执行 `{a.get('operation')}` 操作并记录账号日志。",
+            ),
         ),
         AgentToolSpec(
             name="run_system_selfcheck",
@@ -1292,6 +1778,126 @@ def _build_registry() -> list[AgentToolSpec]:
                 f"{'永久删除' if a.get('permanent') else '安全删除'}：{a.get('work_path')}",
                 f"将对账号「{a.get('account_name') or '默认账号'}」路径 `{a.get('work_path')}` 执行五层联动删除（permanent={bool(a.get('permanent', False))}）。请核对无误后再批准！",
             ),
+        ),
+        # --- 5. 通知渠道与企业微信双向智能体 ---
+        AgentToolSpec(
+            name="get_notification_config",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="查看通知渠道配置",
+            description="只读查看已配置的通知推送渠道（企微机器人/企微应用/飞书/Telegram/Bark/SMTP 等）、启用状态与脱敏摘要，绝不返回明文密钥。",
+            default_risk="read",
+            required_permission=NOTIFY_READ,
+            parameters={"type": "object", "properties": {}},
+            handler=_tool_get_notification_config,
+        ),
+        AgentToolSpec(
+            name="update_notification_config",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="更新通知渠道配置",
+            description="更新推送通知配置项（如 QYWX_KEY 企微机器人支持裸 UUID 或完整 URL、QYWX_AM 企微应用 corpid,corpsecret,agentid,touser、QYWX_ORIGIN、FSKEY 飞书、TG_BOT_TOKEN、TG_USER_ID、BARK_PUSH）以及渠道/事件开关。自动执行 SSRF 校验并脱敏审计。",
+            default_risk="medium",
+            required_permission=NOTIFY_WRITE,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "updates": {
+                        "type": "object",
+                        "description": "要更新的通知配置键值对，如 {\"QYWX_KEY\": \"...\", \"QYWX_AM\": \"corpid,secret,agentid,touser\", \"FSKEY\": \"...\"}；设为空字符串可清空",
+                    },
+                    "channel_enabled": {
+                        "type": "object",
+                        "description": "渠道启停开关映射，如 {\"wecom_bot\": true, \"wecom_app\": true, \"feishu\": false, \"telegram\": true}",
+                    },
+                    "event_enabled": {
+                        "type": "object",
+                        "description": "通知事件开关映射，如 {\"transfer_success\": true, \"drama_update\": true}",
+                    },
+                },
+            },
+            handler=_tool_update_notification_config,
+            summary_builder=_summarize_notify_update,
+        ),
+        AgentToolSpec(
+            name="test_notification_channel",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="测试通知渠道推送",
+            description="向指定或全部已配置通知渠道发送一条测试消息并验证连通性（支持 channels 如 [\"wecom_bot\"] / [\"wecom_app\"] / [\"feishu\"] / [\"telegram\"] / [\"bark\"]）。",
+            default_risk="read",
+            required_permission=NOTIFY_WRITE,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "channels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "指定测试渠道列表（留空则测试全部已配置渠道），如 [\"wecom_bot\"]、[\"wecom_app\"]、[\"feishu\"]",
+                    },
+                    "title": {"type": "string", "description": "可选测试标题"},
+                    "content": {"type": "string", "description": "可选测试内容"},
+                },
+            },
+            handler=_tool_test_notification_channel,
+        ),
+        AgentToolSpec(
+            name="get_wecom_agent_config",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="查看企业微信双向智能体配置",
+            description="只读查看企业微信自建应用双向 AI 对话配置（含回调路径 /api/inbound/wecom、CorpID、AgentId、白名单与密钥配置状态，敏感字段已脱敏）。",
+            default_risk="read",
+            required_permission=TASK_READ,
+            parameters={"type": "object", "properties": {}},
+            handler=_tool_get_wecom_agent_config,
+        ),
+        AgentToolSpec(
+            name="update_wecom_agent_config",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="配置企业微信双向智能体",
+            description="保存企业微信自建应用双向回调配置（启用开关、CorpID、AgentId、Secret、Token、43位 EncodingAESKey、允许对话的 UserID 白名单 allowed_users、默认接收人 default_touser、自动转存链接开关 auto_save_links）。敏感凭据自动 Fernet 加密存储。",
+            default_risk="medium",
+            required_permission=TASK_WRITE,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "是否启用企业微信双向 AI 智能体"},
+                    "corp_id": {"type": "string", "description": "企业微信 CorpID"},
+                    "agent_id": {"type": "string", "description": "自建应用 AgentId"},
+                    "corp_secret": {"type": "string", "description": "自建应用 Secret（留空不传保持不变）"},
+                    "token": {"type": "string", "description": "接收消息服务器 Token"},
+                    "encoding_aes_key": {"type": "string", "description": "43 位 EncodingAESKey"},
+                    "api_origin": {"type": "string", "description": "可选企业微信 API 反代地址，默认 https://qyapi.weixin.qq.com"},
+                    "allowed_users": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "允许对话的企微 UserID 白名单（留空默认拒绝，强烈建议填写）",
+                    },
+                    "allow_all_users": {"type": "boolean", "description": "白名单为空时是否放行全部成员（默认 false，不推荐）"},
+                    "default_touser": {"type": "string", "description": "默认测试接收人 UserID"},
+                    "auto_save_links": {"type": "boolean", "description": "收到网盘分享或磁力链接时是否自动转存"},
+                },
+            },
+            handler=_tool_update_wecom_agent_config,
+            summary_builder=_summarize_wecom_update,
+        ),
+        AgentToolSpec(
+            name="test_wecom_agent_connection",
+            category="notify_im",
+            category_label="通知与 IM 渠道",
+            label="测试企业微信智能体发送",
+            description="使用当前已保存的企业微信双向智能体配置向指定 UserID（或默认接收人）发送一条连通性测试消息。",
+            default_risk="read",
+            required_permission=TASK_WRITE,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "to_user": {"type": "string", "description": "可选测试接收人企微 UserID，留空使用 default_touser"},
+                },
+            },
+            handler=_tool_test_wecom_agent_connection,
         ),
     ]
 

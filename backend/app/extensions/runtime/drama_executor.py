@@ -1022,6 +1022,11 @@ class DramaTaskExecutor:
         disable_guessit_fallback = bool(self.task_data.get("disable_guessit_tmdb_fallback_rename") or False)
         tmdb_series_title = str(self.task_data.get("tmdb_series_title") or "").strip() or None
         tmdb_tv_seasons = self.task_data.get("tmdb_tv_seasons") if isinstance(self.task_data.get("tmdb_tv_seasons"), list) else None
+        tmdb_tv_seasons_full = (
+            self.task_data.get("tmdb_tv_seasons_full")
+            if isinstance(self.task_data.get("tmdb_tv_seasons_full"), list)
+            else None
+        )
         tmdb_year = int(self.task_data.get("tmdb_year")) if isinstance(self.task_data.get("tmdb_year"), int) else None
         tmdb_media_type = str(self.task_data.get("tmdb_media_type") or "").strip().lower()
 
@@ -1095,6 +1100,7 @@ class DramaTaskExecutor:
                                 tmdb_title=tmdb_series_title,
                                 tmdb_year=tmdb_year,
                                 tv_seasons=tmdb_tv_seasons,
+                                tv_seasons_full=tmdb_tv_seasons_full,
                                 tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
                                 movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
                                 trace_tag="drama_plan",

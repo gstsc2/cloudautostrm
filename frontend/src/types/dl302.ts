@@ -102,6 +102,10 @@ export type DL302Config = {
   dl2_strm_drives?: string[]
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart'
   dl2_prefer_cached_account?: boolean
+  quark_download_api?: 'auto' | 'tv' | 'web'
+  quark_wan_streaming_enabled?: boolean
+  quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low'
+  dl2_url_token?: string
   proxy_targets: ProxyTarget[]
   strm_summary: {
     enabled: boolean
@@ -118,6 +122,16 @@ export type DL302Config = {
   }
 }
 
+export type DL302StrmAccountBreakdown = {
+  account_id: number
+  name: string
+  drive_type: string
+  scan_base_paths: string[]
+  cached_items: number
+  generated: number
+  warning?: string | null
+}
+
 export type DL302StrmGenerateResult = {
   ok: boolean
   mode: 'auto' | 'independent'
@@ -126,8 +140,11 @@ export type DL302StrmGenerateResult = {
   generated_dirs: number
   skipped_accounts: number
   collisions?: number
+  skipped_unmanaged_cas_count?: number
   reason?: string | null
   cookie_missing_accounts?: DL302SkippedAccount[]
+  empty_cache_accounts?: DL302StrmAccountBreakdown[]
+  account_breakdown?: DL302StrmAccountBreakdown[]
   message: string
 }
 

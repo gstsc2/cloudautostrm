@@ -21,6 +21,7 @@ from app.services.monitor_organize.ai_provider import (
     load_ai_config,
     mask_api_key,
     normalize_base_url,
+    post_openai_compatible,
     validate_base_url,
 )
 
@@ -31,6 +32,7 @@ AI_AGENT_CONFIG_KEY = "ai_agent_settings"
 AGENT_PROVIDER_PRESETS: list[dict[str, str]] = [
     {"id": "deepseek", "label": "DeepSeek 官方", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
     {"id": "openai", "label": "OpenAI 官方", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+    {"id": "opencode_zen", "label": "OpenCode Zen", "base_url": "https://opencode.ai/zen/v1", "model": "kimi-k2.5-free"},
     {"id": "openrouter", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "anthropic/claude-sonnet-4"},
     {"id": "dashscope", "label": "阿里云百炼 (Qwen)", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
     {"id": "siliconflow", "label": "硅基流动", "base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3"},
@@ -270,66 +272,70 @@ def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -
         return {"ok": False, "message": "未配置模型名称（model）"}
 
     clean_base = validate_base_url(base_url)
-    endpoint = f"{clean_base}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    body = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": "You are a connectivity test assistant. Reply briefly with OK."},
-            {"role": "user", "content": "ping"},
-        ],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "ping_tool",
-                    "description": "Connectivity test stub.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            }
-        ],
-        "tool_choice": "none",
-        "max_tokens": 32,
-        "temperature": 0.0,
-    }
+    probe_messages = [
+        {"role": "system", "content": "You are a connectivity test assistant. Reply briefly with OK."},
+        {"role": "user", "content": "ping"},
+    ]
+    probe_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "ping_tool",
+                "description": "Connectivity test stub.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
     started = time.monotonic()
     try:
-        resp = requests.post(endpoint, headers=headers, json=body, timeout=min(cfg.timeout, 30.0))
+        data, err, meta = post_openai_compatible(
+            base_url=clean_base,
+            api_key=api_key,
+            model=model,
+            messages=probe_messages,
+            timeout=min(cfg.timeout, 30.0),
+            temperature=0.0,
+            max_tokens=32,
+            tools=probe_tools,
+            tool_choice="none",
+            post_fn=requests.post,
+        )
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code >= 400:
+        if data is None:
             # 若网关不支持 tools 字段，自动做一次不带 tools 的降级探测以告知用户
-            if resp.status_code == 400 and "tool" in resp.text.lower():
-                fallback_body = {
-                    "model": model,
-                    "messages": [{"role": "user", "content": "Reply OK"}],
-                    "max_tokens": 16,
-                }
-                r2 = requests.post(endpoint, headers=headers, json=fallback_body, timeout=20.0)
-                if r2.status_code < 400:
+            if meta.get("tools_unsupported"):
+                data2, _err2, meta2 = post_openai_compatible(
+                    base_url=clean_base,
+                    api_key=api_key,
+                    model=model,
+                    messages=[{"role": "user", "content": "Reply OK"}],
+                    timeout=20.0,
+                    max_tokens=16,
+                    post_fn=requests.post,
+                )
+                if data2 is not None:
+                    mode_note = "，已自动适配 /responses 接口" if meta2.get("api_mode") == "responses" else ""
                     return {
                         "ok": True,
                         "latency_ms": int((time.monotonic() - started) * 1000),
-                        "model": model,
+                        "model": str(data2.get("model") or model),
                         "base_url": clean_base,
                         "tool_calling_supported": False,
-                        "message": f"接口已连通（{model}），但不支持原生 Function Calling，将自动启用 JSON 工具调用兼容模式",
+                        "message": f"接口已连通（{model}{mode_note}），但不支持原生 Function Calling，将自动启用 JSON 工具调用兼容模式",
                     }
             return {
                 "ok": False,
                 "latency_ms": elapsed_ms,
                 "model": model,
                 "base_url": clean_base,
-                "message": f"模型接口返回 HTTP {resp.status_code}：{resp.text[:240]}",
+                "message": err or f"模型接口返回异常（HTTP {meta.get('status_code') or 0}）",
             }
-        data = resp.json()
         choices = data.get("choices") or []
         reply = ""
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             reply = str(msg.get("content") or "").strip()[:120]
+        mode_note = "，已自动适配 /responses 接口" if meta.get("api_mode") == "responses" else ""
         return {
             "ok": True,
             "latency_ms": elapsed_ms,
@@ -337,7 +343,7 @@ def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -
             "base_url": clean_base,
             "tool_calling_supported": True,
             "reply_preview": reply or "OK",
-            "message": f"连通成功（{elapsed_ms} ms，模型 {data.get('model') or model}，支持原生工具调用）",
+            "message": f"连通成功（{elapsed_ms} ms，模型 {data.get('model') or model}，支持原生工具调用{mode_note}）",
         }
     except Exception as exc:
         return {

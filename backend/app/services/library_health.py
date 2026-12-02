@@ -27,9 +27,10 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.errors import not_found
 from app.core.settings import settings
 from app.db.session import SessionLocal
 from app.models.drive_account import DriveAccount
@@ -461,6 +462,66 @@ def _index_local_strm_tree(strm_root: Path) -> dict[str, Any]:
     }
 
 
+def _escape_sql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def validate_library_health_root(
+    db: Session,
+    *,
+    root: str,
+    strm_root_override: str | None = None,
+) -> int:
+    """D-53: 校验媒体库健康扫描 root 目录是否在网盘目录缓存或本地 STRM 目录存在，防止不存在路径污染健康报告。"""
+    from app.core.net_safety import is_path_within
+
+    raw_text = str(root or "").strip().replace("\\", "/")
+    if any(seg == ".." for seg in raw_text.split("/")):
+        raise not_found(
+            "LIBRARY_HEALTH_ROOT_NOT_FOUND",
+            f"扫描目录路径不合法（禁止包含 ..）：{raw_text}",
+        )
+    norm_root = _norm_posix(raw_text)
+    stmt = select(func.count(DriveAccountLsdirCache.id)).where(DriveAccountLsdirCache.is_dir.is_(False))
+    if norm_root != "/":
+        escaped_prefix = _escape_sql_like(norm_root)
+        stmt = stmt.where(
+            (DriveAccountLsdirCache.full_path == norm_root)
+            | (DriveAccountLsdirCache.full_path.like(f"{escaped_prefix}/%", escape="\\"))
+        )
+    root_matched_rows = int(db.scalar(stmt) or 0)
+    if norm_root == "/" or root_matched_rows > 0:
+        return root_matched_rows
+
+    dir_exists_in_cache = int(
+        db.scalar(
+            select(func.count(DriveAccountLsdirCache.id)).where(
+                DriveAccountLsdirCache.is_dir.is_(True),
+                DriveAccountLsdirCache.full_path == norm_root,
+            )
+        )
+        or 0
+    ) > 0
+    if dir_exists_in_cache:
+        return 0
+
+    config = dl302_strm.load_effective_strm_config(db)
+    strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm")).resolve()
+    rel_sub = norm_root.lstrip("/")
+    local_sub_exists = False
+    if rel_sub:
+        cand = (strm_root / rel_sub).resolve()
+        if is_path_within(cand, strm_root, strict_child=True) and cand.is_dir():
+            local_sub_exists = True
+    if local_sub_exists:
+        return 0
+
+    raise not_found(
+        "LIBRARY_HEALTH_ROOT_NOT_FOUND",
+        f"扫描目录 {norm_root} 在网盘目录缓存与本地 STRM 目录中均不存在（root_matched_rows=0）",
+    )
+
+
 def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | None = None) -> dict[str, Any]:
     """短只读事务快照：读取目录缓存与配置，随后立即可关闭 Session。"""
     norm_root = _norm_posix(root)
@@ -471,6 +532,9 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
         int(a.id): str(a.name or f"account-{a.id}")
         for a in db.scalars(select(DriveAccount)).all()
     }
+    total_cache_rows = int(
+        db.scalar(select(func.count(DriveAccountLsdirCache.id)).where(DriveAccountLsdirCache.is_dir.is_(False))) or 0
+    )
     stmt = select(DriveAccountLsdirCache).where(DriveAccountLsdirCache.is_dir.is_(False))
     if norm_root != "/":
         stmt = stmt.where(
@@ -491,6 +555,8 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
     return {
         "root": norm_root,
         "strm_root_dir": strm_root_dir,
+        "root_matched_rows": len(rows),
+        "total_cache_rows": total_cache_rows,
         "entries": entries,
     }
 
@@ -534,8 +600,10 @@ def _evaluate_library_snapshot(
                 continue
             videos.append(e)
 
-    # 若缓存完全为空但本地有 .strm，降级补充检查（保持对空库/纯本地测试友好）
-    if not videos and local_idx["local_strm_items"]:
+    # D-53: 仅当数据库网盘缓存完全为空（total_cache_rows==0）时，才允许降级扫描本地 .strm，
+    # 防止库内已有缓存但用户传入不存在子目录 root 时误把无关 .strm 拉进来全判为 quality_unknown / unknown_subtitle。
+    total_cache_rows = int(snapshot.get("total_cache_rows") or 0)
+    if not videos and total_cache_rows == 0 and local_idx["local_strm_items"]:
         for item in local_idx["local_strm_items"]:
             if _is_ignored_path(item["full_path"], norm_root, file_ignore_rules, env_ignore_rules):
                 ignored_count += 1
@@ -807,6 +875,7 @@ def _evaluate_library_snapshot(
         "ok": True,
         "generated_at": now_iso,
         "root": norm_root,
+        "root_matched_rows": int(snapshot.get("root_matched_rows") or 0),
         "strm_root_dir": str(strm_root),
         "total_videos": len(videos),
         "total_works": len(works_seen),

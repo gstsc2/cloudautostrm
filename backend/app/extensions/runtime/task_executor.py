@@ -749,6 +749,8 @@ class TaskExecutor:
                         if tmdb_media_type == "tv":
                             raw_seasons = detail.get("seasons")
                             task_data["tmdb_tv_seasons"] = raw_seasons if isinstance(raw_seasons, list) else None
+                            raw_seasons_full = detail.get("seasons_full")
+                            task_data["tmdb_tv_seasons_full"] = raw_seasons_full if isinstance(raw_seasons_full, list) else None
                         if tmdb_media_type == "movie":
                             rd = str(detail.get("release_date") or "").strip()
                             if len(rd) >= 4 and rd[:4].isdigit():

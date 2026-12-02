@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { parseServerDate } from '@/lib/datetime'
 import { Badge } from '@/components/ui/badge'
@@ -34,6 +35,10 @@ import {
   Save,
   AlertTriangle,
   HelpCircle,
+  ScrollText,
+  ExternalLink,
+  X,
+  ChevronDown,
 } from 'lucide-vue-next'
 import { useDriveAccountsQuery, useDriveTypesQuery, useDriveAccountProbeSchedulerQuery, useDriveAccountLsdirCacheStatusQuery } from '@/hooks/queries/extensions'
 import {
@@ -68,6 +73,7 @@ import DriveAccountAuthDialog from './DriveAccountAuthDialog.vue'
 import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
 import type { DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
+const router = useRouter()
 const { toast } = useToast()
 const fileTrashDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
   open: false,
@@ -126,27 +132,91 @@ const deleteForceConfirm = ref(false)
 const cacheDialogOpen = ref(false)
 const cacheDialogAccount = ref<DriveAccountItem | null>(null)
 
-// --- F-063: 账号操作与异常诊断日志抽屉 ---
+// --- F-063: 网盘账号日志侧边抽屉（支持动作筛选 + 脱敏详情展开 + 底部跳转运行日志中心） ---
+const DRIVE_LOG_ACTION_LABELS: Record<string, string> = {
+  sign_in: '账号签到',
+  probe: '连通探测',
+  refresh_cache: '目录缓存',
+  create: '新增账号',
+  update: '更新配置',
+  rename: '重命名',
+  set_status: '启停切换',
+  set_default: '设为默认',
+  delete: '删除账号',
+  auto_disable: '自动禁用',
+  dl2_cooldown: '302 冷却',
+}
+
+function driveLogActionLabel(action?: string) {
+  return DRIVE_LOG_ACTION_LABELS[String(action || '')] || action || '操作'
+}
+
+type AccountLogFilter = 'all' | 'sign_in' | 'probe' | 'refresh_cache' | 'config' | 'failed'
 const diagDialog = reactive({
   open: false,
   account: null as DriveAccountItem | null,
   loading: false,
+  filter: 'all' as AccountLogFilter,
+  expandedId: null as number | null,
   logs: [] as OperationLogItem[],
+  total: 0,
 })
 
-async function openDiagLogs(account: DriveAccountItem) {
-  diagDialog.account = account
-  diagDialog.open = true
+async function loadDiagLogs() {
+  const account = diagDialog.account
+  if (!account) return
   diagDialog.loading = true
-  diagDialog.logs = []
   try {
-    const res = await fetchOperationLogs({ module: 'drive_account', q: account.name, page: 1, page_size: 20 })
-    diagDialog.logs = res.items || []
+    const params: Parameters<typeof fetchOperationLogs>[0] = {
+      module: 'drive_account',
+      target_id: String(account.id),
+      page: 1,
+      page_size: 30,
+    }
+    if (diagDialog.filter === 'failed') {
+      params.status = 'failed'
+    } else if (diagDialog.filter === 'sign_in' || diagDialog.filter === 'probe' || diagDialog.filter === 'refresh_cache') {
+      params.action = diagDialog.filter
+    }
+    const res = await fetchOperationLogs(params)
+    let items = res.items || []
+    if (diagDialog.filter === 'config') {
+      items = items.filter((it) => ['create', 'update', 'rename', 'set_status', 'set_default', 'delete'].includes(it.action))
+    }
+    diagDialog.logs = items
+    diagDialog.total = diagDialog.filter === 'config' ? items.length : Number(res.total || items.length)
   } catch {
     diagDialog.logs = []
+    diagDialog.total = 0
   } finally {
     diagDialog.loading = false
   }
+}
+
+async function openDiagLogs(account: DriveAccountItem, initialFilter: AccountLogFilter = 'all') {
+  diagDialog.account = account
+  diagDialog.filter = initialFilter
+  diagDialog.expandedId = null
+  diagDialog.open = true
+  diagDialog.logs = []
+  await loadDiagLogs()
+}
+
+function changeDiagFilter(next: AccountLogFilter) {
+  if (diagDialog.filter === next) return
+  diagDialog.filter = next
+  diagDialog.expandedId = null
+  void loadDiagLogs()
+}
+
+function jumpToAllDriveLogs(account?: DriveAccountItem | null) {
+  diagDialog.open = false
+  const query: Record<string, string> = { tab: 'logs', module: 'drive_account' }
+  if (account) {
+    query.target_id = String(account.id)
+    query.q = account.name
+  }
+  void router.push({ path: '/logs', query })
 }
 
 // --- Probe scheduler form ---
@@ -705,7 +775,11 @@ async function saveScheduler() {
         <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">💽 网盘账号</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">管理已绑定的网盘账号、探测状态与自动调度</p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" @click="jumpToAllDriveLogs(null)">
+          <ScrollText class="mr-1 h-4 w-4" />
+          账号日志
+        </Button>
         <Button variant="outline" size="sm" :disabled="isFetching" @click="refetchAccounts()">
           <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': isFetching }" />
           刷新列表
@@ -1037,6 +1111,16 @@ async function saveScheduler() {
               <CalendarCheck class="mr-1 h-3 w-3" />
               {{ signingIds.has(account.id) ? '签到中' : '签到' }}
             </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 px-2 text-xs"
+              title="查看该网盘账号最近的签到、探测、缓存与变更日志"
+              @click="openDiagLogs(account)"
+            >
+              <ScrollText class="mr-1 h-3 w-3" />
+              日志
+            </Button>
             <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openAuth(account, supportsQrcodeAuth(account.drive_type) && account.drive_type !== 'cloud189', false)">
               <component :is="supportsQrcodeAuth(account.drive_type) ? QrCode : ShieldCheck" class="mr-1 h-3 w-3" />
               {{ supportsTvQrcodeAuth(account.drive_type) ? 'TV 扫码' : supportsFullQrcodeAuth(account.drive_type) ? '扫码/认证' : '认证' }}
@@ -1191,41 +1275,157 @@ async function saveScheduler() {
       </AlertDialogContent>
     </AlertDialog>
 
-    <!-- F-063: Account Diagnostic Logs Dialog -->
-    <AlertDialog :open="diagDialog.open" @update:open="(v: boolean) => { if (!v) diagDialog.open = false }">
-      <AlertDialogContent class="max-w-lg">
-        <AlertDialogHeader>
-          <AlertDialogTitle>账号诊断日志 · {{ diagDialog.account?.name }}</AlertDialogTitle>
-          <AlertDialogDescription>
-            以下为该账号最近的操作与探测记录（已自动对凭据进行脱敏处理）。
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <div v-if="diagDialog.account?.last_error" class="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-600 dark:text-rose-300">
-          <div class="font-semibold">最近错误</div>
-          <div class="mt-0.5 break-all">{{ diagDialog.account.last_error }}</div>
-        </div>
-        <div class="max-h-64 overflow-y-auto space-y-2 text-xs">
-          <div v-if="diagDialog.loading" class="py-6 text-center text-[hsl(var(--muted-foreground))]">加载日志中...</div>
-          <div v-else-if="!diagDialog.logs.length" class="py-6 text-center text-[hsl(var(--muted-foreground))]">暂无历史诊断记录</div>
-          <div v-for="log in diagDialog.logs" :key="log.id" class="rounded-lg border border-[hsl(var(--border))] p-2.5 space-y-0.5">
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-medium">{{ log.action }}</span>
-              <span
-                class="rounded-full px-1.5 py-0.5 text-[10px]"
-                :class="log.status === 'success' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-rose-500/15 text-rose-500'"
-              >
-                {{ log.status }}
-              </span>
+    <!-- F-063: 网盘账号日志右侧抽屉（最近 30 条 + 筛选 + 底部跳转运行日志中心） -->
+    <Teleport to="body">
+      <div
+        v-if="diagDialog.open"
+        class="fixed inset-0 z-[65] flex justify-end bg-black/45 backdrop-blur-[1px]"
+        @click.self="diagDialog.open = false"
+      >
+        <div class="flex h-full w-full max-w-xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+          <!-- 抽屉头 -->
+          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <ScrollText class="h-4 w-4 text-[hsl(var(--primary))]" />
+                <h3 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
+                  账号日志 · {{ diagDialog.account?.name }}
+                </h3>
+                <Badge v-if="diagDialog.account" variant="secondary" class="text-[10px]">
+                  {{ diagDialog.account.drive_type }}
+                </Badge>
+              </div>
+              <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+                展示该账号最近的签到、探测、缓存刷新、凭据变更与 302 冷却记录（敏感凭据已自动脱敏）。
+              </p>
             </div>
-            <div class="text-[hsl(var(--foreground))]">{{ log.summary }}</div>
-            <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ formatDateTime(log.created_at) }}</div>
+            <div class="flex shrink-0 items-center gap-1">
+              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="diagDialog.loading" @click="loadDiagLogs">
+                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': diagDialog.loading }" />
+              </Button>
+              <Button variant="ghost" size="sm" class="h-7 w-7 p-0" aria-label="关闭" @click="diagDialog.open = false">
+                <X class="h-4 w-4" />
+              </Button>
+            </div>
+          </div>
+
+          <!-- 筛选胶囊 + 当前最近异常提示 -->
+          <div class="space-y-2.5 border-b border-[hsl(var(--border))] px-5 py-3">
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                v-for="tab in ([
+                  { key: 'all', label: '全部' },
+                  { key: 'sign_in', label: '签到' },
+                  { key: 'probe', label: '探测' },
+                  { key: 'refresh_cache', label: '缓存' },
+                  { key: 'config', label: '配置变更' },
+                  { key: 'failed', label: '仅看失败' },
+                ] as Array<{ key: AccountLogFilter; label: string }>)"
+                :key="tab.key"
+                type="button"
+                class="rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer"
+                :class="
+                  diagDialog.filter === tab.key
+                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] font-medium text-[hsl(var(--primary))]'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                "
+                @click="changeDiagFilter(tab.key)"
+              >
+                {{ tab.label }}
+              </button>
+              <span class="ml-auto text-[11px] text-[hsl(var(--muted-foreground))]">共 {{ diagDialog.total }} 条</span>
+            </div>
+
+            <div
+              v-if="diagDialog.account?.last_error"
+              class="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-600 dark:text-rose-300"
+            >
+              <div class="font-semibold">当前账号最近异常</div>
+              <div class="mt-0.5 break-all">{{ diagDialog.account.last_error }}</div>
+            </div>
+          </div>
+
+          <!-- 日志列表 -->
+          <div class="flex-1 overflow-y-auto px-5 py-4 space-y-2.5 text-xs">
+            <div v-if="diagDialog.loading" class="py-10 text-center text-[hsl(var(--muted-foreground))]">
+              正在加载网盘账号日志...
+            </div>
+            <div v-else-if="!diagDialog.logs.length" class="py-10 text-center text-[hsl(var(--muted-foreground))]">
+              暂无符合条件的日志记录（执行签到、探测、刷新缓存或修改配置后会自动记录）。
+            </div>
+            <div
+              v-for="log in diagDialog.logs"
+              :key="log.id"
+              class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.6)] p-3 space-y-1.5"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))]">
+                    {{ driveLogActionLabel(log.action) }}
+                  </span>
+                  <span
+                    class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    :class="
+                      log.status === 'success'
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : log.status === 'skipped'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    "
+                  >
+                    {{ log.status === 'success' ? '成功' : log.status === 'skipped' ? '跳过' : '失败' }}
+                  </span>
+                  <span v-if="log.trigger" class="text-[10px] text-[hsl(var(--muted-foreground))]">
+                    触发：{{ log.trigger }}
+                  </span>
+                </div>
+                <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">
+                  {{ formatDateTime(log.created_at) }}
+                </span>
+              </div>
+
+              <div class="leading-relaxed text-[hsl(var(--foreground))] break-all">
+                {{ log.summary || log.message || '-' }}
+              </div>
+
+              <div
+                v-if="log.error_message && (!log.summary || !log.summary.includes(log.error_message))"
+                class="rounded border border-rose-500/25 bg-rose-500/8 px-2 py-1 text-[11px] text-rose-600 dark:text-rose-300 break-all"
+              >
+                {{ log.error_message }}
+              </div>
+
+              <div v-if="log.detail" class="pt-0.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                  @click="diagDialog.expandedId = diagDialog.expandedId === log.id ? null : log.id"
+                >
+                  <ChevronDown
+                    class="h-3 w-3 transition-transform"
+                    :class="{ 'rotate-180': diagDialog.expandedId === log.id }"
+                  />
+                  {{ diagDialog.expandedId === log.id ? '收起脱敏详情' : '查看脱敏详情' }}
+                </button>
+                <pre
+                  v-if="diagDialog.expandedId === log.id"
+                  class="mt-1.5 max-h-44 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-2 font-mono text-[10.5px] leading-relaxed text-[hsl(var(--foreground))]"
+                >{{ typeof log.detail === 'string' ? log.detail : JSON.stringify(log.detail, null, 2) }}</pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- 抽屉底部：一键跳转运行日志中心查看全部 -->
+          <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3.5">
+            <Button variant="outline" size="sm" @click="jumpToAllDriveLogs(diagDialog.account)">
+              <ExternalLink class="mr-1.5 h-3.5 w-3.5" />
+              在运行日志中心查看全部
+            </Button>
+            <Button size="sm" variant="ghost" @click="diagDialog.open = false">关闭</Button>
           </div>
         </div>
-        <AlertDialogFooter>
-          <AlertDialogCancel @click="diagDialog.open = false">关闭</AlertDialogCancel>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+      </div>
+    </Teleport>
 
     <!-- F-078: Cloud Drive File Browser & Audited Recycle Bin -->
     <DriveFileTrashDialog

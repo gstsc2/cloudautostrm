@@ -334,6 +334,7 @@ def list_operation_logs(
     action: str | None = None,
     status: str | None = None,
     trigger: str | None = None,
+    target_id: str | None = None,
     q: str | None = None,
     hours: int | None = None,
     page: int = 1,
@@ -348,6 +349,8 @@ def list_operation_logs(
         stmt = stmt.where(OperationLog.status == status.strip())
     if trigger and trigger.strip():
         stmt = stmt.where(OperationLog.trigger == trigger.strip())
+    if target_id and target_id.strip():
+        stmt = stmt.where(OperationLog.target_id == target_id.strip())
     if hours and hours > 0:
         cutoff = _now() - timedelta(hours=int(hours))
         stmt = stmt.where(OperationLog.started_at >= cutoff)

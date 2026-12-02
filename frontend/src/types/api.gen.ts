@@ -166,6 +166,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ai-agent/wecom/menu": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Wecom Agent Menu Api
+         * @description 获取企业微信自建应用默认菜单模板及当前线上自定义菜单。
+         */
+        get: operations["get_wecom_agent_menu_api_api_ai_agent_wecom_menu_get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Wecom Agent Menu Api
+         * @description 清空企业微信自建应用的自定义菜单。
+         */
+        delete: operations["delete_wecom_agent_menu_api_api_ai_agent_wecom_menu_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ai-agent/wecom/menu/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Wecom Agent Menu Sync Api
+         * @description 将默认或自定义菜单下发同步到企业微信自建应用底部菜单栏。
+         */
+        post: operations["post_wecom_agent_menu_sync_api_api_ai_agent_wecom_menu_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ai-agent/wecom/test": {
         parameters: {
             query?: never;
@@ -1033,6 +1077,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/cas/migrate-legacy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Cas Migrate Legacy
+         * @description 扫描目录缓存中尚未被本地 cas_store 纳管的旧版 CASX `.cas` 侧车，支持预览统计或批量跨盘秒传转换。
+         */
+        post: operations["post_dl302_cas_migrate_legacy_api_dl302_cas_migrate_legacy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/cas/tasks/{task_id}": {
         parameters: {
             query?: never;
@@ -1291,6 +1355,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/strm/file-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm File Preview
+         * @description 只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。
+         */
+        get: operations["get_dl302_strm_file_preview_api_dl302_strm_file_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/generate": {
         parameters: {
             query?: never;
@@ -1340,6 +1424,26 @@ export interface paths {
          * @description F-057: 审计磁盘上现有 .strm 文件的播放地址前缀分布。
          */
         get: operations["get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Preview
+         * @description 只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。
+         */
+        get: operations["get_dl302_strm_preview_api_dl302_strm_preview_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3276,11 +3380,72 @@ export interface paths {
         put?: never;
         /**
          * Renumber Library
-         * @description 把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号。
+         * @description 把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号（支持 sequential 连续重编 与 slot Emby 槽位重编）。
          *
          *     默认 dry_run=True 只预览；apply 时逐条 `rename`，失败不影响其它文件，整批幂等。
+         *     传 async_mode=True 时提交到后台线程池并返回 job_id，前端可实时轮询进度与安全停止。
          */
         post: operations["renumber_library_api_monitor_organize_renumber_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/renumber/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Renumber Job
+         * @description 轮询存量综艺重编号异步任务进度（阶段/done/total/当前文件名/结果）。
+         */
+        get: operations["get_renumber_job_api_monitor_organize_renumber_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/renumber/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Renumber Job
+         * @description 安全停止正在执行中的存量综艺重编号任务（当前文件改完后中止）。
+         */
+        post: operations["cancel_renumber_job_api_monitor_organize_renumber_jobs__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/renumber/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Renumber State
+         * @description 查询存量综艺重编号运行态（用于切页/刷新自动恢复进度条）。
+         */
+        get: operations["get_renumber_state_api_monitor_organize_renumber_state_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7305,7 +7470,7 @@ export interface paths {
         put?: never;
         /**
          * Check Workflow Conflicts
-         * @description v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。
+         * @description v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险（O-4: 同步执行步骤参数校验）。
          */
         post: operations["check_workflow_conflicts_api_workflows_check_conflicts_post"];
         delete?: never;
@@ -8265,6 +8430,19 @@ export interface components {
             ok: boolean;
             task: components["schemas"]["DL302CASTaskOut"];
         };
+        /** DL302CasLegacyMigrateIn */
+        DL302CasLegacyMigrateIn: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
+        };
         /** DL302CASRapidDryRunIn */
         DL302CASRapidDryRunIn: {
             /**
@@ -8610,6 +8788,11 @@ export interface components {
             dl2_route_strategy: "priority" | "weighted_rr" | "smart";
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[];
+            /**
+             * Dl2 Url Token
+             * @default
+             */
+            dl2_url_token: string;
             /** Intranet Cidrs */
             intranet_cidrs?: string[];
             /**
@@ -8621,6 +8804,23 @@ export interface components {
             proxy_targets?: components["schemas"]["ProxyTargetOut"][];
             /** Proxy Url */
             proxy_url?: string | null;
+            /**
+             * Quark Download Api
+             * @default auto
+             * @enum {string}
+             */
+            quark_download_api: "auto" | "tv" | "web";
+            /**
+             * Quark Wan Default Quality
+             * @default super
+             * @enum {string}
+             */
+            quark_wan_default_quality: "4k" | "super" | "high" | "low";
+            /**
+             * Quark Wan Streaming Enabled
+             * @default false
+             */
+            quark_wan_streaming_enabled: boolean;
             /**
              * Strm Enabled
              * @default false
@@ -8674,6 +8874,8 @@ export interface components {
             dl2_route_strategy?: ("priority" | "weighted_rr" | "smart") | null;
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[] | null;
+            /** Dl2 Url Token */
+            dl2_url_token?: string | null;
             /** Intranet Cidrs */
             intranet_cidrs?: string[] | null;
             /** Proxy Path Offset */
@@ -8682,6 +8884,12 @@ export interface components {
             proxy_targets?: components["schemas"]["ProxyTargetIn"][] | null;
             /** Proxy Url */
             proxy_url?: string | null;
+            /** Quark Download Api */
+            quark_download_api?: ("auto" | "tv" | "web") | null;
+            /** Quark Wan Default Quality */
+            quark_wan_default_quality?: ("4k" | "super" | "high" | "low") | null;
+            /** Quark Wan Streaming Enabled */
+            quark_wan_streaming_enabled?: boolean | null;
             /** Strm Enabled */
             strm_enabled?: boolean | null;
             /** Strm Include Cas Root Dir */
@@ -8789,6 +8997,35 @@ export interface components {
              */
             reason: string;
         };
+        /** DL302StrmAccountBreakdownOut */
+        DL302StrmAccountBreakdownOut: {
+            /** Account Id */
+            account_id: number;
+            /**
+             * Cached Items
+             * @default 0
+             */
+            cached_items: number;
+            /**
+             * Drive Type
+             * @default
+             */
+            drive_type: string;
+            /**
+             * Generated
+             * @default 0
+             */
+            generated: number;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /** Scan Base Paths */
+            scan_base_paths?: string[];
+            /** Warning */
+            warning?: string | null;
+        };
         /** DL302StrmGenerateIn */
         DL302StrmGenerateIn: {
             /** Mode */
@@ -8801,6 +9038,8 @@ export interface components {
         };
         /** DL302StrmGenerateOut */
         DL302StrmGenerateOut: {
+            /** Account Breakdown */
+            account_breakdown?: components["schemas"]["DL302StrmAccountBreakdownOut"][];
             /**
              * Added Files
              * @default 0
@@ -8813,6 +9052,8 @@ export interface components {
             collisions: number;
             /** Cookie Missing Accounts */
             cookie_missing_accounts?: components["schemas"]["DL302SkippedAccountOut"][];
+            /** Empty Cache Accounts */
+            empty_cache_accounts?: components["schemas"]["DL302StrmAccountBreakdownOut"][];
             /**
              * Generated Dirs
              * @default 0
@@ -8851,6 +9092,11 @@ export interface components {
              * @default 0
              */
             skipped_accounts: number;
+            /**
+             * Skipped Unmanaged Cas Count
+             * @default 0
+             */
+            skipped_unmanaged_cas_count: number;
             /**
              * Strm Root Dir
              * @default /strm
@@ -12833,6 +13079,11 @@ export interface components {
             /** Account Name */
             account_name?: string | null;
             /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
+            /**
              * Dry Run
              * @default true
              */
@@ -12854,6 +13105,12 @@ export interface components {
              * @default 0
              */
             stop_after: number;
+            /**
+             * Strategy
+             * @default sequential
+             * @enum {string}
+             */
+            strategy: "sequential" | "slot";
         };
         /** RepairBannedTaskItemOut */
         RepairBannedTaskItemOut: {
@@ -12933,6 +13190,13 @@ export interface components {
         };
         /** ResourceSearchSourceItemOut */
         ResourceSearchSourceItemOut: {
+            /**
+             * Checkin Auth Paused
+             * @default false
+             */
+            checkin_auth_paused: boolean;
+            /** Checkin Backoff Until */
+            checkin_backoff_until?: string | null;
             /**
              * Checkin Enabled
              * @default false
@@ -15550,6 +15814,10 @@ export interface components {
             enabled?: boolean | null;
             /** Encoding Aes Key */
             encoding_aes_key?: string | null;
+            /** Notify Enabled */
+            notify_enabled?: boolean | null;
+            /** Sync Notify */
+            sync_notify?: boolean | null;
             /** Token */
             token?: string | null;
         };
@@ -15557,6 +15825,13 @@ export interface components {
         WecomAgentTestIn: {
             /** To User */
             to_user?: string | null;
+        };
+        /** WecomMenuSyncIn */
+        WecomMenuSyncIn: {
+            /** Buttons */
+            buttons?: {
+                [key: string]: unknown;
+            }[] | null;
         };
         /** WorkflowConflictCheckIn */
         WorkflowConflictCheckIn: {
@@ -16218,6 +16493,85 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["WecomAgentConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_wecom_agent_menu_api_api_ai_agent_wecom_menu_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    delete_wecom_agent_menu_api_api_ai_agent_wecom_menu_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    post_wecom_agent_menu_sync_api_api_ai_agent_wecom_menu_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WecomMenuSyncIn"] | null;
             };
         };
         responses: {
@@ -17602,6 +17956,41 @@ export interface operations {
             };
         };
     };
+    post_dl302_cas_migrate_legacy_api_dl302_cas_migrate_legacy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DL302CasLegacyMigrateIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_dl302_cas_task_detail_api_dl302_cas_tasks__task_id__get: {
         parameters: {
             query?: never;
@@ -18095,6 +18484,37 @@ export interface operations {
             };
         };
     };
+    get_dl302_strm_file_preview_api_dl302_strm_file_preview_get: {
+        parameters: {
+            query: {
+                rel_path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_dl302_strm_generate_api_dl302_strm_generate_post: {
         parameters: {
             query?: never;
@@ -18177,6 +18597,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_dl302_strm_preview_api_dl302_strm_preview_get: {
+        parameters: {
+            query?: {
+                dir_path?: string;
+                limit?: number;
+                q?: string;
+                view?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -21881,6 +22335,94 @@ export interface operations {
             };
         };
     };
+    get_renumber_job_api_monitor_organize_renumber_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_renumber_job_api_monitor_organize_renumber_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_renumber_state_api_monitor_organize_renumber_state_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     list_sources_api_monitor_organize_sources_get: {
         parameters: {
             query?: never;
@@ -23252,6 +23794,7 @@ export interface operations {
                 page_size?: number;
                 q?: string | null;
                 status?: string | null;
+                target_id?: string | null;
                 trigger?: string | null;
             };
             header?: never;

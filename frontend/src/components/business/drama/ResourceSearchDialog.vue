@@ -9,8 +9,9 @@ import { fetchTaskSuggestions, verifyTaskSuggestions } from '@/api/resourceSearc
 import { fetchResourceSearchHealth, type ResourceSearchHealthResult } from '@/api/opsCenter'
 import { RESOURCE_SEARCH_SOURCE_LABELS, type TaskSuggestionItem } from '@/types/resourceSearch'
 import { detectDriveTypeByUrl, getDriveTypeLabel } from '@/utils/driveType'
+import { buildSubdirShareurl } from '@/utils/shareUrl'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
-import SharePreviewDialog, { type SharePreviewContext } from '@/components/business/drama/SharePreviewDialog.vue'
+import SharePreviewDialog, { type SharePreviewAction, type SharePreviewContext } from '@/components/business/drama/SharePreviewDialog.vue'
 
 function safeExternalShareUrl(raw?: string | null): string | undefined {
   const s = String(raw || '').trim()
@@ -122,14 +123,66 @@ function runAction(action: ResourceSearchAction) {
   close()
 }
 
-// 逐条只读预览
+// 逐条预览（支持在预览详情页直接替换主链接 / 添加到备用链接，不必退回列表再找）
 const previewVisible = ref(false)
 const previewUrl = ref('')
+const previewItem = ref<TaskSuggestionItem | null>(null)
+const lastPreviewedUrl = ref('')
+const addedBackupUrls = ref<Set<string>>(new Set())
+
+const previewShareActions = computed<SharePreviewAction[]>(() => {
+  const item = previewItem.value
+  if (!item || item.verify === false) return []
+  if (props.multiSelect && props.actions && props.actions.length) {
+    return props.actions.map((act) => ({
+      key: act.key,
+      label: act.key === 'append_backup' ? '添加到备用链接' : act.label,
+      variant: act.key === 'append_backup' ? 'outline' : 'default',
+    }))
+  }
+  return [{ key: '__select__', label: '选用此链接', variant: 'default' }]
+})
 
 function openItemPreview(item: TaskSuggestionItem) {
   if (!item.shareurl) return
+  previewItem.value = item
   previewUrl.value = item.shareurl
+  lastPreviewedUrl.value = item.shareurl
   previewVisible.value = true
+}
+
+function handlePreviewShareAction(payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }) {
+  const item = previewItem.value
+  if (!item) return
+  const baseUrl = String(payload.shareurl || item.shareurl || '').trim()
+  const effectiveUrl = payload.pdir_fid
+    ? buildSubdirShareurl(baseUrl, { fid: payload.pdir_fid, name: payload.dir_name })
+    : baseUrl
+  const effectiveItem: TaskSuggestionItem = { ...item, shareurl: effectiveUrl }
+
+  if (payload.key === '__select__') {
+    previewVisible.value = false
+    emit('select', effectiveItem)
+    close()
+    return
+  }
+  if (payload.key === 'append_backup') {
+    emit('action', 'append_backup', [effectiveItem])
+    const next = new Set(addedBackupUrls.value)
+    next.add(item.shareurl)
+    addedBackupUrls.value = next
+    // 添加到备用链接后仅关闭详情，保留搜索列表方便继续查看并追加更多备用源
+    previewVisible.value = false
+    return
+  }
+  previewVisible.value = false
+  emit('action', payload.key, [effectiveItem])
+  close()
+}
+
+function handlePreviewToggleSelect() {
+  if (!previewItem.value) return
+  toggleSelect(previewItem.value)
 }
 
 // 按分享链接缓存网盘类型，避免 computed 中重复正则探测
@@ -407,6 +460,9 @@ watch(
       selectedDrive.value = 'all'
       visibleCount.value = PAGE_SIZE
       selectedUrls.value = new Set()
+      addedBackupUrls.value = new Set()
+      lastPreviewedUrl.value = ''
+      previewItem.value = null
       previewVisible.value = false
       history.value = loadHistory()
       void loadSourceHealth()
@@ -621,6 +677,7 @@ watch(
               :class="[
                 multiSelect && item.verify === false ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
                 multiSelect && isSelected(item) ? 'bg-[hsl(var(--accent)/.7)]' : '',
+                lastPreviewedUrl && item.shareurl === lastPreviewedUrl ? 'border-l-2 border-l-[hsl(var(--primary))] bg-[hsl(var(--primary)/.06)]' : '',
               ]"
               :title="item.content || ''"
               @click="selectItem(item)"
@@ -638,6 +695,20 @@ watch(
                   <Loader2 v-else class="h-3.5 w-3.5 shrink-0 animate-spin text-[hsl(var(--muted-foreground))]" />
                   <DriveIcon :code="item.drive_type || itemDriveType(item)" size="xs" />
                   <span class="truncate text-sm font-medium text-[hsl(var(--foreground))]">{{ item.taskname || item.content }}</span>
+                  <Badge
+                    v-if="lastPreviewedUrl && item.shareurl === lastPreviewedUrl"
+                    variant="outline"
+                    class="shrink-0 border-[hsl(var(--primary)/0.45)] text-[10px] text-[hsl(var(--primary))]"
+                  >
+                    刚看过
+                  </Badge>
+                  <Badge
+                    v-if="addedBackupUrls.has(item.shareurl)"
+                    variant="outline"
+                    class="shrink-0 border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                  >
+                    已添备用
+                  </Badge>
                 </div>
                 <div class="flex shrink-0 items-center gap-1">
                   <Badge v-if="item.requires_offline" variant="outline" class="border-pink-300 bg-pink-500/10 text-[10px] text-pink-600 dark:text-pink-300">
@@ -725,12 +796,18 @@ watch(
     </div>
   </Teleport>
 
-  <!-- 逐条只读预览：仅看内容与重命名结果，不可选目录 -->
+  <!-- 逐条详情预览：看文件与重命名预览的同时，支持直接替换主链接 / 添加到备用链接（并自动带入选中的子目录） -->
   <SharePreviewDialog
     v-model:visible="previewVisible"
     :shareurl="previewUrl"
+    :title="previewItem?.taskname || previewItem?.content || ''"
     :readonly="true"
     :preview-context="previewContext"
+    :share-actions="previewShareActions"
+    :show-select-toggle="Boolean(multiSelect && previewItem && previewItem.verify !== false)"
+    :selected="Boolean(previewItem && isSelected(previewItem))"
     :z-index="110"
+    @share-action="handlePreviewShareAction"
+    @toggle-select="handlePreviewToggleSelect"
   />
 </template>

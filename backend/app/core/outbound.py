@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 OUTBOUND_PROXY_CONFIG_KEY = "outbound_proxy"
 
-ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "subreq", "juying", "re0")
+ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "telegram", "subreq", "juying", "re0")
 
 DEFAULT_NO_PROXY: list[str] = [
     "127.0.0.1",
@@ -254,6 +255,73 @@ def build_proxies(
     return {"http": eff_url, "https": eff_url}
 
 
+def build_telegram_proxy_url(
+    db: Session | None = None,
+    *,
+    target_url: str | None = "https://api.telegram.org",
+) -> str:
+    """统一读取全局「设置 → 出站代理」供 Telegram Bot / MTProto 个人号监控 / TG 通知共用。"""
+    proxies = build_proxies("", target_url=target_url, db=db)
+    if proxies and proxies.get("https"):
+        return str(proxies["https"])
+    return ""
+
+
+def _format_proxy_host_port(parsed: Any) -> str:
+    host = str(getattr(parsed, "hostname", "") or "").strip()
+    if not host:
+        return ""
+    host_disp = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        logger.debug("ignore malformed proxy port: %s", exc)
+        return ""
+    return f"{host_disp}:{port}" if port else host_disp
+
+
+def _detect_env_proxy_for_target(target_url: str | None) -> str:
+    """检测进程环境中的 HTTPS_PROXY/HTTP_PROXY（尊重 NO_PROXY）并返回脱敏后的 scheme://host[:port]。"""
+    env_no_proxy_raw = str(os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if target_url and env_no_proxy_raw:
+        env_no_proxy = [part.strip() for part in env_no_proxy_raw.split(",") if part.strip()]
+        if env_no_proxy and is_no_proxy_target(target_url, env_no_proxy):
+            return ""
+    scheme = (urlparse(str(target_url or "https://api.telegram.org")).scheme or "https").lower()
+    env_keys = (
+        ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")
+        if scheme == "http"
+        else ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    for key in env_keys:
+        raw = str(os.environ.get(key) or "").strip()
+        if not raw:
+            continue
+        p = urlparse(raw if "://" in raw else f"http://{raw}")
+        host_port = _format_proxy_host_port(p)
+        if not host_port:
+            continue
+        return f"{(p.scheme or 'http').lower()}://{host_port}"
+    return ""
+
+
+def describe_telegram_proxy(
+    db: Session | None = None,
+    *,
+    target_url: str | None = "https://api.telegram.org",
+) -> tuple[str, str]:
+    """返回 Telegram 当前生效的代理来源与可读脱敏摘要（outbound_proxy / env_proxy / direct）。"""
+    proxy_url = build_telegram_proxy_url(db, target_url=target_url)
+    if proxy_url:
+        p = urlparse(proxy_url)
+        host_port = _format_proxy_host_port(p) or (p.hostname or "")
+        return "outbound_proxy", f"出站代理（{p.scheme}://{host_port}）"
+    env_masked = _detect_env_proxy_for_target(target_url)
+    if env_masked:
+        return "env_proxy", f"直连 / 环境变量代理（{env_masked}）"
+    return "direct", "直连（沿用容器/宿主机网络，兼容透明代理）"
+
+
 def apply_outbound_proxies(
     session: requests.Session,
     scope: str,
@@ -283,6 +351,11 @@ def test_outbound_proxy(
             eff_cfg["enabled"] = bool(override["enabled"])
         if "url" in override and override["url"] is not None:
             u = str(override["url"]).strip()
+            if u and "***@" in u and base_cfg.get("url"):
+                from app.core.net_safety import mask_url_credentials
+
+                if mask_url_credentials(str(base_cfg["url"])) == u:
+                    u = str(base_cfg["url"])
             eff_cfg["url"] = _normalize_proxy_url(u) if u else ""
         if "username" in override and override["username"] is not None:
             eff_cfg["username"] = str(override["username"]).strip()
@@ -372,9 +445,11 @@ def test_outbound_proxy(
 
 
 def get_egress_status(db: Session) -> dict[str, Any]:
+    from app.core.net_safety import mask_url_credentials
+
     cfg = load_outbound_proxy_config(db)
     raw_url = str(cfg.get("url") or "")
-    masked_url = mask_secret_value(raw_url) if raw_url else ""
+    masked_url = mask_url_credentials(raw_url) if raw_url else ""
     return {
         "mode": "proxy" if (cfg.get("enabled") and raw_url) else "direct",
         "enabled": bool(cfg.get("enabled")),
@@ -392,6 +467,8 @@ __all__ = [
     "DEFAULT_NO_PROXY",
     "apply_outbound_proxies",
     "build_proxies",
+    "build_telegram_proxy_url",
+    "describe_telegram_proxy",
     "get_egress_status",
     "is_no_proxy_target",
     "load_outbound_proxy_config",

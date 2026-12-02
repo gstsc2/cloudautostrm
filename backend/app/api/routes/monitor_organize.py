@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -1392,8 +1392,9 @@ class EpisodeModeOut(BaseModel):
 
 
 _EPISODE_MODE_DESC = {
-    "per_period": "同一期的多个版本（上/下、沉浸版、抢鲜版、加更版）共用同一个集号（历史默认行为）",
-    "per_file": "每个文件各占一个集号（推荐综艺/多版本资源：避免 Emby 把同 SxxEyy 合并成一集多版本）",
+    "per_period": "同一期的多个版本（上/下、沉浸版、抢先/抢鲜版、加更版）共用同一个集号（历史默认行为）",
+    "per_file": "每个文件各占一个顺延集号（避免 Emby 把同 SxxEyy 合并成一集多版本）",
+    "slot": "Emby 槽位编号（推荐综艺：按 期号×100+档位 固定为 S01E0301/0310/0330/0340，乱序补全零漂移，NFO 自动按真实期号查 TMDB 并锁定防覆盖）",
 }
 
 
@@ -1429,10 +1430,36 @@ class RenumberIn(BaseModel):
     root: str = Field(min_length=1, max_length=2000)
     account_name: str | None = Field(default=None, max_length=128)
     dry_run: bool = True
+    strategy: Literal["sequential", "slot"] = "sequential"
     max_depth: int = Field(default=5, ge=1, le=8)
     max_dirs: int = Field(default=200, ge=1, le=2000)
     # 只处理前 N 个改动就停（0=不限），便于小步试跑
     stop_after: int = Field(default=0, ge=0, le=5000)
+    async_mode: bool = False
+
+
+@router.get("/renumber/state", response_model=dict, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_renumber_state() -> dict:
+    """查询存量综艺重编号运行态（用于切页/刷新自动恢复进度条）。"""
+    from app.services.monitor_organize import renumber as renumber_service
+
+    return renumber_service.get_renumber_state()
+
+
+@router.get("/renumber/jobs/{job_id}", response_model=dict, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_renumber_job(job_id: str) -> dict:
+    """轮询存量综艺重编号异步任务进度（阶段/done/total/当前文件名/结果）。"""
+    from app.services.monitor_organize import renumber as renumber_service
+
+    return renumber_service.get_renumber_job(job_id)
+
+
+@router.post("/renumber/jobs/{job_id}/cancel", response_model=dict, dependencies=[Depends(require_permissions(TASK_WRITE))])
+def cancel_renumber_job(job_id: str) -> dict:
+    """安全停止正在执行中的存量综艺重编号任务（当前文件改完后中止）。"""
+    from app.services.monitor_organize import renumber as renumber_service
+
+    return renumber_service.cancel_renumber_job(job_id)
 
 
 @router.post("/renumber", response_model=dict, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1442,11 +1469,43 @@ def renumber_library(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号。
+    """把存量库里「同一期多版本共用集号」的综艺按 (期号, 上/下, 版本) 重新编号（支持 sequential 连续重编 与 slot Emby 槽位重编）。
 
     默认 dry_run=True 只预览；apply 时逐条 `rename`，失败不影响其它文件，整批幂等。
+    传 async_mode=True 时提交到后台线程池并返回 job_id，前端可实时轮询进度与安全停止。
     """
     from app.services.monitor_organize import renumber as renumber_service
+
+    if payload.async_mode:
+        job = renumber_service.submit_renumber_job(
+            root=payload.root,
+            account_name=(payload.account_name or "").strip(),
+            dry_run=bool(payload.dry_run),
+            strategy=str(payload.strategy or "sequential"),
+            max_depth=int(payload.max_depth),
+            max_dirs=int(payload.max_dirs),
+            stop_after=int(payload.stop_after),
+        )
+        _audit(
+            db,
+            current,
+            request,
+            action="monitor_organize.renumber",
+            target_type="monitor_organize",
+            target_id=str(payload.root)[:64],
+            detail=json.dumps(
+                {
+                    "async": True,
+                    "job_id": job.get("job_id"),
+                    "dry_run": bool(payload.dry_run),
+                    "strategy": job.get("strategy"),
+                    "account_name": job.get("account_name"),
+                },
+                ensure_ascii=False,
+            ),
+        )
+        db.commit()
+        return job
 
     try:
         result = renumber_service.renumber_variety(
@@ -1454,6 +1513,7 @@ def renumber_library(
             root=payload.root,
             account_name=(payload.account_name or "").strip(),
             dry_run=bool(payload.dry_run),
+            strategy=str(payload.strategy or "sequential"),
             max_depth=int(payload.max_depth),
             max_dirs=int(payload.max_dirs),
             stop_after=int(payload.stop_after),
@@ -1472,6 +1532,7 @@ def renumber_library(
         detail=json.dumps(
             {
                 "dry_run": bool(payload.dry_run),
+                "strategy": result.get("strategy"),
                 "account_name": result.get("account_name"),
                 "dirs_scanned": result.get("dirs_scanned"),
                 "changed": result.get("changed"),

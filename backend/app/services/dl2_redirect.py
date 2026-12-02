@@ -145,7 +145,7 @@ DL2_DRIVE_TYPE_TO_KEY: dict[str, str] = {spec.drive_type: spec.drive_key for spe
 DL2_NON_REDIRECTABLE: dict[str, tuple[str, str]] = {}
 
 _URL_SCRUB_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/(.+)$")
+_STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 _NOT_FOUND_KEYWORDS = ("不存在", "目录", "路径段是文件")
 _AUTH_EVICT_KEYWORDS = ("401", "403", "412", "invalidsessionkey", "session", "unauthorized", "token", "login", "登录", "鉴权", "失效")
 
@@ -231,6 +231,8 @@ class DirectLink:
     account_id: int = 0
     size: int = 0
     expires_at: float = 0.0
+    quality: str = ""
+    api_source: str = ""
 
 
 _MEDIA_MIME_BY_EXT: dict[str, str] = {
@@ -802,10 +804,83 @@ _RATE_OR_AUTH_COOLDOWN_TOKENS: tuple[str, ...] = (
 )
 
 
+_DL2_PLAYBACK_OPTS_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+
+
 def invalidate_dl2_routing_policy_cache() -> None:
-    global _DL2_ROUTE_POLICY_CACHE
+    global _DL2_ROUTE_POLICY_CACHE, _DL2_PLAYBACK_OPTS_CACHE
     with _DL2_ROUTE_POLICY_LOCK:
         _DL2_ROUTE_POLICY_CACHE = (0.0, "priority", True)
+        _DL2_PLAYBACK_OPTS_CACHE = (0.0, {})
+
+
+def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
+    """读取夸克取链模式、外网多码率转码开关、内网网段与 /dl/ 可选 Token（3s 轻量缓存）。"""
+    global _DL2_PLAYBACK_OPTS_CACHE
+    now = time.monotonic()
+    stale_cached: dict[str, Any] = {}
+    with _DL2_ROUTE_POLICY_LOCK:
+        exp, cached = _DL2_PLAYBACK_OPTS_CACHE
+        if now < exp and cached:
+            return dict(cached)
+        if cached:
+            stale_cached = dict(cached)
+
+    opts: dict[str, Any] = {
+        "quark_download_api": "auto",
+        "quark_wan_streaming_enabled": False,
+        "quark_wan_default_quality": "super",
+        "dl2_url_token": "",
+        "intranet_cidrs": [],
+    }
+    loaded_ok = db is None
+    if db is not None:
+        try:
+            from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
+            cfg = load_dl302_config(get_or_create_dl302_setting(db))
+            opts["quark_download_api"] = str(cfg.get("quark_download_api") or "auto").strip().lower()
+            opts["quark_wan_streaming_enabled"] = bool(cfg.get("quark_wan_streaming_enabled", False))
+            opts["quark_wan_default_quality"] = str(cfg.get("quark_wan_default_quality") or "super").strip().lower()
+            opts["dl2_url_token"] = str(cfg.get("dl2_url_token") or "").strip()
+            opts["intranet_cidrs"] = list(cfg.get("intranet_cidrs") or [])
+            loaded_ok = True
+        except Exception as exc:
+            logger.warning("dl2 load playback options failed, preserving previous cache to avoid fail-open: %s", exc)
+            if stale_cached:
+                return stale_cached
+            return opts
+
+    if loaded_ok:
+        with _DL2_ROUTE_POLICY_LOCK:
+            _DL2_PLAYBACK_OPTS_CACHE = (now + 3.0, dict(opts))
+    return opts
+
+
+def is_ip_intranet(ip_str: str | None, cidrs: list[str] | tuple[str, ...] | None) -> bool:
+    """判断客户端 IP 是否属于配置的局域网 CIDR（支持解包双栈 IPv4-mapped IPv6，无合法 IP 时默认按内网放行）。"""
+    import ipaddress
+
+    raw = str(ip_str or "").strip()
+    if not raw or raw in {"testclient", "localhost"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    cidr_list = list(cidrs or [])
+    if not cidr_list:
+        return bool(addr.is_private or addr.is_loopback or addr.is_link_local)
+    for item in cidr_list:
+        try:
+            if addr in ipaddress.ip_network(str(item).strip(), strict=False):
+                return True
+        except ValueError as exc:
+            logger.debug("ignore invalid intranet cidr=%r err=%s", item, exc)
+            continue
+    return False
 
 
 def get_dl2_routing_policy(db: Session | None) -> tuple[str, bool]:
@@ -871,6 +946,7 @@ class _AccountRouteState:
     vip_limited_until: float = 0.0
     last_error: str | None = None
     last_selected_at: float = 0.0
+    last_cooldown_log_at: float = 0.0
 
 
 class _Dl2AccountRouter:
@@ -1064,6 +1140,7 @@ class _Dl2AccountRouter:
         weight: int = 100,
     ) -> None:
         now = time.monotonic()
+        cooldown_log_payload: dict[str, Any] | None = None
         with self._lock:
             st = self._get_or_create_unlocked(int(account_id), account_name, drive_key, weight)
             st.outcomes.append(bool(ok))
@@ -1090,6 +1167,40 @@ class _Dl2AccountRouter:
                 if any(tok in low for tok in _RATE_OR_AUTH_COOLDOWN_TOKENS):
                     cool_s = min(600.0, 120.0 * (2 ** min(3, st.consecutive_errors - 1)))
                     st.cooldown_until = max(st.cooldown_until, now + cool_s)
+                    if now - st.last_cooldown_log_at >= 600.0:
+                        st.last_cooldown_log_at = now
+                        cooldown_log_payload = {
+                            "account_id": int(account_id),
+                            "account_name": st.account_name or account_name or f"#{account_id}",
+                            "drive_type": st.drive_key or drive_key or "drive",
+                            "cool_s": int(cool_s),
+                            "consecutive_errors": int(st.consecutive_errors),
+                            "error_text": st.last_error or "播放触发限流或鉴权冷却",
+                        }
+        if cooldown_log_payload is not None:
+            def _emit_cooldown_log(data: dict[str, Any]) -> None:
+                from app.services.drive_accounts import write_drive_account_log
+
+                write_drive_account_log(
+                    action="dl2_cooldown",
+                    status="failed",
+                    account_id=data["account_id"],
+                    account_name=data["account_name"],
+                    drive_type=data["drive_type"],
+                    stage="dl2_play",
+                    trigger="auto",
+                    error_class="Dl2Cooldown",
+                    error_message=data["error_text"],
+                    summary_override=f"[{data['drive_type']}] {data['account_name']} 触发 302 播放冷却 {data['cool_s']}s（连续失败 {data['consecutive_errors']} 次）：{data['error_text'][:120]}",
+                    extra={"cooldown_seconds": data["cool_s"], "consecutive_errors": data["consecutive_errors"]},
+                )
+
+            threading.Thread(
+                target=_emit_cooldown_log,
+                args=(cooldown_log_payload,),
+                name=f"dl2-cooldown-log-{account_id}",
+                daemon=True,
+            ).start()
 
     def snapshot(
         self,
@@ -1256,9 +1367,15 @@ def record_dl2_auth_failure(
 
 
 def _candidate_drive_paths(account: DriveAccount, clean_path: str) -> list[str]:
+    from app.services.dl302_settings import extract_dl302_strm_scan_base_paths
+
     direct = f"/{clean_path.lstrip('/')}"
     candidates = [direct]
-    for base in extract_dl302_cache_base_paths(account):
+    base_list = list(extract_dl302_cache_base_paths(account))
+    for sb in extract_dl302_strm_scan_base_paths(account):
+        if sb not in base_list:
+            base_list.append(sb)
+    for base in base_list:
         b = base.rstrip("/")
         if b and b != "/" and not direct.startswith(f"{b}/") and direct != b:
             combined = f"{b}/{clean_path.lstrip('/')}"
@@ -1470,6 +1587,8 @@ def _resolve_drive_link(
     cached_size: int = 0,
     candidates: list[str] | None = None,
     _retry_after_evict: bool = True,
+    quality: str = "",
+    quark_download_api: str = "",
 ) -> DirectLink:
     spec = DL2_DRIVE_SPECS.get(drive_key)
     if spec is None:
@@ -1500,6 +1619,9 @@ def _resolve_drive_link(
         *,
         upstream_headers: tuple[tuple[str, str], ...] = (),
         file_size: int = 0,
+        mode_override: str | None = None,
+        quality_val: str = "",
+        api_source_val: str = "",
     ) -> DirectLink | None:
         if spec.follow_cdn_hop:
             final_url, hop_ms, hop_status = _resolve_189_final_cdn_url(raw_url, user_agent=user_agent)
@@ -1509,17 +1631,27 @@ def _resolve_drive_link(
         else:
             final_url, hop_ms = raw_url, 0.0
         eff_ttl = min(get_dl2_cache_ttl(), spec.default_ttl)
+        eff_mode = mode_override if mode_override in ("redirect", "proxy") else spec.mode
+        is_m3u8_url = ".m3u8" in str(final_url or "").lower()
+        if is_m3u8_url:
+            eff_size = 0
+        elif str(api_source_val or "") == "tv_streaming":
+            eff_size = int(file_size or 0)
+        else:
+            eff_size = int(file_size or cached_size or 0)
         return DirectLink(
             url=final_url,
             fid=fid_val,
             account_name=str(account.name),
             resolve_ms=resolve_ms,
             hop_ms=hop_ms,
-            mode=spec.mode,
+            mode=eff_mode,
             upstream_headers=upstream_headers,
             account_id=account_id,
-            size=int(file_size or cached_size or 0),
+            size=eff_size,
             expires_at=_compute_link_expires_at(final_url, eff_ttl),
+            quality=str(quality_val or ""),
+            api_source=str(api_source_val or ""),
         )
 
     # 123pan 的 download_info 需要 etag/s3KeyFlag/size，优先通过路径解析拿完整元数据；其余盘支持 fid 直取加速
@@ -1534,11 +1666,34 @@ def _resolve_drive_link(
             raw_url = ""
             up_hdrs: tuple[tuple[str, str], ...] = ()
             info_size = cached_size
+            info_mode: str | None = None
+            info_quality = ""
+            info_api_source = ""
             if spec.mode == "proxy" and hasattr(adapter, "get_download_info_by_fid"):
-                info = adapter.get_download_info_by_fid(cached_fid, user_agent=user_agent)
+                if drive_key == "quark":
+                    try:
+                        info = adapter.get_download_info_by_fid(
+                            cached_fid,
+                            user_agent=user_agent,
+                            download_api=quark_download_api,
+                            quality=quality,
+                        )
+                    except TypeError:
+                        info = adapter.get_download_info_by_fid(cached_fid, user_agent=user_agent)
+                else:
+                    info = adapter.get_download_info_by_fid(cached_fid, user_agent=user_agent)
                 raw_url = str((info or {}).get("url") or "").strip() if isinstance(info, dict) else ""
                 up_hdrs = _to_header_tuple((info or {}).get("headers") if isinstance(info, dict) else None)
-                info_size = int((info or {}).get("size") or cached_size or 0) if isinstance(info, dict) else cached_size
+                if isinstance(info, dict):
+                    info_mode = str(info.get("mode") or "").strip().lower() or None
+                    info_quality = str(info.get("quality") or "").strip()
+                    info_api_source = str(info.get("api_source") or "").strip()
+                    if info_api_source == "tv_streaming" or ".m3u8" in raw_url.lower():
+                        info_size = 0 if ".m3u8" in raw_url.lower() else int(info.get("size") or 0)
+                    else:
+                        info_size = int(info.get("size") or cached_size or 0)
+                else:
+                    info_size = cached_size
             elif hasattr(adapter, "get_download_url_by_fid"):
                 if drive_key == "189" and int(cached_size or 0) > 0:
                     try:
@@ -1551,7 +1706,16 @@ def _resolve_drive_link(
                     raw_url = str(adapter.get_download_url_by_fid(cached_fid, user_agent=user_agent) or "").strip()
             resolve_ms = round((time.monotonic() - t_resolve) * 1000.0, 2)
             if raw_url:
-                link = _finalize(raw_url, cached_fid, resolve_ms, upstream_headers=up_hdrs, file_size=info_size)
+                link = _finalize(
+                    raw_url,
+                    cached_fid,
+                    resolve_ms,
+                    upstream_headers=up_hdrs,
+                    file_size=info_size,
+                    mode_override=info_mode,
+                    quality_val=info_quality,
+                    api_source_val=info_api_source,
+                )
                 if link is not None:
                     return link
                 return _resolve_drive_link(
@@ -1564,6 +1728,8 @@ def _resolve_drive_link(
                     cached_size=cached_size,
                     candidates=cand_list,
                     _retry_after_evict=False,
+                    quality=quality,
+                    quark_download_api=quark_download_api,
                 )
         except Exception as exc:
             if _should_evict_adapter_on_error(exc):
@@ -1574,14 +1740,43 @@ def _resolve_drive_link(
     for cand in cand_list:
         t_resolve = time.monotonic()
         try:
-            result = adapter.resolve_download_by_path(cand, user_agent=user_agent)
+            if drive_key == "quark":
+                try:
+                    result = adapter.resolve_download_by_path(
+                        cand,
+                        user_agent=user_agent,
+                        download_api=quark_download_api,
+                        quality=quality,
+                    )
+                except TypeError:
+                    result = adapter.resolve_download_by_path(cand, user_agent=user_agent)
+            else:
+                result = adapter.resolve_download_by_path(cand, user_agent=user_agent)
             resolve_ms = round((time.monotonic() - t_resolve) * 1000.0, 2)
             raw_url = str((result or {}).get("url") or "").strip() if isinstance(result, dict) else ""
             fid = str((result or {}).get("fid") or (result or {}).get("file_id") or "").strip() if isinstance(result, dict) else ""
             up_hdrs = _to_header_tuple((result or {}).get("headers") if isinstance(result, dict) else None)
-            info_size = int((result or {}).get("size") or cached_size or 0) if isinstance(result, dict) else cached_size
+            res_mode = str((result or {}).get("mode") or "").strip().lower() or None if isinstance(result, dict) else None
+            res_quality = str((result or {}).get("quality") or "").strip() if isinstance(result, dict) else ""
+            res_api_source = str((result or {}).get("api_source") or "").strip() if isinstance(result, dict) else ""
+            if isinstance(result, dict):
+                if res_api_source == "tv_streaming" or ".m3u8" in raw_url.lower():
+                    info_size = 0 if ".m3u8" in raw_url.lower() else int(result.get("size") or 0)
+                else:
+                    info_size = int(result.get("size") or cached_size or 0)
+            else:
+                info_size = cached_size
             if raw_url:
-                link = _finalize(raw_url, fid or cached_fid or "", resolve_ms, upstream_headers=up_hdrs, file_size=info_size)
+                link = _finalize(
+                    raw_url,
+                    fid or cached_fid or "",
+                    resolve_ms,
+                    upstream_headers=up_hdrs,
+                    file_size=info_size,
+                    mode_override=res_mode,
+                    quality_val=res_quality,
+                    api_source_val=res_api_source,
+                )
                 if link is not None:
                     return link
                 return _resolve_drive_link(
@@ -1594,6 +1789,8 @@ def _resolve_drive_link(
                     cached_size=cached_size,
                     candidates=cand_list,
                     _retry_after_evict=False,
+                    quality=quality,
+                    quark_download_api=quark_download_api,
                 )
             upstream_errors.append(f"RuntimeError: {drive_key} 未返回有效直链 (path={cand})")
         except Exception as exc:
@@ -1671,6 +1868,8 @@ def _resolve_cas_manifest_link(
     clean_path: str,
     *,
     user_agent: str = "",
+    quality: str = "",
+    quark_download_api: str = "",
 ) -> DirectLink:
     """v2.32.0: 解析 `.cas` 多源聚合清单并按「真 302 优先 → 请求驱动优先 → 故障自动切换」返回直链。"""
     from app.services import native_cas
@@ -1685,16 +1884,35 @@ def _resolve_cas_manifest_link(
 
     manifest = native_cas.read_local_cas_manifest(clean_path, cas_root_dir=cas_root_dir)
     preferred_drive = drive_key
+    lookup_path = clean_path
     if manifest is None and "/" in clean_path:
         first_seg, rest_path = clean_path.split("/", 1)
         if first_seg.lower() in DL2_SUPPORTED and rest_path.strip("/"):
+            preferred_drive = first_seg.lower()
+            lookup_path = rest_path
             manifest = native_cas.read_local_cas_manifest(rest_path, cas_root_dir=cas_root_dir)
-            if manifest is not None:
-                preferred_drive = first_seg.lower()
     if manifest is None:
-        raise Dl2PathNotFoundError(
-            f"未找到本地 CAS 描述文件：/{clean_path}（标准路径形如 /dl2/cas/<相对媒体路径>[.cas] 或 /dl2/cas/<drive>/<相对媒体路径>[.cas]）"
+        # 兼容旧版 CASX `.cas` 哈希侧车与云端标准清单：按需拉取并尝试秒传转换，无法转换时给出明确诊断而非笼统 404
+        cloud_res = native_cas.resolve_or_convert_legacy_cas_from_cloud(
+            db,
+            lookup_path,
+            cas_root_dir=cas_root_dir,
+            preferred_drive=preferred_drive,
+            allow_rapid_materialize=True,
         )
+        if cloud_res.get("ok") and isinstance(cloud_res.get("manifest"), dict):
+            manifest = cloud_res["manifest"]
+        elif cloud_res.get("format") == "legacy_casx_hash":
+            raise Dl2Error(
+                "DL2_CAS_LEGACY_UNCONVERTED",
+                str(cloud_res.get("reason") or f"检测到旧版 CASX 哈希侧车（/{clean_path}），请先执行 CAS 迁移转换"),
+                http_status=422,
+                detail="旧版 CASX .cas 仅含 sha256/size 哈希信息，需通过「CAS 管理 → 迁移旧版 CASX」转换为标准多源清单后方可播放",
+            )
+        else:
+            raise Dl2PathNotFoundError(
+                f"未找到本地 CAS 描述文件：/{clean_path}（标准路径形如 /dl2/cas/<相对媒体路径>[.cas] 或 /dl2/cas/<drive>/<相对媒体路径>[.cas]）"
+            )
 
     sources = [s for s in (manifest.get("sources") or []) if isinstance(s, dict)]
     if not sources:
@@ -1732,6 +1950,8 @@ def _resolve_cas_manifest_link(
                 cached_fid=src_fid,
                 cached_size=manifest_size,
                 candidates=[f"/{src_path}"] if src_path else [],
+                quality=quality if dkey == "quark" else "",
+                quark_download_api=quark_download_api if dkey == "quark" else "",
             )
         except Exception as exc:
             last_err = exc
@@ -1788,6 +2008,7 @@ def resolve_for_redirect(
     nocache: bool = False,
     is_head: bool = False,
     from_prewarm: bool = False,
+    quality: str = "",
 ) -> tuple[DirectLink, str, float, float]:
     """统一入口：查缓存（115 自动按 UA 分桶，支持 .cas 多源故障转移与 /dl/auto 智能匹配），未命中走 single-flight 并发去重。
 
@@ -1809,7 +2030,12 @@ def resolve_for_redirect(
     if is_cas_route or is_drive_cas_path:
         ua_norm = str(user_agent or "").strip()
         cas_ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
-        cas_cache_key: tuple[Any, ...] = ("cas", drive_key, clean_path, cas_ua_bucket)
+        cas_q = str(quality or "").strip().lower()
+        if cas_q in {"original", "raw", "source"}:
+            cas_q = ""
+        cas_opts = get_dl2_playback_options(db)
+        cas_quark_api = str(cas_opts.get("quark_download_api") or "auto").strip().lower()
+        cas_cache_key: tuple[Any, ...] = ("cas", drive_key, clean_path, cas_ua_bucket, f"q:{cas_q or 'raw'}", f"api:{cas_quark_api}")
         cas_ttl = min(get_dl2_cache_ttl(), 600)
         if not nocache:
             cached_link, cache_state = dl2_link_cache.get_with_state(cas_cache_key, consume_prewarm=(not is_head and not from_prewarm))
@@ -1818,10 +2044,22 @@ def resolve_for_redirect(
         else:
             dl2_link_cache.pop(cas_cache_key)
         try:
-            link = _resolve_cas_manifest_link(db, drive_key, clean_path, user_agent=user_agent)
-            dl2_stats.record_resolve(resolve_ms=link.resolve_ms, hop_ms=link.hop_ms)
-            dl2_link_cache.set(cas_cache_key, link, ttl_seconds=cas_ttl, from_prewarm=from_prewarm)
-            return link, "miss", link.resolve_ms, link.hop_ms
+            def _do_cas_resolve() -> DirectLink:
+                return _resolve_cas_manifest_link(
+                    db,
+                    drive_key,
+                    clean_path,
+                    user_agent=user_agent,
+                    quality=cas_q,
+                    quark_download_api=cas_quark_api,
+                )
+
+            sf_key = ("nocache",) + cas_cache_key if nocache else cas_cache_key
+            link, shared = dl2_single_flight.do(sf_key, _do_cas_resolve)
+            if not shared:
+                dl2_stats.record_resolve(resolve_ms=link.resolve_ms, hop_ms=link.hop_ms)
+                dl2_link_cache.set(cas_cache_key, link, ttl_seconds=cas_ttl, from_prewarm=from_prewarm)
+            return link, ("hit" if shared else "miss"), (0.0 if shared else link.resolve_ms), (0.0 if shared else link.hop_ms)
         except Dl2PathNotFoundError:
             # 显式 `/dl2/cas/...` 找不到时直接 404（绝不跌落 501）；`/dl2/<drive>/cas/...` 可继续回退普通网盘路径
             if is_cas_route or clean_path.lower().endswith(".cas"):
@@ -1856,12 +2094,21 @@ def resolve_for_redirect(
         ua_norm = str(user_agent or "").strip()
         ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
 
+    eff_quality = str(quality or "").strip().lower() if drive_key == "quark" else ""
+    if eff_quality in {"original", "raw", "source"}:
+        eff_quality = ""
+    playback_opts = get_dl2_playback_options(db)
+    quark_download_api = str(playback_opts.get("quark_download_api") or "auto").strip().lower()
+
     def _make_cache_key(aid: int, size_val: int) -> tuple[Any, ...]:
-        return (
+        base = (
             (int(aid), clean_path, int(size_val or 0), ua_bucket)
             if spec.ua_bound
             else (int(aid), clean_path, int(size_val or 0))
         )
+        if drive_key == "quark":
+            return base + (f"api:{quark_download_api}", f"q:{eff_quality or 'raw'}")
+        return base
 
     route_strategy, prefer_cached = get_dl2_routing_policy(db)
     cache_ttl = min(get_dl2_cache_ttl(), spec.default_ttl)
@@ -1937,6 +2184,8 @@ def resolve_for_redirect(
             cached_fid=acc_fid,
             cached_size=int(acc_size or 0),
             candidates=acc_cands,
+            quality=eff_quality,
+            quark_download_api=quark_download_api,
         )
 
     def _do_resolve() -> DirectLink:
@@ -2265,6 +2514,7 @@ def schedule_next_episode_prewarm(
     clean_path: str,
     account_id: int,
     user_agent: str = "",
+    quality: str = "",
 ) -> bool:
     """v2.31.0 提速优化：播放当前集时异步预热同目录下一集直链，切集命中 5ms 内存缓存秒开。"""
     if os.getenv("XXM_TESTING") == "1" or not is_dl2_enabled() or not is_dl2_prewarm_enabled():
@@ -2272,7 +2522,7 @@ def schedule_next_episode_prewarm(
     if account_id <= 0 or drive_key not in DL2_SUPPORTED:
         return False
     now = time.monotonic()
-    key = (drive_key, clean_path)
+    key = (drive_key, clean_path, str(quality or "").strip().lower())
     with _NEXT_EP_LOCK:
         last = _NEXT_EP_RECENT.get(key, 0.0)
         if now - last < 120.0:
@@ -2299,6 +2549,7 @@ def schedule_next_episode_prewarm(
                 nocache=False,
                 is_head=False,
                 from_prewarm=True,
+                quality=quality,
             )
             logger.debug("dl2 下一集自动预热成功 drive=%s cur=%s next=%s", drive_key, clean_path[:80], nxt_path[:80])
         except Exception as exc:

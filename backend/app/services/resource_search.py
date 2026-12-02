@@ -185,6 +185,8 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
                 else bool(cfg.get("checkin_enabled", False))
             ),
             "checkin_is_gambler": bool(cfg.get("checkin_is_gambler", False)),
+            "checkin_auth_paused": bool(cfg.get("checkin_auth_paused", False)),
+            "checkin_backoff_until": str(cfg.get("checkin_backoff_until") or "").strip() or None,
             "last_checkin_at": str(cfg.get("last_checkin_at") or "").strip() or None,
             "last_checkin_result": str(cfg.get("last_checkin_result") or "").strip() or None,
             "drive_scopes": eff_scopes,
@@ -243,21 +245,44 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
         else:
             cfg["drive_scopes"] = []
 
+    non_secret_changed = False
     for f in provider.config_fields:
         if f in provider.secret_fields:
             continue
-        if f in payload and payload[f] is not None:
-            cfg[f] = str(payload[f] or "").strip()
+        if f in payload:
+            old_val = str(cfg.get(f) or "").strip()
+            cleaned = str(payload[f] or "").strip()
+            if f == "server" and cleaned and key in ("juying", "re0"):
+                from app.core.net_safety import validate_outbound_url
+
+                try:
+                    cleaned = validate_outbound_url(cleaned, resolve_dns=True).rstrip("/")
+                except ValueError as exc:
+                    raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
+            if cleaned:
+                cfg[f] = cleaned
+            else:
+                cfg.pop(f, None)
+            if old_val != cleaned:
+                non_secret_changed = True
 
     had_token = bool(str(cfg.get("token") or "").strip())
     token_newly_set = False
+    secret_changed = False
     for f in provider.secret_fields:
         if f in payload and payload[f] is not None:
             secret = str(payload[f] or "")
             if not _is_secret_mask(secret):
+                old_sec = str(cfg.get(f) or "").strip()
                 cfg[f] = secret.strip()
+                if old_sec != cfg[f]:
+                    secret_changed = True
                 if f == "token" and not had_token and cfg[f]:
                     token_newly_set = True
+
+    # 凭据或模式字段变更（含清空 X-App-Id / 更新 API Key）或重新开启签到时，解除 401 自动暂停与退避冷却
+    if secret_changed or non_secret_changed or payload.get("checkin_enabled") is True:
+        _clear_checkin_failure_state(cfg)
 
     # 首次填入聚影/RE0 凭据且未显式关闭时，自动启用，避免用户填完 Key 以为未生效
     if token_newly_set and key in ("juying", "re0") and payload.get("enabled") is None:
@@ -706,7 +731,7 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置聚影 API Key"
                     items.append(entry)
                     continue
-                validate_outbound_url(server)
+                validate_outbound_url(server, resolve_dns=True)
                 hdrs = (
                     {"X-App-Id": app_id, "X-App-Key": token}
                     if app_id
@@ -721,6 +746,7 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     headers=hdrs,
                     proxies=_resolve_juying_proxies(server),
                     timeout=6,
+                    allow_redirects=False,
                 )
                 if resp.status_code in (401, 403):
                     entry["ok"] = False
@@ -744,16 +770,16 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置 RE0 Cookie 或 API Key"
                     items.append(entry)
                     continue
-                validate_outbound_url(server)
+                validate_outbound_url(server, resolve_dns=True)
                 proxies = _resolve_re0_proxies(server)
                 hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
                 if looks_like_cookie_header(token):
                     hdrs["Cookie"] = token
-                    resp = requests.get(f"{server}/search?tab=media&query=test&page=1", headers=hdrs, proxies=proxies, timeout=8)
+                    resp = requests.get(f"{server}/search?tab=media&query=test&page=1", headers=hdrs, proxies=proxies, timeout=8, allow_redirects=False)
                 else:
                     hdrs["X-API-Key"] = token
                     hdrs["Authorization"] = f"Bearer {token}"
-                    resp = requests.get(f"{server}/api/open/ping", headers=hdrs, proxies=proxies, timeout=8)
+                    resp = requests.get(f"{server}/api/open/ping", headers=hdrs, proxies=proxies, timeout=8, allow_redirects=False)
                 if is_cloudflare_challenge_response(resp):
                     entry["ok"] = False
                     entry["error"] = "触发 Cloudflare 安全验证或地区 IP 限制，请配置代理并更新 Cookie"
@@ -908,6 +934,75 @@ def verify_task_suggestions(
     return ({"items": items, "total": len(items), "valid": valid, "invalid": len(items) - valid}, changed)
 
 
+def _safe_resp_json(resp: Any, raw_text: str = "") -> dict[str, Any]:
+    text = raw_text if raw_text else str(getattr(resp, "text", "") or "")
+    if not text.strip().startswith("{"):
+        return {}
+    try:
+        parsed = resp.json()
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        logger.debug("resource_search response json parse skipped: %s", exc)
+        return {}
+
+
+def _clear_checkin_failure_state(cfg: dict[str, Any]) -> None:
+    """清除签到 401 自动暂停与指数退避状态。"""
+    for k in (
+        "checkin_auth_paused",
+        "checkin_auth_error_at",
+        "checkin_backoff_until",
+        "checkin_consecutive_failures",
+    ):
+        cfg.pop(k, None)
+
+
+def _record_checkin_failure_state(
+    cfg: dict[str, Any],
+    *,
+    now_utc: datetime,
+    now_iso: str,
+    auth_error: bool,
+) -> None:
+    """记录签到失败状态：401/403 凭据错误立即暂停自动签到；其他错误按指数退避（30m -> 24h）。"""
+    from datetime import timedelta
+
+    fails = int(cfg.get("checkin_consecutive_failures") or 0) + 1
+    cfg["checkin_consecutive_failures"] = fails
+    if auth_error:
+        cfg["checkin_auth_paused"] = True
+        cfg["checkin_auth_error_at"] = now_iso
+        cfg.pop("checkin_backoff_until", None)
+    else:
+        backoff_minutes = min(24 * 60, 30 * (2 ** (fails - 1)))
+        cfg["checkin_backoff_until"] = (now_utc + timedelta(minutes=backoff_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _checkin_schedule_skip_reason(cfg: dict[str, Any], now_utc: datetime) -> dict[str, Any] | None:
+    """检查定时签到是否因 401 暂停或指数退避窗口而应跳过。"""
+    from datetime import timezone as _tz
+
+    if bool(cfg.get("checkin_auth_paused")):
+        return {
+            "skipped": True,
+            "reason": "auth_paused_wait_credential_update",
+            "auth_error_at": cfg.get("checkin_auth_error_at"),
+        }
+    until_raw = str(cfg.get("checkin_backoff_until") or "").strip()
+    if until_raw:
+        try:
+            until_dt = datetime.strptime(until_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_tz.utc)
+            if now_utc < until_dt:
+                return {
+                    "skipped": True,
+                    "reason": "backoff_active",
+                    "backoff_until": until_raw,
+                }
+        except ValueError:
+            cfg.pop("checkin_backoff_until", None)
+    return None
+
+
 def _juying_auth_context(db: Session) -> tuple[ResourceSearchSource, dict[str, Any], str, dict[str, str], bool]:
     from app.core.net_safety import validate_outbound_url
 
@@ -987,6 +1082,7 @@ def checkin_juying_source(db: Session, *, trigger: str = "manual") -> dict[str, 
 
     ok = False
     checked_today = False
+    auth_error = False
     points_awarded = 0
     my_total_days: int | None = None
     today_str: str | None = today_cn
@@ -997,10 +1093,14 @@ def checkin_juying_source(db: Session, *, trigger: str = "manual") -> dict[str, 
 
     try:
         resp = requests.post(url, headers=headers, json={}, proxies=_resolve_juying_proxies(server), timeout=15, allow_redirects=False)
-        body = resp.json() if resp.text.strip().startswith("{") else {}
+        body = _safe_resp_json(resp)
         raw_msg = str(body.get("message") or "").strip()
         if resp.status_code in (401, 403):
-            message = "聚影 API Key 无效或已撤销"
+            auth_error = True
+            if is_dev:
+                message = "聚影开发者凭据（X-App-Id + X-App-Key）无效或已撤销；如使用个人 X-API-Key 请清空 X-App-Id 后保存重试（定时签到已自动暂停，更新凭据后恢复）"
+            else:
+                message = "聚影 API Key 无效或已撤销（定时签到已自动暂停，更新凭据后恢复）"
         elif resp.status_code < 400 and str(body.get("status") or "").lower() in ("success", "ok", ""):
             ok = True
             checked_today = bool(body.get("checked_today", True))
@@ -1027,6 +1127,11 @@ def checkin_juying_source(db: Session, *, trigger: str = "manual") -> dict[str, 
     cfg["last_checkin_result"] = message[:500]
     if ok and checked_today:
         cfg["last_checkin_date"] = today_str or today_cn
+        _clear_checkin_failure_state(cfg)
+    elif ok:
+        _clear_checkin_failure_state(cfg)
+    else:
+        _record_checkin_failure_state(cfg, now_utc=now_utc, now_iso=now_iso, auth_error=auth_error)
     row.config_json = _dumps(cfg)
     db.flush()
 
@@ -1135,7 +1240,7 @@ def execute_re0_checkin_request(
                 "message": "RE0 (re0.me) 触发 Cloudflare 安全验证或 cf_clearance 已过期，请刷新浏览器 Cookie 并检查海外出站代理",
             }
         if resp.status_code in (401, 403):
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": "RE0 浏览器 Cookie 已失效或无权访问"}
+            return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": "RE0 浏览器 Cookie 已失效或无权访问"}
         if resp.status_code >= 400:
             return {"ok": False, "checked_today": False, "points_awarded": 0, "message": f"RE0 签到失败（HTTP {resp.status_code}，若站点刚发版请更新 Next-Action ID）"}
 
@@ -1151,8 +1256,10 @@ def execute_re0_checkin_request(
                 "points_awarded": pts,
                 "message": f"签到成功！获得 {pts} 积分" if pts_m else "RE0 签到成功",
             }
-        if "签到失败" in text or "未登录" in text or "Unauthorized" in text:
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": "RE0 签到未通过（可能未登录、Cookie 过期或 Next-Action ID 变更）"}
+        if "未登录" in text or "Unauthorized" in text:
+            return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": "RE0 签到未通过（未登录或 Cookie 已过期）"}
+        if "签到失败" in text:
+            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": "RE0 签到未通过（可能 Cookie 过期或 Next-Action ID 变更）"}
         return {"ok": True, "checked_today": True, "points_awarded": 0, "message": "RE0 签到请求已受理"}
 
     # OpenAPI / 第三方兼容网关模式（Bearer / X-API-Key -> /api/v1/user/checkin）
@@ -1187,12 +1294,12 @@ def execute_re0_checkin_request(
     raw_text = str(getattr(resp, "text", "") or "")
     if not raw_text and getattr(resp, "content", None):
         raw_text = bytes(resp.content).decode("utf-8", errors="ignore")
-    body = resp.json() if raw_text.strip().startswith("{") else {}
+    body = _safe_resp_json(resp, raw_text)
     status_code = int(getattr(resp, "status_code", 200) or 200)
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     raw_msg = str(body.get("message") or data.get("message") or "").strip()
     if status_code in (401, 403):
-        return {"ok": False, "checked_today": False, "points_awarded": 0, "message": raw_msg or "RE0/HDHive API 凭据无效或无权访问"}
+        return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": raw_msg or "RE0/HDHive API 凭据无效或无权访问"}
     if status_code >= 400:
         if "已签到" in raw_msg or "已经签到过" in raw_msg:
             return {"ok": True, "checked_today": True, "points_awarded": 0, "message": raw_msg}
@@ -1228,12 +1335,20 @@ def checkin_re0_source(db: Session, *, trigger: str = "manual", is_gambler: bool
     res = execute_re0_checkin_request(server, credential=cred, next_action=action_id, is_gambler=gambler_flag)
     ok = bool(res.get("ok"))
     checked_today = bool(res.get("checked_today"))
+    auth_error = bool(res.get("auth_error"))
     msg = str(res.get("message") or "")
+    if auth_error:
+        msg += "（定时签到已自动暂停，更新凭据后恢复）"
 
     cfg["last_checkin_at"] = now_iso
     cfg["last_checkin_result"] = msg[:500]
     if ok and checked_today:
         cfg["last_checkin_date"] = today_cn
+        _clear_checkin_failure_state(cfg)
+    elif ok:
+        _clear_checkin_failure_state(cfg)
+    else:
+        _record_checkin_failure_state(cfg, now_utc=now_utc, now_iso=now_iso, auth_error=auth_error)
     row.config_json = _dumps(cfg)
     db.flush()
 
@@ -1272,7 +1387,8 @@ def run_due_site_checkins(db: Session) -> dict[str, Any]:
     from zoneinfo import ZoneInfo
     from app.services import hdhive as hdhive_service
 
-    today_cn = datetime.now(_tz.utc).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    now_utc = datetime.now(_tz.utc)
+    today_cn = now_utc.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     juying_result: dict[str, Any] = {"skipped": True}
     re0_result: dict[str, Any] = {"skipped": True}
 
@@ -1286,7 +1402,10 @@ def run_due_site_checkins(db: Session) -> dict[str, Any]:
             has_token = bool(str(j_cfg.get("token") or "").strip())
             checkin_on = bool(j_cfg.get("checkin_enabled", True))
             already_done = str(j_cfg.get("last_checkin_date") or "").strip() == today_cn
-            if has_token and checkin_on and not already_done:
+            skip_state = _checkin_schedule_skip_reason(j_cfg, now_utc)
+            if skip_state is not None:
+                juying_result = skip_state
+            elif has_token and checkin_on and not already_done:
                 juying_result = checkin_juying_source(db, trigger="scheduler")
 
     r_row = rows.get("re0")
@@ -1298,7 +1417,10 @@ def run_due_site_checkins(db: Session) -> dict[str, Any]:
             has_token = bool(str(r_cfg.get("token") or "").strip())
             checkin_on = bool(r_cfg.get("checkin_enabled", True))
             already_done = str(r_cfg.get("last_checkin_date") or "").strip() == today_cn
-            if has_token and checkin_on and not already_done:
+            skip_state = _checkin_schedule_skip_reason(r_cfg, now_utc)
+            if skip_state is not None:
+                re0_result = skip_state
+            elif has_token and checkin_on and not already_done:
                 re0_result = checkin_re0_source(db, trigger="scheduler")
 
     hdhive_result = hdhive_service.run_due_hdhive_checkins(db)

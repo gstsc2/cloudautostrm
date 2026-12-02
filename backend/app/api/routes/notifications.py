@@ -32,6 +32,7 @@ from app.services.notifications.sender import (
 )
 from app.services.notifications.settings import (
     get_or_create_notification_setting,
+    get_runtime_notification_config,
     load_notification_config,
     mask_notification_config,
     update_notification_setting,
@@ -51,7 +52,7 @@ def _require_internal_runtime_token(request: Request) -> None:
 @router.get("/config", response_model=NotificationConfigOut, dependencies=[Depends(require_permissions(NOTIFY_READ))])
 def get_notification_config(db: Session = Depends(get_db)):
     item = get_or_create_notification_setting(db)
-    config = mask_notification_config(load_notification_config(item))
+    config = mask_notification_config(get_runtime_notification_config(db))
     return NotificationConfigOut(
         config=config,
         default_config=dict(legacy_notify.DEFAULT_PUSH_CONFIG),
@@ -140,22 +141,28 @@ def post_notification_test(
     db: Session = Depends(get_db),
 ):
     from app.core.errors import bad_request
+    from app.core.outbound import load_outbound_proxy_config
 
-    item = get_or_create_notification_setting(db)
-    config = load_notification_config(item)
-    available_ids = legacy_notify.list_enabled_channel_ids(config)
+    load_outbound_proxy_config(db)
+    config = get_runtime_notification_config(db)
+    configured_ids = legacy_notify.list_configured_channel_ids(config)
 
-    # R2-104: 显式传了 channels 但一个都没匹配到已启用渠道时，返回 400 CHANNEL_ID_UNKNOWN，不再误报「没有启用的通知渠道」
+    # R2-104: 显式传了 channels 时，只要渠道存在且已填凭据即可测试（允许“先测试再启用”），仅未识别或未配置时返回 400
     requested_raw = [str(x or "").strip() for x in (payload.channels or []) if str(x or "").strip()]
+    send_cfg = dict(config)
     if requested_raw:
         normalized_req = [legacy_notify.normalize_channel_id(x) for x in requested_raw]
-        matched = [cid for cid in normalized_req if cid and cid in available_ids]
+        matched = [cid for cid in normalized_req if cid and cid in configured_ids]
         if not matched:
             raise bad_request(
                 "CHANNEL_ID_UNKNOWN",
-                f"指定的通知渠道未识别或未启用：{', '.join(requested_raw)}",
-                detail=json.dumps({"requested": requested_raw, "available": available_ids}, ensure_ascii=False),
+                f"指定的通知渠道未识别或尚未配置凭据：{', '.join(requested_raw)}",
+                detail=json.dumps({"requested": requested_raw, "configured": configured_ids}, ensure_ascii=False),
             )
+        ch_map = dict(send_cfg.get("__channel_enabled") or {}) if isinstance(send_cfg.get("__channel_enabled"), dict) else {}
+        for cid in matched:
+            ch_map[cid] = True
+        send_cfg["__channel_enabled"] = ch_map
 
     test_title = str(payload.title or "").strip() or "测试通知"
     test_content = str(payload.content or "").strip() or "这是一条来自 cloudautostrm 的测试消息。"
@@ -188,7 +195,7 @@ def post_notification_test(
         if rendered is not None:
             test_title, test_content = rendered
 
-    results = send_test(test_title, test_content, config=config, channels=payload.channels)
+    results = send_test(test_title, test_content, config=send_cfg, channels=payload.channels)
     ok_channels: list[str] = []
     fail_parts: list[str] = []
     for r in results:

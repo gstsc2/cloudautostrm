@@ -35,7 +35,9 @@ from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services import cas_rapid_upload, cloud189_upload, dl2_redirect
 from app.services.dl302_settings import (
+    extract_dl302_cache_base_paths,
     extract_dl302_cas_base_paths,
+    extract_dl302_strm_scan_base_paths,
     get_or_create_dl302_setting,
     load_dl302_config,
 )
@@ -787,10 +789,64 @@ def build_cas_manifest(
     }
 
 
+_LEGACY_CAS_LOCKS_GUARD = threading.Lock()
+_LEGACY_CAS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_legacy_cas_lock(norm_key: str) -> threading.Lock:
+    key = str(norm_key or "").strip().lower()
+    with _LEGACY_CAS_LOCKS_GUARD:
+        lock = _LEGACY_CAS_LOCKS.get(key)
+        if lock is None:
+            if len(_LEGACY_CAS_LOCKS) > 2048:
+                # 仅清理未持锁条目，避免长驻内存增长
+                for k in [kk for kk, lk in list(_LEGACY_CAS_LOCKS.items()) if not lk.locked()][:1024]:
+                    _LEGACY_CAS_LOCKS.pop(k, None)
+            lock = threading.Lock()
+            _LEGACY_CAS_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_json_file(target: Path, payload: dict[str, Any]) -> None:
+    """同目录临时文件 + os.replace 原子写入 JSON，避免并发写坏 .cas 清单。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path = target.parent / tmp_name
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError as cleanup_exc:
+            logger.debug("cleanup cas temp file failed path=%s err=%s", tmp_path, cleanup_exc)
+        raise
+
+
+def _strip_cas_root_prefix(rel_path: str, cas_root_dir: str = "") -> str:
+    """按大小写不敏感剥离 rel_path 头部已有的 cas_root_dir / cas / CAS 前缀，避免落盘双前缀（cas/cas/）。"""
+    parts = [p for p in str(rel_path or "").strip().strip("/").split("/") if p and p not in (".", "..")]
+    if not parts:
+        return ""
+    root_segs = [p.lower() for p in str(cas_root_dir or "").strip().strip("/").split("/") if p and p not in (".", "..")]
+    while parts:
+        lower_parts = [p.lower() for p in parts]
+        if root_segs and len(parts) > len(root_segs) and lower_parts[: len(root_segs)] == root_segs:
+            parts = parts[len(root_segs) :]
+            continue
+        if len(parts) > 1 and lower_parts[0] == "cas":
+            parts = parts[1:]
+            continue
+        break
+    return "/".join(parts)
+
+
 def _safe_local_cas_path(cas_root_dir: str, rel_path: str) -> Path:
     root = get_local_cas_store_dir(create=True)
-    clean_root = str(cas_root_dir or "CAS").strip().strip("/")
-    clean_rel = str(rel_path or "").strip().strip("/")
+    clean_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
+    clean_rel = _strip_cas_root_prefix(rel_path, clean_root)
     parts = [p for p in (clean_root.split("/") + clean_rel.split("/")) if p and p not in (".", "..")]
     if not parts:
         parts = ["unnamed"]
@@ -803,7 +859,7 @@ def _safe_local_cas_path(cas_root_dir: str, rel_path: str) -> Path:
 def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[str, Any] | None:
     """供 `/dl2/` 播放通路读取本地 `.cas` 多源聚合清单（毫秒级，零网络延迟）。
 
-    兼容传入带 `.cas` 或不带 `.cas` 后缀的路径，以及是否携带 `cas_root_dir` 前缀（如 `cas/`）。
+    兼容传入带 `.cas` 或不带 `.cas` 后缀的路径，以及是否携带 `cas_root_dir` 前缀（如 `cas/` / `CAS/`）。
     """
     store = get_local_cas_store_dir(create=False)
     if not store.exists():
@@ -821,8 +877,9 @@ def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[
     if clean_root and safe_parts and not norm.startswith(clean_root + "/"):
         root_parts = [p for p in clean_root.split("/") if p and p not in (".", "..")]
         candidates.append(store.joinpath(*(root_parts + safe_parts)))
-    if safe_parts and safe_parts[0] != "cas" and clean_root != "cas":
-        candidates.append(store.joinpath("cas", *safe_parts))
+    for default_root in ("cas", "CAS"):
+        if safe_parts and safe_parts[0] != default_root and clean_root != default_root:
+            candidates.append(store.joinpath(default_root, *safe_parts))
     # D-17 容错：若调用方带入了媒体库根前缀（如 `/dl2/cas/媒体库/电视剧/...`），自动剥离首段再匹配
     if len(safe_parts) >= 2:
         stripped = safe_parts[1:]
@@ -830,8 +887,9 @@ def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[
         if clean_root:
             root_parts = [p for p in clean_root.split("/") if p and p not in (".", "..")]
             candidates.append(store.joinpath(*(root_parts + stripped)))
-        if clean_root != "cas":
-            candidates.append(store.joinpath("cas", *stripped))
+        for default_root in ("cas", "CAS"):
+            if clean_root != default_root:
+                candidates.append(store.joinpath(default_root, *stripped))
     store_root = store.resolve()
     for cand in candidates:
         try:
@@ -1750,5 +1808,509 @@ def dry_run_native_cas_rapid_probe(
             f"只读秒传试算完成（未落盘，hash_source={hash_source}, confidence={hash_confidence}）：探测 {len(target_outs)} 个目标账号，"
             f"协议级确认命中 {len(rapid_hit_drives)} 类、只读预检就绪 {len(rapid_ready_drives)} 类"
             + ("（跨账号缓存未经内容抽样核验，仅供参考；正式落盘前需流式校验）" if hash_confidence == "low" else "")
+        ),
+    }
+
+
+# ---------------------------------------------------------------- 旧版 CASX `.cas` 哈希侧车解析、按需转换与批量迁移
+
+_CAS_SIDECAR_MAX_BYTES = 131072
+
+
+def parse_cas_sidecar_bytes(raw_bytes: bytes) -> dict[str, Any] | None:
+    """解析云端或本地 `.cas` 文件字节流：同时兼容 cloudautostrm 标准 JSON 清单与旧版 CASX base64 哈希侧车。"""
+    import base64
+
+    if not raw_bytes:
+        return None
+    text = raw_bytes[:_CAS_SIDECAR_MAX_BYTES].decode("utf-8", errors="replace").strip().lstrip("\ufeff")
+    if not text:
+        return None
+
+    parsed: Any = None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            logger.debug("parse plain json cas sidecar failed: %s", exc)
+    if parsed is None:
+        compact = "".join(text.split())
+        pad = (-len(compact)) % 4
+        try:
+            decoded = base64.b64decode(compact + ("=" * pad), validate=False)
+            parsed = json.loads(decoded.decode("utf-8", errors="replace").strip())
+        except Exception as exc:
+            logger.debug("parse base64 cas sidecar failed: %s", exc)
+            return None
+
+    if not isinstance(parsed, dict):
+        return None
+    sources = parsed.get("sources")
+    if isinstance(sources, list) and any(isinstance(s, dict) for s in sources):
+        return {
+            "format": "native_manifest",
+            "manifest": parsed,
+        }
+
+    sha256_val = str(parsed.get("sha256") or parsed.get("content_hash") or parsed.get("contentHash") or "").strip().lower()
+    md5_val = str(parsed.get("md5") or "").strip().lower()
+    sha1_val = str(parsed.get("sha1") or "").strip().lower()
+    slice_md5_val = str(parsed.get("sliceMd5") or parsed.get("slice_md5") or "").strip().lower()
+    size_val = int(parsed.get("size") or parsed.get("file_size") or 0)
+    name_val = str(parsed.get("name") or parsed.get("file_name") or "").strip()
+
+    if sha256_val or md5_val or sha1_val:
+        hashes = cas_rapid_upload.FileHashes(
+            size=size_val,
+            md5=md5_val,
+            sha1=sha1_val,
+            sha256=sha256_val,
+            pre_sha1=str(parsed.get("pre_sha1") or "").strip().lower(),
+            pre_md5=str(parsed.get("pre_md5") or "").strip().lower(),
+            slice_md5=slice_md5_val,
+        )
+        return {
+            "format": "legacy_casx_hash",
+            "raw": parsed,
+            "name": name_val,
+            "size": size_val,
+            "hashes": hashes,
+        }
+    return None
+
+
+def has_playable_local_cas_manifest(rel_path: str, *, cas_root_dir: str = "") -> bool:
+    """快速判断给定路径在本地 cas_store 中是否已有含非空 sources 的标准播放清单。"""
+    manifest = read_local_cas_manifest(rel_path, cas_root_dir=cas_root_dir)
+    if not isinstance(manifest, dict):
+        return False
+    sources = manifest.get("sources")
+    return isinstance(sources, list) and any(isinstance(s, dict) for s in sources)
+
+
+def _download_small_cloud_cas_bytes(
+    db,
+    *,
+    clean_path: str,
+    preferred_drive: str = "",
+) -> tuple[bytes | None, DriveAccount | None, str]:
+    """按 lsdir 缓存定位并下载云端微小 `.cas` 侧车文件（限 128 KB）。"""
+    norm = str(clean_path or "").strip().strip("/")
+    if not norm:
+        return None, None, ""
+    if not norm.lower().endswith(".cas"):
+        norm = f"{norm}.cas"
+
+    accounts = (
+        db.execute(
+            select(DriveAccount)
+            .where(DriveAccount.enabled.is_(True))
+            .order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    ordered_accounts = sorted(
+        accounts,
+        key=lambda a: (
+            0 if dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(a.drive_type or ""), "") == preferred_drive else 1,
+            int(getattr(a, "priority", 0) or 0),
+            int(a.id),
+        ),
+    )
+
+    for acc in ordered_accounts:
+        dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(acc.drive_type or "").strip())
+        if not dkey:
+            continue
+        cands = dl2_redirect._candidate_drive_paths(acc, norm)
+        fid, is_dir, _size = dl2_redirect._lookup_cached_meta(db, int(acc.id), cands)
+        if not fid or is_dir:
+            continue
+        matched_cloud_path = ""
+        try:
+            hit_row = (
+                db.execute(
+                    select(DriveAccountLsdirCache.full_path).where(
+                        DriveAccountLsdirCache.account_id == int(acc.id),
+                        DriveAccountLsdirCache.fid == str(fid),
+                        DriveAccountLsdirCache.is_dir.is_(False),
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if hit_row:
+                matched_cloud_path = str(hit_row)
+        except Exception as exc:
+            logger.debug("lookup matched cloud cas path failed acc=%s fid=%s err=%s", acc.id, fid, exc)
+        try:
+            link = dl2_redirect._resolve_drive_link(
+                db,
+                acc,
+                dkey,
+                norm,
+                cached_fid=fid,
+                candidates=cands,
+            )
+            req_headers = dict(link.upstream_headers or ())
+            req_headers.setdefault("Range", f"bytes=0-{_CAS_SIDECAR_MAX_BYTES - 1}")
+            with requests.get(link.url, headers=req_headers, stream=True, timeout=15) as resp:
+                if resp.status_code not in (200, 206):
+                    continue
+                chunks: list[bytes] = []
+                got = 0
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    need = _CAS_SIDECAR_MAX_BYTES - got
+                    if need <= 0:
+                        break
+                    chunks.append(chunk[:need])
+                    got += min(len(chunk), need)
+                    if got >= _CAS_SIDECAR_MAX_BYTES:
+                        break
+                raw = b"".join(chunks)
+                if raw:
+                    return raw, acc, matched_cloud_path or (cands[0] if cands else f"/{norm}")
+        except Exception as exc:
+            logger.debug("download cloud .cas sidecar skipped acc=%s path=%s err=%s", acc.id, norm, exc)
+            continue
+    return None, None, ""
+
+
+def _strip_account_media_prefix(acc: DriveAccount | None, path_val: str) -> str:
+    """剥离账号的 `strm_scan_path` / `lsdir_cache_path` / `cas_base_path` 前缀，使 cas_store 路径与 .strm / /dl/auto 对齐。"""
+    clean = str(path_val or "").strip().strip("/")
+    if not clean or acc is None:
+        return clean
+    base_paths: list[str] = []
+    for getter in (
+        extract_dl302_strm_scan_base_paths,
+        extract_dl302_cache_base_paths,
+        extract_dl302_cas_base_paths,
+    ):
+        try:
+            for bp in getter(acc) or []:
+                nb = str(bp or "").strip().strip("/")
+                if nb and nb not in base_paths:
+                    base_paths.append(nb)
+        except Exception as exc:
+            logger.debug("extract account base paths failed acc=%s err=%s", getattr(acc, "id", 0), exc)
+    if not base_paths:
+        return clean
+    return _rel_media_path(f"/{clean}", [f"/{b}" for b in base_paths])
+
+
+def resolve_or_convert_legacy_cas_from_cloud(
+    db,
+    clean_path: str,
+    *,
+    cas_root_dir: str = "",
+    preferred_drive: str = "",
+    allow_rapid_materialize: bool = True,
+    adapter_cache: dict[int, Any] | None = None,
+) -> dict[str, Any]:
+    """当本地 cas_store 缺失时，拉取云端 `.cas` 并兼容解析标准清单或旧版 CASX 哈希侧车（支持同盘/跨盘秒传生成可播放 sources）。"""
+    eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
+    lock_key = _strip_cas_root_prefix(clean_path, eff_cas_root) or str(clean_path or "").strip().strip("/")
+    path_lock = _get_legacy_cas_lock(lock_key)
+
+    with path_lock:
+        # 锁内二次检查本地清单：防止并发 HEAD + Range 重复触发秒传建副本
+        existing_manifest = read_local_cas_manifest(lock_key, cas_root_dir=eff_cas_root)
+        if existing_manifest is not None:
+            return {
+                "ok": True,
+                "format": "local_manifest_cached",
+                "manifest": existing_manifest,
+                "sources_count": len(existing_manifest.get("sources") or []),
+            }
+
+        raw, owner_acc, cloud_path = _download_small_cloud_cas_bytes(
+            db,
+            clean_path=clean_path,
+            preferred_drive=preferred_drive,
+        )
+        if not raw:
+            return {"ok": False, "format": "not_found", "reason": "云端目录缓存中也未找到该 .cas 文件"}
+
+        parsed = parse_cas_sidecar_bytes(raw)
+        if not parsed:
+            return {"ok": False, "format": "invalid", "reason": "云端 .cas 文件既非标准 JSON 清单也非可识别的 base64 哈希侧车"}
+
+        stripped_acc = _strip_account_media_prefix(owner_acc, clean_path) or str(clean_path or "").strip().strip("/")
+        norm_rel = _strip_cas_root_prefix(stripped_acc, eff_cas_root) or stripped_acc
+
+        # 剥离账号媒体前缀后再查一次本地清单，保证完全幂等
+        existing_after_strip = read_local_cas_manifest(norm_rel, cas_root_dir=eff_cas_root)
+        if existing_after_strip is not None:
+            return {
+                "ok": True,
+                "format": "local_manifest_cached",
+                "manifest": existing_after_strip,
+                "sources_count": len(existing_after_strip.get("sources") or []),
+            }
+
+        if parsed["format"] == "native_manifest":
+            manifest = parsed["manifest"]
+            try:
+                local_file = _safe_local_cas_path(eff_cas_root, norm_rel)
+                _atomic_write_json_file(local_file, manifest)
+            except OSError as exc:
+                logger.debug("cache cloud native cas manifest locally skipped path=%s err=%s", norm_rel, exc)
+            return {"ok": True, "format": "native_manifest", "manifest": manifest}
+
+        hashes: cas_rapid_upload.FileHashes = parsed["hashes"]
+        file_name = str(parsed.get("name") or PurePosixPath(norm_rel).stem or "media.mkv").strip()
+        if file_name.lower().endswith(".cas"):
+            file_name = file_name[:-4]
+        file_size = int(parsed.get("size") or 0)
+
+        if not allow_rapid_materialize:
+            return {
+                "ok": False,
+                "format": "legacy_casx_hash",
+                "name": file_name,
+                "size": file_size,
+                "sha256": hashes.sha256,
+                "reason": "检测到旧版 CASX 哈希侧车（仅含 sha256/size，缺少 sources）",
+            }
+
+        # 用旧版 CASX 侧车里的哈希，向已启用的兼容网盘按需秒传落地真实视频文件（明确包含并优先源账号本身，例如移动 139 本盘 SHA256 秒传）
+        enabled_accounts = (
+            db.execute(
+                select(DriveAccount)
+                .where(DriveAccount.enabled.is_(True))
+                .order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        owner_acc_id = int(owner_acc.id) if owner_acc is not None else -1
+        ordered_targets = sorted(
+            enabled_accounts,
+            key=lambda a: (
+                0 if int(a.id) == owner_acc_id else 1,
+                0 if dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(a.drive_type or ""), "") == preferred_drive else 1,
+                0 if str(a.drive_type or "").strip() == "cloud139" else 1,
+                int(getattr(a, "priority", 0) or 0),
+                int(a.id),
+            ),
+        )
+        sources: list[dict[str, Any]] = []
+        tried_drives: list[str] = []
+        rel_parent = str(PurePosixPath(norm_rel).parent).strip(".")
+        dst_dir = "/" + "/".join(p for p in [eff_cas_root, "_legacy_casx", rel_parent.strip("/")] if p)
+
+        from app.extensions.runtime.adapter_registry import AdapterRegistry
+
+        for acc in ordered_targets:
+            t_dtype = str(acc.drive_type or "").strip()
+            if t_dtype not in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
+                continue
+            req_hashes = cas_rapid_upload._DRIVE_REQUIRED_HASHES.get(t_dtype, ())
+            if not req_hashes or any(not getattr(hashes, h, "") for h in req_hashes):
+                continue
+            tried_drives.append(f"{acc.name}({t_dtype})")
+            try:
+                aid = int(acc.id)
+                ad = adapter_cache.get(aid) if adapter_cache is not None else None
+                if ad is None:
+                    t_cfg = AdapterRegistry.parse_config_json(t_dtype, acc.config_json, acc.cookie)
+                    ad = AdapterFactory.create_adapter(t_dtype, config=t_cfg, account_name=str(acc.name or ""))
+                    if not getattr(ad, "is_active", False):
+                        init_fn = getattr(ad, "init", None)
+                        if callable(init_fn):
+                            init_fn()
+                    if adapter_cache is not None:
+                        adapter_cache[aid] = ad
+                r_res = cas_rapid_upload.attempt_rapid_upload(
+                    ad,
+                    t_dtype,
+                    parent_path=dst_dir,
+                    file_name=file_name,
+                    hashes=hashes,
+                )
+                # 仅收录秒传落地后的真实视频文件（严禁把 572B 的 .cas 侧车本身塞入 sources）
+                if r_res.matched and r_res.file_id:
+                    dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
+                    sources.append(
+                        {
+                            "drive": dkey,
+                            "drive_type": t_dtype,
+                            "account_id": aid,
+                            "account_name": str(acc.name or ""),
+                            "fid": str(r_res.file_id),
+                            "path": str(r_res.remote_path or f"{dst_dir.rstrip('/')}/{file_name}"),
+                            "rapid_uploaded": True,
+                            "legacy_casx_converted": True,
+                        }
+                    )
+                    break
+            except Exception as exc:
+                logger.debug("legacy casx rapid materialize failed acc=%s drive=%s err=%s", acc.id, t_dtype, exc)
+
+        if not sources:
+            return {
+                "ok": False,
+                "format": "legacy_casx_hash",
+                "name": file_name,
+                "size": file_size,
+                "sha256": hashes.sha256,
+                "owner_account": str(owner_acc.name) if owner_acc else "",
+                "cloud_path": cloud_path,
+                "tried_drives": tried_drives,
+                "reason": (
+                    f"旧版 CASX 哈希侧车（sha256={hashes.sha256[:12]}…）缺少 sources 清单，"
+                    + (f"已尝试秒传 {','.join(tried_drives)} 未命中" if tried_drives else "当前无支持对应哈希的已启用网盘")
+                ),
+            }
+
+        manifest = build_cas_manifest(
+            name=file_name,
+            rel_path=norm_rel[:-4] if norm_rel.lower().endswith(".cas") else norm_rel,
+            hashes=hashes,
+            sources=sources,
+        )
+        manifest["legacy_casx_source"] = cloud_path
+        try:
+            local_file = _safe_local_cas_path(eff_cas_root, norm_rel)
+            _atomic_write_json_file(local_file, manifest)
+        except OSError as exc:
+            logger.warning("写入转换后的 CAS 清单失败 path=%s err=%s", norm_rel, exc)
+        return {
+            "ok": True,
+            "format": "legacy_casx_converted",
+            "manifest": manifest,
+            "sources_count": len(sources),
+        }
+
+
+def migrate_legacy_casx_files(
+    db,
+    *,
+    dry_run: bool = True,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """扫描目录缓存中尚未被本地 cas_store 纳管的 `.cas` 文件，支持 Dry-Run 统计或批量转换生成标准播放清单。"""
+    cfg = load_dl302_config(get_or_create_dl302_setting(db))
+    cas_root_dir = str(cfg.get("cas_root_dir") or "").strip()
+    eff_limit = max(1, min(200, int(limit or 50)))
+
+    accounts = db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True))).scalars().all()
+    acc_by_id: dict[int, DriveAccount] = {int(a.id): a for a in accounts}
+    if not acc_by_id:
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "total_cas_in_cache": 0,
+            "already_managed": 0,
+            "unmanaged_count": 0,
+            "processed": 0,
+            "converted": 0,
+            "failed": 0,
+            "has_more": False,
+            "remaining_count": 0,
+            "sample_paths": [],
+            "items": [],
+            "message": "当前无已启用的网盘账号",
+        }
+
+    rows = (
+        db.execute(
+            select(DriveAccountLsdirCache)
+            .where(
+                DriveAccountLsdirCache.account_id.in_(list(acc_by_id.keys())),
+                DriveAccountLsdirCache.is_dir.is_(False),
+                DriveAccountLsdirCache.full_path.ilike("%.cas"),
+            )
+            .order_by(DriveAccountLsdirCache.full_path.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    seen_paths: set[str] = set()
+    already_managed = 0
+    unmanaged_entries: list[tuple[str, str]] = []
+    for row in rows:
+        fp = str(row.full_path or "").strip().lstrip("/")
+        if not fp:
+            continue
+        owner_acc = acc_by_id.get(int(row.account_id))
+        stripped = _strip_account_media_prefix(owner_acc, fp) or fp
+        rel_key = _strip_cas_root_prefix(stripped, cas_root_dir) or stripped
+        if rel_key in seen_paths:
+            continue
+        seen_paths.add(rel_key)
+        if has_playable_local_cas_manifest(rel_key, cas_root_dir=cas_root_dir) or (
+            rel_key != fp and has_playable_local_cas_manifest(fp, cas_root_dir=cas_root_dir)
+        ):
+            already_managed += 1
+        else:
+            pref_drive = (
+                dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(owner_acc.drive_type or "").strip(), "")
+                if owner_acc is not None
+                else ""
+            )
+            unmanaged_entries.append((rel_key, pref_drive))
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "total_cas_in_cache": len(seen_paths),
+            "already_managed": already_managed,
+            "unmanaged_count": len(unmanaged_entries),
+            "converted": 0,
+            "failed": 0,
+            "has_more": len(unmanaged_entries) > eff_limit,
+            "remaining_count": len(unmanaged_entries),
+            "sample_paths": [p for p, _ in unmanaged_entries[:30]],
+            "message": (
+                f"[预览] 目录缓存中共发现 {len(seen_paths)} 个 .cas 文件："
+                f"已纳管 {already_managed} 个，未转换/旧版 {len(unmanaged_entries)} 个"
+            ),
+        }
+
+    converted = 0
+    failed = 0
+    items: list[dict[str, Any]] = []
+    batch_adapter_cache: dict[int, Any] = {}
+    batch_slice = unmanaged_entries[:eff_limit]
+    for rel, pref_drive in batch_slice:
+        res = resolve_or_convert_legacy_cas_from_cloud(
+            db,
+            rel,
+            cas_root_dir=cas_root_dir,
+            preferred_drive=pref_drive,
+            allow_rapid_materialize=True,
+            adapter_cache=batch_adapter_cache,
+        )
+        if res.get("ok"):
+            converted += 1
+            items.append({"path": rel, "ok": True, "format": res.get("format"), "reason": ""})
+        else:
+            failed += 1
+            items.append({"path": rel, "ok": False, "format": res.get("format"), "reason": str(res.get("reason") or "")})
+
+    remaining_count = max(0, len(unmanaged_entries) - len(batch_slice))
+    return {
+        "ok": True,
+        "dry_run": False,
+        "total_cas_in_cache": len(seen_paths),
+        "already_managed": already_managed,
+        "unmanaged_count": len(unmanaged_entries),
+        "processed": len(items),
+        "converted": converted,
+        "failed": failed,
+        "has_more": remaining_count > 0,
+        "remaining_count": remaining_count,
+        "items": items[:50],
+        "message": (
+            f"旧版 CASX 迁移完成：处理 {len(items)} / {len(unmanaged_entries)} 个未纳管 .cas，"
+            f"成功转换 {converted} 个，失败 {failed} 个"
+            + (f"（剩余 {remaining_count} 个可再次执行）" if remaining_count > 0 else "")
         ),
     }

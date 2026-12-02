@@ -29,15 +29,124 @@ logger = logging.getLogger(__name__)
 EPISODE_SEQ_FIELD = "episode_seq"
 EPISODE_KEY_FIELD = "episode_key"
 
-# F-149: 综艺/多版本资源的集号分配策略
+# F-149 / v2.38.3: 综艺/多版本资源的集号分配策略
 VARIETY_EPISODE_MODE_PER_PERIOD = "per_period"
 VARIETY_EPISODE_MODE_PER_FILE = "per_file"
-VARIETY_EPISODE_MODES = (VARIETY_EPISODE_MODE_PER_PERIOD, VARIETY_EPISODE_MODE_PER_FILE)
+VARIETY_EPISODE_MODE_SLOT = "slot"
+VARIETY_EPISODE_MODES = (
+    VARIETY_EPISODE_MODE_PER_PERIOD,
+    VARIETY_EPISODE_MODE_PER_FILE,
+    VARIETY_EPISODE_MODE_SLOT,
+)
 DEFAULT_VARIETY_EPISODE_MODE = VARIETY_EPISODE_MODE_PER_PERIOD
 
 # 排序用：上/中/下 依次，无分段排最后（同一期先出「上」再出「下」）
 PART_RANK = {"上": 0, "中": 1, "下": 2}
-VERSION_RANK = {"": 0, "抢鲜版": 1, "加更版": 2, "沉浸版": 3, "未删减": 4, "加长版": 5}
+VERSION_RANK = {"": 0, "先导片": 0, "抢先版": 1, "抢鲜版": 1, "加更版": 2, "沉浸版": 3, "未删减": 4, "加长版": 5}
+
+# v2.38.3 Emby 综艺槽位偏移表（期号 × 100 + 档位偏移，确保乱序补全零漂移且数值序即展示序）
+_SLOT_GROUP_50 = {
+    "纯享版": 50,
+    "会员版": 51,
+    "超前版": 52,
+    "未删减": 53,
+    "加长版": 54,
+    "完整版": 55,
+    "导演剪辑版": 56,
+}
+_SLOT_GROUP_60 = {
+    "未播版": 60,
+    "舞台版": 61,
+    "加料版": 62,
+    "惊喜版": 63,
+    "彩蛋版": 64,
+    "精简版": 65,
+}
+_SLOT_GROUP_70 = {
+    "花絮版": 70,
+    "先导片": 72,
+    "特辑": 75,
+}
+
+
+def has_variety_slot_signal(state: dict[str, Any]) -> bool:
+    """判断识别状态是否具备综艺槽位特征（普通电视剧如 `权力的游戏.S01E03.mkv` 返回 False，零影响）。"""
+    if _to_int(state.get("period_no")) is not None:
+        return True
+    if _to_int(state.get("date_period")) is not None:
+        return True
+    if str(state.get("part") or "").strip():
+        return True
+    if str(state.get("version_tag") or "").strip():
+        return True
+    return False
+
+
+def compute_variety_slot_episode(
+    period_no: int | None,
+    date_period: int | None = None,
+    part: str = "",
+    version_tag: str = "",
+) -> int | None:
+    """按「期号 × 100 + 档位偏移」计算 Emby 综艺稳定槽位集号。
+
+    - 先导片 / 第 0 期（period_no == 0）：返回 1（格式化为 S01E0001，排在第 1 期之前）；
+    - 常规期号（period_no > 0，如第 3 期）：
+        * 正片无分段 / 上：301，中：305，下：310；
+        * 沉浸版：320（无/上）、322（中）、325（下）；
+        * 抢先版/抢鲜版：330（无）、331（上）、332（下）、333（中）；
+        * 加更版：340（无）、341（上）、342（下）、343（中）；
+        * 纯享/会员/超前/未删减/加长/完整/导演剪辑版：350–359；
+        * 未播/舞台/加料/惊喜/彩蛋/精简版：360–369；
+        * 花絮版/先导/特辑：370–379；
+        * 其他未归类版本词兜底：380–389；
+    - 纯日期无期号（如 11.26上 → date_period=1126）：按 `MMDD × 100 + 档位`（112601 / 112610）。
+    """
+    pno = _to_int(period_no)
+    dp = _to_int(date_period)
+    p = str(part or "").strip()
+    v = str(version_tag or "").strip()
+
+    # 8 位日期型期号（如 第20261022期）折算为 MMDD 槽位基数，避免超出合理集号范围
+    base: int | None = None
+    if pno is not None:
+        if pno == 0:
+            base = 0
+        elif pno >= 10000:
+            base = pno % 10000
+        elif pno > 0:
+            base = pno
+    elif dp is not None and dp > 0:
+        base = dp % 10000 if dp >= 10000 else dp
+    elif v == "先导片":
+        base = 0
+
+    if base is None:
+        return None
+
+    # 先导片 / 第 0 期单独走 0001 / 0005 / 0010，天然排在第 1 期之前
+    if base == 0 and v in ("", "先导片"):
+        offset = {"": 1, "上": 1, "中": 5, "下": 10}.get(p, 1)
+        return offset
+
+    if not v:
+        offset = {"": 1, "上": 1, "中": 5, "下": 10}.get(p, 1)
+    elif v == "沉浸版":
+        offset = {"": 20, "上": 20, "中": 22, "下": 25}.get(p, 20)
+    elif v in ("抢先版", "抢鲜版"):
+        offset = {"": 30, "上": 31, "下": 32, "中": 33}.get(p, 30)
+    elif v == "加更版":
+        offset = {"": 40, "上": 41, "下": 42, "中": 43}.get(p, 40)
+    elif v in _SLOT_GROUP_50:
+        offset = _SLOT_GROUP_50[v]
+    elif v in _SLOT_GROUP_60:
+        offset = _SLOT_GROUP_60[v]
+    elif v in _SLOT_GROUP_70:
+        offset = _SLOT_GROUP_70[v]
+    else:
+        offset = {"": 80, "上": 81, "中": 82, "下": 83}.get(p, 80)
+
+    return base * 100 + offset
 
 
 def _to_int(value: Any) -> int | None:
@@ -61,21 +170,28 @@ def normalize_variety_mode(value: Any) -> str:
 def build_episode_key(state: dict[str, Any], *, mode: str = DEFAULT_VARIETY_EPISODE_MODE) -> str:
     """给「一期」起个稳定标识：期号 > 日期 > 常规集号 > 文件名。
 
-    `mode="per_file"` 时，期号键里额外带上「上/下」与「版本词」，
-    让同一期的 上/下/沉浸/抢鲜/加更 各自成键 → 各占一个集号（每文件一集）。
+    `mode` 为 `"per_file"` 或 `"slot"` 时，期号/日期键里额外带上「上/下」与「版本词」，
+    让同一期的 上/下/沉浸/抢先/抢鲜/加更 各自成键、各自独立。
     """
+    norm_mode = normalize_variety_mode(mode)
+    distinct = norm_mode in (VARIETY_EPISODE_MODE_PER_FILE, VARIETY_EPISODE_MODE_SLOT)
+    part = str(state.get("part") or "").strip() or "-"
+    version = str(state.get("version_tag") or "").strip() or "-"
+
     period_no = _to_int(state.get("period_no"))
     if period_no is not None:
-        if normalize_variety_mode(mode) == VARIETY_EPISODE_MODE_PER_FILE:
-            part = str(state.get("part") or "").strip() or "-"
-            version = str(state.get("version_tag") or "").strip() or "-"
+        if distinct:
             return f"p{period_no}:{part}:{version}"
         return f"p{period_no}"
     date_period = _to_int(state.get("date_period"))
     if date_period is not None:
+        if distinct:
+            return f"d{date_period}:{part}:{version}"
         return f"d{date_period}"
     episode = _to_int(state.get("episode"))
     if episode is not None:
+        if distinct and (part != "-" or version != "-"):
+            return f"e{episode}:{part}:{version}"
         return f"e{episode}"
     return f"f{state.get('cleaned_name') or state.get('title') or ''}"
 
@@ -185,9 +301,12 @@ __all__ = [
     "VARIETY_EPISODE_MODES",
     "VARIETY_EPISODE_MODE_PER_FILE",
     "VARIETY_EPISODE_MODE_PER_PERIOD",
+    "VARIETY_EPISODE_MODE_SLOT",
     "assign_sequences",
     "build_episode_key",
     "build_sort_key",
+    "compute_variety_slot_episode",
+    "has_variety_slot_signal",
     "merge_persisted",
     "normalize_variety_mode",
     "read_persisted",

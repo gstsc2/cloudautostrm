@@ -1,10 +1,25 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, reactive } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Bell, Send, Loader2, Check, Settings2, Eye, EyeOff, X } from 'lucide-vue-next'
+import {
+  AlertTriangle,
+  Bell,
+  Send,
+  Loader2,
+  Check,
+  Settings2,
+  Eye,
+  EyeOff,
+  X,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  RefreshCw,
+  Sparkles,
+} from 'lucide-vue-next'
 import WebPushCard from '@/components/business/settings/WebPushCard.vue'
 import { useToast } from '@/composables/useToast'
 import { useNotificationsQuery } from '@/hooks/queries/extensions'
@@ -14,11 +29,21 @@ import {
   saveNotificationTemplates,
   type NotifyTemplatesConfig,
 } from '@/api/opsCenter'
+import {
+  fetchWecomAgentConfig,
+  updateWecomAgentConfig,
+  testWecomAgentSend,
+  fetchWecomAgentMenu,
+  syncWecomAgentMenu,
+  deleteWecomAgentMenu,
+  type WecomAgentConfig,
+  type WecomMenuResponse,
+} from '@/api/aiAgent'
 
 const { toast } = useToast()
 
 // ─── Queries & Mutations ───────────────────────────────────────────
-const { data: notifData, isLoading } = useNotificationsQuery()
+const { data: notifData, isLoading, refetch: refetchNotif } = useNotificationsQuery()
 const updateMutation = useUpdateNotificationConfigMutation()
 const testMutation = useTestNotificationMutation()
 
@@ -29,6 +54,206 @@ const testingChannel = ref<string | null>(null)
 const revealedFields = ref<Record<string, boolean>>({})
 const notifyTemplates = ref<NotifyTemplatesConfig | null>(null)
 const savingTemplates = ref(false)
+const showMoreChannels = ref(false)
+
+// ─── 企业微信应用统一配置（单向推送通知 + 双向 AI 对话回调收发合一） ───
+const wecomAgentLoading = ref(false)
+const wecomAgentSaving = ref(false)
+const wecomAgentTesting = ref(false)
+const wecomAgentData = ref<WecomAgentConfig | null>(null)
+const wecomMenuLoading = ref(false)
+const wecomMenuSyncing = ref(false)
+const wecomMenuDeleting = ref(false)
+const wecomMenuData = ref<WecomMenuResponse | null>(null)
+const wecomMenuCustomOpen = ref(false)
+const wecomMenuJson = ref('')
+const wecomAgentForm = reactive({
+  notify_enabled: false,
+  enabled: false,
+  corp_id: '',
+  agent_id: '',
+  corp_secret: '',
+  token: '',
+  encoding_aes_key: '',
+  api_origin: 'https://qyapi.weixin.qq.com',
+  allowed_users_text: '',
+  allow_all_users: false,
+  default_touser: '',
+  auto_save_links: true,
+})
+
+const wecomCallbackPath = computed(() => wecomAgentData.value?.callback_path || '/api/inbound/wecom')
+const wecomCallbackExampleUrl = computed(() => {
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  return `${origin}${wecomCallbackPath.value}`
+})
+
+const wecomWhitelistEmptyWarn = computed(
+  () => wecomAgentForm.enabled && !wecomAgentForm.allow_all_users && !wecomAgentForm.allowed_users_text.trim(),
+)
+
+const wecomCallbackStatusLabel = computed(() => {
+  const st = wecomAgentData.value?.last_callback?.status || ''
+  const map: Record<string, { text: string; cls: string }> = {
+    verified: { text: 'URL 校验通过', cls: 'text-emerald-600 dark:text-emerald-400' },
+    replied: { text: '已收到并回复', cls: 'text-emerald-600 dark:text-emerald-400' },
+    queued: { text: '已接收处理中', cls: 'text-sky-600 dark:text-sky-400' },
+    forbidden_user: { text: '被白名单拦截', cls: 'text-amber-600 dark:text-amber-400' },
+    disabled: { text: '双向开关未开', cls: 'text-amber-600 dark:text-amber-400' },
+    signature_failed: { text: '签名校验失败', cls: 'text-rose-600 dark:text-rose-400' },
+    decrypt_failed: { text: 'AES 解密失败', cls: 'text-rose-600 dark:text-rose-400' },
+    reply_failed: { text: 'AI 处理或回推失败', cls: 'text-rose-600 dark:text-rose-400' },
+    not_configured: { text: '凭据不完整', cls: 'text-rose-600 dark:text-rose-400' },
+  }
+  return map[st] || { text: st || '未知状态', cls: 'text-[hsl(var(--muted-foreground))]' }
+})
+
+function addUserToWecomWhitelist(userId: string) {
+  const clean = String(userId || '').trim()
+  if (!clean) return
+  const existing = wecomAgentForm.allowed_users_text
+    .split(/[\r\n,;，；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!existing.some((u) => u.toLowerCase() === clean.toLowerCase())) {
+    existing.push(clean)
+  }
+  wecomAgentForm.allowed_users_text = existing.join(', ')
+  toast.success(`已将 ${clean} 加入白名单输入框，请点底部「保存全部配置」生效`)
+}
+
+async function loadWecomAgentConfig() {
+  wecomAgentLoading.value = true
+  try {
+    const d = await fetchWecomAgentConfig()
+    wecomAgentData.value = d
+    wecomAgentForm.notify_enabled = isChannelEnabled('wecom_app')
+    wecomAgentForm.enabled = Boolean(d.enabled)
+    wecomAgentForm.corp_id = d.corp_id || ''
+    wecomAgentForm.agent_id = d.agent_id || ''
+    wecomAgentForm.corp_secret = ''
+    wecomAgentForm.token = ''
+    wecomAgentForm.encoding_aes_key = ''
+    wecomAgentForm.api_origin = d.api_origin || 'https://qyapi.weixin.qq.com'
+    wecomAgentForm.allowed_users_text = (d.allowed_users || []).join(', ')
+    wecomAgentForm.allow_all_users = Boolean(d.allow_all_users)
+    wecomAgentForm.default_touser = d.default_touser || ''
+    wecomAgentForm.auto_save_links = d.auto_save_links ?? true
+  } catch {
+    // 无权限或未初始化时静默降级
+  } finally {
+    wecomAgentLoading.value = false
+  }
+}
+
+async function copyWecomCallbackUrl(mode: 'full' | 'path') {
+  const text = mode === 'path' ? wecomCallbackPath.value : wecomCallbackExampleUrl.value
+  try {
+    await navigator.clipboard.writeText(text)
+    toast.success(mode === 'path' ? `已复制回调路径：${text}` : `已复制回调地址：${text}`)
+  } catch {
+    toast.error('复制失败，请手动选中复制')
+  }
+}
+
+async function handleSaveWecomUnified() {
+  wecomAgentSaving.value = true
+  try {
+    const payload: Parameters<typeof updateWecomAgentConfig>[0] = {
+      enabled: wecomAgentForm.enabled,
+      corp_id: wecomAgentForm.corp_id.trim(),
+      agent_id: wecomAgentForm.agent_id.trim(),
+      api_origin: wecomAgentForm.api_origin.trim() || 'https://qyapi.weixin.qq.com',
+      allowed_users: wecomAgentForm.allowed_users_text,
+      allow_all_users: wecomAgentForm.allow_all_users,
+      default_touser: wecomAgentForm.default_touser.trim(),
+      auto_save_links: wecomAgentForm.auto_save_links,
+      sync_notify: true,
+      notify_enabled: wecomAgentForm.notify_enabled,
+    }
+    if (wecomAgentForm.corp_secret.trim()) payload.corp_secret = wecomAgentForm.corp_secret.trim()
+    if (wecomAgentForm.token.trim()) payload.token = wecomAgentForm.token.trim()
+    if (wecomAgentForm.encoding_aes_key.trim()) payload.encoding_aes_key = wecomAgentForm.encoding_aes_key.trim()
+    const saved = await updateWecomAgentConfig(payload)
+    wecomAgentData.value = saved
+    wecomAgentForm.corp_secret = ''
+    wecomAgentForm.token = ''
+    wecomAgentForm.encoding_aes_key = ''
+    await refetchNotif()
+    if (wecomWhitelistEmptyWarn.value) {
+      toast.info('已保存，但双向 AI 白名单为空且未允许全员，发消息会被拦截')
+    } else {
+      toast.success('企业微信应用配置已保存（推送与双向 AI 已同步）')
+    }
+    closeChannelEditor()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || '保存企业微信应用配置失败')
+  } finally {
+    wecomAgentSaving.value = false
+  }
+}
+
+async function handleTestWecomAgent() {
+  wecomAgentTesting.value = true
+  try {
+    const res = await testWecomAgentSend(wecomAgentForm.default_touser.trim() || undefined)
+    if (res.ok) toast.success(res.message || '企业微信应用测试消息已发送')
+    else toast.error(res.message || '发送失败')
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || '测试发送失败')
+  } finally {
+    wecomAgentTesting.value = false
+  }
+}
+
+async function loadWecomMenu() {
+  wecomMenuLoading.value = true
+  try {
+    const res = await fetchWecomAgentMenu()
+    wecomMenuData.value = res
+    const source = (res.remote_buttons && res.remote_buttons.length > 0 ? res.remote_buttons : res.default_buttons) || []
+    wecomMenuJson.value = JSON.stringify(source, null, 2)
+  } catch {
+    // 忽略加载异常
+  } finally {
+    wecomMenuLoading.value = false
+  }
+}
+
+async function handleSyncWecomMenu(useCustom: boolean) {
+  wecomMenuSyncing.value = true
+  try {
+    let buttons: Array<Record<string, any>> | undefined
+    if (useCustom && wecomMenuJson.value.trim()) {
+      const parsed = JSON.parse(wecomMenuJson.value)
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        toast.error('自定义菜单必须是包含 1~3 个一级菜单对象的 JSON 数组')
+        return
+      }
+      buttons = parsed
+    }
+    const res = await syncWecomAgentMenu(buttons)
+    toast.success(res.message || '自定义菜单已同步至企业微信')
+    await loadWecomMenu()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '同步自定义菜单失败')
+  } finally {
+    wecomMenuSyncing.value = false
+  }
+}
+
+async function handleDeleteWecomMenu() {
+  wecomMenuDeleting.value = true
+  try {
+    const res = await deleteWecomAgentMenu()
+    toast.success(res.message || '已清空企业微信自定义菜单')
+    await loadWecomMenu()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || '清空自定义菜单失败')
+  } finally {
+    wecomMenuDeleting.value = false
+  }
+}
 
 async function loadNotifyTemplates() {
   try {
@@ -51,7 +276,10 @@ async function handleSaveTemplates() {
   }
 }
 
-onMounted(() => void loadNotifyTemplates())
+onMounted(() => {
+  void loadNotifyTemplates()
+  void loadWecomAgentConfig()
+})
 
 // Sync remote data → local state
 watch(
@@ -83,38 +311,77 @@ interface ChannelField {
 interface ChannelDef {
   id: string
   title: string
+  summary: string
+  usageNote?: string
+  featured?: boolean
   required_keys: string[]
   fields: ChannelField[]
 }
 
 const channels: ChannelDef[] = [
   {
+    id: 'telegram',
+    title: 'Telegram',
+    summary: 'Bot 推送与双向指令（网络出口复用「设置 → 出站代理」）',
+    usageNote: '适合海外或已配透明代理/出站代理的环境；同时支持机器人控制台交互与 AI 智能体对话。',
+    featured: true,
+    required_keys: ['TG_BOT_TOKEN', 'TG_USER_ID'],
+    fields: [
+      { key: 'TG_BOT_TOKEN', label: 'Bot Token', type: 'password' },
+      { key: 'TG_USER_ID', label: 'Chat ID', type: 'text' },
+      { key: 'TG_API_HOST', label: 'API Host（代理统一走「设置 → 出站代理」）', type: 'text', placeholder: 'https://api.telegram.org' },
+    ],
+  },
+  {
+    id: 'wecom_bot',
+    title: '企业微信机器人',
+    summary: '最简单 · 群内单向推送（免公网、免可信 IP）',
+    usageNote: '【与企业微信应用的区别】群机器人只需在企微群右键「添加群机器人」复制 key（UUID）或完整 Webhook URL 即可，无需公网域名和可信 IP；但仅支持单向发群通知，不能接收回复或对话。',
+    featured: true,
+    required_keys: ['QYWX_KEY'],
+    fields: [
+      { key: 'QYWX_KEY', label: 'Webhook Key / URL', type: 'password', placeholder: '支持直接填 key（UUID）或完整 Webhook URL' },
+    ],
+  },
+  {
+    id: 'wecom_app',
+    title: '企业微信应用（推送 + 双向 AI）',
+    summary: '一份凭据收发合一：微信私聊推送通知 + 接收消息调用 AI 智能体/发链接转存',
+    usageNote: '【与企业微信机器人的区别】群机器人仅能往企微群发单向通知；自建应用填一次 CorpID/AgentID/Secret 即可同时用于「单向私聊推送（微信插件直收）」和「双向 AI 对话与自动转存（回调地址 /api/inbound/wecom）」。',
+    featured: true,
+    required_keys: ['QYWX_AM'],
+    fields: [],
+  },
+  {
     id: 'bark',
     title: 'Bark',
+    summary: 'iOS / macOS 极速推送（安装 Bark App 复制设备码即可）',
+    usageNote: '苹果设备推荐：无需公网与代理，直接填 Bark App 提供的设备码或完整推送 URL。',
+    featured: true,
     required_keys: ['BARK_PUSH'],
     fields: [
       { key: 'BARK_PUSH', label: 'Bark URL / 设备码', type: 'text', placeholder: 'https://api.day.app/xxx' },
-      { key: 'BARK_GROUP', label: '分组', type: 'text', placeholder: 'CloudSaver' },
+      { key: 'BARK_GROUP', label: '分组', type: 'text', placeholder: 'cloudautostrm' },
       { key: 'BARK_SOUND', label: '提示音', type: 'text', placeholder: 'minuet' },
       { key: 'BARK_ICON', label: '图标 URL', type: 'text' },
       { key: 'BARK_LEVEL', label: '通知等级', type: 'text', placeholder: 'active / timeSensitive / passive' },
     ],
   },
   {
-    id: 'telegram',
-    title: 'Telegram',
-    required_keys: ['TG_BOT_TOKEN', 'TG_USER_ID'],
+    id: 'feishu',
+    title: '飞书机器人',
+    summary: '飞书群单向通知（免公网，填自定义机器人 Key 或 URL）',
+    featured: true,
+    required_keys: ['FSKEY'],
     fields: [
-      { key: 'TG_BOT_TOKEN', label: 'Bot Token', type: 'password' },
-      { key: 'TG_USER_ID', label: 'Chat ID', type: 'text' },
-      { key: 'TG_API_HOST', label: 'API Host', type: 'text', placeholder: 'https://api.telegram.org' },
-      { key: 'TG_PROXY_HOST', label: '代理 Host', type: 'text' },
-      { key: 'TG_PROXY_PORT', label: '代理 Port', type: 'text' },
+      { key: 'FSKEY', label: 'Webhook Key / URL', type: 'password', placeholder: '支持直接填 key 或完整 Webhook URL' },
     ],
   },
   {
     id: 'dingding',
     title: '钉钉机器人',
+    summary: '钉钉群单向通知（需填 Token 与加签 Secret）',
+    featured: true,
     required_keys: ['DD_BOT_TOKEN', 'DD_BOT_SECRET'],
     fields: [
       { key: 'DD_BOT_TOKEN', label: 'Token', type: 'password' },
@@ -122,33 +389,9 @@ const channels: ChannelDef[] = [
     ],
   },
   {
-    id: 'feishu',
-    title: '飞书机器人',
-    required_keys: ['FSKEY'],
-    fields: [
-      { key: 'FSKEY', label: 'Webhook Key', type: 'password' },
-    ],
-  },
-  {
-    id: 'wecom_bot',
-    title: '企业微信机器人',
-    required_keys: ['QYWX_KEY'],
-    fields: [
-      { key: 'QYWX_KEY', label: 'Webhook Key', type: 'password' },
-    ],
-  },
-  {
-    id: 'wecom_app',
-    title: '企业微信应用',
-    required_keys: ['QYWX_AM'],
-    fields: [
-      { key: 'QYWX_ORIGIN', label: 'API Origin', type: 'text', placeholder: 'https://qyapi.weixin.qq.com' },
-      { key: 'QYWX_AM', label: 'QYWX_AM', type: 'text', placeholder: 'corpid,corpsecret,agentid,touser' },
-    ],
-  },
-  {
     id: 'smtp',
     title: 'SMTP 邮件',
+    summary: '通过 QQ/163/自建邮箱发送邮件通知',
     required_keys: ['SMTP_SERVER', 'SMTP_EMAIL', 'SMTP_PASSWORD'],
     fields: [
       { key: 'SMTP_SERVER', label: 'SMTP 服务器', type: 'text', placeholder: 'smtp.example.com:465' },
@@ -162,6 +405,7 @@ const channels: ChannelDef[] = [
   {
     id: 'pushplus',
     title: 'PushPlus',
+    summary: '第三方微信公众号推送服务（填 Token 即可）',
     required_keys: ['PUSH_PLUS_TOKEN'],
     fields: [
       { key: 'PUSH_PLUS_TOKEN', label: 'Token', type: 'password' },
@@ -173,6 +417,7 @@ const channels: ChannelDef[] = [
   {
     id: 'serverj',
     title: 'Server酱',
+    summary: '微信/多端聚合推送（填 SendKey）',
     required_keys: ['PUSH_KEY'],
     fields: [
       { key: 'PUSH_KEY', label: 'SendKey', type: 'password' },
@@ -181,6 +426,7 @@ const channels: ChannelDef[] = [
   {
     id: 'pushdeer',
     title: 'PushDeer',
+    summary: '开源无 App/轻应用推送（支持自建服务）',
     required_keys: ['DEER_KEY'],
     fields: [
       { key: 'DEER_KEY', label: 'Key', type: 'password' },
@@ -190,6 +436,7 @@ const channels: ChannelDef[] = [
   {
     id: 'gotify',
     title: 'Gotify',
+    summary: '自托管实时推送服务端',
     required_keys: ['GOTIFY_URL', 'GOTIFY_TOKEN'],
     fields: [
       { key: 'GOTIFY_URL', label: 'URL', type: 'text', placeholder: 'https://push.example.de:8080' },
@@ -200,6 +447,7 @@ const channels: ChannelDef[] = [
   {
     id: 'ntfy',
     title: 'Ntfy',
+    summary: '轻量级 Pub-Sub 手机/桌面推送（支持自建）',
     required_keys: ['NTFY_TOPIC'],
     fields: [
       { key: 'NTFY_URL', label: 'URL', type: 'text', placeholder: 'https://ntfy.sh' },
@@ -211,6 +459,7 @@ const channels: ChannelDef[] = [
   {
     id: 'wxpusher',
     title: 'WxPusher',
+    summary: '微信实时消息推送平台',
     required_keys: ['WXPUSHER_APP_TOKEN'],
     fields: [
       { key: 'WXPUSHER_APP_TOKEN', label: 'App Token', type: 'password' },
@@ -221,6 +470,7 @@ const channels: ChannelDef[] = [
   {
     id: 'webhook',
     title: '自定义 Webhook',
+    summary: '向任意自建 HTTP 接口自定义发送 JSON/表单',
     required_keys: ['WEBHOOK_URL', 'WEBHOOK_METHOD'],
     fields: [
       { key: 'WEBHOOK_URL', label: 'URL', type: 'text', placeholder: '支持 $title / $content 替换' },
@@ -233,6 +483,7 @@ const channels: ChannelDef[] = [
   {
     id: 'gocqhttp',
     title: 'go-cqhttp',
+    summary: 'QQ 机器人私聊/群聊推送接口',
     required_keys: ['GOBOT_URL', 'GOBOT_QQ'],
     fields: [
       { key: 'GOBOT_URL', label: 'URL', type: 'text', placeholder: 'http://127.0.0.1/send_private_msg' },
@@ -243,6 +494,7 @@ const channels: ChannelDef[] = [
   {
     id: 'pushme',
     title: 'PushMe',
+    summary: '安卓轻量极速消息推送',
     required_keys: ['PUSHME_KEY'],
     fields: [
       { key: 'PUSHME_KEY', label: 'Key', type: 'password' },
@@ -252,6 +504,7 @@ const channels: ChannelDef[] = [
   {
     id: 'weplus',
     title: '微加机器人',
+    summary: '微加第三方微信机器人推送',
     required_keys: ['WE_PLUS_BOT_TOKEN'],
     fields: [
       { key: 'WE_PLUS_BOT_TOKEN', label: 'Token', type: 'password' },
@@ -262,6 +515,7 @@ const channels: ChannelDef[] = [
   {
     id: 'dodo',
     title: 'DoDo 机器人',
+    summary: 'DoDo 社区频道机器人推送',
     required_keys: ['DODO_BOTTOKEN', 'DODO_BOTID', 'DODO_SOURCEID'],
     fields: [
       { key: 'DODO_BOTTOKEN', label: 'Bot Token', type: 'password' },
@@ -286,6 +540,12 @@ function isChannelEnabled(channelId: string): boolean {
 }
 
 function isChannelConfigured(channel: ChannelDef): boolean {
+  if (channel.id === 'wecom_app') {
+    const hasAm = hasValue(configData.value.QYWX_AM)
+    const d = wecomAgentData.value
+    const hasUnified = Boolean(d && d.corp_id && d.agent_id && d.has_corp_secret)
+    return hasAm || hasUnified
+  }
   return channel.required_keys.every((k) => hasValue(configData.value[k]))
 }
 
@@ -295,12 +555,19 @@ function toggleChannel(channelId: string) {
   const map = { ...(configData.value.__channel_enabled || {}) }
   map[channelId] = !map[channelId]
   configData.value = { ...configData.value, __channel_enabled: map }
+  if (channelId === 'wecom_app') {
+    wecomAgentForm.notify_enabled = Boolean(map.wecom_app)
+  }
   saveConfig()
 }
 
 function openChannelEditor(channelId: string) {
   revealedFields.value = {}
   editingChannel.value = channelId
+  if (channelId === 'wecom_app') {
+    void loadWecomAgentConfig()
+    void loadWecomMenu()
+  }
 }
 
 function closeChannelEditor() {
@@ -405,7 +672,14 @@ async function testEventTemplate(eventKey: string) {
   }
 }
 
-// Summary
+// Summary & 分组（常用 6 渠道 + 已配置/已启用的其他渠道置顶，其余未配置小众渠道默认折叠）
+const primaryChannels = computed(() =>
+  channels.filter((c) => c.featured || isChannelConfigured(c) || isChannelEnabled(c.id)),
+)
+const secondaryChannels = computed(() =>
+  channels.filter((c) => !c.featured && !isChannelConfigured(c) && !isChannelEnabled(c.id)),
+)
+
 const summary = computed(() => {
   const configured = channels.filter((c) => isChannelConfigured(c)).length
   const enabled = channels.filter((c) => isChannelEnabled(c.id)).length
@@ -416,7 +690,7 @@ const summary = computed(() => {
 <template>
   <div>
     <!-- Header -->
-    <div class="mb-5 flex items-center justify-between">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🔔 通知配置</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">
@@ -428,106 +702,429 @@ const summary = computed(() => {
       </div>
     </div>
 
+    <!-- 选型速览提示（解决企微机器人 vs 企微应用混淆） -->
+    <div class="mb-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))] leading-relaxed">
+      <strong class="text-[hsl(var(--foreground))]">怎么选？</strong>
+      只收群推送选 <strong class="text-[hsl(var(--foreground))]">企业微信机器人 / 飞书 / Bark</strong>（最简单，免公网、免可信 IP）；
+      要在微信里个人直收或双向给 AI 发消息/发链接转存，点下方 <strong class="text-[hsl(var(--foreground))]">企业微信应用（推送 + 双向 AI）</strong> 一处配齐（或选 <strong class="text-[hsl(var(--foreground))]">Telegram</strong>）。
+    </div>
+
     <!-- Loading -->
     <div v-if="isLoading" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-      <Skeleton v-for="i in 6" :key="i" class="h-24 w-full rounded-lg" />
+      <Skeleton v-for="i in 6" :key="i" class="h-28 w-full rounded-lg" />
     </div>
 
-    <!-- Channel Grid -->
-    <div v-else class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-      <div
-        v-for="channel in channels"
-        :key="channel.id"
-        class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden transition-shadow hover:shadow-sm"
-      >
-        <!-- Card Header -->
-        <div class="flex items-center gap-3 px-4 py-3">
-          <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[hsl(var(--muted))]">
-            <Bell class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-          </div>
-          <div class="flex-1 min-w-0">
-            <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ channel.title }}</span>
-            <div class="flex items-center gap-1.5 mt-0.5">
-              <Badge
-                :variant="isChannelConfigured(channel) ? 'default' : 'secondary'"
-                class="text-[10px] px-1.5 py-0"
-              >
-                {{ isChannelConfigured(channel) ? '已配置' : '未配置' }}
-              </Badge>
-              <Badge
-                v-if="isChannelEnabled(channel.id)"
-                variant="default"
-                class="text-[10px] px-1.5 py-0 bg-green-600"
-              >
-                已启用
-              </Badge>
+    <!-- Primary Channel Grid -->
+    <template v-else>
+      <div class="mb-2 flex items-center justify-between">
+        <h3 class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+          常用与已配置渠道（{{ primaryChannels.length }}）
+        </h3>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div
+          v-for="channel in primaryChannels"
+          :key="channel.id"
+          class="flex flex-col rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden transition-shadow hover:shadow-sm"
+        >
+          <!-- Card Header -->
+          <div class="flex items-start gap-3 px-4 py-3 flex-1">
+            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[hsl(var(--muted))]">
+              <Bell class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
             </div>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ channel.title }}</span>
+                <Badge
+                  :variant="isChannelConfigured(channel) ? 'default' : 'secondary'"
+                  class="text-[10px] px-1.5 py-0"
+                >
+                  {{ isChannelConfigured(channel) ? '已配置' : '未配置' }}
+                </Badge>
+                <Badge
+                  v-if="isChannelEnabled(channel.id)"
+                  variant="default"
+                  class="text-[10px] px-1.5 py-0 bg-green-600"
+                >
+                  {{ channel.id === 'wecom_app' ? '推送已启' : '已启用' }}
+                </Badge>
+                <Badge
+                  v-if="channel.id === 'wecom_app' && wecomAgentData?.enabled"
+                  variant="default"
+                  class="text-[10px] px-1.5 py-0 bg-indigo-600"
+                >
+                  双向 AI 已启
+                </Badge>
+              </div>
+              <p class="mt-1 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
+                {{ channel.summary }}
+              </p>
+            </div>
+            <!-- Toggle -->
+            <button
+              class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors mt-0.5"
+              :class="isChannelEnabled(channel.id) ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
+              role="switch"
+              :aria-checked="isChannelEnabled(channel.id)"
+              @click.stop="toggleChannel(channel.id)"
+            >
+              <span
+                class="pointer-events-none block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform"
+                :class="isChannelEnabled(channel.id) ? 'translate-x-4' : 'translate-x-0'"
+              />
+            </button>
           </div>
-          <!-- Toggle -->
-          <button
-            class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors"
-            :class="isChannelEnabled(channel.id) ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
-            role="switch"
-            :aria-checked="isChannelEnabled(channel.id)"
-            @click.stop="toggleChannel(channel.id)"
-          >
-            <span
-              class="pointer-events-none block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform"
-              :class="isChannelEnabled(channel.id) ? 'translate-x-4' : 'translate-x-0'"
-            />
-          </button>
-        </div>
 
-        <!-- Action Bar -->
-        <div class="flex items-center gap-1 border-t border-[hsl(var(--border))] px-3 py-1.5 bg-[hsl(var(--muted))]/30">
-          <Button
-            variant="ghost"
-            size="sm"
-            class="h-7 text-xs px-2"
-            @click="openChannelEditor(channel.id)"
-          >
-            <Settings2 class="mr-1 h-3 w-3" />
-            配置
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="h-7 text-xs px-2"
-            :disabled="!isChannelConfigured(channel) || testingChannel === channel.id"
-            @click="testChannel(channel.id)"
-          >
-            <Loader2 v-if="testingChannel === channel.id" class="mr-1 h-3 w-3 animate-spin" />
-            <Send v-else class="mr-1 h-3 w-3" />
-            测试
-          </Button>
+          <!-- Action Bar -->
+          <div class="flex items-center gap-1 border-t border-[hsl(var(--border))] px-3 py-1.5 bg-[hsl(var(--muted))]/30">
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 text-xs px-2"
+              @click="openChannelEditor(channel.id)"
+            >
+              <Settings2 class="mr-1 h-3 w-3" />
+              配置
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 text-xs px-2"
+              :disabled="!isChannelConfigured(channel) || testingChannel === channel.id"
+              @click="testChannel(channel.id)"
+            >
+              <Loader2 v-if="testingChannel === channel.id" class="mr-1 h-3 w-3 animate-spin" />
+              <Send v-else class="mr-1 h-3 w-3" />
+              测试
+            </Button>
+            <span
+              v-if="channel.id === 'wecom_app' && wecomWhitelistEmptyWarn"
+              class="ml-auto inline-flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+              title="已开启双向 AI，但白名单为空且未允许全员，消息会被安全拦截"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              白名单为空
+            </span>
+          </div>
         </div>
       </div>
-    </div>
 
-    <!-- Channel Config Modal -->
+      <!-- Secondary (Collapsible) Channels -->
+      <div v-if="secondaryChannels.length > 0" class="mt-4">
+        <button
+          type="button"
+          class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] transition-colors"
+          @click="showMoreChannels = !showMoreChannels"
+        >
+          <ChevronUp v-if="showMoreChannels" class="h-3.5 w-3.5" />
+          <ChevronDown v-else class="h-3.5 w-3.5" />
+          {{ showMoreChannels ? '收起更多渠道' : `展开更多通知渠道（${secondaryChannels.length} 个小众/自建渠道）` }}
+        </button>
+
+        <div v-if="showMoreChannels" class="mt-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div
+            v-for="channel in secondaryChannels"
+            :key="channel.id"
+            class="flex flex-col rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden transition-shadow hover:shadow-sm"
+          >
+            <div class="flex items-start gap-3 px-4 py-3 flex-1">
+              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[hsl(var(--muted))]">
+                <Bell class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ channel.title }}</span>
+                  <Badge variant="secondary" class="text-[10px] px-1.5 py-0">未配置</Badge>
+                </div>
+                <p class="mt-1 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
+                  {{ channel.summary }}
+                </p>
+              </div>
+              <button
+                class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors mt-0.5 bg-[hsl(var(--muted))]"
+                role="switch"
+                :aria-checked="false"
+                @click.stop="toggleChannel(channel.id)"
+              >
+                <span class="pointer-events-none block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform translate-x-0" />
+              </button>
+            </div>
+            <div class="flex items-center gap-1 border-t border-[hsl(var(--border))] px-3 py-1.5 bg-[hsl(var(--muted))]/30">
+              <Button variant="ghost" size="sm" class="h-7 text-xs px-2" @click="openChannelEditor(channel.id)">
+                <Settings2 class="mr-1 h-3 w-3" />
+                配置
+              </Button>
+              <Button variant="ghost" size="sm" class="h-7 text-xs px-2" disabled>
+                <Send class="mr-1 h-3 w-3" />
+                测试
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- Channel Config Modal（企业微信应用为收发合一统一面板，其它渠道通用字段渲染） -->
     <Transition name="fade">
       <div
         v-if="editingChannelDef"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
         @click.self="closeChannelEditor"
       >
-        <div class="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+        <div
+          class="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl"
+          :class="editingChannelDef.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
+        >
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2.5">
               <div class="flex h-8 w-8 items-center justify-center rounded-md bg-[hsl(var(--muted))]">
-                <Bell class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+                <Sparkles v-if="editingChannelDef.id === 'wecom_app'" class="h-4 w-4 text-[hsl(var(--primary))]" />
+                <Bell v-else class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
               </div>
               <div>
                 <div class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ editingChannelDef.title }}</div>
-                <div class="text-xs text-[hsl(var(--muted-foreground))]">渠道配置</div>
+                <div class="text-xs text-[hsl(var(--muted-foreground))]">
+                  {{ editingChannelDef.id === 'wecom_app' ? '一份应用凭据同时用于「单向推送通知」与「双向 AI 接收消息回调」' : '渠道配置' }}
+                </div>
               </div>
             </div>
             <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="closeChannelEditor"><X class="h-4 w-4" /></Button>
           </div>
 
-          <!-- Body -->
-          <div class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+          <!-- Body: 企业微信应用统一面板 -->
+          <div v-if="editingChannelDef.id === 'wecom_app'" class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+            <div v-if="wecomAgentLoading" class="py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
+              正在加载企业微信应用配置...
+            </div>
+            <template v-else>
+              <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                {{ editingChannelDef.usageNote }}
+              </div>
+
+              <!-- 区块 1：基础凭据（推送 & 双向 AI 共用） -->
+              <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] p-3.5">
+                <div class="text-xs font-semibold text-[hsl(var(--foreground))]">1. 应用基础凭据（推送通知与双向 AI 共用，无需手拼 QYWX_AM）</div>
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">企业 ID（CorpID）</label>
+                    <Input v-model="wecomAgentForm.corp_id" class="h-8 text-xs" placeholder="wwxxxxxxxxxxxxxxxx" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">自建应用 AgentId</label>
+                    <Input v-model="wecomAgentForm.agent_id" class="h-8 text-xs" placeholder="1000002" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      应用 Secret {{ wecomAgentData?.has_corp_secret ? '（已配置，留空保持不变）' : '' }}
+                    </label>
+                    <Input v-model="wecomAgentForm.corp_secret" type="password" class="h-8 text-xs" placeholder="自建应用 Secret" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">默认推送/测试接收人 UserID</label>
+                    <Input v-model="wecomAgentForm.default_touser" class="h-8 text-xs" placeholder="例如 ZhangSan 或 @all" />
+                  </div>
+                  <div class="space-y-1 sm:col-span-2">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      企业微信 API 代理地址（选填，用于转发通知解决动态 IP / 企业可信 IP 限制；留空则直连官方）
+                    </label>
+                    <Input v-model="wecomAgentForm.api_origin" class="h-8 text-xs" placeholder="https://qyapi.weixin.qq.com（或填写你的公网转发代理如 http://x.x.x.x:8080）" />
+                  </div>
+                </div>
+                <label class="inline-flex items-center gap-2 pt-1 text-xs font-medium cursor-pointer text-[hsl(var(--foreground))]">
+                  <input v-model="wecomAgentForm.notify_enabled" type="checkbox" class="rounded" />
+                  启用「企业微信应用」单向系统通知推送（追剧更新 / 整理完成 / 告警私聊推送）
+                </label>
+              </div>
+
+              <!-- 区块 2：双向 AI 对话与接收消息回调 -->
+              <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] p-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="text-xs font-semibold text-[hsl(var(--foreground))]">2. 双向 AI 对话与接收消息回调（可选）</div>
+                  <div class="flex flex-wrap items-center gap-3 text-xs">
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer font-medium">
+                      <input v-model="wecomAgentForm.enabled" type="checkbox" class="rounded" />
+                      启用双向回调
+                    </label>
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer text-[hsl(var(--muted-foreground))]">
+                      <input v-model="wecomAgentForm.auto_save_links" type="checkbox" class="rounded" />
+                      直发链接自动转存
+                    </label>
+                  </div>
+                </div>
+
+                <!-- 回调地址栏 -->
+                <div class="rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.3)] p-2.5 space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-[11px] font-medium text-[hsl(var(--foreground))]">接收消息服务器回调地址（填到企微后台「接收消息 → 设置 API 接收 → URL」）</span>
+                    <div class="flex items-center gap-1.5">
+                      <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" @click="copyWecomCallbackUrl('path')">
+                        <Copy class="mr-1 h-3 w-3" /> 复制路径
+                      </Button>
+                      <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" @click="copyWecomCallbackUrl('full')">
+                        <Copy class="mr-1 h-3 w-3" /> 复制当前地址
+                      </Button>
+                    </div>
+                  </div>
+                  <div class="font-mono text-[11px] break-all rounded bg-[hsl(var(--background))] px-2 py-1.5 border border-[hsl(var(--border)/0.6)] text-[hsl(var(--foreground))]">
+                    https://&lt;你的公网域名&gt;{{ wecomCallbackPath }}
+                  </div>
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    注意：该地址必须能被<strong>企业微信公网服务器</strong>访问（不能填 192.168.x.x 内网 IP），由公网反代转发到本容器的 <code>{{ wecomCallbackPath }}</code>；先在此保存 Token / EncodingAESKey，再去企微后台点保存验签。
+                  </p>
+                </div>
+
+                <!-- 白名单为空高危提示 -->
+                <div
+                  v-if="wecomWhitelistEmptyWarn"
+                  class="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+                >
+                  <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <strong>当前白名单为空且未允许所有企业成员：</strong>企业微信发来的消息会被安全拦截且不会回复！请在下方填入你的企微 UserID（企微后台「通讯录 → 成员账号」），或勾选「允许所有企业成员」。
+                  </div>
+                </div>
+
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      回调 Token {{ wecomAgentData?.has_token ? '（已配置，留空保持不变）' : '' }}
+                    </label>
+                    <Input v-model="wecomAgentForm.token" type="password" class="h-8 text-xs" placeholder="企微后台随机生成的 Token" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      EncodingAESKey（43 位）{{ wecomAgentData?.has_encoding_aes_key ? '（已配置，留空保持不变）' : '' }}
+                    </label>
+                    <Input v-model="wecomAgentForm.encoding_aes_key" type="password" class="h-8 text-xs" placeholder="企微后台随机生成的 43 位密钥" />
+                  </div>
+                  <div class="space-y-1 sm:col-span-2">
+                    <label class="text-[11px] text-[hsl(var(--muted-foreground))]">允许对话的企微 UserID 白名单（大小写不敏感，多个用逗号分隔）</label>
+                    <Input v-model="wecomAgentForm.allowed_users_text" class="h-8 text-xs" placeholder="例如 HuFangChao, LiSi（注意不是微信昵称，而是企微通讯录里的账号 ID）" />
+                  </div>
+                </div>
+
+                <label class="inline-flex items-center gap-2 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
+                  <input v-model="wecomAgentForm.allow_all_users" type="checkbox" class="rounded" />
+                  允许本企业所有成员对话（适合仅个人使用的自建企业，免维护白名单）
+                </label>
+
+                <!-- 最近一次回调诊断状态 -->
+                <div class="rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-2.5 text-xs space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-medium text-[hsl(var(--foreground))]">最近一次入站回调诊断</span>
+                    <Button size="sm" variant="ghost" class="h-6 px-2 text-[11px]" @click="loadWecomAgentConfig">
+                      <RefreshCw class="mr-1 h-3 w-3" /> 刷新诊断
+                    </Button>
+                  </div>
+                  <template v-if="wecomAgentData?.last_callback">
+                    <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span class="font-semibold" :class="wecomCallbackStatusLabel.cls">{{ wecomCallbackStatusLabel.text }}</span>
+                      <span class="font-mono text-[hsl(var(--muted-foreground))]">{{ wecomAgentData.last_callback.method }}</span>
+                      <span v-if="wecomAgentData.last_callback.from_user" class="font-mono text-[hsl(var(--foreground))]">
+                        UserID: {{ wecomAgentData.last_callback.from_user }}
+                      </span>
+                      <span class="text-[hsl(var(--muted-foreground))]">{{ wecomAgentData.last_callback.at }}</span>
+                    </div>
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ wecomAgentData.last_callback.detail }}</p>
+                    <Button
+                      v-if="wecomAgentData.last_callback.status === 'forbidden_user' && wecomAgentData.last_callback.from_user"
+                      size="sm"
+                      variant="outline"
+                      class="h-6 px-2 text-[11px]"
+                      @click="addUserToWecomWhitelist(wecomAgentData.last_callback.from_user)"
+                    >
+                      一键将 {{ wecomAgentData.last_callback.from_user }} 加入白名单
+                    </Button>
+                  </template>
+                  <p v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    容器启动以来尚未收到任何 <code>/api/inbound/wecom</code> 回调请求。如果企微发消息没反应，请先确认：① 企微后台已填写公网可访问的 <code>https://&lt;域名&gt;/api/inbound/wecom</code> 并保存通过；② 反代已正确转发到本容器；③ 白名单已填你的 UserID 或已勾选「允许所有企业成员」。
+                  </p>
+                </div>
+              </div>
+
+              <!-- 区块 3：应用底部自定义菜单 -->
+              <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] p-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-semibold text-[hsl(var(--foreground))]">3. 应用底部自定义菜单（微信内点菜单直调 AI）</div>
+                    <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                      在企业微信应用底部生成 3 组快捷菜单（系统概览 / 追剧整理 / AI 助手），点击后自动触发回调由 AI 智能体回复结果。
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="wecomMenuSyncing" @click="handleSyncWecomMenu(false)">
+                      <Loader2 v-if="wecomMenuSyncing" class="mr-1 h-3 w-3 animate-spin" />
+                      一键同步默认菜单
+                    </Button>
+                    <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="wecomMenuCustomOpen = !wecomMenuCustomOpen">
+                      {{ wecomMenuCustomOpen ? '收起 JSON' : '自定义 JSON' }}
+                    </Button>
+                    <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-rose-600 dark:text-rose-400" :disabled="wecomMenuDeleting" @click="handleDeleteWecomMenu">
+                      清空菜单
+                    </Button>
+                  </div>
+                </div>
+
+                <div v-if="wecomMenuLoading" class="text-[11px] text-[hsl(var(--muted-foreground))]">正在读取企业微信线上菜单...</div>
+                <div v-else class="space-y-2">
+                  <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span class="text-[hsl(var(--muted-foreground))]">线上状态：</span>
+                    <span v-if="wecomMenuData?.remote_buttons && wecomMenuData.remote_buttons.length > 0" class="text-emerald-600 dark:text-emerald-400 font-medium">
+                      已配置 {{ wecomMenuData.remote_buttons.length }} 组一级菜单（{{ wecomMenuData.remote_buttons.map((b: any) => b.name).join(' / ') }}）
+                    </span>
+                    <span v-else-if="wecomMenuData?.remote_error" class="text-amber-600 dark:text-amber-400">
+                      查询失败：{{ wecomMenuData.remote_error }}
+                    </span>
+                    <span v-else class="text-[hsl(var(--muted-foreground))]">尚未下发自定义菜单（点上方「一键同步默认菜单」即可生成）</span>
+                  </div>
+
+                  <div class="grid gap-2 sm:grid-cols-3 text-[11px]">
+                    <div
+                      v-for="(grp, gIdx) in (wecomMenuData?.default_buttons || [])"
+                      :key="gIdx"
+                      class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-2.5 py-2"
+                    >
+                      <div class="font-medium text-[hsl(var(--foreground))]">{{ grp.name }}</div>
+                      <div class="mt-1 flex flex-wrap gap-1 text-[10px] text-[hsl(var(--muted-foreground))]">
+                        <span
+                          v-for="(sub, sIdx) in (grp.sub_button || [])"
+                          :key="sIdx"
+                          class="rounded bg-[hsl(var(--background))] px-1.5 py-0.5 border border-[hsl(var(--border)/0.6)]"
+                        >
+                          {{ sub.name }}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div v-if="wecomMenuCustomOpen" class="space-y-2 pt-1">
+                    <textarea
+                      v-model="wecomMenuJson"
+                      rows="8"
+                      class="w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] p-2.5 font-mono text-[11px] text-[hsl(var(--foreground))]"
+                      placeholder='[{"name":"系统概览","sub_button":[{"type":"click","name":"健康检查","key":"cas_health"}]}]'
+                    />
+                    <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+                      <span>提示：自定义 click 菜单的 key 若非内置 cas_*，会直接作为指令文本发给 AI 智能体。</span>
+                      <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="wecomMenuSyncing" @click="handleSyncWecomMenu(true)">
+                        同步上方自定义 JSON
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <!-- Body: 其它通知渠道通用配置 -->
+          <div v-else class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+            <div
+              v-if="editingChannelDef.usageNote"
+              class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]"
+            >
+              {{ editingChannelDef.usageNote }}
+            </div>
             <div v-for="field in editingChannelDef.fields" :key="field.key" class="space-y-1.5">
               <label class="text-xs font-medium text-[hsl(var(--muted-foreground))]">{{ field.label }}</label>
               <!-- Switch -->
@@ -578,13 +1175,37 @@ const summary = computed(() => {
           </div>
 
           <!-- Footer -->
-          <div class="flex justify-end gap-2 border-t border-[hsl(var(--border))] px-5 py-3.5">
-            <Button variant="outline" size="sm" @click="closeChannelEditor">取消</Button>
-            <Button size="sm" :disabled="updateMutation.isPending.value" @click="saveChannelEditor">
-              <Loader2 v-if="updateMutation.isPending.value" class="mr-1 h-3.5 w-3.5 animate-spin" />
-              <Check v-else class="mr-1 h-3.5 w-3.5" />
-              保存
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3.5">
+            <Button
+              v-if="editingChannelDef.id === 'wecom_app'"
+              size="sm"
+              variant="outline"
+              :disabled="wecomAgentTesting"
+              @click="handleTestWecomAgent"
+            >
+              <Loader2 v-if="wecomAgentTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Send v-else class="mr-1 h-3.5 w-3.5" />
+              测试发送
             </Button>
+            <div v-else />
+            <div class="flex items-center gap-2">
+              <Button variant="outline" size="sm" @click="closeChannelEditor">取消</Button>
+              <Button
+                v-if="editingChannelDef.id === 'wecom_app'"
+                size="sm"
+                :disabled="wecomAgentSaving"
+                @click="handleSaveWecomUnified"
+              >
+                <Loader2 v-if="wecomAgentSaving" class="mr-1 h-3.5 w-3.5 animate-spin" />
+                <Check v-else class="mr-1 h-3.5 w-3.5" />
+                保存全部配置
+              </Button>
+              <Button v-else size="sm" :disabled="updateMutation.isPending.value" @click="saveChannelEditor">
+                <Loader2 v-if="updateMutation.isPending.value" class="mr-1 h-3.5 w-3.5 animate-spin" />
+                <Check v-else class="mr-1 h-3.5 w-3.5" />
+                保存
+              </Button>
+            </div>
           </div>
         </div>
       </div>

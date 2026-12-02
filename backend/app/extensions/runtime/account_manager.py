@@ -55,6 +55,9 @@ class DatabaseAccountManager:
     ):
         return self.manager.get_adapter_for_task(task, allow_inactive=allow_inactive, exclude=exclude)
 
+    def get_adapter(self, name: str):
+        return self.manager.get_adapter(name)
+
     def get_default_adapter(self):
         return self.manager.get_default_adapter()
 

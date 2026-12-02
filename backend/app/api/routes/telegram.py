@@ -263,8 +263,21 @@ def post_telegram_bot_test_api(db: Session = Depends(get_db)) -> dict[str, Any]:
         bot_username = str(me.get("username") or "").strip()
         bot_name = str(me.get("first_name") or "").strip()
     except Exception as exc:
+        from app.services.telegram_bot.config import is_telegram_api_business_error
+
         safe_err = sanitize_telegram_error(str(exc))
         hint = humanize_telegram_error(safe_err)
+        api_reached = is_telegram_api_business_error(safe_err)
+        summary_text = (
+            f"测试连接失败（getMe，已连通 Telegram API）：{hint}"
+            if api_reached
+            else f"测试连接失败（getMe，出口：{cfg.proxy_summary}）：{hint}"
+        )
+        msg_text = (
+            f"已连通 Telegram API，但校验机器人失败：{hint}"
+            if api_reached
+            else f"连接机器人失败（出口：{cfg.proxy_summary}）：{hint}"
+        )
         mark_poll_error(db, safe_err)
         operation_logs.write_operation_log(
             db,
@@ -275,7 +288,7 @@ def post_telegram_bot_test_api(db: Session = Depends(get_db)) -> dict[str, Any]:
             target_type="telegram_bot",
             target_id="default",
             target_name="Telegram 机器人测试",
-            summary=f"测试连接失败（getMe，出口：{cfg.proxy_summary}）：{hint}",
+            summary=summary_text,
             error_message=safe_err,
             detail={"step": "getMe", "proxy_source": cfg.proxy_source, "proxy_summary": cfg.proxy_summary},
         )
@@ -285,7 +298,7 @@ def post_telegram_bot_test_api(db: Session = Depends(get_db)) -> dict[str, Any]:
             "step": "getMe",
             "proxy_source": cfg.proxy_source,
             "proxy_summary": cfg.proxy_summary,
-            "message": f"连接机器人失败（{cfg.proxy_summary}）：{hint}",
+            "message": msg_text,
             "raw_error": safe_err,
         }
 

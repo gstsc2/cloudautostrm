@@ -253,16 +253,104 @@ def render_tvshow_nfo(item: Any, details: dict[str, Any]) -> bytes:
     return _document("tvshow", [line for line in cleaned if line])
 
 
+def _resolve_variety_nfo_meta(item: Any, *, episode: int | None) -> dict[str, Any]:
+    """从计划项/STRM 项的文件名提取综艺期号、分段与版本词，用于真实期号查 TMDB 与差异化标题。"""
+    from app.services.monitor_organize.identify import parse_variety_tags
+
+    candidates = [
+        str(getattr(item, "target_name", "") or "").strip(),
+        str(getattr(item, "file_name", "") or "").strip(),
+        str(getattr(item, "origin_name", "") or "").strip(),
+    ]
+    merged = {"period_no": None, "date_period": None, "part": "", "version_tag": "", "is_variety_tagged": False}
+    for name in candidates:
+        if not name:
+            continue
+        parsed = parse_variety_tags(name)
+        if merged["period_no"] is None and parsed["period_no"] is not None:
+            merged["period_no"] = parsed["period_no"]
+        if merged["date_period"] is None and parsed["date_period"] is not None:
+            merged["date_period"] = parsed["date_period"]
+        if not merged["part"] and parsed["part"]:
+            merged["part"] = parsed["part"]
+        if not merged["version_tag"] and parsed["version_tag"]:
+            merged["version_tag"] = parsed["version_tag"]
+        if parsed["is_variety_tagged"]:
+            merged["is_variety_tagged"] = True
+
+    period_no = merged["period_no"]
+    if period_no is None and episode is not None and 100 <= episode < 10000 and (merged["part"] or merged["version_tag"]):
+        period_no = episode // 100
+        merged["period_no"] = period_no
+
+    if isinstance(period_no, int) and period_no > 0:
+        tmdb_ep = period_no
+    else:
+        tmdb_ep = episode
+    merged["tmdb_episode"] = tmdb_ep
+    return merged
+
+
+def _build_variety_episode_title(meta: dict[str, Any], ep_name: str | None, fallback_title: str | None) -> str | None:
+    period_no = meta.get("period_no")
+    date_period = meta.get("date_period")
+    part = str(meta.get("part") or "").strip()
+    version_tag = str(meta.get("version_tag") or "").strip()
+    clean_ep_name = str(ep_name or "").strip()
+
+    if version_tag == "先导片" or period_no == 0:
+        head = f"先导片（{part}）" if part else "先导片"
+        if clean_ep_name and clean_ep_name != head:
+            return f"{head} · {clean_ep_name}"
+        return head
+
+    head = ""
+    if isinstance(period_no, int) and period_no > 0:
+        head = f"第{period_no}期（{part}）" if part else f"第{period_no}期"
+    elif isinstance(date_period, int) and date_period > 0:
+        if date_period >= 10000000:
+            ds = f"{date_period // 10000}-{(date_period // 100) % 100:02d}-{date_period % 100:02d}"
+        else:
+            ds = f"{date_period // 100:02d}.{date_period % 100:02d}"
+        head = f"{ds}（{part}）" if part else ds
+    elif part:
+        head = f"（{part}）"
+
+    if version_tag:
+        if head:
+            return f"{head} · {version_tag}"
+        return version_tag
+
+    if head:
+        if clean_ep_name and head not in clean_ep_name:
+            return f"{head} · {clean_ep_name}"
+        return head
+    return clean_ep_name or fallback_title
+
+
 def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
     season = _as_int(getattr(item, "season", None))
     episode = _as_int(getattr(item, "episode", None))
-    ep = _episode_details(details, season, episode)
+    vmeta = _resolve_variety_nfo_meta(item, episode=episode)
+    tmdb_episode = _as_int(vmeta.get("tmdb_episode"))
+    is_variety_nfo = bool(vmeta.get("is_variety_tagged"))
+
+    # 综艺槽位（如 S01E0340.第3期.加更版）：必须拿真实期号 3 去查 TMDB，而 <episode> 仍写最终槽位号 340
+    ep = _episode_details(details, season, tmdb_episode)
+    if ep is None and tmdb_episode != episode:
+        ep = _episode_details(details, season, episode)
+
     episode_runtime = details.get("episode_run_time") if isinstance(details.get("episode_run_time"), list) else []
     show_runtime = _as_int(episode_runtime[0]) if episode_runtime else None
     ep_thumb = _tmdb_image_url((ep or {}).get("still_path"), size="w500")
     ep_guests = (ep or {}).get("guest_stars") if isinstance((ep or {}).get("guest_stars"), list) else []
+    if is_variety_nfo:
+        ep_title = _build_variety_episode_title(vmeta, (ep or {}).get("name"), getattr(item, "title", None))
+    else:
+        ep_title = (ep or {}).get("name") or getattr(item, "title", None)
+
     lines: list[str | None] = [
-        _line("title", (ep or {}).get("name") or getattr(item, "title", None)),
+        _line("title", ep_title),
         _line("originaltitle", details.get("original_name")),
         _line("year", _pick_year((ep or {}).get("air_date"), details.get("first_air_date"), getattr(item, "year", None))),
         _line("plot", (ep or {}).get("overview") or details.get("overview")),
@@ -275,6 +363,8 @@ def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
         _line("thumb", ep_thumb),
         *_actor_blocks(ep_guests or _cast_of(details), limit=8),
     ]
+    if is_variety_nfo:
+        lines.append(_line("lockdata", "true"))
     cleaned = _replace_uniqueid([line for line in lines if line], getattr(item, "tmdb_id", None) or details.get("id"))
     cleaned.append(_line("tmdbid", getattr(item, "tmdb_id", None) or details.get("id")) or "")
     return _document("episodedetails", [line for line in cleaned if line])
@@ -308,6 +398,7 @@ def download_artwork_for_dir(
     download_episode_thumb: bool = False,
     season: int | None = None,
     episode: int | None = None,
+    tmdb_episode: int | None = None,
     episode_stem: str | None = None,
 ) -> dict[str, int]:
     """在本地目录补齐 poster.jpg / fanart.jpg（及可选的分集 <stem>-thumb.jpg）。"""
@@ -319,7 +410,16 @@ def download_artwork_for_dir(
     if backdrop_url:
         stats[_download_image(backdrop_url, dest_dir / "fanart.jpg", overwrite=overwrite)] += 1
     if download_episode_thumb and episode_stem:
-        ep = _episode_details(details, season, episode)
+        lookup_ep = tmdb_episode
+        if lookup_ep is None:
+            from app.services.monitor_organize.identify import parse_variety_tags
+
+            vtags = parse_variety_tags(episode_stem)
+            pno = vtags.get("period_no")
+            lookup_ep = pno if (isinstance(pno, int) and pno > 0) else episode
+        ep = _episode_details(details, season, lookup_ep)
+        if ep is None and lookup_ep != episode:
+            ep = _episode_details(details, season, episode)
         still_url = _tmdb_image_url((ep or {}).get("still_path"), size="w500")
         if still_url:
             stats[_download_image(still_url, dest_dir / f"{episode_stem}-thumb.jpg", overwrite=overwrite)] += 1
