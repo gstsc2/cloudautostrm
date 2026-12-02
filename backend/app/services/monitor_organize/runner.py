@@ -1072,6 +1072,7 @@ def run_task(
     log_limit: int = 4000,
     run: MonitorOrganizeRun | None = None,
     lock_held: bool = False,
+    skip_post_actions: bool = False,
 ) -> MonitorOrganizeRun:
     """执行一次整理：扫描 → 识别 → 分类 → 命名 →（dry-run 则只出计划）。
 
@@ -1880,51 +1881,55 @@ def run_task(
                     log.append(f"清理被搬空的源目录 {len(cleaned)} 个（如 {cleaned[0]}）")
 
             if not stopped:
-                post_actions = parse_post_actions(task) if callable(parse_post_actions) else []
-                if stats["applied"]:
-                    if "refresh" in post_actions and _load_refresh_config(task).get("plugin"):
-                        log.append("后处理链已启用 refresh，跳过旧版 refresh_config 钩子以避免重复刷库")
-                    else:
-                        _run_refresh_hook(db, task, log)
+                if skip_post_actions:
+                    stats["post_actions"] = {"skipped": "workflow_takeover"}
+                    log.append("工作流已接管后置动作，本次跳过整理任务自带 STRM / NFO / 刷库 / 通知")
+                else:
+                    post_actions = parse_post_actions(task) if callable(parse_post_actions) else []
+                    if stats["applied"]:
+                        if "refresh" in post_actions and _load_refresh_config(task).get("plugin"):
+                            log.append("后处理链已启用 refresh，跳过旧版 refresh_config 钩子以避免重复刷库")
+                        else:
+                            _run_refresh_hook(db, task, log)
 
-                # 后处理（STRM/NFO/刷库/通知）：模块由并行改动提供，未就绪时静默跳过
-                if run_post_actions is not None:
-                    try:
-                        # R2-21: 先把 apply 阶段的写入落库并释放 SQLite 写锁，
-                        # 避免后处理（尤其 STRM 的 lsdir 定向刷新）通过 SessionLocal() 另开连接写库时撞锁超时。
-                        run.stats_json = _json_dumps(stats)
-                        run.log_text = "\n".join(log)[:200000]
-                        if log:
-                            run.message = "；".join(log[-3:])
-                        db.commit()
-                        summary = run_post_actions(db, task=task, run=run, items=items, log=log)
-                        if isinstance(summary, dict) and summary:
-                            stats["post_actions"] = summary
-                            parts: list[str] = []
-                            if isinstance(summary.get("strm"), dict):
-                                s_res = summary["strm"]
-                                parts.append(
-                                    f"STRM 跳过({s_res.get('skipped')})"
-                                    if s_res.get("skipped")
-                                    else f"STRM {s_res.get('files', 0)}"
-                                )
-                            if isinstance(summary.get("nfo"), dict):
-                                n_res = summary["nfo"]
-                                parts.append(f"NFO 写入 {n_res.get('written', 0)}/跳过 {n_res.get('skipped', 0)}")
-                            if isinstance(summary.get("refresh"), dict):
-                                r_res = summary["refresh"]
-                                parts.append(f"刷库 成功 {r_res.get('success', 0)}/失败 {r_res.get('failed', 0)}")
-                            if isinstance(summary.get("notify"), dict):
-                                parts.append(f"通知 {summary['notify'].get('sent', 0)}")
-                            errs = summary.get("errors") or []
-                            err_suffix = f"（异常 {len(errs)}）" if errs else ""
-                            if parts:
-                                log.append(f"后处理汇总：{' / '.join(parts)}{err_suffix}")
-                        elif summary:
-                            log.append(f"后处理汇总：{summary}")
-                    except Exception as e:  # 后处理失败只记日志，不影响本次 run 的落库结果
-                        logger.warning("后处理失败 task=%s: %s", task.id, e)
-                        log.append(f"后处理失败：{e}")
+                    # 后处理（STRM/NFO/刷库/通知）：模块由并行改动提供，未就绪时静默跳过
+                    if run_post_actions is not None:
+                        try:
+                            # R2-21: 先把 apply 阶段的写入落库并释放 SQLite 写锁，
+                            # 避免后处理（尤其 STRM 的 lsdir 定向刷新）通过 SessionLocal() 另开连接写库时撞锁超时。
+                            run.stats_json = _json_dumps(stats)
+                            run.log_text = "\n".join(log)[:200000]
+                            if log:
+                                run.message = "；".join(log[-3:])
+                            db.commit()
+                            summary = run_post_actions(db, task=task, run=run, items=items, log=log)
+                            if isinstance(summary, dict) and summary:
+                                stats["post_actions"] = summary
+                                parts: list[str] = []
+                                if isinstance(summary.get("strm"), dict):
+                                    s_res = summary["strm"]
+                                    parts.append(
+                                        f"STRM 跳过({s_res.get('skipped')})"
+                                        if s_res.get("skipped")
+                                        else f"STRM {s_res.get('files', 0)}"
+                                    )
+                                if isinstance(summary.get("nfo"), dict):
+                                    n_res = summary["nfo"]
+                                    parts.append(f"NFO 写入 {n_res.get('written', 0)}/跳过 {n_res.get('skipped', 0)}")
+                                if isinstance(summary.get("refresh"), dict):
+                                    r_res = summary["refresh"]
+                                    parts.append(f"刷库 成功 {r_res.get('success', 0)}/失败 {r_res.get('failed', 0)}")
+                                if isinstance(summary.get("notify"), dict):
+                                    parts.append(f"通知 {summary['notify'].get('sent', 0)}")
+                                errs = summary.get("errors") or []
+                                err_suffix = f"（异常 {len(errs)}）" if errs else ""
+                                if parts:
+                                    log.append(f"后处理汇总：{' / '.join(parts)}{err_suffix}")
+                            elif summary:
+                                log.append(f"后处理汇总：{summary}")
+                        except Exception as e:  # 后处理失败只记日志，不影响本次 run 的落库结果
+                            logger.warning("后处理失败 task=%s: %s", task.id, e)
+                            log.append(f"后处理失败：{e}")
 
         if stopped:
             run.status = "stopped"

@@ -348,6 +348,9 @@ def _validate_step_config(idx: int, mod: str, cfg: Any) -> None:
     if mod == "monitor_organize" and "mode" in cfg and cfg["mode"] is not None:
         if str(cfg["mode"]).strip().lower() not in ("apply", "plan"):
             raise bad_request("WORKFLOW_STEP_CONFIG_INVALID", f"第 {idx + 1} 步监控整理模式仅支持 apply 或 plan")
+    if mod == "monitor_organize" and "skip_post_actions" in cfg and cfg["skip_post_actions"] is not None:
+        if not isinstance(cfg["skip_post_actions"], bool):
+            raise bad_request("WORKFLOW_STEP_CONFIG_INVALID", f"第 {idx + 1} 步参数 skip_post_actions 必须为布尔值")
     if mod == "strm_scrape" and "mode" in cfg and cfg["mode"] is not None:
         if str(cfg["mode"]).strip().lower() not in ("missing_only", "overwrite"):
             raise bad_request("WORKFLOW_STEP_CONFIG_INVALID", f"第 {idx + 1} 步刮削模式仅支持 missing_only 或 overwrite")
@@ -420,6 +423,185 @@ def validate_workflow_spec(
                 "WORKFLOW_CRON_TOO_FREQUENT",
                 "包含网盘/整理步骤的定时工作流触发间隔不能小于 5 分钟，避免高频调用触发网盘风控",
             )
+
+
+_WORKFLOW_POST_ACTION_MAP: dict[str, str] = {
+    "strm_generate": "strm",
+    "strm_scrape": "nfo",
+    "media_refresh": "refresh",
+    "notify": "notify",
+}
+_POST_ACTION_LABELS: dict[str, str] = {
+    "strm": "STRM 生成",
+    "nfo": "NFO 刮削",
+    "refresh": "媒体库刷新",
+    "notify": "消息通知",
+}
+
+
+def detect_workflow_conflicts(
+    db: Session,
+    *,
+    enabled: bool = True,
+    trigger_type: str = "manual",
+    crontab: str | None = None,
+    steps: list[dict[str, Any]] | None = None,
+    include_disabled: bool = False,
+) -> list[dict[str, Any]]:
+    """v2.38.1: 方案 A 零迁移冲突检测——识别工作流与原生监控整理主链路之间的重叠与覆盖风险。"""
+    if not enabled and not include_disabled:
+        return []
+    step_list = list(steps or [])
+    if not step_list:
+        return []
+
+    org_steps: list[tuple[int, dict[str, Any]]] = []
+    for idx, st in enumerate(step_list):
+        if not isinstance(st, dict):
+            continue
+        if not bool(st.get("enabled", True)):
+            continue
+        if str(st.get("module") or "").strip() == "monitor_organize":
+            cfg = st.get("config") if isinstance(st.get("config"), dict) else {}
+            org_steps.append((idx, cfg))
+
+    if not org_steps:
+        return []
+
+    from app.models.monitor_organize_task import MonitorOrganizeTask
+    from app.models.monitor_source import MonitorSource
+    from app.services.media_post.pipeline import parse_post_actions
+
+    all_enabled_tasks = list(
+        db.scalars(
+            select(MonitorOrganizeTask)
+            .where(MonitorOrganizeTask.enabled.is_(True))
+            .order_by(MonitorOrganizeTask.id.asc())
+        ).all()
+    )
+    if not all_enabled_tasks:
+        return []
+
+    source_ids = {int(t.source_id) for t in all_enabled_tasks if getattr(t, "source_id", None)}
+    sources_by_id: dict[int, MonitorSource] = {}
+    if source_ids:
+        for src in db.scalars(select(MonitorSource).where(MonitorSource.id.in_(source_ids))).all():
+            sources_by_id[int(src.id)] = src
+
+    conflicts: list[dict[str, Any]] = []
+    seen_poll_overlap = False
+
+    for step_idx, cfg in org_steps:
+        raw_ids = cfg.get("task_ids")
+        task_ids: set[int] = set()
+        if isinstance(raw_ids, list):
+            for x in raw_ids:
+                try:
+                    v = int(x)
+                    if v > 0:
+                        task_ids.add(v)
+                except (TypeError, ValueError):
+                    continue
+        matched = [t for t in all_enabled_tasks if (not task_ids or int(t.id) in task_ids)]
+        if not matched:
+            continue
+
+        # 1) 定时工作流 vs 监控源自带周期轮询重叠
+        if str(trigger_type or "").strip().lower() == "cron" and not seen_poll_overlap:
+            polling_tasks: list[str] = []
+            for t in matched:
+                src = sources_by_id.get(int(t.source_id)) if getattr(t, "source_id", None) else None
+                if src is not None and bool(src.enabled) and int(getattr(src, "poll_seconds", 0) or 0) > 0:
+                    polling_tasks.append(f"{t.name}（源「{src.name}」每 {int(src.poll_seconds)}s 轮询）")
+            if polling_tasks:
+                seen_poll_overlap = True
+                conflicts.append(
+                    {
+                        "code": "monitor_poll_overlap",
+                        "severity": "warning",
+                        "title": "定时工作流与监控源原生轮询重叠",
+                        "message": (
+                            f"工作流启用了定时触发（{crontab or 'cron'}）并包含「监控整理」步骤，"
+                            f"但关联监控源已开启原生周期轮询：{', '.join(polling_tasks[:4])}"
+                            + (f" 等 {len(polling_tasks)} 项" if len(polling_tasks) > 4 else "")
+                            + "，两条定时通道会重复扫描同一目录。"
+                        ),
+                        "suggestion": "常规追剧与整理无需再建定时工作流；若希望由工作流统一编排，请将对应监控源轮询间隔设为 0 或停用本工作流。",
+                        "step_index": step_idx,
+                        "affected_tasks": [t.name for t in matched],
+                        "overlapping_actions": [],
+                    }
+                )
+
+        # 2) 工作流后续步骤 vs 整理任务自带 post_actions / refresh_config 重复执行
+        skip_post = bool(cfg.get("skip_post_actions", False))
+        downstream_actions: list[str] = []
+        for later in step_list[step_idx + 1 :]:
+            if not isinstance(later, dict) or not bool(later.get("enabled", True)):
+                continue
+            mapped = _WORKFLOW_POST_ACTION_MAP.get(str(later.get("module") or "").strip())
+            if mapped and mapped not in downstream_actions:
+                downstream_actions.append(mapped)
+
+        if not skip_post and downstream_actions:
+            dup_tasks: list[str] = []
+            dup_actions_set: list[str] = []
+            for t in matched:
+                native_actions = list(parse_post_actions(t))
+                if "refresh" not in native_actions and getattr(t, "refresh_config", None):
+                    try:
+                        rc = json.loads(str(t.refresh_config or "{}"))
+                        if isinstance(rc, dict) and rc.get("enabled") and rc.get("plugin"):
+                            native_actions.append("refresh")
+                    except (TypeError, ValueError) as exc:
+                        logger.debug("workflow conflict check parse refresh_config failed task=%s: %s", t.id, exc)
+                overlap = [a for a in downstream_actions if a in native_actions]
+                if overlap:
+                    dup_tasks.append(t.name)
+                    for a in overlap:
+                        if a not in dup_actions_set:
+                            dup_actions_set.append(a)
+            if dup_tasks and dup_actions_set:
+                labels = "、".join(_POST_ACTION_LABELS.get(a, a) for a in dup_actions_set)
+                conflicts.append(
+                    {
+                        "code": "post_actions_duplicate",
+                        "severity": "warning",
+                        "title": f"后置动作重复执行风险（{labels}）",
+                        "message": (
+                            f"第 {step_idx + 1} 步「监控整理」关联任务（{', '.join(dup_tasks[:4])}）自带后置动作「{labels}」，"
+                            f"且本工作流后续步骤也编排了相同动作；每次运行将触发两次 {labels}。"
+                        ),
+                        "suggestion": "点击下方「一键开启工作流接管」，或在监控整理步骤勾选「工作流接管后置动作（skip_post_actions）」即可跳过任务自带后置动作。",
+                        "step_index": step_idx,
+                        "affected_tasks": dup_tasks,
+                        "overlapping_actions": dup_actions_set,
+                    }
+                )
+
+        # 3) 工作流以 apply 模式运行原本处于 dry_run（仅计划）保护态的整理任务
+        step_mode = str(cfg.get("mode") or "apply").strip().lower()
+        if step_mode == "apply":
+            dry_tasks = [t.name for t in matched if str(getattr(t, "mode", "") or "").strip().lower() == "dry_run"]
+            if dry_tasks:
+                conflicts.append(
+                    {
+                        "code": "mode_override_plan",
+                        "severity": "warning",
+                        "title": "工作流将绕过整理任务的「仅计划 (dry_run)」保护",
+                        "message": (
+                            f"第 {step_idx + 1} 步「监控整理」配置为真实执行 (apply)，"
+                            f"但关联任务（{', '.join(dry_tasks[:4])}）当前处于仅出计划 (dry_run) 模式，"
+                            f"触发工作流后将直接移动/重命名网盘文件。"
+                        ),
+                        "suggestion": "若仍需人工审核计划，请将该步骤模式改为「仅出计划 (plan)」，或在「监控整理」页确认无误后再切为正式执行。",
+                        "step_index": step_idx,
+                        "affected_tasks": dry_tasks,
+                        "overlapping_actions": [],
+                    }
+                )
+
+    return conflicts
 
 
 def _current_chain() -> list[int]:

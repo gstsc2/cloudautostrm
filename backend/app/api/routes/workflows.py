@@ -19,6 +19,8 @@ from app.db.session import get_db
 from app.models.workflow import Workflow, WorkflowRun
 from app.schemas.media_post import mask_token
 from app.schemas.workflows import (
+    WorkflowConflictCheckIn,
+    WorkflowConflictOut,
     WorkflowCreateIn,
     WorkflowModuleMetaOut,
     WorkflowOut,
@@ -57,7 +59,7 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
     )
 
 
-def _to_out(row: Workflow) -> WorkflowOut:
+def _to_out(row: Workflow, *, db: Session | None = None) -> WorkflowOut:
     raw_steps = engine.parse_steps(row)
     steps: list[WorkflowStepConfig] = []
     for s in raw_steps:
@@ -70,6 +72,15 @@ def _to_out(row: Workflow) -> WorkflowOut:
                     config=s.get("config") if isinstance(s.get("config"), dict) else {},
                 )
             )
+    conflicts_raw: list[dict[str, Any]] = []
+    if db is not None and bool(row.enabled):
+        conflicts_raw = engine.detect_workflow_conflicts(
+            db,
+            enabled=True,
+            trigger_type=row.trigger_type,
+            crontab=row.crontab,
+            steps=raw_steps,
+        )
     return WorkflowOut(
         id=row.id,
         uid=row.uid,
@@ -83,6 +94,7 @@ def _to_out(row: Workflow) -> WorkflowOut:
         hook_require_new_files=bool(row.hook_require_new_files),
         on_failure=row.on_failure,
         steps=steps,
+        conflicts=[WorkflowConflictOut(**c) for c in conflicts_raw],
         webhook_token=mask_token(row.webhook_token),
         running=engine.is_workflow_running(row.id),
         last_run_at=row.last_run_at,
@@ -134,10 +146,29 @@ def get_modules(current: CurrentUser = Depends(get_current_user)):
     return [WorkflowModuleMetaOut(**m) for m in modules.list_workflow_modules()]
 
 
+@router.post("/check-conflicts", response_model=list[WorkflowConflictOut], dependencies=[Depends(require_permissions(TASK_READ))])
+def check_workflow_conflicts(
+    payload: WorkflowConflictCheckIn,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。"""
+    _ = current
+    conflicts = engine.detect_workflow_conflicts(
+        db,
+        enabled=bool(payload.enabled),
+        trigger_type=payload.trigger_type,
+        crontab=payload.crontab,
+        steps=[s.model_dump() for s in payload.steps],
+        include_disabled=True,
+    )
+    return [WorkflowConflictOut(**c) for c in conflicts]
+
+
 @router.get("", response_model=list[WorkflowOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_workflows(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     rows = db.scalars(select(Workflow).order_by(Workflow.id.desc())).all()
-    return [_to_out(r) for r in rows]
+    return [_to_out(r, db=db) for r in rows]
 
 
 @router.post("", response_model=WorkflowOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -175,7 +206,7 @@ def create_workflow(
     db.commit()
     db.refresh(row)
     _reload_cron_safe()
-    return _to_out(row)
+    return _to_out(row, db=db)
 
 
 @router.get("/{workflow_id:int}", response_model=WorkflowOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -183,7 +214,7 @@ def get_workflow(workflow_id: int, db: Session = Depends(get_db), current: Curre
     row = db.get(Workflow, workflow_id)
     if row is None:
         raise not_found("WORKFLOW_NOT_FOUND", "工作流不存在")
-    return _to_out(row)
+    return _to_out(row, db=db)
 
 
 @router.put("/{workflow_id:int}", response_model=WorkflowOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -234,7 +265,7 @@ def update_workflow(
     db.commit()
     db.refresh(row)
     _reload_cron_safe()
-    return _to_out(row)
+    return _to_out(row, db=db)
 
 
 @router.delete("/{workflow_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -284,7 +315,7 @@ def clone_workflow(
     _audit(db, current, request, action="workflow.clone", target_id=str(cloned.id))
     db.commit()
     db.refresh(cloned)
-    return _to_out(cloned)
+    return _to_out(cloned, db=db)
 
 
 @router.post("/{workflow_id:int}/rotate-token", dependencies=[Depends(require_permissions(TASK_WRITE))])

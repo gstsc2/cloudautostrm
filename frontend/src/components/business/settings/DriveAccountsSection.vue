@@ -896,6 +896,18 @@ async function saveScheduler() {
                 >
                   P{{ account.priority ?? 100 }}
                 </span>
+                <span
+                  v-if="account.config && account.config.dl2_weight !== undefined && account.config.dl2_weight !== null && Number(account.config.dl2_weight) !== 100"
+                  class="inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
+                  :class="
+                    Number(account.config.dl2_weight) === 0
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                  "
+                  title="302 /dl2/ 多账号播放负载均衡权重（0 = 仅故障备胎）"
+                >
+                  {{ Number(account.config.dl2_weight) === 0 ? '仅备胎' : `W${account.config.dl2_weight}` }}
+                </span>
               </div>
               <div class="truncate text-xs text-[hsl(var(--muted-foreground))]">
                 <span>{{ account.profile?.nickname || account.profile?.username || '未命名账号' }}</span>

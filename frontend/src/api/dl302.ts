@@ -32,6 +32,8 @@ export async function patchDL302Config(payload: {
   strm_source_priority?: 'video_first' | 'cas_first' | null
   cas_workers?: number | null
   dl2_strm_drives?: string[] | null
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | null
+  dl2_prefer_cached_account?: boolean | null
   proxy_targets?: Omit<ProxyTarget, 'id'> & { id?: string | null }[] | null
 }) {
   const { data } = await http.patch<DL302Config>('/dl302/config', payload)
@@ -47,6 +49,25 @@ export type Dl2DriveSpecItem = {
   follow_cdn_hop: boolean
   default_ttl: number
   note: string
+}
+
+export type Dl2RoutingAccountItem = {
+  account_id: number
+  account_name: string
+  drive_key: string
+  weight: number
+  selected_count: number
+  success_count: number
+  error_count: number
+  failover_in_count: number
+  error_rate: number
+  avg_resolve_ms: number | null
+  health_score: number
+  in_cooldown: boolean
+  cooldown_remaining_s: number
+  vip_limited: boolean
+  vip_limited_remaining_s: number
+  last_error: string | null
 }
 
 export type Dl2StatsResult = {
@@ -79,6 +100,11 @@ export type Dl2StatsResult = {
   p50_ms: number | null
   p95_ms: number | null
   by_drive: Record<string, { hits: number; misses: number; errors: number }>
+  routing?: {
+    strategy: 'priority' | 'weighted_rr' | 'smart' | string
+    prefer_cached_account: boolean
+    accounts: Dl2RoutingAccountItem[]
+  }
 }
 
 export type Dl2HealthResult = {

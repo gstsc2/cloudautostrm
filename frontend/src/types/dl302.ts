@@ -60,6 +60,7 @@ export type DL302SupportedAccount = {
   credential_mode?: 'cookie' | 'tv_only' | 'missing' | string
   supports_302?: boolean
   supports_cas?: boolean
+  dl2_weight?: number
   unsupported_reason?: string | null
   cas_task?: DL302CASTask | null
 }
@@ -99,6 +100,8 @@ export type DL302Config = {
   strm_source_priority: 'video_first' | 'cas_first'
   cas_workers: number
   dl2_strm_drives?: string[]
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart'
+  dl2_prefer_cached_account?: boolean
   proxy_targets: ProxyTarget[]
   strm_summary: {
     enabled: boolean

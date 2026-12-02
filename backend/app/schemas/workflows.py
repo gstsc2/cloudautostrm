@@ -53,6 +53,24 @@ class WorkflowUpdateIn(BaseModel):
     steps: list[WorkflowStepConfig] | None = Field(default=None, min_length=1)
 
 
+class WorkflowConflictOut(BaseModel):
+    code: Literal["monitor_poll_overlap", "post_actions_duplicate", "mode_override_plan"]
+    severity: Literal["warning", "info"] = "warning"
+    title: str
+    message: str
+    suggestion: str
+    step_index: int | None = None
+    affected_tasks: list[str] = Field(default_factory=list)
+    overlapping_actions: list[str] = Field(default_factory=list)
+
+
+class WorkflowConflictCheckIn(BaseModel):
+    enabled: bool = True
+    trigger_type: Literal["cron", "drama_hook", "webhook", "manual"] = "manual"
+    crontab: str | None = Field(default=None, max_length=64)
+    steps: list[WorkflowStepConfig] = Field(default_factory=list)
+
+
 class WorkflowOut(BaseModel):
     id: int
     uid: str
@@ -66,6 +84,7 @@ class WorkflowOut(BaseModel):
     hook_require_new_files: bool
     on_failure: str
     steps: list[WorkflowStepConfig] = Field(default_factory=list)
+    conflicts: list[WorkflowConflictOut] = Field(default_factory=list)
     webhook_token: str | None = None
     running: bool = False
     last_run_at: datetime | None = None

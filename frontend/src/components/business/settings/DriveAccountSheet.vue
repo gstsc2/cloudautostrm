@@ -60,6 +60,7 @@ const state = reactive({
   enabled: true,
   is_default: false,
   priority: 100,
+  dl2_weight: 100,
   capacity_warning_threshold: 85,
   step: 'pick' as 'pick' | 'config',
   driveKeyword: '',
@@ -563,6 +564,9 @@ function syncState() {
     state.enabled = props.editAccount.enabled
     state.is_default = props.editAccount.is_default
     state.priority = Number(props.editAccount.priority ?? 100) || 100
+    const rawW = loadedConfig.dl2_weight
+    const parsedW = rawW === undefined || rawW === null || rawW === '' ? 100 : Number(rawW)
+    state.dl2_weight = Number.isFinite(parsedW) ? Math.max(0, Math.min(100, Math.round(parsedW))) : 100
     state.capacity_warning_threshold = props.editAccount.capacity_warning_threshold || 85
     return
   }
@@ -573,6 +577,7 @@ function syncState() {
   state.enabled = true
   state.is_default = false
   state.priority = 100
+  state.dl2_weight = 100
   state.capacity_warning_threshold = 85
 }
 
@@ -654,7 +659,10 @@ function handleClose() {
 
 function handleSubmit() {
   const prio = Math.max(1, Math.min(999, Math.round(Number(state.priority) || 100)))
+  const rawWeight = Number(state.dl2_weight)
+  const dl2Weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 100
   const submitConfig = cloneConfig(state.configData)
+  submitConfig.dl2_weight = dl2Weight
   for (const k of MULTI_ROOT_PATH_KEYS) {
     if (k in submitConfig) {
       submitConfig[k] = parseMultiRootForSubmit(submitConfig[k])
@@ -809,7 +817,7 @@ function handleSubmit() {
             <div class="space-y-4">
               <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">状态、优先级与预警</h4>
 
-              <div class="grid gap-4 sm:grid-cols-2">
+              <div class="grid gap-4 sm:grid-cols-3">
                 <div class="space-y-2">
                   <label class="text-sm text-[hsl(var(--muted-foreground))]">选号优先级 (1–999，越小越优先)</label>
                   <Input
@@ -820,7 +828,21 @@ function handleSubmit() {
                     placeholder="100"
                   />
                   <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    同资源多网盘聚合或自动选号时，优先使用数字更小的账号。
+                    转存选号与主备顺序中，数字越小越优先。
+                  </p>
+                </div>
+
+                <div class="space-y-2">
+                  <label class="text-sm text-[hsl(var(--muted-foreground))]">302 播放权重 (0–100)</label>
+                  <Input
+                    v-model="state.dl2_weight"
+                    type="number"
+                    min="0"
+                    max="100"
+                    placeholder="100"
+                  />
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    加权轮询/智能选路分流占比；填 0 表示仅作故障备胎。
                   </p>
                 </div>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -14,11 +14,13 @@ import {
   FolderSync,
   HardDrive,
   History,
+  Info,
   KeyRound,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -29,6 +31,7 @@ import {
 } from 'lucide-vue-next'
 
 import {
+  checkWorkflowConflicts,
   cloneWorkflow,
   createWorkflow,
   deleteWorkflow,
@@ -40,6 +43,7 @@ import {
   runWorkflowNow,
   stopWorkflowNow,
   updateWorkflow,
+  type WorkflowConflict,
   type WorkflowItem,
   type WorkflowModuleMeta,
   type WorkflowOnFailure,
@@ -66,6 +70,7 @@ type EditableStep = {
   // 结构化可视化表单字段（按模块自动映射到 config）
   idsText: string
   mode: string
+  skipPostActions: boolean
   savepath: string
   dirPrefix: string
   pathsText: string
@@ -205,6 +210,7 @@ function configToEditableStep(s: WorkflowStepConfig): EditableStep {
         : s.module === 'strm_scrape'
           ? String(cfg.mode || 'missing_only')
           : '',
+    skipPostActions: Boolean(cfg.skip_post_actions),
     savepath: String(cfg.savepath || '/'),
     dirPrefix: String(cfg.dir_prefix || ''),
     pathsText: paths.join('\n'),
@@ -238,6 +244,7 @@ function editableStepToConfig(st: EditableStep): Record<string, unknown> {
     case 'monitor_organize':
       if (ids.length) cfg.task_ids = ids
       cfg.mode = st.mode === 'plan' ? 'plan' : 'apply'
+      if (st.skipPostActions) cfg.skip_post_actions = true
       break
     case 'refresh_cache':
       if (ids.length) cfg.account_ids = ids
@@ -268,7 +275,10 @@ function editableStepToConfig(st: EditableStep): Record<string, unknown> {
 }
 
 function stepSummaryBadge(st: EditableStep): string {
-  if (st.module === 'monitor_organize') return st.mode === 'plan' ? '仅试运行' : '真实整理'
+  if (st.module === 'monitor_organize') {
+    const base = st.mode === 'plan' ? '仅试运行' : '真实整理'
+    return st.skipPostActions ? `${base} · 接管后置` : base
+  }
   if (st.module === 'strm_scrape') return st.mode === 'overwrite' ? '全量覆盖' : '仅补缺失'
   if (st.module === 'refresh_cache') return st.savepath.trim() || '/'
   if (st.module === 'notify') return st.notifyTitle.trim() || '默认汇总'
@@ -378,11 +388,104 @@ function openEdit(wf: WorkflowItem) {
   editorOpen.value = true
 }
 
+// v2.38.1: 方案 A —— 实时后端冲突预检（防定时重叠、后置重复、绕过仅计划保护）
+const editorConflicts = ref<WorkflowConflict[]>([])
+let conflictCheckTimer: ReturnType<typeof setTimeout> | null = null
+let conflictCheckSeq = 0
+
+function clearConflictTimer() {
+  if (conflictCheckTimer !== null) {
+    window.clearTimeout(conflictCheckTimer)
+    conflictCheckTimer = null
+  }
+}
+
+async function runConflictCheckNow() {
+  if (!editorOpen.value || !form.steps.length) {
+    editorConflicts.value = []
+    return
+  }
+  const parsedSteps: WorkflowStepConfig[] = []
+  for (const s of form.steps) {
+    try {
+      parsedSteps.push({
+        module: s.module,
+        name: s.name || undefined,
+        enabled: s.enabled,
+        config: editableStepToConfig(s),
+      })
+    } catch {
+      return
+    }
+  }
+  const seq = ++conflictCheckSeq
+  try {
+    const res = await checkWorkflowConflicts({
+      enabled: form.enabled,
+      trigger_type: form.trigger_type,
+      crontab: form.trigger_type === 'cron' ? form.crontab.trim() : null,
+      steps: parsedSteps,
+    })
+    if (seq === conflictCheckSeq && editorOpen.value) {
+      editorConflicts.value = res
+    }
+  } catch {
+    // 忽略瞬态预检异常，不阻断编辑
+  }
+}
+
+function scheduleConflictCheck() {
+  clearConflictTimer()
+  if (!editorOpen.value) {
+    editorConflicts.value = []
+    return
+  }
+  conflictCheckTimer = window.setTimeout(() => {
+    conflictCheckTimer = null
+    void runConflictCheckNow()
+  }, 300)
+}
+
+function enableWorkflowTakeover(stepIndex?: number | null) {
+  let changed = false
+  form.steps.forEach((st, idx) => {
+    if (st.module !== 'monitor_organize' || !st.enabled) return
+    if (stepIndex !== undefined && stepIndex !== null && idx !== stepIndex) return
+    st.skipPostActions = true
+    if (st.showRawJson) {
+      try {
+        const obj = JSON.parse(st.rawJsonText || '{}')
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          obj.skip_post_actions = true
+          st.rawJsonText = JSON.stringify(obj, null, 2)
+        }
+      } catch {
+        // ignore invalid raw json
+      }
+    }
+    changed = true
+  })
+  if (changed) {
+    toast.success('已开启工作流接管：将跳过整理任务自带 STRM / NFO / 刷库 / 通知')
+    scheduleConflictCheck()
+  }
+}
+
+watch(
+  () => [editorOpen.value, form.enabled, form.trigger_type, form.crontab, form.steps],
+  () => {
+    scheduleConflictCheck()
+  },
+  { deep: true },
+)
+
+onBeforeUnmount(clearConflictTimer)
+
 function applyRecommendedPreset() {
   const baseSteps: WorkflowStepConfig[] =
     form.trigger_type === 'drama_hook'
       ? [
-          { module: 'monitor_organize', name: '监控整理入库', enabled: true, config: { mode: 'apply' } },
+          { module: 'monitor_organize', name: '监控整理入库', enabled: true, config: { mode: 'apply', skip_post_actions: true } },
           { module: 'strm_generate', name: '生成 STRM', enabled: true, config: {} },
           { module: 'strm_scrape', name: '补齐 NFO 与海报', enabled: true, config: { mode: 'missing_only', download_images: true } },
           { module: 'media_refresh', name: '刷新 Emby/飞牛', enabled: true, config: {} },
@@ -390,7 +493,7 @@ function applyRecommendedPreset() {
         ]
       : [
           { module: 'drama_tasks', name: '执行追剧转存', enabled: true, config: {} },
-          { module: 'monitor_organize', name: '监控整理入库', enabled: true, config: { mode: 'apply' } },
+          { module: 'monitor_organize', name: '监控整理入库', enabled: true, config: { mode: 'apply', skip_post_actions: true } },
           { module: 'strm_generate', name: '生成 STRM', enabled: true, config: {} },
           { module: 'strm_scrape', name: '补齐 NFO 与海报', enabled: true, config: { mode: 'missing_only', download_images: true } },
           { module: 'media_refresh', name: '刷新 Emby/飞牛', enabled: true, config: {} },
@@ -582,8 +685,19 @@ onMounted(loadAll)
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl space-y-3">
+        <!-- v2.38.1: 定位说明横幅（主链路为主、工作流为辅） -->
+        <div class="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
+          <Info class="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
+          <div class="space-y-0.5">
+            <div class="font-semibold">主链路为主、工作流为辅</div>
+            <p class="text-[11px] opacity-90">
+              常规「追剧转存 → 监控整理 → STRM / NFO / 媒体库刷新 / 通知」已由系统原生主链路自动完成，无需重复建定时工作流。仅在需要自定义多步串联、外部 Webhook 触发或按需批量编排时使用本页；如工作流中包含「监控整理」且后续自配了 STRM/刮削/刷库，建议开启步骤内的「工作流接管后置动作」避免重复执行。
+            </p>
+          </div>
+        </div>
+
         <div v-if="!workflows.length && !loading" class="glass-card border-dashed py-16 text-center text-sm text-[hsl(var(--muted-foreground))]">
-          暂无工作流。点击右上角「新建工作流」可一键套用「追剧 → 监控整理 → STRM → 刮削 → 刷库 → 通知」可视化流水线。
+          当前未配置自定义工作流（原生追剧与监控整理主链路正常运行中）。如需自定义编排或外部 Webhook 联动，点击右上角「新建工作流」。
         </div>
 
       <div
@@ -606,6 +720,13 @@ onMounted(loadAll)
               >
                 最近: {{ wf.last_status }}
               </span>
+              <span
+                v-if="wf.conflicts?.length"
+                class="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+              >
+                <AlertTriangle class="h-3 w-3" />
+                {{ wf.conflicts.length }} 项主链路冲突提醒
+              </span>
             </div>
             <p v-if="wf.description" class="text-xs text-[hsl(var(--muted-foreground))]">{{ wf.description }}</p>
             <div class="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
@@ -624,6 +745,15 @@ onMounted(loadAll)
             <div class="pt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
               上次运行：{{ formatTime(wf.last_run_at) }} · 失败策略：{{ wf.on_failure === 'stop' ? '遇错终止' : '继续后续步骤' }}
               <span v-if="wf.trigger_type === 'webhook'"> · Webhook: <code>/api/workflows/webhook/{{ wf.uid }}</code></span>
+            </div>
+            <div
+              v-if="wf.conflicts?.length"
+              class="mt-2 space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+            >
+              <div v-for="(c, ci) in wf.conflicts" :key="ci" class="space-y-0.5">
+                <div class="font-semibold">· {{ c.title }}</div>
+                <div class="opacity-90">{{ c.message }}</div>
+              </div>
             </div>
           </div>
 
@@ -728,6 +858,35 @@ onMounted(loadAll)
             <ul class="list-disc pl-5">
               <li v-for="(w, i) in validationWarnings" :key="i">{{ w }}</li>
             </ul>
+          </div>
+
+          <!-- v2.38.1: 方案 A —— 与原生主链路冲突实时预警 -->
+          <div
+            v-if="editorConflicts.length"
+            class="space-y-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <div class="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              <span>检测到 {{ editorConflicts.length }} 项与原生主链路的潜在冲突</span>
+            </div>
+            <div v-for="(c, ci) in editorConflicts" :key="ci" class="space-y-1 rounded-md border border-amber-500/25 bg-[hsl(var(--card))]/60 p-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold">{{ c.title }}</span>
+                <Button
+                  v-if="c.code === 'post_actions_duplicate'"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 border-amber-500/40 px-2 text-[11px]"
+                  @click="enableWorkflowTakeover(c.step_index)"
+                >
+                  <ShieldCheck class="mr-1 h-3 w-3" />
+                  一键开启工作流接管
+                </Button>
+              </div>
+              <p class="text-[11px] leading-relaxed opacity-95">{{ c.message }}</p>
+              <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">建议：{{ c.suggestion }}</p>
+            </div>
           </div>
 
           <!-- 可视化流程图画布 -->
@@ -850,6 +1009,15 @@ onMounted(loadAll)
                       <option value="apply">真实整理 (apply)</option>
                       <option value="plan">仅生成计划试运行 (plan)</option>
                     </select>
+                  </div>
+                  <div class="sm:col-span-2 flex items-start justify-between gap-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 p-2.5">
+                    <div class="min-w-0">
+                      <div class="font-medium text-[hsl(var(--foreground))]">工作流接管后置动作 (skip_post_actions)</div>
+                      <p class="mt-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                        开启后，由本工作流触发的整理将跳过整理任务自带的 STRM / NFO / 媒体库刷新 / 通知，改由下方工作流步骤统一执行，彻底避免重复触发。
+                      </p>
+                    </div>
+                    <ToggleSwitch v-model="currentStep.skipPostActions" />
                   </div>
                 </template>
 

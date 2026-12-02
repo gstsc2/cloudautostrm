@@ -239,8 +239,10 @@ async function handleStrmReconcile(dryRun: boolean) {
 
 function handleTabSelect(key: 'cas' | 'proxy' | 'dl302' | 'strm' | 'sessions' | 'quality') {
   activeTab.value = key
-  if (key === 'dl302') loadAccelStats()
-  else if (key === 'sessions') loadPlaybackSessions()
+  if (key === 'dl302') {
+    void loadAccelStats()
+    void loadDl2Stats()
+  } else if (key === 'sessions') loadPlaybackSessions()
   else if (key === 'cas') loadCasEngine()
 }
 
@@ -253,6 +255,8 @@ const form = reactive({
   cas_root_dir: '',
   cas_workers: 4,
   dl2_strm_drives: ['cloud189'] as string[],
+  dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart',
+  dl2_prefer_cached_account: true,
   strm_enabled: false,
   strm_mode: 'auto' as 'auto' | 'independent',
   strm_layout: 'account' as 'account' | 'flat',
@@ -261,6 +265,27 @@ const form = reactive({
   strm_include_cas_root_dir: false,
   strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
 })
+
+const DL2_ROUTE_STRATEGY_OPTIONS = [
+  {
+    value: 'priority' as const,
+    label: '固定主备优先',
+    badge: '默认',
+    desc: '按账号默认/优先级顺序固定尝试，主号失效或 401/403/429 时自动故障切换至同网盘备号。',
+  },
+  {
+    value: 'weighted_rr' as const,
+    label: '平滑加权轮询 (SWRR)',
+    badge: '负载均衡',
+    desc: '按各账号播放权重 (0–100) 平滑分摊并发播放压力；权重为 0 的账号仅作故障备胎。',
+  },
+  {
+    value: 'smart' as const,
+    label: '智能最优健康选路',
+    badge: '推荐多号',
+    desc: '结合近期解析耗时、错误率、401/429 冷却及非会员大文件限速自动动态调权，优先走最快健康号。',
+  },
+] as const
 
 const DL2_DRIVE_OPTIONS = [
   { driveType: 'cloud189', route: '/dl2/189', mode: '302 直连', label: '天翼云盘 (189)', note: '网页 Cookie 真 302，>950MB 短路直调 + 下一集自动预热' },
@@ -380,6 +405,11 @@ function applyConfig(data: DL302Config) {
   form.cas_root_dir = String(data.cas_root_dir || '')
   form.cas_workers = Number(data.cas_workers) > 0 ? Number(data.cas_workers) : 4
   form.dl2_strm_drives = Array.isArray(data.dl2_strm_drives) ? [...data.dl2_strm_drives] : ['cloud189']
+  form.dl2_route_strategy =
+    data.dl2_route_strategy === 'weighted_rr' || data.dl2_route_strategy === 'smart'
+      ? data.dl2_route_strategy
+      : 'priority'
+  form.dl2_prefer_cached_account = data.dl2_prefer_cached_account !== false
   form.strm_enabled = Boolean(data.strm_enabled)
   form.strm_mode = data.strm_mode === 'independent' ? 'independent' : 'auto'
   form.strm_layout = data.strm_layout === 'flat' ? 'flat' : 'account'
@@ -680,9 +710,12 @@ async function saveDl302() {
     const data = await patchDL302Config({
       auto_balance: Boolean(form.auto_balance),
       dl2_strm_drives: [...form.dl2_strm_drives],
+      dl2_route_strategy: form.dl2_route_strategy,
+      dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
     })
     applyConfig(data)
-    toast.success('302 与自研 /dl2/ 路由设置已保存（重新同步 STRM 后新前缀生效）')
+    await loadDl2Stats()
+    toast.success('302 与多账号选路设置已保存（选路策略即时生效）')
   } catch (e) {
     toast.error(extractErrorMessage(e, '保存失败'))
   } finally {
@@ -1323,21 +1356,175 @@ onBeforeUnmount(stopPoller)
           </template>
         </SettingCard>
 
-        <SettingCard title="302 设置" description="302 直连解析行为，保存后自动触发 dl302 重载" :icon="Globe">
-          <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-            <div class="min-w-0">
-              <div class="text-sm font-medium text-[hsl(var(--foreground))]">自动均衡</div>
-              <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                开启后：同一驱动多账号时，任意账号能解析播放该路径就自动切换到可用账号并优先复用；关闭后：仅用当前账号解析，失效则直接失败。
-              </p>
+        <SettingCard
+          title="多账号播放选路与负载均衡"
+          description="同一网盘配置多个账号时控制 /dl2/ 播放解析的账号分配、缓存命中优先与自动故障切换（各账号播放权重可在「网盘账号 → 编辑」调整）"
+          :icon="Activity"
+        >
+          <div class="space-y-4">
+            <div class="grid gap-2.5 sm:grid-cols-3">
+              <button
+                v-for="opt in DL2_ROUTE_STRATEGY_OPTIONS"
+                :key="opt.value"
+                type="button"
+                :disabled="!canWrite"
+                class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
+                :class="
+                  form.dl2_route_strategy === opt.value
+                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary))]/40'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 hover:bg-[hsl(var(--muted))]/55'
+                "
+                @click="form.dl2_route_strategy = opt.value"
+              >
+                <div class="flex w-full items-center justify-between gap-1.5">
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="
+                      form.dl2_route_strategy === opt.value
+                        ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
+                        : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                    "
+                  >
+                    {{ opt.badge }}
+                  </span>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
+              </button>
             </div>
-            <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
+
+            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">lsdir 缓存精准命中优先</div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  开启后：若同网盘仅部分账号的目录缓存里存在该文件，直接锁定命中账号组选路，避免对无该文件的账号无效探盘；当多个账号目录结构一致（均命中）时，再按上方选路策略分配。
+                </p>
+              </div>
+              <ToggleSwitch v-model="form.dl2_prefer_cached_account" :disabled="!canWrite" />
+            </div>
+
+            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">自动均衡（历史兼容开关）</div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  开启后保留全局多账号自动故障切换与复用语义；单账号故障时将自动无缝切至其余可用候选账号。
+                </p>
+              </div>
+              <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
+            </div>
+
+            <!-- 实时账号路由健康遥测 -->
+            <div v-if="dl2Stats?.routing?.accounts?.length" class="space-y-2">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span class="font-medium text-[hsl(var(--foreground))]">
+                  实时账号路由状态（{{ dl2Stats.routing.accounts.length }} 个已启用账号 · 故障切换 {{ dl2Stats.failover_switches ?? 0 }} 次）
+                </span>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/drives')"
+                >
+                  去调整账号权重
+                </button>
+              </div>
+              <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
+                <table class="w-full text-left text-xs">
+                  <thead class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    <tr>
+                      <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>
+                      <th class="px-2 py-2 font-medium text-right">权重</th>
+                      <th class="px-2 py-2 font-medium text-right">健康分</th>
+                      <th class="px-2 py-2 font-medium text-right">选中 / 成功</th>
+                      <th class="px-2 py-2 font-medium text-right">均耗时</th>
+                      <th class="px-2.5 py-2 font-medium">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[hsl(var(--border))]">
+                    <tr v-for="acc in dl2Stats.routing.accounts" :key="acc.account_id" class="hover:bg-[hsl(var(--muted))]/25">
+                      <td class="px-2.5 py-1.5">
+                        <div class="flex items-center gap-1.5">
+                          <span class="font-medium text-[hsl(var(--foreground))]">{{ acc.account_name || `#${acc.account_id}` }}</span>
+                          <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ acc.drive_key }}</code>
+                        </div>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums">
+                        <span
+                          v-if="acc.weight === 0"
+                          class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                        >
+                          备胎 (0)
+                        </span>
+                        <span v-else class="font-medium text-[hsl(var(--foreground))]">{{ acc.weight }}</span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums">
+                        <span
+                          class="font-semibold"
+                          :class="
+                            acc.health_score >= 80
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : acc.health_score >= 50
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-red-500'
+                          "
+                        >
+                          {{ acc.health_score }}
+                        </span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
+                        {{ acc.selected_count }} / {{ acc.success_count }}
+                        <span v-if="acc.failover_in_count > 0" class="text-[10px] text-sky-600 dark:text-sky-400">(接管 {{ acc.failover_in_count }})</span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
+                        {{ acc.avg_resolve_ms !== null ? `${acc.avg_resolve_ms} ms` : '-' }}
+                      </td>
+                      <td class="px-2.5 py-1.5">
+                        <div class="flex flex-wrap items-center gap-1">
+                          <span
+                            v-if="acc.in_cooldown"
+                            class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400"
+                            :title="acc.last_error || ''"
+                          >
+                            冷却 {{ acc.cooldown_remaining_s }}s
+                          </span>
+                          <span
+                            v-if="acc.vip_limited"
+                            class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                            :title="acc.last_error || ''"
+                          >
+                            非会员大文件降权 {{ acc.vip_limited_remaining_s }}s
+                          </span>
+                          <span
+                            v-if="!acc.in_cooldown && !acc.vip_limited"
+                            class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                          >
+                            正常
+                          </span>
+                          <span
+                            v-if="acc.error_rate > 0"
+                            class="text-[10px] text-amber-600 dark:text-amber-400"
+                            :title="acc.last_error || ''"
+                          >
+                            错误率 {{ Math.round(acc.error_rate * 100) }}%
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
           <template #footer>
-            <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
-              <Save class="mr-1 h-4 w-4" />
-              {{ savingDl302 ? '保存中...' : '保存 302 设置' }}
-            </Button>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+                <Save class="mr-1 h-4 w-4" />
+                {{ savingDl302 ? '保存中...' : '保存选路与 302 设置' }}
+              </Button>
+              <Button size="sm" variant="outline" @click="loadDl2Stats">
+                <RefreshCw class="mr-1 h-3.5 w-3.5" />
+                刷新路由指标
+              </Button>
+            </div>
           </template>
         </SettingCard>
 

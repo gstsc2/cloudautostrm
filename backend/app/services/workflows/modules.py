@@ -45,6 +45,7 @@ WORKFLOW_MODULES_META: list[dict[str, Any]] = [
         "config_hints": [
             {"key": "task_ids", "label": "整理任务 ID 列表（留空跑全部启用任务）"},
             {"key": "mode", "label": "执行模式：apply（默认）或 plan"},
+            {"key": "skip_post_actions", "label": "工作流接管后置动作（true 时跳过整理任务自带 STRM/NFO/刷库/通知，默认 false）"},
         ],
     },
     {
@@ -195,6 +196,7 @@ def _run_monitor_organize(db: Session, cfg: dict[str, Any], ctx: dict[str, Any])
 
     ids = _int_list(cfg.get("task_ids"))
     mode = "dry_run" if str(cfg.get("mode") or "apply").strip().lower() in ("plan", "dry_run") else "apply"
+    skip_post_actions = bool(cfg.get("skip_post_actions", False))
     stmt = select(MonitorOrganizeTask).where(MonitorOrganizeTask.enabled.is_(True))
     if ids:
         stmt = stmt.where(MonitorOrganizeTask.id.in_(ids))
@@ -211,7 +213,13 @@ def _run_monitor_organize(db: Session, cfg: dict[str, Any], ctx: dict[str, Any])
         if org_runner.is_task_running(task.id, db=db):
             continue
         try:
-            run = org_runner.run_task(db, task, mode=mode)
+            run = org_runner.run_task(
+                db,
+                task,
+                mode=mode,
+                trigger="workflow",
+                skip_post_actions=skip_post_actions,
+            )
             if run.status in ("success", "partial"):
                 ok_cnt += 1
                 task_rel_dirs: list[str] = []
@@ -243,8 +251,15 @@ def _run_monitor_organize(db: Session, cfg: dict[str, Any], ctx: dict[str, Any])
     ctx["organize_targets"] = organize_targets
     return {
         "ok": fail_cnt == 0,
-        "message": f"监控整理({mode})完成：成功 {ok_cnt} / 失败 {fail_cnt}",
-        "detail": {"mode": mode, "total": len(tasks), "ok": ok_cnt, "failed": fail_cnt, "changed_dirs": changed_dirs[:20]},
+        "message": f"监控整理({mode})完成：成功 {ok_cnt} / 失败 {fail_cnt}" + ("（已跳过任务自带后置动作）" if skip_post_actions else ""),
+        "detail": {
+            "mode": mode,
+            "skip_post_actions": skip_post_actions,
+            "total": len(tasks),
+            "ok": ok_cnt,
+            "failed": fail_cnt,
+            "changed_dirs": changed_dirs[:20],
+        },
     }
 
 

@@ -20,6 +20,17 @@ export type WorkflowModuleMeta = {
   config_hints: { key: string; label: string }[]
 }
 
+export type WorkflowConflict = {
+  code: 'monitor_poll_overlap' | 'post_actions_duplicate' | 'mode_override_plan'
+  severity: 'warning' | 'info'
+  title: string
+  message: string
+  suggestion: string
+  step_index?: number | null
+  affected_tasks: string[]
+  overlapping_actions: string[]
+}
+
 export type WorkflowItem = {
   id: number
   uid: string
@@ -33,6 +44,7 @@ export type WorkflowItem = {
   hook_require_new_files: boolean
   on_failure: WorkflowOnFailure
   steps: WorkflowStepConfig[]
+  conflicts?: WorkflowConflict[]
   webhook_token: string | null
   running: boolean
   last_run_at: string | null
@@ -85,6 +97,16 @@ export type WorkflowRunDetail = WorkflowRun & {
 
 export async function fetchWorkflowModules() {
   const { data } = await http.get<WorkflowModuleMeta[]>('/workflows/modules')
+  return data
+}
+
+export async function checkWorkflowConflicts(payload: {
+  enabled?: boolean
+  trigger_type: WorkflowTriggerType
+  crontab?: string | null
+  steps: WorkflowStepConfig[]
+}) {
+  const { data } = await http.post<WorkflowConflict[]>('/workflows/check-conflicts', payload, SILENT)
   return data
 }
 
