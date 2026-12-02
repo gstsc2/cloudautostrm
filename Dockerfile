@@ -15,15 +15,23 @@ RUN pnpm build
 
 # ---------- backend deps ----------
 FROM python:3.13-alpine AS backend-builder
-ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ARG APK_MIRROR=mirrors.aliyun.com
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-RUN sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
-    && apk add --no-cache build-base libffi-dev openssl-dev
+RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
+    && ok=0 \
+    && for mirror in "${APK_MIRROR}" mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn dl-cdn.alpinelinux.org; do \
+         sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
+         && apk add --no-cache build-base libffi-dev openssl-dev && ok=1 && break || true; \
+       done \
+    && rm -f /etc/apk/repositories.orig \
+    && [ "$ok" -eq 1 ]
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements.txt \
+    || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements.txt \
+    || pip install --no-cache-dir --timeout 120 --retries 10 -i https://pypi.org/simple -r /app/backend/requirements.txt
 COPY backend/ /app/backend/
 
 # ---------- test stage (docker build --target test) ----------
@@ -31,7 +39,9 @@ FROM backend-builder AS test
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 COPY backend/requirements-dev.txt /app/backend/requirements-dev.txt
 COPY scripts/ /app/scripts/
-RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements-dev.txt \
+RUN (pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements-dev.txt \
+      || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements-dev.txt \
+      || pip install --no-cache-dir --timeout 120 --retries 10 -i https://pypi.org/simple -r /app/backend/requirements-dev.txt) \
     && mkdir -p /app/backend/data
 ENV XXM_TESTING=1
 WORKDIR /app/backend
@@ -40,23 +50,21 @@ CMD ["python", "-m", "pytest", "-q"]
 # ---------- runtime (nginx + uvicorn) ----------
 FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
-ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ARG APK_MIRROR=mirrors.aliyun.com
 ENV TZ=Asia/Shanghai \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-RUN ( \
-      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
-    ) || ( \
-      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
-    ) || ( \
-      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix \
-    ) \
+RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
+    && ok=0 \
+    && for mirror in "${APK_MIRROR}" mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn dl-cdn.alpinelinux.org; do \
+         sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
+         && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix && ok=1 && break || true; \
+       done \
+    && rm -f /etc/apk/repositories.orig \
+    && [ "$ok" -eq 1 ] \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
     && chmod 700 /app/backend/data /app/backend/data/backups
