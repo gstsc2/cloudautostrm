@@ -120,6 +120,12 @@ def recover_zombie_workflow_runs(
     return recovered
 
 
+def _open_bound_session(db: Session | None) -> Session:
+    if db is not None:
+        return sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)()
+    return SessionLocal()
+
+
 def is_workflow_running(
     workflow_id: int,
     *,
@@ -127,9 +133,9 @@ def is_workflow_running(
     max_run_seconds: float = 600.0,
 ) -> bool:
     wid = int(workflow_id)
-    # 使用独立短事务回收僵尸 run / 过期锁，绝不隐式 commit/rollback 调用方传入的 db
+    # v2.38.2 P1-4: 绑定调用方 db 所在 engine 启独立短事务，既不隐式提交调用方会话又保持多库/测试引擎隔离
     try:
-        with SessionLocal() as sess:
+        with _open_bound_session(db) as sess:
             recovered = recover_zombie_workflow_runs(sess, workflow_id=wid, max_run_seconds=max_run_seconds)
             if recovered:
                 sess.commit()
@@ -142,7 +148,7 @@ def is_workflow_running(
         row = _db_get_active_lock(db, wid)
         if row is not None and (time.time() - float(row.locked_at_epoch or 0.0)) >= max(30.0, float(max_run_seconds or 600.0)):
             try:
-                with SessionLocal() as sess:
+                with _open_bound_session(db) as sess:
                     sess.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
                     sess.commit()
             except Exception as exc:
@@ -489,7 +495,7 @@ def detect_workflow_conflicts(
             sources_by_id[int(src.id)] = src
 
     conflicts: list[dict[str, Any]] = []
-    seen_poll_overlap = False
+    seen_poll_task_ids: set[int] = set()
 
     for step_idx, cfg in org_steps:
         raw_ids = cfg.get("task_ids")
@@ -506,15 +512,21 @@ def detect_workflow_conflicts(
         if not matched:
             continue
 
-        # 1) 定时工作流 vs 监控源自带周期轮询重叠
-        if str(trigger_type or "").strip().lower() == "cron" and not seen_poll_overlap:
-            polling_tasks: list[str] = []
+        step_mode = str(cfg.get("mode") or "apply").strip().lower()
+
+        # 1) 定时工作流 vs 监控源自带周期轮询重叠（按任务维度去重，避免多步骤漏报，且仅纳入真实轮询任务）
+        if str(trigger_type or "").strip().lower() == "cron":
+            polling_descs: list[str] = []
+            polling_names: list[str] = []
             for t in matched:
+                if int(t.id) in seen_poll_task_ids:
+                    continue
                 src = sources_by_id.get(int(t.source_id)) if getattr(t, "source_id", None) else None
                 if src is not None and bool(src.enabled) and int(getattr(src, "poll_seconds", 0) or 0) > 0:
-                    polling_tasks.append(f"{t.name}（源「{src.name}」每 {int(src.poll_seconds)}s 轮询）")
-            if polling_tasks:
-                seen_poll_overlap = True
+                    seen_poll_task_ids.add(int(t.id))
+                    polling_descs.append(f"{t.name}（源「{src.name}」每 {int(src.poll_seconds)}s 轮询）")
+                    polling_names.append(t.name)
+            if polling_descs:
                 conflicts.append(
                     {
                         "code": "monitor_poll_overlap",
@@ -522,18 +534,18 @@ def detect_workflow_conflicts(
                         "title": "定时工作流与监控源原生轮询重叠",
                         "message": (
                             f"工作流启用了定时触发（{crontab or 'cron'}）并包含「监控整理」步骤，"
-                            f"但关联监控源已开启原生周期轮询：{', '.join(polling_tasks[:4])}"
-                            + (f" 等 {len(polling_tasks)} 项" if len(polling_tasks) > 4 else "")
+                            f"但关联监控源已开启原生周期轮询：{', '.join(polling_descs[:4])}"
+                            + (f" 等 {len(polling_descs)} 项" if len(polling_descs) > 4 else "")
                             + "，两条定时通道会重复扫描同一目录。"
                         ),
                         "suggestion": "常规追剧与整理无需再建定时工作流；若希望由工作流统一编排，请将对应监控源轮询间隔设为 0 或停用本工作流。",
                         "step_index": step_idx,
-                        "affected_tasks": [t.name for t in matched],
+                        "affected_tasks": polling_names,
                         "overlapping_actions": [],
                     }
                 )
 
-        # 2) 工作流后续步骤 vs 整理任务自带 post_actions / refresh_config 重复执行
+        # 2) 工作流后续步骤 vs 整理任务自带 post_actions / refresh_config 重复执行（仅 apply 模式会执行后置动作）
         skip_post = bool(cfg.get("skip_post_actions", False))
         downstream_actions: list[str] = []
         for later in step_list[step_idx + 1 :]:
@@ -543,7 +555,7 @@ def detect_workflow_conflicts(
             if mapped and mapped not in downstream_actions:
                 downstream_actions.append(mapped)
 
-        if not skip_post and downstream_actions:
+        if step_mode == "apply" and not skip_post and downstream_actions:
             dup_tasks: list[str] = []
             dup_actions_set: list[str] = []
             for t in matched:
@@ -580,7 +592,6 @@ def detect_workflow_conflicts(
                 )
 
         # 3) 工作流以 apply 模式运行原本处于 dry_run（仅计划）保护态的整理任务
-        step_mode = str(cfg.get("mode") or "apply").strip().lower()
         if step_mode == "apply":
             dry_tasks = [t.name for t in matched if str(getattr(t, "mode", "") or "").strip().lower() == "dry_run"]
             if dry_tasks:

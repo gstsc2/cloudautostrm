@@ -5,6 +5,33 @@
 
 ---
 
+## [v2.38.2] - 2026-12-02（`v2.38.1` 全量复审收口版：5 P1 + 7 P2 + 8 P3 全数闭环，全量 pytest 100% 全绿，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`）。
+>
+> **交付范围（20 项审计发现全数收口）**：
+> 1. **P1 高危修复（5 项）**：
+>    - **`/dl2/` Failover 实际账号缓存键与热直链缓存亲和（P1-1 / P1-2）**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 与 [routes/dl2.py](./backend/app/api/routes/dl2.py) 改为按实际解析成功的账号 ID 写入缓存键（确保 `evict_account_path` 精准逐出死链，流式代理刷链切号同步追踪当前活跃账号），并在非 `nocache` 请求下优先命中候选池热缓存（优先未冷却账号、不推进 SWRR），消除单次播放 `HEAD` + 多段 `Range` 触发 N 倍冷解析与快缓击穿；
+>    - **`dl2_stream_proxy.py` 先建新流再关旧流（P1-3）**：[dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 窗口模式 `_open_segment` 与小区间直传分支均改为先完成 `retry_resp = await client.send(...)` 再关闭旧流，彻底消除刷链重连异常时返回已关流触发 `httpx.StreamClosed`；
+>    - **`is_workflow_running()` 绑定调用方 DB 引擎隔离（P1-4）**：[workflows/engine.py](./backend/app/services/workflows/engine.py) 改为绑定 `db.get_bind()` 启独立短会话，[routes/workflows.py](./backend/app/api/routes/workflows.py) `_to_out()` 透传 `db=db`，修复多库/内存测试库隔离；
+>    - **通知渠道出站 SSRF 防大小写与重定向绕过（P1-5）**：[notifications/settings.py](./backend/app/services/notifications/settings.py) 改用大小写不敏感 `val.lower().startswith(("http://", "https://"))`；[notifications/legacy_notify.py](./backend/app/services/notifications/legacy_notify.py) 为 `go_cqhttp`/`gotify`/`pushdeer`/`chat`/`wecom_app`/`wecom_bot`/`pushme`/`chronocat`/`telegram_bot` 全部补齐发信期 `validate_outbound_url(..., resolve_dns=True)` + `allow_redirects=False`，并对 `TG_PROXY_HOST/PORT` 与 `SMTP_SERVER` 做主机端口安全校验。
+> 2. **P2 中危安全、脱敏与可用性修复（7 项）**：
+>    - **Web Push Fake-IP 兼容与 HTTPS/重定向/代理收口（P2-1）**：[net_safety.py](./backend/app/core/net_safety.py) 仅对真实域名经透明代理 Fake-IP（`198.18.0.0/15`）解析结果放行（字面 IP 与全部内网/回环/元数据仍严禁）；[webpush.py](./backend/app/services/webpush.py) 强制 `https://`、发信期复验、禁重定向（`max_redirects=0`）并继承全局 `notify` 出站代理；
+>    - **备份快照补全 `authorization` 脱敏（P2-2）**：[backup_restore.py](./backend/app/services/backup_restore.py) `_scrub_sqlite_snapshot_secrets` 补齐 `authorization`（123/139 主凭据）并清理死项 `passWord`；
+>    - **出站代理内嵌口令脱敏与探测防重定向（P2-3）**：[core/outbound.py](./backend/app/core/outbound.py) `mask_outbound_proxy_config` 脱敏 `url` 内嵌 `user:pass@` 且保存时自动保留原口令，`test_outbound_proxy` 开启 `resolve_dns=True` + `allow_redirects=False` 并改用 `mask_secrets`；
+>    - **移除 `POST /api/tasks/{task_id}/run` 残留提前 `db.close()`（P2-4）**：[routes/tasks.py](./backend/app/api/routes/tasks.py)；
+>    - **企微 AI 智能体白名单 UI 对齐默认拒绝（P2-5）**：[AgentSettingsPanel.vue](./frontend/src/components/business/agent/AgentSettingsPanel.vue) 与 [api/aiAgent.ts](./frontend/src/api/aiAgent.ts) 修正白名单提示并补齐 `allow_all_users` 显式开关；
+>    - **更新 2 条既有测试过时 mock（P2-6）**：[test_v240_p0_and_playback.py](./backend/tests/test_v240_p0_and_playback.py)、[test_v290_features.py](./backend/tests/test_v290_features.py)；
+>    - **全站 21 个路由文件 119 处审计 IP 统一迁移至 `get_client_ip(request)`（P2-7）**。
+> 3. **P3 边界健壮性收口（8 项）**：
+>    - `detect_workflow_conflicts()` 按任务维度去重多步骤轮询重叠、仅收录真实轮询任务、`plan` 模式不误报 `post_actions_duplicate`；
+>    - `/dl2/` 移除过宽 `"vip"` 关键词、未建缓存备选号不因主号目录缓存提前 404；`cloud139_adapter` 在 `__init__` 初始化 `_refresh_lock` 并修正 `_persist_authorization` 回退账号名；`guangya_adapter` 并发 401 刷新加双检锁；
+>    - `proxy_image_cache` 显式拒绝 `image/svg+xml` 并附加 `X-Content-Type-Options: nosniff`；`login_background` 读路径去同步 DNS 解析（保留写路径 `resolve_dns=True`）；`PUT /api/backup/schedule` 开启 `include_secrets=True` 要求 `USER_WRITE`；`notifications/sender.py` 扩展 `socks5://` 脱敏、`wecom_app` 第二次 POST 加 `try/except`、`wecom_agent` 加 `allow_redirects=False`；`library_migrate` 在 `dst_exists is None` 时准确透出查询失败原因；`routes/subreq.py` 验签前置避免无效 `INSERT`。
+> 4. **验证与基线**：
+>    - 新增 [test_v2382_audit_closure.py](./backend/tests/test_v2382_audit_closure.py)，**全量 `pytest tests -q` 100% 全绿（0 失败）**，OpenAPI **401** 路由，四道静态门禁（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW baseline=223, current=223, new=0`）与 `pnpm build` 全绿。
+
+---
+
 ## [v2.38.1] - 2026-12-02（`/dl2/` 播放侧多账号权重负载均衡 + 智能最优健康选路 + `lsdir` 缓存精准路由 + 工作流防冲突方案 A + 「跨盘/本地同步」移入「网盘」分组，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`），`dl2_weight` 复用 `DriveAccount.config_json`、`dl2_route_strategy`/`dl2_prefer_cached_account` 复用 `DL302Setting.config_kv`、`skip_post_actions` 复用工作流步骤 `config`。

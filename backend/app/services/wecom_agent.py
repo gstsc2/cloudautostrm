@@ -302,11 +302,12 @@ def _get_wecom_access_token(origin: str, corp_id: str, corp_secret: str, timeout
         if hit and now < hit[0]:
             return hit[1]
 
-    validate_outbound_url(origin)
+    validate_outbound_url(origin, resolve_dns=True)
     resp = requests.get(
         f"{origin}/cgi-bin/gettoken",
         params={"corpid": corp_id, "corpsecret": corp_secret},
         timeout=(8, timeout),
+        allow_redirects=False,
     )
     resp.raise_for_status()
     data = resp.json() if resp.text else {}
@@ -372,6 +373,7 @@ def send_wecom_app_text(
                 "safe": 0,
             },
             timeout=(8, timeout),
+            allow_redirects=False,
         )
         resp.raise_for_status()
         res_json = resp.json() if resp.text else {}

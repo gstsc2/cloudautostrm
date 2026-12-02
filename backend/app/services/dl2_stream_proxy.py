@@ -290,11 +290,15 @@ async def _proxy_windowed_stream_response(
                 try:
                     new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
                     if new_url:
+                        next_base = {k: v for k, v in new_hdrs if k and v}
+                        retry_hdrs = dict(next_base)
+                        retry_hdrs["Range"] = f"bytes={s}-{e}"
+                        retry_req = client.build_request("GET", new_url, headers=retry_hdrs)
+                        retry_resp = await client.send(retry_req, stream=True)
+                        # v2.38.2 P1-3: 新流成功建立后再关闭旧流，绝不在建连异常时返回已关流触发 StreamClosed
                         await resp.aclose()
                         cur_url = new_url
-                        cur_base_headers = {k: v for k, v in new_hdrs if k and v}
-                        retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
-                        retry_resp = await client.send(retry_req, stream=True)
+                        cur_base_headers = next_base
                         if retry_resp.status_code in (401, 403, 412) and callable(on_auth_error):
                             on_auth_error()
                         return retry_resp
@@ -650,14 +654,16 @@ async def proxy_stream_response(
         try:
             new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
             if new_url:
-                await up_resp.aclose()
                 retry_hdrs = {k: v for k, v in new_hdrs if k and v}
                 if req_range:
                     retry_hdrs["Range"] = req_range
                 if req_if_range:
                     retry_hdrs["If-Range"] = req_if_range
                 retry_req = client.build_request("GET", new_url, headers=retry_hdrs)
-                up_resp = await client.send(retry_req, stream=True)
+                retry_resp = await client.send(retry_req, stream=True)
+                # v2.38.2 P1-3: 新流成功建连后再关闭旧流，确保后续读取绝不会踩到已关流
+                await up_resp.aclose()
+                up_resp = retry_resp
         except Exception as refresh_exc:
             logger.warning(
                 "dl2 proxy small-range refresh failed drive=%s path=%s err=%s",

@@ -360,7 +360,7 @@ def _mask_notify_urls(text: str) -> str:
         except Exception:
             return "***"
 
-    masked = re.sub(r"https?://[^\s'\"<>)\]]+", _repl, text)
+    masked = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>)\]]+", _repl, text)
     masked = re.sub(r"host=['\"][^'\"]+['\"]", "host='***'", masked)
     return mask_secrets(masked)
 

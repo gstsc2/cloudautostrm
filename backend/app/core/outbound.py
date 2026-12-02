@@ -115,9 +115,15 @@ def load_outbound_proxy_config(db: Session | None = None) -> dict[str, Any]:
 
 
 def mask_outbound_proxy_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    from app.core.net_safety import mask_url_credentials
+
     out = dict(cfg)
+    raw_url = str(out.get("url") or "")
+    masked_url = mask_url_credentials(raw_url)
+    has_embedded_pwd = masked_url != raw_url
+    out["url"] = masked_url
     pwd = str(out.get("password") or "")
-    out["has_password"] = bool(pwd)
+    out["has_password"] = bool(pwd or has_embedded_pwd)
     out["password"] = "***" if pwd else ""
     out["allowed_scopes"] = list(ALLOWED_SCOPES)
     return out
@@ -132,6 +138,11 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
         merged["enabled"] = bool(payload["enabled"])
     if "url" in payload and payload["url"] is not None:
         url = str(payload["url"]).strip()
+        if url and "***@" in url and existing.get("url"):
+            from app.core.net_safety import mask_url_credentials
+
+            if mask_url_credentials(str(existing["url"])) == url:
+                url = str(existing["url"])
         merged["url"] = _normalize_proxy_url(url) if url else ""
     if "username" in payload and payload["username"] is not None:
         merged["username"] = str(payload["username"]).strip()
@@ -287,7 +298,7 @@ def test_outbound_proxy(
         "https://ifconfig.me/ip",
     ]
     for candidate in probe_urls:
-        validate_outbound_url(candidate)
+        validate_outbound_url(candidate, resolve_dns=True)
 
     use_proxy = bool(eff_cfg.get("enabled") and eff_cfg.get("url"))
     proxies = None
@@ -305,6 +316,8 @@ def test_outbound_proxy(
     error_code = ""
     egress_ip = ""
 
+    from app.core.net_safety import mask_secrets, mask_url_credentials
+
     for candidate in probe_urls:
         try:
             resp = requests.get(
@@ -312,7 +325,10 @@ def test_outbound_proxy(
                 proxies=proxies,
                 timeout=timeout_s,
                 headers={"User-Agent": "cloudautostrm/2.6.0"},
+                allow_redirects=False,
             )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                raise requests.exceptions.TooManyRedirects(f"拒绝跟随重定向（HTTP {resp.status_code}）")
             resp.raise_for_status()
             text = (resp.text or "").strip()
             if text.startswith("{"):
@@ -324,7 +340,7 @@ def test_outbound_proxy(
             result = {
                 "ok": True,
                 "mode": "proxy" if use_proxy else "direct",
-                "proxy_url_masked": mask_secret_value(eff_cfg["url"]) if use_proxy else "",
+                "proxy_url_masked": mask_url_credentials(eff_cfg["url"]) if use_proxy else "",
                 "egress_ip": egress_ip,
                 "latency_ms": latency_ms,
                 "probe_url": candidate,
@@ -334,17 +350,17 @@ def test_outbound_proxy(
             return result
         except requests.exceptions.ProxyError as exc:
             error_code = "OUTBOUND_PROXY_UNREACHABLE"
-            last_err = f"出站代理不可达：{mask_secret_value(str(exc))}"
+            last_err = f"出站代理不可达：{mask_secrets(str(exc))}"
             break
         except requests.exceptions.RequestException as exc:
             error_code = "OUTBOUND_PROXY_UNREACHABLE" if use_proxy else "OUTBOUND_DIRECT_FAILED"
-            last_err = mask_secret_value(str(exc))
+            last_err = mask_secrets(str(exc))
 
     latency_ms = int((time.monotonic() - started) * 1000)
     result = {
         "ok": False,
         "mode": "proxy" if use_proxy else "direct",
-        "proxy_url_masked": mask_secret_value(eff_cfg["url"]) if use_proxy else "",
+        "proxy_url_masked": mask_url_credentials(eff_cfg["url"]) if use_proxy else "",
         "egress_ip": "",
         "latency_ms": latency_ms,
         "error_code": error_code or "OUTBOUND_TEST_FAILED",

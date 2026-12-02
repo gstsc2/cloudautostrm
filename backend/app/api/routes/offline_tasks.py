@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.services import audit
@@ -73,7 +74,7 @@ def post_offline_task(
         action="offline_task.create",
         target_type="task",
         target_id=str(task.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -104,7 +105,7 @@ def post_submit_offline_task(
         action="offline_task.submit",
         target_type="task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
     )
@@ -131,7 +132,7 @@ def delete_offline_task(
         action="offline_task.delete",
         target_type="task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -218,7 +219,7 @@ def put_offline_ad_filter_config(
         action="offline_ad_filter.update",
         target_type="system_config",
         target_id="offline_ad_filter",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -247,7 +248,7 @@ def post_run_offline_ad_filter(
             action="offline_ad_filter.run",
             target_type="drive_account",
             target_id=str(res.get("account_name") or ""),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=bool(res.get("ok")),
             detail=f"deleted={res.get('deleted_count')} dirs={res.get('deleted_dirs')}",
@@ -275,7 +276,7 @@ def post_magnet_subscription(
         action="magnet_subscription.create",
         target_type="magnet_subscription",
         target_id=str(item["id"]),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -298,7 +299,7 @@ def patch_magnet_subscription(
         action="magnet_subscription.update",
         target_type="magnet_subscription",
         target_id=str(sub_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -320,7 +321,7 @@ def delete_magnet_subscription_route(
         action="magnet_subscription.delete",
         target_type="magnet_subscription",
         target_id=str(sub_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -345,7 +346,7 @@ def post_run_magnet_subscription(
             action="magnet_subscription.run",
             target_type="magnet_subscription",
             target_id=str(sub_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
             detail=f"submitted={res.get('submitted_count')}",

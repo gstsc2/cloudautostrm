@@ -285,12 +285,18 @@ def is_same_origin(url_a: str | None, url_b: str | None) -> bool:
     return oa is not None and ob is not None and oa == ob
 
 
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
 def _check_ip_allowed(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     allow_private: bool,
     allow_loopback: bool,
+    allow_fake_ip: bool = False,
 ) -> None:
+    if allow_fake_ip and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NETWORK:
+        return
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         raise ValueError(f"禁止访问链路本地或保留地址：{ip_obj}")
     if str(ip_obj) in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254"):
@@ -362,7 +368,9 @@ def validate_outbound_url(
             for info in infos:
                 addr = info[4][0]
                 resolved_ip = ipaddress.ip_address(addr)
-                _check_ip_allowed(resolved_ip, allow_private=allow_priv, allow_loopback=allow_lb)
+                # v2.38.2 P2-1: 真实域名经 Clash/Mihomo 透明代理 Fake-IP (198.18.0.0/15) 解析时放行，
+                # 字面 IP 198.18.x.x 及全部 RFC1918/回环/元数据地址仍严格拦截
+                _check_ip_allowed(resolved_ip, allow_private=allow_priv, allow_loopback=allow_lb, allow_fake_ip=True)
         except ValueError:
             raise
         except OSError:
@@ -638,9 +646,20 @@ _SECRET_TEXT_RE = re.compile(
 )
 
 
-def mask_secrets(text: Any) -> str:
-    """R2-77: 对任意日志/异常文本中的 api_key/key/token/passcode/pwd/secret 值做 *** 脱敏。"""
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+):([^/\s@]+)@")
+
+
+def mask_url_credentials(text: Any) -> str:
+    """将文本或 URL 中内嵌的 scheme://user:pass@ 凭据替换为 scheme://user:***@。"""
     raw = str(text or "")
     if not raw:
         return ""
-    return _SECRET_TEXT_RE.sub(r"\g<prefix>***", raw)
+    return _URL_CRED_RE.sub(r"\1\2:***@", raw)
+
+
+def mask_secrets(text: Any) -> str:
+    """R2-77: 对任意日志/异常文本中的 api_key/key/token/passcode/pwd/secret 值及 URL 内嵌口令做 *** 脱敏。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return _SECRET_TEXT_RE.sub(r"\g<prefix>***", mask_url_credentials(raw))

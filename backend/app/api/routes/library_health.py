@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.errors import not_found
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
@@ -66,7 +67,7 @@ def post_library_health_scan(
         action="library_health.scan",
         target_type="library_health",
         target_id=str(queued.get("job_id") or ""),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"root={body.root}",
@@ -137,7 +138,7 @@ def post_library_health_sync_mediainfo(
             action="library_health.sync_mediainfo",
             target_type="library_health",
             target_id=str(body.root),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=bool(res.get("ok")),
             detail=str(res.get("message") or "")[:200],

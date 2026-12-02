@@ -812,6 +812,11 @@ def submit(
         preview["dry_run"] = True
         return preview
     if not preview["allowed"]:
+        if preview.get("dst_exists") is None:
+            raise bad_request(
+                "MIGRATE_SUBMIT_FAILED",
+                str(preview.get("reason") or f"目标路径状态查询失败，已中止搬迁以防误覆盖：{preview['dst_path']}"),
+            )
         raise bad_request("MIGRATE_DST_EXISTS", f"目标已存在：{preview['dst_path']}（如需覆盖请显式选择 overwrite）")
 
     src_row = _account(db, preview["src_account"])

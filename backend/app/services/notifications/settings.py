@@ -78,7 +78,7 @@ def update_notification_setting(
         merged = merge_preserved_secrets(incoming, existing)
         for key in _NOTIFICATION_URL_KEYS:
             val = str(merged.get(key) or "").strip()
-            if val and (val.startswith("http://") or val.startswith("https://")):
+            if val and val.lower().startswith(("http://", "https://")):
                 try:
                     validate_outbound_url(val, resolve_dns=True)
                 except ValueError as exc:

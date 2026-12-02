@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.services import audit
@@ -67,7 +68,7 @@ def post_library_delete(
         action="library_admin.delete",
         target_type="drive_path",
         target_id=payload.work_path,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -98,7 +99,7 @@ def put_emby_webhook(
         action="library_admin.emby_webhook_update",
         target_type="system_config",
         target_id="emby_webhook",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -146,7 +147,7 @@ def post_library_migrate(
             action="library_migrate.submit",
             target_type="library_work",
             target_id=str(payload.work_path),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
             detail=f"job_id={result.get('job_id')} dst={payload.dst_account_name}",
@@ -179,7 +180,7 @@ def post_library_migrate_cancel(
         action="library_migrate.cancel",
         target_type="library_migrate_job",
         target_id=str(job_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

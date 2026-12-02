@@ -47,6 +47,7 @@ const wecomForm = reactive({
   encoding_aes_key: '',
   api_origin: 'https://qyapi.weixin.qq.com',
   allowed_users_text: '',
+  allow_all_users: false,
   default_touser: '',
   auto_save_links: true,
 })
@@ -66,6 +67,7 @@ function syncWecomForm(d: WecomAgentConfig) {
   wecomForm.encoding_aes_key = d.has_encoding_aes_key ? '***' : ''
   wecomForm.api_origin = d.api_origin || 'https://qyapi.weixin.qq.com'
   wecomForm.allowed_users_text = (d.allowed_users || []).join(', ')
+  wecomForm.allow_all_users = Boolean(d.allow_all_users)
   wecomForm.default_touser = d.default_touser || ''
   wecomForm.auto_save_links = d.auto_save_links ?? true
 }
@@ -135,6 +137,7 @@ async function handleSaveWecom() {
       encoding_aes_key: wecomForm.encoding_aes_key.trim(),
       api_origin: wecomForm.api_origin.trim() || 'https://qyapi.weixin.qq.com',
       allowed_users: wecomForm.allowed_users_text,
+      allow_all_users: wecomForm.allow_all_users,
       default_touser: wecomForm.default_touser.trim(),
       auto_save_links: wecomForm.auto_save_links,
     })
@@ -438,7 +441,7 @@ onMounted(() => void load())
             <Input v-model="wecomForm.encoding_aes_key" type="password" placeholder="43 位加解密密钥" :disabled="!canWrite" class="text-xs" />
           </div>
           <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">允许对话的企微 UserID 白名单（留空不限）</label>
+            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">允许对话的企微 UserID 白名单（留空默认拒绝，建议必填）</label>
             <Input v-model="wecomForm.allowed_users_text" placeholder="逗号分隔，如 user1, user2" :disabled="!canWrite" class="text-xs" />
           </div>
           <div class="space-y-1">
@@ -448,10 +451,19 @@ onMounted(() => void load())
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <label class="inline-flex items-center gap-2 text-xs text-[hsl(var(--foreground))]">
-            <ToggleSwitch v-model="wecomForm.auto_save_links" :disabled="!canWrite" />
-            <span>企微直发磁力/网盘链接自动提交离线或转存</span>
-          </label>
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="inline-flex items-center gap-2 text-xs text-[hsl(var(--foreground))]">
+              <ToggleSwitch v-model="wecomForm.auto_save_links" :disabled="!canWrite" />
+              <span>企微直发磁力/网盘链接自动提交离线或转存</span>
+            </label>
+            <label
+              class="inline-flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300"
+              title="安全防护：关闭时（默认）白名单为空将拒绝所有企微消息；仅在确认内网/私有企业微信环境时可开启"
+            >
+              <ToggleSwitch v-model="wecomForm.allow_all_users" :disabled="!canWrite" />
+              <span>白名单为空时放行全部成员（不推荐）</span>
+            </label>
+          </div>
           <div class="flex items-center gap-2">
             <Button variant="outline" size="sm" :disabled="!canWrite || testingWecom" @click="handleTestWecom">
               <Loader2 v-if="testingWecom" :size="14" class="mr-1.5 animate-spin" />

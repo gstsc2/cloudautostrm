@@ -783,7 +783,6 @@ _VIP_LIMIT_TOKENS: tuple[str, ...] = (
     "code\":254",
     "size limit",
     "oversize",
-    "vip",
     "限速",
 )
 _RATE_OR_AUTH_COOLDOWN_TOKENS: tuple[str, ...] = (
@@ -887,6 +886,12 @@ class _Dl2AccountRouter:
         with self._lock:
             self._states.clear()
             self._swrr.clear()
+
+    def is_in_cooldown(self, account_id: int) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            st = self._states.get(int(account_id))
+            return bool(st is not None and st.cooldown_until > now)
 
     def _get_or_create_unlocked(self, account_id: int, account_name: str = "", drive_key: str = "", weight: int = 100) -> _AccountRouteState:
         st = self._states.get(account_id)
@@ -1846,7 +1851,52 @@ def resolve_for_redirect(
         if c_size and int(c_size) > file_size_hint:
             file_size_hint = int(c_size)
 
+    ua_bucket = ""
+    if spec.ua_bound:
+        ua_norm = str(user_agent or "").strip()
+        ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
+
+    def _make_cache_key(aid: int, size_val: int) -> tuple[Any, ...]:
+        return (
+            (int(aid), clean_path, int(size_val or 0), ua_bucket)
+            if spec.ua_bound
+            else (int(aid), clean_path, int(size_val or 0))
+        )
+
     route_strategy, prefer_cached = get_dl2_routing_policy(db)
+    cache_ttl = min(get_dl2_cache_ttl(), spec.default_ttl)
+
+    # v2.38.2 P1-2: 热直链缓存亲和——非 nocache 请求先查候选池热缓存（优先未冷却账号），
+    # 避免单次播放的 HEAD + 多段 Range 连续推进 SWRR 权重造成 N 倍冷解析与快缓击穿。
+    if not nocache:
+        probe_order = (
+            [a for a in raw_accounts if int(a.id) in cached_hit_ids]
+            + [a for a in raw_accounts if int(a.id) not in cached_hit_ids]
+            if prefer_cached and cached_hit_ids
+            else list(raw_accounts)
+        )
+        cooling_fallback: tuple[DirectLink, str] | None = None
+        for cand_acc in probe_order:
+            cand_id = int(cand_acc.id)
+            _, _, cand_is_dir, cand_size = meta_by_account[cand_id]
+            if cand_is_dir:
+                continue
+            cand_key = _make_cache_key(cand_id, cand_size)
+            hit_link, hit_state = dl2_link_cache.get_with_state(
+                cand_key,
+                consume_prewarm=(not is_head and not from_prewarm),
+            )
+            if hit_link is not None:
+                if not dl2_account_router.is_in_cooldown(cand_id):
+                    return hit_link, hit_state, 0.0, 0.0
+                if cooling_fallback is None:
+                    cooling_fallback = (hit_link, hit_state)
+        if cooling_fallback is not None:
+            return cooling_fallback[0], cooling_fallback[1], 0.0, 0.0
+    else:
+        for acc in raw_accounts:
+            dl2_link_cache.evict_account_path(int(acc.id), clean_path)
+
     accounts = dl2_account_router.order_candidates(
         drive_key,
         raw_accounts,
@@ -1861,28 +1911,11 @@ def resolve_for_redirect(
     account_id = int(account.id)
     candidates, cached_fid, is_dir, cached_size = meta_by_account[account_id]
     if is_dir:
-        # 若主选账号路径为目录，而备选账号中存在同名文件则不提前 404，交由后续候选尝试
-        if not any((not meta_by_account[int(a.id)][2]) and meta_by_account[int(a.id)][1] for a in accounts[1:]):
+        # 仅当所有候选账号在本地缓存中均明确为目录时才提前 404；尚未建缓存的备选号仍需放行探测
+        if all(bool(meta_by_account[int(a.id)][2]) for a in accounts):
             raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
 
-    ua_bucket = ""
-    if spec.ua_bound:
-        ua_norm = str(user_agent or "").strip()
-        ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
-
-    cache_key: tuple[Any, ...] = (
-        (account_id, clean_path, int(cached_size), ua_bucket)
-        if spec.ua_bound
-        else (account_id, clean_path, int(cached_size))
-    )
-    cache_ttl = min(get_dl2_cache_ttl(), spec.default_ttl)
-
-    if not nocache:
-        cached_link, cache_state = dl2_link_cache.get_with_state(cache_key, consume_prewarm=(not is_head and not from_prewarm))
-        if cached_link is not None:
-            return cached_link, cache_state, 0.0, 0.0
-    else:
-        dl2_link_cache.pop(cache_key)
+    cache_key: tuple[Any, ...] = _make_cache_key(account_id, int(cached_size or 0))
 
     def _resolve_for_single_account(acc: DriveAccount, acc_cands: list[str], acc_fid: str | None, acc_size: int) -> DirectLink:
         if drive_key == "189":
@@ -1913,6 +1946,8 @@ def resolve_for_redirect(
                 return rechecked
         primary_exc: Exception | None = None
         link: DirectLink | None = None
+        resolved_account_id = account_id
+        resolved_size = int(cached_size or 0)
         try:
             if is_dir:
                 raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
@@ -1952,6 +1987,8 @@ def resolve_for_redirect(
                     continue
                 try:
                     link = _resolve_for_single_account(backup_acc, b_cands, b_fid, int(b_size or 0))
+                    resolved_account_id = b_id
+                    resolved_size = int(b_size or 0)
                     record_dl2_auth_success(b_id)
                     dl2_account_router.record_outcome(
                         b_id,
@@ -1991,7 +2028,10 @@ def resolve_for_redirect(
         eff_cache_ttl = float(cache_ttl)
         if link.expires_at > 0:
             eff_cache_ttl = min(eff_cache_ttl, max(5.0, link.expires_at - time.time()))
-        dl2_link_cache.set(cache_key, link, ttl_seconds=eff_cache_ttl, from_prewarm=from_prewarm)
+        # v2.38.2 P1-1: 始终按实际解析成功的账号 ID 写缓存键，避免 Failover 写入主选账号错误键导致死链无法逐出
+        actual_account_id = int(link.account_id or resolved_account_id)
+        actual_cache_key = _make_cache_key(actual_account_id, resolved_size)
+        dl2_link_cache.set(actual_cache_key, link, ttl_seconds=eff_cache_ttl, from_prewarm=from_prewarm)
         if from_prewarm:
             dl2_stats.record_prewarm_populated(1)
         return link

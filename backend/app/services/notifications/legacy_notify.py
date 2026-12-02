@@ -115,6 +115,38 @@ def _result(channel: str, ok: bool, error: str | None = None) -> dict[str, objec
     return {"channel": channel, "ok": ok, "error": error}
 
 
+def _check_outbound_url(url: str) -> str | None:
+    """v2.38.2 P1-5: 发信期二次出站 SSRF 校验（含 DNS 解析校验）。"""
+    try:
+        from app.core.net_safety import validate_outbound_url
+
+        validate_outbound_url(str(url or "").strip(), resolve_dns=True)
+        return None
+    except ValueError as exc:
+        return f"出站地址不安全：{exc}"
+
+
+def _check_host_port(host_raw: str, default_port: int = 80) -> str | None:
+    """校验纯主机名或 host:port（供 TG 代理与 SMTP 服务器防 SSRF 复用）。"""
+    raw = str(host_raw or "").strip()
+    if not raw:
+        return "主机名不能为空"
+    candidate = raw if "://" in raw else f"http://{raw}"
+    try:
+        from urllib.parse import urlparse
+        from app.core.net_safety import validate_outbound_url
+
+        p = urlparse(candidate)
+        host = (p.hostname or "").strip()
+        port = p.port or default_port
+        if not host:
+            return "主机名格式无效"
+        validate_outbound_url(f"http://{host}:{int(port)}", resolve_dns=True)
+        return None
+    except ValueError as exc:
+        return f"目标地址不安全：{exc}"
+
+
 def bark(title: str, content: str) -> dict[str, object]:
     if not push_config.get("BARK_PUSH"):
         return _result("bark", False, "not_configured")
@@ -221,8 +253,11 @@ def go_cqhttp(title: str, content: str) -> dict[str, object]:
     else:
         return _result("gocqhttp", False, "invalid_url")
 
+    err = _check_outbound_url(url)
+    if err:
+        return _result("gocqhttp", False, err)
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("gocqhttp", False, str(exc))
     ok = response.get("status") == "ok"
@@ -234,10 +269,13 @@ def gotify(title: str, content: str) -> dict[str, object]:
         return _result("gotify", False, "not_configured")
 
     url = f"{push_config.get('GOTIFY_URL')}/message?token={push_config.get('GOTIFY_TOKEN')}"
+    err = _check_outbound_url(url)
+    if err:
+        return _result("gotify", False, err)
     headers = {"Content-Type": "application/json"}
     data = {"title": title, "message": content, "priority": push_config.get("GOTIFY_PRIORITY")}
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("gotify", False, str(exc))
     ok = bool(response.get("id"))
@@ -278,9 +316,12 @@ def pushdeer(title: str, content: str) -> dict[str, object]:
         return _result("pushdeer", False, "not_configured")
 
     url = push_config.get("DEER_URL") or "https://api2.pushdeer.com/message/push"
+    err = _check_outbound_url(url)
+    if err:
+        return _result("pushdeer", False, err)
     data = {"pushkey": push_config.get("DEER_KEY"), "text": title, "desp": content, "type": "markdown"}
     try:
-        response = requests.post(url=url, data=data, timeout=15).json()
+        response = requests.post(url=url, data=data, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("pushdeer", False, str(exc))
     ok = response.get("code") == 0
@@ -292,10 +333,13 @@ def chat(title: str, content: str) -> dict[str, object]:
         return _result("synology_chat", False, "not_configured")
 
     url = push_config.get("CHAT_URL")
+    err = _check_outbound_url(url)
+    if err:
+        return _result("synology_chat", False, err)
     headers = {"Content-Type": "application/json"}
     data = {"token": push_config.get("CHAT_TOKEN"), "text": f"{title}\n{content}"}
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("synology_chat", False, str(exc))
     ok = bool(response.get("success"))
@@ -363,14 +407,17 @@ def wecom_app(title: str, content: str) -> dict[str, object]:
     if not push_config.get("QYWX_AM"):
         return _result("wecom_app", False, "not_configured")
 
-    origin = push_config.get("QYWX_ORIGIN") or "https://qyapi.weixin.qq.com"
+    origin = str(push_config.get("QYWX_ORIGIN") or "https://qyapi.weixin.qq.com").rstrip("/")
+    err = _check_outbound_url(origin)
+    if err:
+        return _result("wecom_app", False, err)
     parts = [(item or "").strip() for item in str(push_config.get("QYWX_AM") or "").split(",")]
     if len(parts) != 4 or not all(parts):
         return _result("wecom_app", False, "invalid_QYWX_AM")
     corpid, corpsecret, agentid, touser = parts
     token_url = f"{origin}/cgi-bin/gettoken?corpid={corpid}&corpsecret={corpsecret}"
     try:
-        token_resp = requests.get(token_url, timeout=15).json()
+        token_resp = requests.get(token_url, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("wecom_app", False, str(exc))
     access_token = token_resp.get("access_token")
@@ -385,7 +432,10 @@ def wecom_app(title: str, content: str) -> dict[str, object]:
         "text": {"content": f"{title}\n\n{content}"},
         "safe": 0,
     }
-    response = requests.post(send_url, data=json.dumps(data), timeout=15).json()
+    try:
+        response = requests.post(send_url, data=json.dumps(data), timeout=15, allow_redirects=False).json()
+    except Exception as exc:
+        return _result("wecom_app", False, str(exc))
     ok = response.get("errcode") == 0
     return _result("wecom_app", ok, None if ok else json.dumps(response, ensure_ascii=False))
 
@@ -395,10 +445,13 @@ def wecom_bot(title: str, content: str) -> dict[str, object]:
         return _result("wecom_bot", False, "not_configured")
 
     url = push_config.get("QYWX_KEY")
+    err = _check_outbound_url(url)
+    if err:
+        return _result("wecom_bot", False, err)
     headers = {"Content-Type": "application/json"}
     data = {"msgtype": "text", "text": {"content": f"{title}\n\n{content}"}}
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("wecom_bot", False, str(exc))
     ok = response.get("errcode") == 0
@@ -410,6 +463,9 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
         return _result("telegram", False, "not_configured")
 
     tg_api_host = push_config.get("TG_API_HOST") or "https://api.telegram.org"
+    err = _check_outbound_url(tg_api_host)
+    if err:
+        return _result("telegram", False, err)
     token = push_config.get("TG_BOT_TOKEN")
     chat_id = push_config.get("TG_USER_ID")
     proxy_host = push_config.get("TG_PROXY_HOST")
@@ -422,9 +478,18 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
             scheme, host_only = host_raw.split("://", 1)
         else:
             scheme, host_only = "http", host_raw
-        proxy_url = f"{scheme}://{host_only}:{proxy_port}"
+        if scheme.lower() not in ("http", "https", "socks5", "socks5h"):
+            return _result("telegram", False, f"不支持的代理协议：{scheme}")
+        try:
+            port_int = int(str(proxy_port).strip())
+        except (TypeError, ValueError):
+            return _result("telegram", False, "代理端口无效")
+        perr = _check_host_port(f"{host_only}:{port_int}", default_port=port_int)
+        if perr:
+            return _result("telegram", False, perr)
+        proxy_url = f"{scheme}://{host_only}:{port_int}"
         if proxy_auth:
-            proxy_url = f"{scheme}://{proxy_auth}@{host_only}:{proxy_port}"
+            proxy_url = f"{scheme}://{proxy_auth}@{host_only}:{port_int}"
         proxies = {"http": proxy_url, "https": proxy_url}
     else:
         proxies = None
@@ -473,6 +538,9 @@ def smtp(title: str, content: str) -> dict[str, object]:
 
     smtp_server = push_config.get("SMTP_SERVER")
     smtp_ssl = str(push_config.get("SMTP_SSL")).lower() == "true"
+    serr = _check_host_port(str(smtp_server or ""), default_port=(465 if smtp_ssl else 25))
+    if serr:
+        return _result("smtp", False, serr)
     smtp_email = push_config.get("SMTP_EMAIL")
     smtp_password = push_config.get("SMTP_PASSWORD")
     smtp_name = push_config.get("SMTP_NAME")
@@ -502,6 +570,9 @@ def pushme(title: str, content: str) -> dict[str, object]:
         return _result("pushme", False, "not_configured")
 
     url = push_config.get("PUSHME_URL") or "https://push.i-i.me"
+    err = _check_outbound_url(url)
+    if err:
+        return _result("pushme", False, err)
     data = {
         "push_key": push_config.get("PUSHME_KEY"),
         "title": title,
@@ -510,7 +581,7 @@ def pushme(title: str, content: str) -> dict[str, object]:
         "type": push_config.get("type"),
     }
     try:
-        response = requests.get(url=url, params=data, timeout=15).json()
+        response = requests.get(url=url, params=data, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("pushme", False, str(exc))
     ok = response.get("code") == 0
@@ -522,6 +593,9 @@ def chronocat(title: str, content: str) -> dict[str, object]:
         return _result("chronocat", False, "not_configured")
 
     url = push_config.get("CHRONOCAT_URL")
+    err = _check_outbound_url(url)
+    if err:
+        return _result("chronocat", False, err)
     headers = {"Content-Type": "application/json"}
     data = {
         "token": push_config.get("CHRONOCAT_TOKEN"),
@@ -529,7 +603,7 @@ def chronocat(title: str, content: str) -> dict[str, object]:
         "text": f"{title}\n\n{content}",
     }
     try:
-        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15).json()
+        response = requests.post(url=url, data=json.dumps(data), headers=headers, timeout=15, allow_redirects=False).json()
     except Exception as exc:
         return _result("chronocat", False, str(exc))
     ok = response.get("code") == 0

@@ -237,7 +237,7 @@ def test_r2_17_and_r2_18_three_step_workflow_green_and_zero_scan_fails(db_sessio
     monkeypatch.setattr(
         org_runner,
         "run_task",
-        lambda db, task, mode="apply": SimpleNamespace(
+        lambda db, task, mode="apply", **kwargs: SimpleNamespace(
             status="success",
             items=[SimpleNamespace(status="applied", target_dir="沙丘2 (2024)")],
         ),

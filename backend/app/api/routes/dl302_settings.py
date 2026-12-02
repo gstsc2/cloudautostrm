@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.errors import unauthorized
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.core.settings import settings
@@ -109,7 +110,7 @@ def patch_dl302_config(
         action="dl302.config.update",
         target_type="dl302_setting",
         target_id="config",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -193,7 +194,7 @@ def post_dl302_strm_generate(
             action="dl302.strm.generate",
             target_type="dl302_setting",
             target_id="config",
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=False,
             detail="skipped=strm_disabled",
@@ -219,7 +220,7 @@ def post_dl302_strm_generate(
         action="dl302.strm.generate",
         target_type="dl302_setting",
         target_id="config",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(result.get("ok")),
         detail=f"mode={result.get('mode') or payload.mode or ''}",
@@ -255,7 +256,7 @@ def post_dl302_strm_health_check(
         action="dl302.strm.health_check",
         target_type="dl302_setting",
         target_id="strm",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"checked={res.get('checked')} broken={res.get('broken')} healed={res.get('healed')}",
@@ -324,7 +325,7 @@ def post_dl302_strm_rewrite_prefix(
         action="dl302.strm.rewrite_prefix",
         target_type="dl302_setting",
         target_id="strm",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"dry_run={payload.dry_run} changed={res.get('changed', 0)}",
@@ -351,7 +352,7 @@ def post_dl302_strm_reconcile(
         action="dl302.strm.reconcile",
         target_type="dl302_setting",
         target_id="strm",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"dry_run={dry_run} orphans={res.get('orphan_count', 0)} trashed={res.get('trashed_count', 0)}",
@@ -474,7 +475,7 @@ def post_dl302_three_way_repair(
         action=f"dl302.reconcile.{payload.action}",
         target_type="dl302_setting",
         target_id="strm",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:200],
@@ -509,7 +510,7 @@ def post_dl302_strm_sync(
         action=f"dl302.strm.sync.{body.mode}",
         target_type="dl302_setting",
         target_id="strm",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"mode={body.mode} added={res.get('added', 0)} updated={res.get('updated', 0)} pruned={res.get('pruned', 0)}",
@@ -582,7 +583,7 @@ def post_dl302_cas_task(
             action="dl302.cas.submit",
             target_type="drive_account",
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
             detail=f"task_id={task.get('task_id')}",
@@ -696,7 +697,7 @@ def post_dl302_cas_task_pause(
         action="dl302.cas.pause",
         target_type="dl302_cas_task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -718,7 +719,7 @@ def post_dl302_cas_task_resume(
         action="dl302.cas.resume",
         target_type="dl302_cas_task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -740,7 +741,7 @@ def post_dl302_cas_task_cancel(
         action="dl302.cas.cancel",
         target_type="dl302_cas_task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -771,7 +772,7 @@ def post_dl302_cas_tasks_purge(
         action="dl302.cas.purge",
         target_type="dl302_cas_task",
         target_id=str(payload.account_id) if (payload and payload.account_id is not None) else "all",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"deleted_tasks={result.get('deleted_tasks', 0)} statuses={result.get('statuses')}",
@@ -794,7 +795,7 @@ def delete_dl302_cas_task_route(
         action="dl302.cas.delete",
         target_type="dl302_cas_task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -833,7 +834,7 @@ def post_dl302_strm_backfill_nfo(
         action="dl302.strm.backfill_nfo",
         target_type="strm",
         target_id=body.dir_prefix or "all",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok", True)),
     )

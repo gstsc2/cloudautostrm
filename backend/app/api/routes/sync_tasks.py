@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
+from app.core.net_safety import get_client_ip
 from app.core.errors import ApiError
 from app.core.permissions import SYNC_READ, SYNC_RUN, SYNC_WRITE
 from app.db.session import SessionLocal, get_db
@@ -193,7 +194,7 @@ def post_cancel_sync_execution(
             action="sync_task.execution.cancel",
             target_type="sync_execution",
             target_id=str(sync_execution_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
             detail=execution.cancel_message,
@@ -260,7 +261,7 @@ def post_sync_task(request: Request, payload: SyncTaskCreateIn, current: Current
         action="sync_task.create",
         target_type="sync_task",
         target_id=str(task.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -279,7 +280,7 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
         action="sync_task.update",
         target_type="sync_task",
         target_id=str(sync_task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -298,7 +299,7 @@ def delete_sync_task_by_id(request: Request, sync_task_id: int, current: Current
         action="sync_task.delete",
         target_type="sync_task",
         target_id=str(sync_task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -474,7 +475,7 @@ def post_run_sync_task(
             "sync run request sync_task_id=%s user_id=%s ip=%s override=%s",
             int(sync_task_id),
             int(getattr(current.user, "id", 0) or 0),
-            request.client.host if request.client else None,
+            get_client_ip(request),
             json.dumps(override, ensure_ascii=False) if override else None,
         )
     running = (
@@ -497,7 +498,7 @@ def post_run_sync_task(
         strategy_override=override,
         audit_actor=current.user,
         audit_source=audit.SOURCE_MANUAL,
-        audit_ip=request.client.host if request.client else None,
+        audit_ip=get_client_ip(request),
     )
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
@@ -671,7 +672,7 @@ def post_run_sync_task_stream(
 ):
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
-    audit_ip = request.client.host if request.client else None
+    audit_ip = get_client_ip(request)
     init_payload = {"sync_task_id": int(sync_task_id), "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
     with SessionLocal() as adb:
         running = (
@@ -712,7 +713,7 @@ def post_run_sync_task_stream(
                     "sync run(stream) start sync_task_id=%s user_id=%s ip=%s override=%s",
                     int(sync_task_id),
                     actor_user_id,
-                    request.client.host if request.client else None,
+                    get_client_ip(request),
                     json.dumps(override, ensure_ascii=False) if override else None,
                 )
             with SessionLocal() as wdb:

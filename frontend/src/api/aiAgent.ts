@@ -198,6 +198,7 @@ export interface WecomAgentConfig {
   agent_id: string
   api_origin: string
   allowed_users: string[]
+  allow_all_users?: boolean
   default_touser: string
   auto_save_links: boolean
   has_corp_secret: boolean
@@ -224,6 +225,7 @@ export async function updateWecomAgentConfig(payload: {
   encoding_aes_key?: string
   api_origin?: string
   allowed_users?: string[] | string
+  allow_all_users?: boolean
   default_touser?: string
   auto_save_links?: boolean
 }) {

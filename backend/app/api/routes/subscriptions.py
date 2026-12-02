@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.errors import not_found
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
@@ -37,7 +38,7 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
         action=action,
         target_type=target_type,
         target_id=target_id,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

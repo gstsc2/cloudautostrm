@@ -241,12 +241,13 @@ class GuangyaClientLite:
             merged_headers.update(headers)
         if self._throttle_fn is not None:
             self._throttle_fn()
+        used_token = self.token
         if self._request_fn is not None:
             response = self._request_fn(method, url, session=self._session, headers=merged_headers, timeout=timeout, **kwargs)
         else:
             response = self._session.request(method=method, url=url, headers=merged_headers, timeout=timeout, **kwargs)
         if response.status_code == 401 and retry_on_401 and self.refresh_token_value:
-            self.refresh_token()
+            self.refresh_token(failed_access_token=used_token)
             merged_headers["traceparent"] = generate_traceparent()
             if self._throttle_fn is not None:
                 self._throttle_fn()
@@ -342,8 +343,11 @@ class GuangyaClientLite:
             self.refresh_token_value = _clean_text(payload.get("refresh_token") or self.refresh_token_value)
         return payload
 
-    def refresh_token(self, refresh_token: str | None = None) -> dict[str, Any]:
+    def refresh_token(self, refresh_token: str | None = None, *, failed_access_token: str | None = None) -> dict[str, Any]:
         with self._refresh_lock:
+            # v2.38.2 P3-3: 并发 401 双检锁——若前序线程已刷新出新 token 则直接复用，避免重复刷新
+            if failed_access_token and self.token and self.token != failed_access_token:
+                return {"access_token": self.token, "reused": True}
             token = _clean_text(refresh_token or self.refresh_token_value)
             if not token:
                 raise RuntimeError("无可用的 refresh_token")

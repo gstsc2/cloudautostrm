@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.38.1"
+    "version": "v2.38.2"
   },
   "paths": {
     "/api/auth/login-background": {

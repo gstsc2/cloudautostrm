@@ -85,8 +85,8 @@ def subscribe_push(
     ep = str(endpoint or "").strip()
     k_p256 = str(p256dh or "").strip()
     k_auth = str(auth or "").strip()
-    if not ep.startswith(("https://", "http://")) or len(ep) > 512:
-        raise bad_request("WEBPUSH_SUBSCRIPTION_INVALID", "推送 endpoint 必须为合法 URL 且长度不超过 512")
+    if not ep.lower().startswith("https://") or len(ep) > 512:
+        raise bad_request("WEBPUSH_SUBSCRIPTION_INVALID", "推送 endpoint 必须为合法 https:// URL 且长度不超过 512")
     try:
         from app.core.net_safety import validate_outbound_url
 
@@ -141,16 +141,33 @@ def _call_pywebpush(
     vapid_private_key: str,
     vapid_claims: dict[str, str],
 ) -> None:
+    import requests
     from pywebpush import webpush
 
-    webpush(
-        subscription_info=subscription_info,
-        data=data_json,
-        vapid_private_key=vapid_private_key,
-        vapid_claims=vapid_claims,
-        ttl=86400,
-        timeout=10,
-    )
+    from app.core.net_safety import validate_outbound_url
+    from app.core.outbound import apply_outbound_proxies
+
+    endpoint = str(subscription_info.get("endpoint") or "").strip()
+    if not endpoint.lower().startswith("https://"):
+        raise ValueError("Web Push endpoint 必须使用 https://")
+    validate_outbound_url(endpoint, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
+
+    # v2.38.2 P2-1: 发信期禁用重定向并继承全局 notify 出站代理
+    sess = requests.Session()
+    sess.max_redirects = 0
+    apply_outbound_proxies(sess, "notify", target_url=endpoint)
+    try:
+        webpush(
+            subscription_info=subscription_info,
+            data=data_json,
+            vapid_private_key=vapid_private_key,
+            vapid_claims=vapid_claims,
+            ttl=86400,
+            timeout=10,
+            requests_session=sess,
+        )
+    finally:
+        sess.close()
 
 
 def send_webpush_to_all(

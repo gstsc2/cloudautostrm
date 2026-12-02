@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request, forbidden, not_found, unauthorized
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
@@ -53,7 +54,7 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
         action=action,
         target_type="workflow",
         target_id=target_id,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -96,7 +97,7 @@ def _to_out(row: Workflow, *, db: Session | None = None) -> WorkflowOut:
         steps=steps,
         conflicts=[WorkflowConflictOut(**c) for c in conflicts_raw],
         webhook_token=mask_token(row.webhook_token),
-        running=engine.is_workflow_running(row.id),
+        running=engine.is_workflow_running(row.id, db=db),
         last_run_at=row.last_run_at,
         last_status=row.last_status,
         created_at=row.created_at,

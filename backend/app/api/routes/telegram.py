@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
-from app.core.net_safety import is_masked_secret_placeholder
+from app.core.net_safety import is_masked_secret_placeholder, get_client_ip
 from app.core.permissions import NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
@@ -199,7 +199,7 @@ def put_telegram_bot_config_api(
         action="telegram.bot.config.update",
         target_type="telegram_bot",
         target_id="default",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -428,7 +428,7 @@ def put_tg_user_monitor_config_api(
         action="telegram.user_monitor.config.update",
         target_type="telegram_user_monitor",
         target_id="default",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -480,7 +480,7 @@ def post_tg_user_auth_verify(
             action="telegram.user_monitor.login",
             target_type="telegram_user_monitor",
             target_id="default",
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
         )
@@ -502,7 +502,7 @@ def post_tg_user_auth_logout(
         action="telegram.user_monitor.logout",
         target_type="telegram_user_monitor",
         target_id="default",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

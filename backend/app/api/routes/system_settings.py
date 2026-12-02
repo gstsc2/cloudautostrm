@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
@@ -47,7 +48,7 @@ def patch_save_rule_config(
         action="system_settings.save_rules.update",
         target_type="system_config",
         target_id="save_rules",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -89,7 +90,7 @@ def put_login_background_settings(
         action="system_settings.login_background.update",
         target_type="system_config",
         target_id="login_background",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"mode={data['mode']} category={data['douban_category']} urls={len(data['custom_urls'])}",

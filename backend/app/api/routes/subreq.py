@@ -6,6 +6,7 @@ import hmac
 import json
 
 from fastapi import APIRouter, Depends, Header, Query, Request
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -13,7 +14,7 @@ from app.core.errors import bad_request, forbidden, not_found
 from app.core.net_safety import get_client_ip
 from app.core.permissions import SUBREQ_READ, SUBREQ_WRITE
 from app.db.session import get_db
-from app.models.subreq import SubreqRequest
+from app.models.subreq import SubreqChannelState, SubreqRequest
 from app.schemas.subreq import (
     SubreqApproveIn,
     SubreqChannelOut,
@@ -217,9 +218,10 @@ def subreq_inbound_webhook(
     """
     if not subreq_service.get_subreq_settings(db).get("enabled", True):
         raise bad_request("SUBREQ_GLOBAL_DISABLED", "订阅请求总开关已关闭")
-    ch = subreq_service.get_or_create_channel(db, channel)
-    if not ch.enabled:
-        raise bad_request("SUBREQ_CHANNEL_DISABLED", f"通道 {ch.channel} 未启用")
+    ch_key = str(channel or "").strip().lower()
+    ch = db.execute(select(SubreqChannelState).where(SubreqChannelState.channel == ch_key)).scalars().first()
+    if ch is None:
+        raise forbidden("SUBREQ_WEBHOOK_FORBIDDEN", "Webhook 密钥未配置或不匹配")
     cfg = {}
     if ch.config_json:
         try:
@@ -230,6 +232,8 @@ def subreq_inbound_webhook(
     provided_secret = str(x_subreq_secret or secret or payload.get("secret") or "").strip()
     if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
         raise forbidden("SUBREQ_WEBHOOK_FORBIDDEN", "Webhook 密钥未配置或不匹配")
+    if not ch.enabled:
+        raise bad_request("SUBREQ_CHANNEL_DISABLED", f"通道 {ch.channel} 未启用")
 
     row = subreq_service.ingest_subreq_webhook(db, channel=ch.channel, payload=payload)
     if row is None:

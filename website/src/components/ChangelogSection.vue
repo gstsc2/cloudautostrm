@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.38.2',
+    tag: '全量复审 20 项缺陷清零收口',
+    title: 'v2.38.1 全量复审闭环（5 P1 + 7 P2 + 8 P3）：/dl2/ Failover 缓存键与热链亲和 + SSRF/Fake-IP/脱敏全面加固（零新迁移）',
+    highlights: [
+      'P1 播放与工作流/SSRF 修复：/dl2/ 按实际解析账号写入缓存键并在 SWRR/Smart 优先命中未冷却热缓存（消除 HEAD+Range 冷解析放大）；dl2_stream_proxy.py 刷链先建新流再关旧流防 StreamClosed；is_workflow_running() 绑定调用方 DB 引擎；8 个通知渠道补全发信期 DNS 复验与 allow_redirects=False',
+      'P2/P3 安全脱敏与边界加固：Web Push 放行域名透明代理 Fake-IP（198.18.0.0/15）并强制 https:// 与禁重定向；备份快照与出站代理补全 authorization 及内嵌口令脱敏；企微白名单 UI 对齐默认拒绝并补全 allow_all_users 开关；全站 21 路由 119 处审计 IP 统一 get_client_ip(request)；图片代理禁 SVG + nosniff',
+      '全仓质量验证：新增 test_v2382_audit_closure.py，全量 pytest tests -q 100% 全绿（0 失败），四道静态门禁（F823/错误目录/跨模块/吞错 baseline=223, new=0）与前端构建全绿，OpenAPI 保持 401 路由',
+    ],
+  },
+  {
     version: 'v2.38.1',
     tag: '302 多号负载均衡 & 工作流防冲突',
     title: '/dl2/ 多账号权重负载均衡与智能最优选路 + 工作流防冲突方案 A + 「跨盘/本地同步」归入「网盘」分组（零新迁移）',
@@ -250,7 +260,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.38.1）
+                更新记录（最新 v2.38.2）
               </h2>
             </div>
             <button

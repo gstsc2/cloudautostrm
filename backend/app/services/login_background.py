@@ -91,7 +91,7 @@ def _wrap_douban_proxy(url: str) -> str:
     return text
 
 
-def validate_background_image_url(raw: str) -> str:
+def validate_background_image_url(raw: str, *, resolve_dns: bool = False) -> str:
     """校验自定义登录页背景图片 URL：支持安全站内相对路径或外链 http(s) 地址。"""
     text = str(raw or "").strip()
     if not text:
@@ -102,7 +102,7 @@ def validate_background_image_url(raw: str) -> str:
         if text.startswith("//") or ".." in text or "\n" in text or "\r" in text:
             raise ValueError(f"非法站内路径：{text}")
         return text
-    return validate_outbound_url(text, resolve_dns=True)
+    return validate_outbound_url(text, resolve_dns=resolve_dns)
 
 
 def normalize_login_background_config(raw: dict[str, Any] | None, *, strict: bool = False) -> dict[str, Any]:
@@ -131,7 +131,7 @@ def normalize_login_background_config(raw: dict[str, Any] | None, *, strict: boo
             if not s:
                 continue
             try:
-                validated = validate_background_image_url(s)
+                validated = validate_background_image_url(s, resolve_dns=strict)
             except ValueError:
                 if strict:
                     raise

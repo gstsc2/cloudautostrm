@@ -7,6 +7,7 @@ import json
 import time
 
 from app.core.errors import ApiError, bad_request, not_found
+from app.core.net_safety import get_client_ip
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
 from app.db.session import get_db
@@ -488,7 +489,7 @@ def post_precreate_auth_sms_start(
         action='drive_account.auth_sms_precreate_start',
         target_type='drive_account',
         target_id=drive_type,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
     )
@@ -531,7 +532,7 @@ def post_precreate_auth_sms_submit(
         action='drive_account.auth_sms_precreate_submit',
         target_type='drive_account',
         target_id=str(session.drive_type),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
     )
@@ -568,7 +569,7 @@ def post_precreate_auth_qrcode_start(
         action='drive_account.auth_qrcode_precreate_start',
         target_type='drive_account',
         target_id=drive_type,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
     )
@@ -606,7 +607,7 @@ def post_precreate_auth_qrcode_poll(
             action='drive_account.auth_qrcode_precreate_confirm',
             target_type='drive_account',
             target_id=session.drive_type,
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=True,
         )
@@ -774,7 +775,7 @@ def get_drive_account_probe_scheduler_setting(db: Session = Depends(get_db)):
 @router.patch('/probe/scheduler', response_model=DriveAccountProbeSchedulerSettingOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def patch_drive_account_probe_scheduler_setting(request: Request, payload: DriveAccountProbeSchedulerSettingUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     setting = update_drive_account_probe_scheduler_setting(db, **payload.model_dump(exclude_unset=True))
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe_scheduler.update', target_type='drive_account_probe_scheduler_setting', target_id=str(setting.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe_scheduler.update', target_type='drive_account_probe_scheduler_setting', target_id=str(setting.id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(setting)
     task_scheduler_manager.reload()
@@ -799,7 +800,7 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
         )
         db.commit()
         raise
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.create', target_type='drive_account', target_id=str(account.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.create', target_type='drive_account', target_id=str(account.id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     _write_drive_account_oplog(
         db,
         action="create",
@@ -853,7 +854,7 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
         )
         db.commit()
         raise
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.update', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.update', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     _write_drive_account_oplog(
         db,
         action="update",
@@ -901,7 +902,7 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
                 action="drive_account.status",
                 target_type="drive_account",
                 target_id=str(account_id),
-                ip=request.client.host if request.client else None,
+                ip=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 success=False,
                 detail=f"enabled=True probe=failed fail_count={getattr(account, 'probe_fail_count', 0) or 0} error={account.last_error or ''}",
@@ -917,7 +918,7 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
             action="drive_account.status",
             target_type="drive_account",
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             success=True,
             detail="enabled=True probe=ok",
@@ -934,7 +935,7 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
         action="drive_account.status",
         target_type="drive_account",
         target_id=str(account_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail="enabled=False",
@@ -948,7 +949,7 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
 @router.post('/{account_id}/default', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_default(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     account = set_default_drive_account(db, account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.default', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.default', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
     try:
@@ -990,7 +991,7 @@ def post_account_lsdir_cache_refresh(
         action='drive_account.lsdir_cache_refresh',
         target_type='drive_account',
         target_id=str(account_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
         detail=(
@@ -1033,7 +1034,7 @@ def delete_account(
     res = delete_drive_account(db, account_id, force=force)
     clear_lsdir_scan_state(int(account_id), str(drive_type or ""))
     clear_static_scan_state(int(account_id), str(drive_type or ""))
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.delete', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.delete', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     _write_drive_account_oplog(
         db,
         action="delete",
@@ -1052,7 +1053,7 @@ def delete_account(
 @router.post('/{account_id}/probe', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_probe(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     account = probe_drive_account(db, account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
     try:
@@ -1074,7 +1075,7 @@ def get_account_cloud189_families(account_id: int, db: Session = Depends(get_db)
 @router.post('/{account_id}/auth/start', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_start(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     account = probe_drive_account(db, account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_start', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_start', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
     return _out(account, db=db)
@@ -1163,7 +1164,7 @@ def post_account_open_token_start(
         action="drive_account.open_token_obtain",
         target_type="drive_account",
         target_id=str(account.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -1206,7 +1207,7 @@ def post_account_auth_qrcode_start(
         config=config,
         client_type=(payload.client_type if payload else None),
     )
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_start', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_start', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return {"account_id": account.id, "drive_type": account.drive_type, "method": "qrcode", "session_id": session.session_id, "payload": session.payload}
 
@@ -1246,7 +1247,7 @@ def post_account_auth_qrcode_poll(
             action='drive_account.auth_qrcode_confirm',
             target_type='drive_account',
             target_id=str(account.id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=True,
             detail="tv_credentials_saved" if adapter_mode == "tv" else f"qrcode_saved:{adapter_mode}",
@@ -1294,7 +1295,7 @@ def post_account_auth_qrcode_poll(
         )
     if cur_status == "NEW":
         cur_status = "WAITING"
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_poll', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_poll', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return {
         "confirmed": False,
@@ -1349,7 +1350,7 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     update_drive_account(db, session.account_id, config=merge_runtime_account_config(account, adapter.export_runtime_config()))
     db.commit()
     account = probe_drive_account(db, session.account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_captcha', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_captcha', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
     _reload_dl302_if_needed(account.drive_type)
@@ -1435,7 +1436,7 @@ def post_account_auth_sms_start(
         action='drive_account.auth_sms_start',
         target_type='drive_account',
         target_id=str(account_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
     )
@@ -1509,7 +1510,7 @@ def post_account_auth_sms_send(
             action='drive_account.auth_sms_send',
             target_type='drive_account',
             target_id=str(session.account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=False,
         )
@@ -1517,7 +1518,7 @@ def post_account_auth_sms_send(
         raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", f"短信发送失败：{exc}")
     if isinstance(result, dict) and result.get("mobile"):
         session.payload = {**(session.payload or {}), "mobile": result["mobile"]}
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_send', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_send', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return result
 
@@ -1542,7 +1543,7 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
             action='drive_account.auth_sms_submit',
             target_type='drive_account',
             target_id=str(session.account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=False,
         )
@@ -1581,7 +1582,7 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
             },
             ensure_ascii=False,
         )
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_submit', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_submit', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     token_got = bool(getattr(adapter, "last_token_obtained", False)) or bool(
         str(config_snapshot.get("refresh_token") or config_snapshot.get("refreshToken") or "").strip()
     )
@@ -1634,7 +1635,7 @@ def post_account_sign_in(
             action='drive_account.sign_in.submit',
             target_type='drive_account',
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=True,
         )
@@ -1642,7 +1643,7 @@ def post_account_sign_in(
         return {"ok": True, "async": True, **job}
     try:
         result = sign_in_drive_account(db, account_id)
-        audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.sign_in', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+        audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.sign_in', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
         db.commit()
         return result
     except ApiError as e:
@@ -1652,7 +1653,7 @@ def post_account_sign_in(
             action='drive_account.sign_in',
             target_type='drive_account',
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=False,
             detail=f"{e.code}:{e.message}",
@@ -1666,7 +1667,7 @@ def post_account_sign_in(
             action='drive_account.sign_in',
             target_type='drive_account',
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=False,
             detail=str(e)[:500],
@@ -1683,7 +1684,7 @@ def get_account_sign_in_job(job_id: str):
 @router.post('/refresh-profiles', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_refresh_profiles(request: Request, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     items = refresh_drive_account_profiles(db)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.refresh_profiles', target_type='drive_account', target_id='*', ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.refresh_profiles', target_type='drive_account', target_id='*', ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     for item in items:
         db.refresh(item)
@@ -1759,7 +1760,7 @@ def post_drive_account_trash(
             action='drive_account.trash',
             target_type='drive_account',
             target_id=str(account_id),
-            ip=request.client.host if request.client else None,
+            ip=get_client_ip(request),
             user_agent=request.headers.get('user-agent'),
             success=bool(res.get("ok")),
             detail=str(res.get("message") or "")[:200],
@@ -1806,7 +1807,7 @@ def post_drive_account_native_trash_clean(
         action='drive_account.trash.native_clean',
         target_type='drive_account',
         target_id=str(account_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:200],
@@ -1833,7 +1834,7 @@ def post_drive_account_trash_restore(
         action='drive_account.trash.restore',
         target_type='drive_account',
         target_id=str(account_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:200],
@@ -1860,7 +1861,7 @@ def post_purge_expired_soft_deletes(
         action='drive_account.soft_delete.purge',
         target_type='soft_delete',
         target_id=str(body.account_id) if body.account_id is not None else 'all',
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:200],

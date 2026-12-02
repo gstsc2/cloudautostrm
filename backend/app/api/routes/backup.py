@@ -213,6 +213,8 @@ def put_backup_schedule(
     db: Session = Depends(get_db),
 ):
     """T20 / R2-117: 更新内置定时备份计划并热重载 APScheduler daily_backup 任务（hour/minute 为 Asia/Shanghai 本地时间 / 北京时间）。"""
+    if payload.include_secrets is True and USER_WRITE not in set(current.permissions or []):
+        raise forbidden("AUTH_FORBIDDEN", "开启含凭据定时备份需要管理员权限（user:write）")
     cfg = backup_scheduler.save_backup_schedule_config(db, payload.model_dump(exclude_none=True))
     try:
         from app.extensions.runtime.task_scheduler import task_scheduler_manager

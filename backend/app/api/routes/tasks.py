@@ -15,6 +15,7 @@ from sqlalchemy import and_, func, or_, select, update as sa_update
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
+from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request, not_found
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.core.settings import settings
@@ -776,7 +777,7 @@ def post_run_all_drama_tasks(
                 audit_enabled=True,
                 audit_actor=audit.user_actor(current.user.id, current.user.username),
                 audit_source=audit.SOURCE_MANUAL,
-                audit_ip=request.client.host if request.client else None,
+                audit_ip=get_client_ip(request),
             )
             st = str(getattr(exe, "status", "") or "failed")
             task_deleted = False
@@ -820,7 +821,7 @@ def post_run_all_drama_tasks(
         action="task.run_all",
         target_type="task",
         target_id="*",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=(fail_cnt == 0),
         detail=f"total={len(tasks)} ok={ok_cnt} skipped={skipped_cnt} failed={fail_cnt}",
@@ -844,7 +845,7 @@ def post_run_all_drama_tasks_stream(
     """流式顺序执行全部已启用的追剧任务（SSE 输出进度与日志）。"""
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
-    audit_ip = request.client.host if request.client else None
+    audit_ip = get_client_ip(request)
 
     init_payload = {
         "task_id": 0,
@@ -1089,7 +1090,7 @@ def post_stop_completed_drama_tasks(request: Request, current: CurrentUser = Dep
         action="task.drama.stop_completed",
         target_type="task",
         target_id="drama",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"checked={checked}, matched={len(eligible_ids)}, stopped={stopped}, deleted={deleted}",
@@ -1176,7 +1177,7 @@ def post_sync_drama_savepath_snapshots(
         action="task.drama.sync_savepath_snapshots",
         target_type="task",
         target_id="drama",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"checked={checked}, synced={synced}, skipped={skipped}, failed={failed}",
@@ -1188,7 +1189,7 @@ def post_sync_drama_savepath_snapshots(
 @router.post('', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = create_task(db, **payload.model_dump())
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.create', target_type='task', target_id=str(task.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.create', target_type='task', target_id=str(task.id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(task)
     # F-073: 零链接追剧任务创建后立即后台异步自动搜源并回填
@@ -1229,7 +1230,7 @@ def post_task_auto_search(
         action='task.auto_search',
         target_type='task',
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
         detail=f"queued={bool(res.get('queued'))} already_running={bool(res.get('already_running'))}",
@@ -1254,7 +1255,7 @@ def post_task_plan_transfer(
 @router.patch('/{task_id:int}', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def patch_task(request: Request, task_id: int, payload: TaskUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = update_task(db, task_id, **payload.model_dump(exclude_unset=True))
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.update', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.update', target_type='task', target_id=str(task_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(task)
     return _task_out(db, task)
@@ -1263,7 +1264,7 @@ def patch_task(request: Request, task_id: int, payload: TaskUpdateIn, current: C
 @router.patch('/{task_id:int}/status', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def patch_task_status(request: Request, task_id: int, payload: TaskStatusIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = set_task_enabled(db, task_id, payload.enabled)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.status', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True, detail=f'enabled={payload.enabled}')
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.status', target_type='task', target_id=str(task_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True, detail=f'enabled={payload.enabled}')
     db.commit()
     db.refresh(task)
     return _task_out(db, task)
@@ -1272,7 +1273,7 @@ def patch_task_status(request: Request, task_id: int, payload: TaskStatusIn, cur
 @router.delete('/{task_id:int}', dependencies=[Depends(require_permissions(TASK_WRITE))])
 def delete_task_by_id(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     delete_task(db, task_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.delete', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.delete', target_type='task', target_id=str(task_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return {'ok': True}
 
@@ -1312,7 +1313,7 @@ def post_clone_task(request: Request, task_id: int, current: CurrentUser = Depen
         action='task.clone',
         target_type='task',
         target_id=str(cloned.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
         detail=f'cloned_from={orig.id}',
@@ -1325,7 +1326,6 @@ def post_clone_task(request: Request, task_id: int, current: CurrentUser = Depen
 @router.post('/{task_id:int}/run', response_model=TaskExecutionOut, dependencies=[Depends(require_permissions(TASK_RUN))])
 def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = get_task(db, task_id)
-    db.close()
     keep_tree = str(getattr(task, "task_type", "") or "") == "drama"
     execution = TaskExecutor(db).run_task(
         task,
@@ -1333,7 +1333,7 @@ def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends
         repair_banned_after=True,
         audit_actor=current.user,
         audit_source=audit.SOURCE_MANUAL,
-        audit_ip=request.client.host if request.client else None,
+        audit_ip=get_client_ip(request),
     )
     with SessionLocal() as adb:
         if str(getattr(task, "task_type", "") or "") == "drama":
@@ -1443,7 +1443,7 @@ def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends
 def post_run_task_stream(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user_scoped)):
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
-    audit_ip = request.client.host if request.client else None
+    audit_ip = get_client_ip(request)
     with SessionLocal() as adb:
         task = get_task(adb, task_id)
         init_payload = {
@@ -1644,7 +1644,7 @@ def post_run_task_stream_by_payload(request: Request, payload: TaskCreateIn, cur
     is_run_once = bool(str(payload.task_uid or "").strip())
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
-    audit_ip = request.client.host if request.client else None
+    audit_ip = get_client_ip(request)
 
     init_payload = {
         "task_id": 0,
@@ -1878,7 +1878,7 @@ def get_task_scheduler_setting(db: Session = Depends(get_db)):
 @router.patch('/scheduler', response_model=TaskSchedulerSettingOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def patch_task_scheduler_setting(request: Request, payload: TaskSchedulerSettingUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     setting = update_task_scheduler_setting(db, **payload.model_dump(exclude_unset=True))
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.scheduler.update', target_type='task_scheduler_setting', target_id=str(setting.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.scheduler.update', target_type='task_scheduler_setting', target_id=str(setting.id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(setting)
     task_scheduler_manager.reload()
@@ -1907,7 +1907,7 @@ def post_check_task_shareurls(
         action='task.shareurls_check',
         target_type='task',
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
         detail=f"checked={len(results)}, valid={sum(1 for x in results if x['ok'])}",
@@ -1930,7 +1930,7 @@ def post_activate_task_shareurl(request: Request, task_id: int, payload: TaskSha
         action='task.shareurl_switch',
         target_type='task',
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get('user-agent'),
         success=True,
         detail=f"手动切换主链接：{url}",
@@ -1986,7 +1986,7 @@ def post_rollback_task_shareurl(
         action="task.shareurl_rollback",
         target_type="task",
         target_id=str(task_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"回滚主链接：{current_url} -> {target_url}",

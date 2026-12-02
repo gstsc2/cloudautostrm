@@ -139,18 +139,24 @@ async def dl2_redirect_endpoint(
         if link.mode == "proxy":
             from app.services.dl2_redirect import record_dl2_auth_failure
 
+            active_account = {"id": int(link.account_id or 0), "name": str(link.account_name or "")}
+
             def _evict_on_auth() -> None:
-                if link.account_id > 0:
-                    dl2_adapter_cache.pop(link.account_id)
+                aid = int(active_account["id"] or 0)
+                if aid > 0:
+                    dl2_adapter_cache.pop(aid)
                     record_dl2_auth_failure(
-                        link.account_id,
-                        link.account_name,
+                        aid,
+                        active_account["name"],
                         drive_key,
                         "upstream_proxy_401_403",
                     )
-                dl2_link_cache.evict_account_path(link.account_id, clean_path)
+                    dl2_link_cache.evict_account_path(aid, clean_path)
 
             def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
+                old_id = int(active_account["id"] or 0)
+                if old_id > 0:
+                    dl2_link_cache.evict_account_path(old_id, clean_path)
                 with SessionLocal() as fresh_db:
                     refreshed, _, _, _ = resolve_for_redirect(
                         fresh_db,
@@ -160,6 +166,8 @@ async def dl2_redirect_endpoint(
                         nocache=True,
                         is_head=False,
                     )
+                    active_account["id"] = int(refreshed.account_id or 0)
+                    active_account["name"] = str(refreshed.account_name or "")
                     return refreshed.url, refreshed.upstream_headers
 
             return await proxy_stream_response(

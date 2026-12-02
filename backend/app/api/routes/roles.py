@@ -41,7 +41,7 @@ def post_role(
         action="role.create",
         target_type="role",
         target_id=str(role.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -65,7 +65,7 @@ def patch_role(
         action="role.update",
         target_type="role",
         target_id=str(role_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -88,7 +88,7 @@ def delete_role_by_id(
         action="role.delete",
         target_type="role",
         target_id=str(role_id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

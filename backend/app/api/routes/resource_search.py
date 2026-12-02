@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
 from app.schemas.resource_search import (
@@ -52,7 +53,7 @@ def patch_resource_search_source(
         action="resource_search.source.update",
         target_type="resource_search_source",
         target_id=str(row.key),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -78,7 +79,7 @@ def post_juying_checkin(
         action="resource_search.juying.checkin",
         target_type="resource_search_source",
         target_id="juying",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:300],
@@ -116,7 +117,7 @@ def post_re0_checkin(
         action="resource_search.re0.checkin",
         target_type="resource_search_source",
         target_id="re0",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=str(res.get("message") or "")[:300],

@@ -97,7 +97,13 @@ def _safe_int(value: str | None) -> int | None:
 def _is_image_content_type(content_type: str | None) -> bool:
     if not content_type:
         return False
-    return str(content_type).split(";", 1)[0].strip().lower().startswith("image/")
+    ct = str(content_type).split(";", 1)[0].strip().lower()
+    if not ct.startswith("image/"):
+        return False
+    # v2.38.2 P3-4: 禁止 SVG（防止可执行脚本嵌入）
+    if "svg" in ct:
+        return False
+    return True
 
 
 def resolve_proxy_image_cache_dir(*, app_data_dir: str, database_url: str, explicit_dir: str | None) -> str:
@@ -198,6 +204,7 @@ def try_build_cached_response(
     headers = {
         "Cache-Control": cache_control,
         "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
     }
 
     if _if_none_match_hit(if_none_match, etag):
@@ -280,6 +287,7 @@ def fetch_store_and_build_response(
                 "Cache-Control": cache_control,
                 "ETag": _format_etag(etag_hex),
                 "X-Proxy-Cache": "MISS",
+                "X-Content-Type-Options": "nosniff",
             }
             return FileResponse(path=bin_path, media_type=content_type, headers=resp_headers), "MISS"
         finally:
@@ -362,7 +370,7 @@ def _bypass_stream_res(
     return StreamingResponse(
         iterator(),
         media_type=content_type,
-        headers={"Cache-Control": cache_control, "X-Proxy-Cache": "BYPASS"},
+        headers={"Cache-Control": cache_control, "X-Proxy-Cache": "BYPASS", "X-Content-Type-Options": "nosniff"},
         background=BackgroundTask(res.close),
     )
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_WRITE
 from app.db.session import get_db
 from app.models.item_template import ItemTemplate
@@ -132,7 +133,7 @@ def create_item_template(
         action="template.create",
         target_type="item_template",
         target_id=str(row.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"name={row.name}",
@@ -167,7 +168,7 @@ def instantiate_item_template(
         action="template.instantiate",
         target_type="item_template",
         target_id=str(res.get("template_id") or template_ref),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"count={body.count} created={len(res.get('created') or [])} skipped={len(res.get('skipped') or [])}",
@@ -191,7 +192,7 @@ def delete_item_template(
         action="template.delete",
         target_type="item_template",
         target_id=str(template_ref),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

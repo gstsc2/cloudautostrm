@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from zoneinfo import ZoneInfo
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.models.tmdb_media_cache import TMDBMediaCache
@@ -279,7 +280,7 @@ def post_tmdb_cache_refresh(
         action="tmdb.cache.refresh",
         target_type="tmdb_media_cache",
         target_id=f"{mt}:{payload.tmdb_id}",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"force={bool(payload.force)} async={bool(payload.async_refresh)}",
@@ -307,7 +308,7 @@ def post_tmdb_cache_set_ttl(
         action="tmdb.cache.set_ttl",
         target_type="tmdb_media_cache",
         target_id=f"{mt}:{int(payload.tmdb_id)}",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"ttl_seconds={int(payload.ttl_seconds)}",
@@ -337,7 +338,7 @@ def delete_tmdb_cache_item(
         action="tmdb.cache.delete",
         target_type="tmdb_media_cache",
         target_id=f"{mt}:{int(tmdb_id)}",
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"deleted={int(deleted)} configured={bool(configured)}",
@@ -363,7 +364,7 @@ def post_tmdb_cache_refresh_linked_tasks(
         action="tmdb.cache.refresh_linked_tasks",
         target_type="tmdb_media_cache",
         target_id=None,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=_safe_json(result),
@@ -386,7 +387,7 @@ def post_tmdb_cache_purge(
         action="tmdb.cache.purge",
         target_type="tmdb_media_cache",
         target_id=None,
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
         detail=f"retention_days={int(payload.retention_days)} deleted={int(deleted)}",
@@ -425,7 +426,7 @@ def patch_tmdb_cache_scheduler_setting(
         action="tmdb.cache.scheduler.update",
         target_type="tmdb_cache_scheduler_setting",
         target_id=str(setting.id),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

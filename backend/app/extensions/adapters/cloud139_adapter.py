@@ -238,6 +238,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._password = str(self._cfg.get("password") or "").strip()
         self._phone = self._username
         self._account_name = account_name or f"cloud139用户{self.index}"
+        self._refresh_lock = threading.Lock()
         self._debug = bool(self._cfg.get("debug"))
         self._user_cache: dict[str, Any] | None = None
         self._account = ""
@@ -848,7 +849,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self.config["authorization"] = self._authorization
         if _CONFIG_SAVER is not None:
             try:
-                _CONFIG_SAVER(dict(self.config), getattr(self, "account_name", None) or self._account or None)
+                _CONFIG_SAVER(dict(self.config), getattr(self, "account_name", None) or self._account_name or None)
             except Exception as exc:
                 logger.debug("[cloud139] 持久化刷新 authorization 失败: %s", exc)
 

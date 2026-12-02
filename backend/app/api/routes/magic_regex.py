@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.schemas.magic_regex_rule import MagicRegexRuleListOut, MagicRegexRuleUpsertIn
@@ -34,7 +35,7 @@ def patch_magic_regex_rule(
         action="magic_regex.upsert",
         target_type="magic_regex_rule",
         target_id=str(row.key),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
@@ -53,7 +54,7 @@ def delete_magic_regex_rule(
         action="magic_regex.delete",
         target_type="magic_regex_rule",
         target_id=str(key),
-        ip=request.client.host if request.client else None,
+        ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=True,
     )

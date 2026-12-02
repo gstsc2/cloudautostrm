@@ -579,7 +579,7 @@ _BACKUP_SECRET_CONFIG_KEYS = {
     "cookie",
     "password",
     "passwd",
-    "passWord",
+    "authorization",
     "ssoncookie",
     "cookiejar",
     "refresh_token",
@@ -612,7 +612,7 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
                         for k, v in parsed.items():
                             kl = str(k).lower()
                             if kl in _BACKUP_SECRET_CONFIG_KEYS or any(
-                                w in kl for w in ("cookie", "password", "token", "secret")
+                                w in kl for w in ("cookie", "password", "token", "secret", "authorization")
                             ):
                                 continue
                             cleaned_cfg[k] = v

@@ -191,7 +191,7 @@ def test_v290_offline_download_submit_poll_and_wake_organize(monkeypatch: pytest
     monkeypatch.setattr(offline_downloads, "_build_offline_adapter", lambda account: _Fake115())
     from app.services.monitor_organize import runner as org_runner
 
-    monkeypatch.setattr(org_runner, "run_task", lambda db, tid, trigger="": woken_ids.append(int(tid)))
+    monkeypatch.setattr(org_runner, "run_task", lambda db, task_obj, trigger="": woken_ids.append(int(task_obj.id)))
 
     sub = offline_downloads.submit_offline_task(db_session, task, trigger="test")
     assert sub["ok"] is True
