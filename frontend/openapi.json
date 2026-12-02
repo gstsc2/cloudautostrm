@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.38.0"
+    "version": "v2.38.1"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -18391,6 +18391,57 @@
         ]
       }
     },
+    "/api/workflows/check-conflicts": {
+      "post": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "Check Workflow Conflicts",
+        "description": "v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。",
+        "operationId": "check_workflow_conflicts_api_workflows_check_conflicts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkflowConflictCheckIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkflowConflictOut"
+                  },
+                  "type": "array",
+                  "title": "Response Check Workflow Conflicts Api Workflows Check Conflicts Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/workflows": {
       "get": {
         "tags": [
@@ -21046,7 +21097,7 @@
           "dl2"
         ],
         "summary": "Get Dl2 Stats",
-        "description": "自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓与 warm_hit_ratio）。",
+        "description": "自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。",
         "operationId": "get_dl2_stats_api_dl2_stats_get",
         "responses": {
           "200": {
@@ -25400,6 +25451,21 @@
             "type": "array",
             "title": "Dl2 Strm Drives"
           },
+          "dl2_route_strategy": {
+            "type": "string",
+            "enum": [
+              "priority",
+              "weighted_rr",
+              "smart"
+            ],
+            "title": "Dl2 Route Strategy",
+            "default": "priority"
+          },
+          "dl2_prefer_cached_account": {
+            "type": "boolean",
+            "title": "Dl2 Prefer Cached Account",
+            "default": true
+          },
           "strm_summary": {
             "$ref": "#/components/schemas/DL302StrmSummaryOut"
           },
@@ -25602,6 +25668,33 @@
               }
             ],
             "title": "Dl2 Strm Drives"
+          },
+          "dl2_route_strategy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "priority",
+                  "weighted_rr",
+                  "smart"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Route Strategy"
+          },
+          "dl2_prefer_cached_account": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Prefer Cached Account"
           },
           "proxy_targets": {
             "anyOf": [
@@ -26078,6 +26171,11 @@
             "type": "boolean",
             "title": "Is Default",
             "default": false
+          },
+          "dl2_weight": {
+            "type": "integer",
+            "title": "Dl2 Weight",
+            "default": 100
           },
           "runtime_status": {
             "anyOf": [
@@ -44568,6 +44666,114 @@
         "type": "object",
         "title": "WecomAgentTestIn"
       },
+      "WorkflowConflictCheckIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "trigger_type": {
+            "type": "string",
+            "enum": [
+              "cron",
+              "drama_hook",
+              "webhook",
+              "manual"
+            ],
+            "title": "Trigger Type",
+            "default": "manual"
+          },
+          "crontab": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Crontab"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowStepConfig"
+            },
+            "type": "array",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "title": "WorkflowConflictCheckIn"
+      },
+      "WorkflowConflictOut": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "monitor_poll_overlap",
+              "post_actions_duplicate",
+              "mode_override_plan"
+            ],
+            "title": "Code"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "warning",
+              "info"
+            ],
+            "title": "Severity",
+            "default": "warning"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "suggestion": {
+            "type": "string",
+            "title": "Suggestion"
+          },
+          "step_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Index"
+          },
+          "affected_tasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Affected Tasks"
+          },
+          "overlapping_actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Overlapping Actions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "title",
+          "message",
+          "suggestion"
+        ],
+        "title": "WorkflowConflictOut"
+      },
       "WorkflowCreateIn": {
         "properties": {
           "name": {
@@ -44766,6 +44972,13 @@
             },
             "type": "array",
             "title": "Steps"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowConflictOut"
+            },
+            "type": "array",
+            "title": "Conflicts"
           },
           "webhook_token": {
             "anyOf": [

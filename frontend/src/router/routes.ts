@@ -62,7 +62,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'sync',
         name: 'sync',
         component: () => import('@/pages/SyncPage.vue'),
-        meta: { title: '同步', permission: SYNC_READ },
+        meta: { title: '跨盘/本地同步', permission: SYNC_READ },
       },
       {
         path: 'drives',

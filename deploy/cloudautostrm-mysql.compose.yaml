@@ -12,7 +12,7 @@
 #   2. 启动服务：
 #        mkdir -p data strm mysql-data
 #        docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
-#   3. 若需从旧 SQLite（./data/app.db & dl302.db）迁移历史数据：
+#   3. 若需从旧 SQLite（./data/app.db）迁移历史数据：
 #        docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run
 #        docker exec -it cloudautostrm /app/migrate-to-mysql.sh -y
 #        docker restart cloudautostrm

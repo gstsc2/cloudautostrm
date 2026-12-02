@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.38.1',
+    tag: '302 多号负载均衡 & 工作流防冲突',
+    title: '/dl2/ 多账号权重负载均衡与智能最优选路 + 工作流防冲突方案 A + 「跨盘/本地同步」归入「网盘」分组（零新迁移）',
+    highlights: [
+      'dl2_redirect.py 与 dl302_settings.py 新增 priority / weighted_rr (平滑加权轮询) / smart (EWMA 耗时·错误率·401/429 冷却·非会员限速降权) 选路策略与 lsdir 缓存亲和，支持账号权重 0–100（0=仅故障备胎）与 GET /api/dl2/stats 遥测',
+      '工作流新增 skip_post_actions 接管跳过任务自带 STRM/NFO/刷库/通知，POST /api/workflows/check-conflicts 实时检测轮询重叠、后置动作重复与 apply 绕过 dry_run 三类冲突风险',
+      '导航新建一级「网盘」分组收拢「网盘账号」与「跨盘/本地同步」（保留 /sync 零破坏）；21 项单测与四道静态门禁全绿，OpenAPI 扩展至 401 路由',
+    ],
+  },
+  {
     version: 'v2.38.0',
     tag: '全仓 28 项审计清零 & BigInteger 迁移',
     title: '全量代码与安全审计 28 项缺陷闭环：P0 企微/IM/导出脱敏 + P1 SSRF/反代/BigInteger + P2 并发/CAS/Emby/Alembic 零差异（新增 20260912_schema_align_bigint）',
@@ -240,7 +250,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.38.0）
+                更新记录（最新 v2.38.1）
               </h2>
             </div>
             <button

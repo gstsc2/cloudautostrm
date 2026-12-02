@@ -496,12 +496,12 @@ def detect_workflow_conflicts(
         task_ids: set[int] = set()
         if isinstance(raw_ids, list):
             for x in raw_ids:
-                try:
-                    v = int(x)
-                    if v > 0:
-                        task_ids.add(v)
-                except (TypeError, ValueError):
+                if isinstance(x, bool):
                     continue
+                if isinstance(x, int) and x > 0:
+                    task_ids.add(x)
+                elif isinstance(x, str) and x.strip().isdigit() and int(x.strip()) > 0:
+                    task_ids.add(int(x.strip()))
         matched = [t for t in all_enabled_tasks if (not task_ids or int(t.id) in task_ids)]
         if not matched:
             continue

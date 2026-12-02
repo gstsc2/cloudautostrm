@@ -222,8 +222,8 @@ function execStatusClass(status: string): string {
 <template>
   <div class="flex h-full flex-col">
     <PageHeader
-      title="同步任务"
-      subtitle="本地目录与多网盘之间的双向 / 定时文件同步编排"
+      title="跨盘/本地同步"
+      subtitle="本地目录与多网盘之间、以及跨网盘双向 / 定时文件同步编排"
       :icon="RefreshCw"
     >
       <template #actions>

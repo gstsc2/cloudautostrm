@@ -5,6 +5,26 @@
 
 ---
 
+## [v2.38.1] - 2026-12-02（`/dl2/` 播放侧多账号权重负载均衡 + 智能最优健康选路 + `lsdir` 缓存精准路由 + 工作流防冲突方案 A + 「跨盘/本地同步」移入「网盘」分组，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`），`dl2_weight` 复用 `DriveAccount.config_json`、`dl2_route_strategy`/`dl2_prefer_cached_account` 复用 `DL302Setting.config_kv`、`skip_post_actions` 复用工作流步骤 `config`。
+>
+> **交付范围**：
+> 1. **`/dl2/` 播放侧多账号加权轮询负载均衡 + 智能最优健康选路 + `lsdir` 缓存精准亲和**：
+>    - [dl302_settings.py](./backend/app/services/dl302_settings.py) 与 [schemas/dl302_settings.py](./backend/app/schemas/dl302_settings.py)：新增全局播放选路策略 `dl2_route_strategy`（`priority` 固定主备优先 / `weighted_rr` 平滑加权轮询 SWRR / `smart` 智能最优健康选路）与 `dl2_prefer_cached_account`（默认 `True`），每账号支持 `dl2_weight`（`0..100`，默认 `100`，`0` 表示仅作故障备胎）；
+>    - [dl2_redirect.py](./backend/app/services/dl2_redirect.py) 与 [routes/dl2.py](./backend/app/api/routes/dl2.py)：实现 `_Dl2AccountRouter` 平滑加权轮询与智能最优动态调权（综合滑动窗口解析耗时 EWMA、错误率、401/403/429 指数退避冷却与 `>=500MB` 非会员限速降权），支持 `lsdir` 缓存精准命中分组优先（同网盘多账号目录结构一致时在命中组内负载均衡，仅单号有该文件时直达命中号零无效探盘），单号失败自动无缝 Failover 至其余候选与备胎账号；`GET /api/dl2/stats` 新增 `routing` 实时账号健康遥测；
+>    - 前端 [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 新增「多账号播放选路与负载均衡」策略卡片、缓存命中优先开关与实时账号健康表；[DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) 与 [DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue) 新增 `302 播放权重 (0–100)` 编辑项与 `Wxx`/`仅备胎` 角标。
+> 2. **工作流 vs 原生主链路防冲突机制（方案 A，零迁移）**：
+>    - [monitor_organize/runner.py](./backend/app/services/monitor_organize/runner.py) `run_task()` 新增 `skip_post_actions: bool = False`，[workflows/modules.py](./backend/app/services/workflows/modules.py) 透传步骤配置 `skip_post_actions`，开启后跳过整理任务自带 STRM/NFO/刷库/通知，避免与工作流后续步骤重复执行；
+>    - [workflows/engine.py](./backend/app/services/workflows/engine.py)、[schemas/workflows.py](./backend/app/schemas/workflows.py) 与 [routes/workflows.py](./backend/app/api/routes/workflows.py) 新增 `detect_workflow_conflicts()`、`WorkflowOut.conflicts` 与 `POST /api/workflows/check-conflicts`，实时识别 3 类风险：`monitor_poll_overlap`（定时工作流与监控源原生轮询重叠）、`post_actions_duplicate`（后置动作重复执行）与 `mode_override_plan`（工作流 `apply` 绕过任务 `dry_run` 仅计划保护）；
+>    - [WorkflowsPage.vue](./frontend/src/pages/WorkflowsPage.vue) 新增「主链路为主、工作流为辅」定位横幅、工作流卡片冲突徽标、编辑器 300ms 防抖实时冲突预警、`skip_post_actions` 接管开关与「一键开启工作流接管」按钮（推荐流水线默认开启接管）。
+> 3. **导航信息架构精简（「同步」→「跨盘/本地同步」并移入独立「网盘」分组）**：
+>    - [navigation.ts](./frontend/src/constants/navigation.ts)、[routes.ts](./frontend/src/router/routes.ts)、[SyncPage.vue](./frontend/src/pages/SyncPage.vue) 与 [OnboardingTour.vue](./frontend/src/components/onboarding/OnboardingTour.vue)：新建独立一级分组「网盘」（收拢「网盘账号」与「跨盘/本地同步」），保留 `/sync` 路由路径零破坏兼容。
+> 4. **验证与基线**：
+>    - 新增 [test_v2381_routing_and_workflows.py](./backend/tests/test_v2381_routing_and_workflows.py)（21 项关联单测全绿），OpenAPI **401** 路由（同步刷新 `openapi.json` & `api.gen.ts`），四道静态门禁（`F823=0` / `ERROR_CATALOG missing=0` / `CROSS_MODULE issues=0` / `SWALLOW baseline=223, current=223, new=0`）与 `pnpm build` 全绿。
+
+---
+
 ## [v2.38.0] - 2026-12-02（全量代码与安全审计 28 项缺陷清零版：P0 安全/必崩修复 + P1 SSRF/反代/BigInteger + P2 并发/CAS/Emby/Alembic 零差异 + OpenAPI 400 路由对齐）
 
 > **数据库迁移**：新增单一幂等迁移 `20260912_schema_align_bigint`（`down_revision = 20260911_ai_agent`），升级 `monitor_file_records.size` 为 64 位 `BigInteger`（适配 MySQL 8.0 `>= 2 GiB` 影片）并对齐 `sync_plugin_definitions.plugin_key` 唯一索引，与 `Base.metadata` 实测 **0 结构/索引差异**。

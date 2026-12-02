@@ -60,7 +60,6 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     children: [
       { id: 'tasks', path: '/tasks', label: '追剧任务', mobileLabel: '任务', icon: Film, permission: TASK_READ, tour: 'nav-tasks' },
       { id: 'discover', path: '/discover', label: '影视发现', mobileLabel: '发现', icon: Search, permission: TASK_READ, tour: 'nav-discover' },
-      { id: 'sync', path: '/sync', label: '同步', mobileLabel: '同步', icon: RefreshCw, permission: SYNC_READ, tour: 'nav-sync' },
     ],
   },
   {
@@ -88,6 +87,17 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     ],
   },
   {
+    id: 'group-drives',
+    label: '网盘',
+    mobileLabel: '网盘',
+    icon: HardDrive,
+    permission: null,
+    children: [
+      { id: 'drives', path: '/drives', label: '网盘账号', mobileLabel: '网盘账号', icon: HardDrive, permission: DRIVE_ACCOUNT_READ, tour: 'nav-drives' },
+      { id: 'sync', path: '/sync', label: '跨盘/本地同步', mobileLabel: '跨盘同步', icon: RefreshCw, permission: SYNC_READ, tour: 'nav-sync' },
+    ],
+  },
+  {
     id: 'group-automation',
     label: '自动化',
     mobileLabel: '自动化',
@@ -107,7 +117,6 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     icon: SlidersHorizontal,
     permission: null,
     children: [
-      { id: 'drives', path: '/drives', label: '网盘账号', mobileLabel: '网盘', icon: HardDrive, permission: DRIVE_ACCOUNT_READ, tour: 'nav-drives' },
       { id: 'ops-logs', path: '/logs', label: '运行日志与运维', mobileLabel: '日志', icon: ScrollText, permission: TASK_READ, tour: 'nav-logs' },
       { id: 'users', path: '/users', label: '用户', mobileLabel: '用户', icon: Users, permission: USER_READ, tour: 'nav-users' },
       { id: 'settings', path: '/settings', label: '设置', mobileLabel: '设置', icon: Settings, permission: null, tour: 'nav-settings' },

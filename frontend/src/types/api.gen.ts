@@ -964,7 +964,7 @@ export interface paths {
         };
         /**
          * Get Dl2 Stats
-         * @description 自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓与 warm_hit_ratio）。
+         * @description 自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。
          */
         get: operations["get_dl2_stats_api_dl2_stats_get"];
         put?: never;
@@ -7294,6 +7294,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows/check-conflicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Workflow Conflicts
+         * @description v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险。
+         */
+        post: operations["check_workflow_conflicts_api_workflows_check_conflicts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflows/modules": {
         parameters: {
             query?: never;
@@ -8577,6 +8597,17 @@ export interface components {
              * @enum {string}
              */
             copy_download_mode: "0" | "1";
+            /**
+             * Dl2 Prefer Cached Account
+             * @default true
+             */
+            dl2_prefer_cached_account: boolean;
+            /**
+             * Dl2 Route Strategy
+             * @default priority
+             * @enum {string}
+             */
+            dl2_route_strategy: "priority" | "weighted_rr" | "smart";
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[];
             /** Intranet Cidrs */
@@ -8637,6 +8668,10 @@ export interface components {
             cas_workers?: number | null;
             /** Copy Download Mode */
             copy_download_mode?: ("0" | "1") | null;
+            /** Dl2 Prefer Cached Account */
+            dl2_prefer_cached_account?: boolean | null;
+            /** Dl2 Route Strategy */
+            dl2_route_strategy?: ("priority" | "weighted_rr" | "smart") | null;
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[] | null;
             /** Intranet Cidrs */
@@ -8974,6 +9009,11 @@ export interface components {
              * @default cookie
              */
             credential_mode: string;
+            /**
+             * Dl2 Weight
+             * @default 100
+             */
+            dl2_weight: number;
             /** Drive Name */
             drive_name: string;
             /** Drive Type */
@@ -15518,6 +15558,50 @@ export interface components {
             /** To User */
             to_user?: string | null;
         };
+        /** WorkflowConflictCheckIn */
+        WorkflowConflictCheckIn: {
+            /** Crontab */
+            crontab?: string | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Steps */
+            steps?: components["schemas"]["WorkflowStepConfig"][];
+            /**
+             * Trigger Type
+             * @default manual
+             * @enum {string}
+             */
+            trigger_type: "cron" | "drama_hook" | "webhook" | "manual";
+        };
+        /** WorkflowConflictOut */
+        WorkflowConflictOut: {
+            /** Affected Tasks */
+            affected_tasks?: string[];
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "monitor_poll_overlap" | "post_actions_duplicate" | "mode_override_plan";
+            /** Message */
+            message: string;
+            /** Overlapping Actions */
+            overlapping_actions?: string[];
+            /**
+             * Severity
+             * @default warning
+             * @enum {string}
+             */
+            severity: "warning" | "info";
+            /** Step Index */
+            step_index?: number | null;
+            /** Suggestion */
+            suggestion: string;
+            /** Title */
+            title: string;
+        };
         /** WorkflowCreateIn */
         WorkflowCreateIn: {
             /** Crontab */
@@ -15575,6 +15659,8 @@ export interface components {
         };
         /** WorkflowOut */
         WorkflowOut: {
+            /** Conflicts */
+            conflicts?: components["schemas"]["WorkflowConflictOut"][];
             /**
              * Created At
              * Format: date-time
@@ -29838,6 +29924,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_workflow_conflicts_api_workflows_check_conflicts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkflowConflictCheckIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowConflictOut"][];
                 };
             };
             /** @description Validation Error */
