@@ -52,7 +52,7 @@ services:
         max-file: "3"
 
   cloudautostrm:
-    image: ${CLOUDAUTOSTRM_IMAGE:-cloudautostrm:latest}
+    image: ${CLOUDAUTOSTRM_IMAGE:-ghcr.io/hufangchao123/cloudautostrm:latest}
     container_name: cloudautostrm
     restart: unless-stopped
     depends_on:

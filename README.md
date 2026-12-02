@@ -100,26 +100,21 @@
 
 ## 三、部署方式
 
-> ⚠️ 前提：已安装 Docker 与 Docker Compose（`linux/amd64` 或 `linux/arm64`）。仓库内含全部源码与官网源码，支持**直接源码一键构建镜像**。
+> ⚠️ 前提：已安装 Docker 与 Docker Compose（`linux/amd64` 或 `linux/arm64`）。预编译多架构镜像发布于 GitHub Container Registry：**`ghcr.io/hufangchao123/cloudautostrm:latest`**（也支持仓库源码本地构建）。
 
-### 方式 1：从本仓库源码构建并启动（推荐）
+### 方式 1：Docker Compose 直接拉取 GHCR 官方镜像（推荐）
 
 ```bash
 git clone https://github.com/hufangchao123/cloudautostrm.git
-cd cloudautostrm
-
-# 1. 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
-docker build -t cloudautostrm:latest .
-# 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.38.0
-
-# 2. 创建持久化目录并启动（SQLite 默认轻量模式）
-cd deploy
+cd cloudautostrm/deploy
 cp .env.example .env
 mkdir -p data strm
+
+# 默认拉取 ghcr.io/hufangchao123/cloudautostrm:latest（amd64 / arm64 自适应）
+# 国内机直连 GHCR 较慢可在 .env 中改为：CLOUDAUTOSTRM_IMAGE=ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest
 docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
 
-# 3. 验证启动状态（约 15~25 秒就绪）
+# 验证启动状态（约 15~25 秒就绪）
 curl -s http://127.0.0.1:5116/api/health
 ```
 
@@ -138,9 +133,9 @@ docker run -d \
   -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
   -v ~/cloudautostrm/data:/app/backend/data \
   -v ~/cloudautostrm/strm:/strm \
-  cloudautostrm:latest
+  ghcr.io/hufangchao123/cloudautostrm:latest
 ```
-> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可。
+> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.38.0`。
 
 ### 方式 3：Docker Compose + MySQL 8.0 生产版（大库高并发推荐）
 
@@ -152,6 +147,19 @@ mkdir -p data strm mysql-data
 docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
 ```
 > 若早期已使用 SQLite 积累了数据，启动 MySQL 版后可在容器内一键迁移历史库：`docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run` → `-y`。
+
+### 方式 4：从本仓库源码本地构建镜像（可选）
+
+```bash
+git clone https://github.com/hufangchao123/cloudautostrm.git
+cd cloudautostrm
+
+# 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
+docker build -t cloudautostrm:latest .
+# 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
+# sh deploy/build-image.sh --tag v2.38.0
+# 如需使用本地自建镜像启动，在 deploy/.env 中设置 CLOUDAUTOSTRM_IMAGE=cloudautostrm:latest
+```
 
 ### 方式 4：运行/二次开发本仓库官网与 Wiki（`website/`）
 

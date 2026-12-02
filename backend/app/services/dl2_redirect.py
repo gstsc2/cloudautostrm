@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import logging
@@ -768,6 +768,385 @@ def _select_account(db: Session, drive_type: str) -> DriveAccount | None:
     return accounts[0] if accounts else None
 
 
+# ---------------------------------------------------------------- v2.38.1: 播放侧多号权重负载均衡 + 智能最优选路 + 缓存精准路由
+
+_DL2_ROUTE_POLICY_LOCK = threading.Lock()
+_DL2_ROUTE_POLICY_CACHE: tuple[float, str, bool] = (0.0, "priority", True)
+
+_VIP_LIMIT_TOKENS: tuple[str, ...] = (
+    "filetoolarge",
+    "非会员",
+    "开通会员",
+    "超级会员",
+    "会员限制",
+    "code=254",
+    "code\":254",
+    "size limit",
+    "oversize",
+    "vip",
+    "限速",
+)
+_RATE_OR_AUTH_COOLDOWN_TOKENS: tuple[str, ...] = (
+    "401",
+    "403",
+    "429",
+    "unauthorized",
+    "forbidden",
+    "too many requests",
+    "rate limit",
+    "风控",
+    "频控",
+    "限流",
+    "cookie失效",
+    "登录失效",
+    "重新登录",
+)
+
+
+def invalidate_dl2_routing_policy_cache() -> None:
+    global _DL2_ROUTE_POLICY_CACHE
+    with _DL2_ROUTE_POLICY_LOCK:
+        _DL2_ROUTE_POLICY_CACHE = (0.0, "priority", True)
+
+
+def get_dl2_routing_policy(db: Session | None) -> tuple[str, bool]:
+    """读取 302 播放选路策略 (priority/weighted_rr/smart) 与缓存命中优先开关（3s 轻量缓存）。"""
+    global _DL2_ROUTE_POLICY_CACHE
+    now = time.monotonic()
+    with _DL2_ROUTE_POLICY_LOCK:
+        exp, cached_strategy, cached_prefer = _DL2_ROUTE_POLICY_CACHE
+        if now < exp:
+            return cached_strategy, cached_prefer
+
+    strategy = "priority"
+    prefer_cached = True
+    if db is not None:
+        try:
+            from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
+            cfg = load_dl302_config(get_or_create_dl302_setting(db))
+            raw_s = str(cfg.get("dl2_route_strategy") or "priority").strip().lower()
+            if raw_s in ("priority", "weighted_rr", "smart"):
+                strategy = raw_s
+            prefer_cached = bool(cfg.get("dl2_prefer_cached_account", True))
+        except Exception as exc:
+            logger.debug("dl2 load routing policy failed, fallback priority: %s", exc)
+
+    with _DL2_ROUTE_POLICY_LOCK:
+        _DL2_ROUTE_POLICY_CACHE = (now + 3.0, strategy, prefer_cached)
+    return strategy, prefer_cached
+
+
+def get_account_dl2_weight(account: DriveAccount) -> int:
+    """从 DriveAccount.config_json 读取播放分流权重（0~100，默认 100；0 表示仅作故障备胎）。"""
+    try:
+        cfg = AdapterRegistry.parse_config_json(
+            str(getattr(account, "drive_type", "") or ""),
+            getattr(account, "config_json", None),
+            getattr(account, "cookie", None),
+        )
+        raw = cfg.get("dl2_weight") if isinstance(cfg, dict) else None
+        if raw in (None, ""):
+            return 100
+        return max(0, min(100, int(raw)))
+    except Exception as exc:
+        logger.debug("dl2 parse account dl2_weight failed id=%s: %s", getattr(account, "id", None), exc)
+        return 100
+
+
+@dataclass
+class _AccountRouteState:
+    account_id: int
+    account_name: str = ""
+    drive_key: str = ""
+    configured_weight: int = 100
+    resolve_ms_window: deque[float] = field(default_factory=lambda: deque(maxlen=20))
+    outcomes: deque[bool] = field(default_factory=lambda: deque(maxlen=20))
+    ewma_resolve_ms: float = 0.0
+    success_count: int = 0
+    error_count: int = 0
+    selected_count: int = 0
+    failover_in_count: int = 0
+    consecutive_errors: int = 0
+    cooldown_until: float = 0.0
+    vip_limited_until: float = 0.0
+    last_error: str | None = None
+    last_selected_at: float = 0.0
+
+
+class _Dl2AccountRouter:
+    """v2.38.1: 播放侧多账号平滑加权轮询（SWRR）与智能最优健康选路路由器。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[int, _AccountRouteState] = {}
+        # (drive_key, pool_signature) -> {account_id: current_weight}
+        self._swrr: dict[tuple[str, tuple[int, ...]], dict[int, float]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._states.clear()
+            self._swrr.clear()
+
+    def _get_or_create_unlocked(self, account_id: int, account_name: str = "", drive_key: str = "", weight: int = 100) -> _AccountRouteState:
+        st = self._states.get(account_id)
+        if st is None:
+            st = _AccountRouteState(
+                account_id=account_id,
+                account_name=account_name,
+                drive_key=drive_key,
+                configured_weight=weight,
+            )
+            self._states[account_id] = st
+        else:
+            if account_name:
+                st.account_name = account_name
+            if drive_key:
+                st.drive_key = drive_key
+            st.configured_weight = weight
+        return st
+
+    def _error_rate_unlocked(self, st: _AccountRouteState) -> float:
+        if not st.outcomes:
+            return 0.0
+        fails = sum(1 for ok in st.outcomes if not ok)
+        return round(fails / len(st.outcomes), 4)
+
+    def _health_score_unlocked(self, st: _AccountRouteState, now: float, *, file_size_hint: int = 0) -> float:
+        if st.cooldown_until > now:
+            return 5.0
+        err_rate = self._error_rate_unlocked(st)
+        score = 100.0 * max(0.15, 1.0 - err_rate * 0.85)
+        if st.ewma_resolve_ms > 0:
+            # 300ms 基准：越快越靠近 100，>1500ms 逐步降权
+            lat_factor = min(1.15, max(0.35, 350.0 / max(st.ewma_resolve_ms, 100.0)))
+            score *= min(1.0, lat_factor)
+        if file_size_hint >= 500 * 1024 * 1024 and st.vip_limited_until > now:
+            score *= 0.1
+        return round(max(1.0, min(100.0, score)), 1)
+
+    def _effective_smart_weight_unlocked(self, st: _AccountRouteState, base_weight: int, now: float, *, file_size_hint: int = 0) -> float:
+        err_rate = self._error_rate_unlocked(st)
+        eff = float(max(1, base_weight)) * max(0.15, 1.0 - err_rate * 0.85)
+        if st.ewma_resolve_ms > 0:
+            lat_mult = min(1.6, max(0.25, 300.0 / max(st.ewma_resolve_ms, 80.0)))
+            eff *= lat_mult
+        if file_size_hint >= 500 * 1024 * 1024 and st.vip_limited_until > now:
+            eff *= 0.05
+        return max(0.5, eff)
+
+    def _pick_swrr_unlocked(
+        self,
+        drive_key: str,
+        pool: list[tuple[DriveAccount, float]],
+    ) -> list[DriveAccount]:
+        if len(pool) <= 1:
+            return [a for a, _ in pool]
+        sig = tuple(sorted(int(a.id) for a, _ in pool))
+        key = (drive_key, sig)
+        cw_map = self._swrr.setdefault(key, {})
+        # 清理失效键
+        valid_ids = set(sig)
+        for k in list(cw_map.keys()):
+            if k not in valid_ids:
+                cw_map.pop(k, None)
+        total_w = sum(max(0.1, w) for _, w in pool)
+        best_acc: DriveAccount | None = None
+        best_cw = -1e18
+        for acc, eff_w in pool:
+            aid = int(acc.id)
+            cw = float(cw_map.get(aid, 0.0)) + max(0.1, eff_w)
+            cw_map[aid] = cw
+            if cw > best_cw:
+                best_cw = cw
+                best_acc = acc
+        assert best_acc is not None
+        best_id = int(best_acc.id)
+        cw_map[best_id] = float(cw_map.get(best_id, 0.0)) - total_w
+        rest = [acc for acc, _ in sorted(pool, key=lambda x: (-x[1], int(x[0].id))) if int(acc.id) != best_id]
+        return [best_acc] + rest
+
+    def order_candidates(
+        self,
+        drive_key: str,
+        accounts: list[DriveAccount],
+        *,
+        strategy: str = "priority",
+        prefer_cached: bool = True,
+        cached_ids: set[int] | None = None,
+        file_size_hint: int = 0,
+        record_selection: bool = True,
+    ) -> list[DriveAccount]:
+        """按「缓存精准命中亲和 → 权重分层 → 选路策略（固定主备/平滑加权轮询/智能最优）」排出尝试顺序。"""
+        if not accounts:
+            return []
+
+        now = time.monotonic()
+        weights = {int(a.id): get_account_dl2_weight(a) for a in accounts}
+
+        def _order_group(group: list[DriveAccount]) -> list[DriveAccount]:
+            if len(group) <= 1:
+                return list(group)
+            active_pool = [a for a in group if weights[int(a.id)] > 0]
+            backup_pool = [a for a in group if weights[int(a.id)] == 0]
+            if not active_pool:
+                return list(backup_pool)
+
+            if strategy == "priority":
+                return active_pool + backup_pool
+
+            healthy: list[tuple[DriveAccount, float]] = []
+            demoted_vip: list[tuple[DriveAccount, float]] = []
+            cooling: list[tuple[DriveAccount, float]] = []
+
+            for acc in active_pool:
+                aid = int(acc.id)
+                st = self._get_or_create_unlocked(aid, str(getattr(acc, "name", "") or ""), drive_key, weights[aid])
+                if st.cooldown_until > now:
+                    cooling.append((acc, float(weights[aid])))
+                elif strategy == "smart" and file_size_hint >= 500 * 1024 * 1024 and st.vip_limited_until > now:
+                    eff = self._effective_smart_weight_unlocked(st, weights[aid], now, file_size_hint=file_size_hint)
+                    demoted_vip.append((acc, eff))
+                else:
+                    eff = (
+                        self._effective_smart_weight_unlocked(st, weights[aid], now, file_size_hint=file_size_hint)
+                        if strategy == "smart"
+                        else float(weights[aid])
+                    )
+                    healthy.append((acc, eff))
+
+            ordered_active: list[DriveAccount] = []
+            if healthy:
+                ordered_active.extend(self._pick_swrr_unlocked(drive_key, healthy))
+            if demoted_vip:
+                ordered_active.extend(self._pick_swrr_unlocked(f"{drive_key}:vip", demoted_vip))
+            if cooling:
+                ordered_active.extend([a for a, _ in sorted(cooling, key=lambda x: -x[1])])
+            return ordered_active + backup_pool
+
+        with self._lock:
+            for acc in accounts:
+                aid = int(acc.id)
+                self._get_or_create_unlocked(aid, str(getattr(acc, "name", "") or ""), drive_key, weights[aid])
+
+            if prefer_cached and cached_ids:
+                hit_group = [a for a in accounts if int(a.id) in cached_ids]
+                miss_group = [a for a in accounts if int(a.id) not in cached_ids]
+                if hit_group and miss_group:
+                    ordered = _order_group(hit_group) + _order_group(miss_group)
+                else:
+                    ordered = _order_group(accounts)
+            else:
+                ordered = _order_group(accounts)
+
+            if record_selection and ordered:
+                top = ordered[0]
+                st = self._get_or_create_unlocked(int(top.id), str(getattr(top, "name", "") or ""), drive_key, weights[int(top.id)])
+                st.selected_count += 1
+                st.last_selected_at = time.time()
+            return ordered
+
+    def record_outcome(
+        self,
+        account_id: int,
+        account_name: str,
+        drive_key: str,
+        *,
+        ok: bool,
+        resolve_ms: float = 0.0,
+        error_text: str = "",
+        was_failover: bool = False,
+        weight: int = 100,
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            st = self._get_or_create_unlocked(int(account_id), account_name, drive_key, weight)
+            st.outcomes.append(bool(ok))
+            if ok:
+                st.success_count += 1
+                if was_failover:
+                    st.failover_in_count += 1
+                st.consecutive_errors = 0
+                st.cooldown_until = 0.0
+                if resolve_ms > 0:
+                    st.resolve_ms_window.append(float(resolve_ms))
+                    st.ewma_resolve_ms = (
+                        float(resolve_ms)
+                        if st.ewma_resolve_ms <= 0
+                        else round(st.ewma_resolve_ms * 0.65 + float(resolve_ms) * 0.35, 2)
+                    )
+            else:
+                st.error_count += 1
+                st.consecutive_errors += 1
+                low = str(error_text or "").lower()
+                st.last_error = str(error_text or "")[:160] or None
+                if any(tok in low for tok in _VIP_LIMIT_TOKENS):
+                    st.vip_limited_until = max(st.vip_limited_until, now + 600.0)
+                if any(tok in low for tok in _RATE_OR_AUTH_COOLDOWN_TOKENS):
+                    cool_s = min(600.0, 120.0 * (2 ** min(3, st.consecutive_errors - 1)))
+                    st.cooldown_until = max(st.cooldown_until, now + cool_s)
+
+    def snapshot(
+        self,
+        *,
+        strategy: str = "priority",
+        prefer_cached: bool = True,
+        db_accounts: list[DriveAccount] | None = None,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            seen_ids: set[int] = set()
+            items: list[dict[str, Any]] = []
+            if db_accounts:
+                for acc in db_accounts:
+                    aid = int(acc.id)
+                    dtype = str(getattr(acc, "drive_type", "") or "").strip()
+                    dkey = DL2_DRIVE_TYPE_TO_KEY.get(dtype, dtype)
+                    w = get_account_dl2_weight(acc)
+                    st = self._get_or_create_unlocked(aid, str(getattr(acc, "name", "") or ""), dkey, w)
+                    seen_ids.add(aid)
+                    items.append(self._serialize_state_unlocked(st, now))
+            for aid, st in self._states.items():
+                if aid not in seen_ids:
+                    items.append(self._serialize_state_unlocked(st, now))
+            items.sort(key=lambda x: (str(x["drive_key"]), -int(x["weight"]), int(x["account_id"])))
+            return {
+                "strategy": strategy,
+                "prefer_cached_account": bool(prefer_cached),
+                "accounts": items,
+            }
+
+    def _serialize_state_unlocked(self, st: _AccountRouteState, now: float) -> dict[str, Any]:
+        avg_ms = (
+            round(sum(st.resolve_ms_window) / len(st.resolve_ms_window), 1)
+            if st.resolve_ms_window
+            else (round(st.ewma_resolve_ms, 1) if st.ewma_resolve_ms > 0 else None)
+        )
+        cool_rem = max(0, int(round(st.cooldown_until - now))) if st.cooldown_until > now else 0
+        vip_rem = max(0, int(round(st.vip_limited_until - now))) if st.vip_limited_until > now else 0
+        return {
+            "account_id": st.account_id,
+            "account_name": st.account_name,
+            "drive_key": st.drive_key,
+            "weight": st.configured_weight,
+            "selected_count": st.selected_count,
+            "success_count": st.success_count,
+            "error_count": st.error_count,
+            "failover_in_count": st.failover_in_count,
+            "error_rate": self._error_rate_unlocked(st),
+            "avg_resolve_ms": avg_ms,
+            "health_score": self._health_score_unlocked(st, now),
+            "in_cooldown": cool_rem > 0,
+            "cooldown_remaining_s": cool_rem,
+            "vip_limited": vip_rem > 0,
+            "vip_limited_remaining_s": vip_rem,
+            "last_error": st.last_error,
+        }
+
+
+dl2_account_router = _Dl2AccountRouter()
+
+
 _AUTH_ALERT_LOCK = threading.Lock()
 _AUTH_FAIL_TIMESTAMPS: dict[int, deque[float]] = {}
 _AUTH_LAST_ALERT_AT: dict[int, float] = {}
@@ -1449,16 +1828,42 @@ def resolve_for_redirect(
         raise Dl2DriveUnsupportedError(drive_key or "unknown")
     spec = DL2_DRIVE_SPECS[drive_key]
     target_drive_type = DL2_SUPPORTED[drive_key]
-    accounts = _select_accounts(db, target_drive_type)
-    if not accounts:
+    raw_accounts = _select_accounts(db, target_drive_type)
+    if not raw_accounts:
         raise Dl2NoAccountError(drive_key)
+
+    # v2.38.1: 预查各同盘账号的 lsdir 本地缓存元数据，用于「缓存精准命中优先」与大文件会员限速避让
+    meta_by_account: dict[int, tuple[list[str], str | None, bool, int]] = {}
+    cached_hit_ids: set[int] = set()
+    file_size_hint = 0
+    for acc in raw_accounts:
+        aid = int(acc.id)
+        cands = _candidate_drive_paths(acc, clean_path)
+        c_fid, c_is_dir, c_size = _lookup_cached_meta(db, aid, cands)
+        meta_by_account[aid] = (cands, c_fid, c_is_dir, int(c_size or 0))
+        if c_fid and not c_is_dir:
+            cached_hit_ids.add(aid)
+        if c_size and int(c_size) > file_size_hint:
+            file_size_hint = int(c_size)
+
+    route_strategy, prefer_cached = get_dl2_routing_policy(db)
+    accounts = dl2_account_router.order_candidates(
+        drive_key,
+        raw_accounts,
+        strategy=route_strategy,
+        prefer_cached=prefer_cached,
+        cached_ids=cached_hit_ids,
+        file_size_hint=file_size_hint,
+        record_selection=(not from_prewarm),
+    )
     account = accounts[0]
 
     account_id = int(account.id)
-    candidates = _candidate_drive_paths(account, clean_path)
-    cached_fid, is_dir, cached_size = _lookup_cached_meta(db, account_id, candidates)
+    candidates, cached_fid, is_dir, cached_size = meta_by_account[account_id]
     if is_dir:
-        raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
+        # 若主选账号路径为目录，而备选账号中存在同名文件则不提前 404，交由后续候选尝试
+        if not any((not meta_by_account[int(a.id)][2]) and meta_by_account[int(a.id)][1] for a in accounts[1:]):
+            raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
 
     ua_bucket = ""
     if spec.ua_bound:
@@ -1509,23 +1914,54 @@ def resolve_for_redirect(
         primary_exc: Exception | None = None
         link: DirectLink | None = None
         try:
+            if is_dir:
+                raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
             link = _resolve_for_single_account(account, candidates, cached_fid, int(cached_size or 0))
             record_dl2_auth_success(account_id)
+            dl2_account_router.record_outcome(
+                account_id,
+                str(getattr(account, "name", "") or ""),
+                drive_key,
+                ok=True,
+                resolve_ms=link.resolve_ms,
+                weight=get_account_dl2_weight(account),
+            )
         except Exception as exc:
             primary_exc = exc
+            dl2_account_router.record_outcome(
+                account_id,
+                str(getattr(account, "name", "") or ""),
+                drive_key,
+                ok=False,
+                error_text=str(exc),
+                weight=get_account_dl2_weight(account),
+            )
             if _should_evict_adapter_on_error(exc):
                 dl2_adapter_cache.pop(account_id)
                 record_dl2_auth_failure(account_id, str(getattr(account, "name", "") or ""), drive_key, str(exc))
-            # v2.35.0: 同类型存在备用启用账号时自动尝试故障切换（仅在主号解析失败或缺失文件时触发）
+            # v2.35.0 / v2.38.1: 同类型存在备用启用账号时按选路排序依次自动故障切换
             for backup_acc in accounts[1:]:
                 b_id = int(backup_acc.id)
-                b_cands = _candidate_drive_paths(backup_acc, clean_path)
-                b_fid, b_is_dir, b_size = _lookup_cached_meta(db, b_id, b_cands)
+                b_cands, b_fid, b_is_dir, b_size = meta_by_account.get(b_id) or (
+                    _candidate_drive_paths(backup_acc, clean_path),
+                    None,
+                    False,
+                    0,
+                )
                 if b_is_dir:
                     continue
                 try:
                     link = _resolve_for_single_account(backup_acc, b_cands, b_fid, int(b_size or 0))
                     record_dl2_auth_success(b_id)
+                    dl2_account_router.record_outcome(
+                        b_id,
+                        str(getattr(backup_acc, "name", "") or ""),
+                        drive_key,
+                        ok=True,
+                        resolve_ms=link.resolve_ms,
+                        was_failover=True,
+                        weight=get_account_dl2_weight(backup_acc),
+                    )
                     dl2_stats.record_failover()
                     logger.info(
                         "dl2 failover succeeded drive=%s path=%s from_account_id=%s to_account_id=%s",
@@ -1536,6 +1972,14 @@ def resolve_for_redirect(
                     )
                     break
                 except Exception as b_exc:
+                    dl2_account_router.record_outcome(
+                        b_id,
+                        str(getattr(backup_acc, "name", "") or ""),
+                        drive_key,
+                        ok=False,
+                        error_text=str(b_exc),
+                        weight=get_account_dl2_weight(backup_acc),
+                    )
                     if _should_evict_adapter_on_error(b_exc):
                         dl2_adapter_cache.pop(b_id)
                         record_dl2_auth_failure(b_id, str(getattr(backup_acc, "name", "") or ""), drive_key, str(b_exc))

@@ -34,7 +34,7 @@ const renderedCode = computed(() => {
       .replace(/127\.0\.0\.1:5115/g, `127.0.0.1:${webPort.value}`)
   }
   if (useCnMirror.value) {
-    code = code.replace(/ozoo0\/cloud-auto-save-x:latest/g, 'registry.cn-hangzhou.aliyuncs.com/ozoo0/cloud-auto-save-x:latest')
+    code = code.replace(/ghcr\.io\/hufangchao123\/cloudautostrm:latest/g, 'ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest')
   }
   // Inject user's chosen NAS directory prefix cleanly
   const root = mountRoot.value
@@ -248,7 +248,7 @@ function downloadConfig() {
           <span class="t-border mx-1 h-3 w-px border-l" />
           <label class="t-ink flex cursor-pointer items-center gap-1.5 font-medium">
             <input v-model="useCnMirror" type="checkbox" class="accent-emerald-600" />
-            <span>阿里云国内加速镜像</span>
+            <span>国内 GHCR 加速镜像</span>
           </label>
         </div>
       </div>

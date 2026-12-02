@@ -203,9 +203,28 @@ async def dl2_redirect_endpoint(
 
 
 @stats_router.get("/stats", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl2_stats() -> dict[str, Any]:
-    """自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓与 warm_hit_ratio）。"""
-    return dl2_stats.snapshot()
+def get_dl2_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。"""
+    from sqlalchemy import select
+    from app.models.drive_account import DriveAccount
+    from app.services.dl2_redirect import dl2_account_router, get_dl2_routing_policy
+
+    snap = dl2_stats.snapshot()
+    if isinstance(db, Session):
+        strategy, prefer_cached = get_dl2_routing_policy(db)
+        enabled_accs = list(
+            db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.id.asc()))
+            .scalars()
+            .all()
+        )
+        snap["routing"] = dl2_account_router.snapshot(
+            strategy=strategy,
+            prefer_cached=prefer_cached,
+            db_accounts=enabled_accs,
+        )
+    else:
+        snap["routing"] = dl2_account_router.snapshot()
+    return snap
 
 
 @stats_router.get("/health", dependencies=[Depends(require_permissions(TASK_READ))])

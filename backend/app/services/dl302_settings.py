@@ -32,6 +32,9 @@ DL302_STRM_SOURCE_PRIORITY_KEY = "StrmSourcePriority"
 DL302_CAS_ROOT_DIR_KEY = "CASRootDir"
 DL302_CAS_WORKERS_KEY = "CASWorkers"
 DL302_DL2_STRM_DRIVES_KEY = "Dl2StrmDrives"
+DL302_DL2_ROUTE_STRATEGY_KEY = "Dl2RouteStrategy"
+DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
+DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart")
 DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
 DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY = "lsdir_cache_path"
 DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY = "static_lsdir_cache_path"
@@ -97,6 +100,8 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_CAS_ROOT_DIR_KEY,
         DL302_CAS_WORKERS_KEY,
         DL302_DL2_STRM_DRIVES_KEY,
+        DL302_DL2_ROUTE_STRATEGY_KEY,
+        DL302_DL2_PREFER_CACHED_ACCOUNT_KEY,
     ):
         value = payload.get(key)
         if value is None:
@@ -145,6 +150,11 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     if cas_workers <= 0:
         cas_workers = 4
     dl2_strm_drives = parse_dl2_strm_drives(payload.get(DL302_DL2_STRM_DRIVES_KEY))
+    dl2_route_strategy = str(payload.get(DL302_DL2_ROUTE_STRATEGY_KEY, "") or "").strip().lower() or "priority"
+    if dl2_route_strategy not in DL2_ROUTE_STRATEGIES:
+        dl2_route_strategy = "priority"
+    prefer_cached_raw = str(payload.get(DL302_DL2_PREFER_CACHED_ACCOUNT_KEY, "") or "").strip().lower()
+    dl2_prefer_cached_account = False if prefer_cached_raw in {"0", "false", "no", "off"} else True
     return {
         "proxy_url": proxy_url,
         "proxy_path_offset": proxy_path_offset,
@@ -161,6 +171,8 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "cas_root_dir": cas_root_dir,
         "cas_workers": cas_workers,
         "dl2_strm_drives": dl2_strm_drives,
+        "dl2_route_strategy": dl2_route_strategy,
+        "dl2_prefer_cached_account": dl2_prefer_cached_account,
         "proxy_targets": parse_proxy_targets_json(getattr(item, "proxy_targets_json", None)),
     }
 
@@ -699,6 +711,23 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             cleaned = parse_dl2_strm_drives(value)
             current[DL302_DL2_STRM_DRIVES_KEY] = ",".join(cleaned) if cleaned else "none"
 
+    if "dl2_route_strategy" in payload:
+        value = payload.get("dl2_route_strategy")
+        if value is None:
+            current.pop(DL302_DL2_ROUTE_STRATEGY_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in DL2_ROUTE_STRATEGIES:
+                raise bad_request("VALIDATION_ERROR", f"不支持的 302 播放选路策略：{value}")
+            current[DL302_DL2_ROUTE_STRATEGY_KEY] = norm
+
+    if "dl2_prefer_cached_account" in payload:
+        value = payload.get("dl2_prefer_cached_account")
+        if value is None:
+            current.pop(DL302_DL2_PREFER_CACHED_ACCOUNT_KEY, None)
+        else:
+            current[DL302_DL2_PREFER_CACHED_ACCOUNT_KEY] = "true" if bool(value) else "false"
+
     if "proxy_targets" in payload:
         targets_raw = payload.get("proxy_targets")
         if targets_raw is None:
@@ -716,6 +745,14 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
 
     item.config_kv = serialize_dl302_config_kv(current)
     db.flush()
+    try:
+        from app.services.dl2_redirect import invalidate_dl2_routing_policy_cache
+
+        invalidate_dl2_routing_policy_cache()
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("invalidate dl2 routing policy cache skipped: %s", exc)
     return item
 
 
@@ -788,6 +825,16 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
         strm_scan_base_paths = extract_dl302_strm_scan_base_paths(item)
         strm_scan_base_path = ",".join(strm_scan_base_paths) if strm_scan_base_paths else None
         capability = inspect_dl302_account_capability(item)
+        cfg_obj = AdapterRegistry.parse_config_json(
+            drive_type,
+            getattr(item, "config_json", None),
+            getattr(item, "cookie", None),
+        )
+        raw_w = cfg_obj.get("dl2_weight") if isinstance(cfg_obj, dict) else None
+        try:
+            dl2_weight = max(0, min(100, int(raw_w))) if raw_w not in (None, "") else 100
+        except (TypeError, ValueError):
+            dl2_weight = 100
         state["accounts"].append(
             {
                 "account_id": int(account_data.get("id") or 0),
@@ -796,6 +843,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
                 "drive_name": str(profile.get("drive_name") or AdapterRegistry.get_drive_type_meta(drive_type).get("drive_name") or drive_type),
                 "enabled": bool(account_data.get("enabled")),
                 "is_default": bool(account_data.get("is_default")),
+                "dl2_weight": dl2_weight,
                 "runtime_status": account_data.get("runtime_status"),
                 "nickname": str(profile.get("nickname") or "").strip() or None,
                 "username": str(profile.get("username") or "").strip() or None,

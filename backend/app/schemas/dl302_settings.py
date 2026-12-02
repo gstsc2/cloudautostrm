@@ -78,6 +78,7 @@ class DL302SupportedAccountOut(BaseModel):
     drive_name: str
     enabled: bool = False
     is_default: bool = False
+    dl2_weight: int = 100
     runtime_status: str | None = None
     nickname: str | None = None
     username: str | None = None
@@ -142,6 +143,8 @@ class DL302ConfigOut(BaseModel):
     cas_root_dir: str | None = None
     cas_workers: int = 4
     dl2_strm_drives: list[str] = Field(default_factory=lambda: ["cloud189"])
+    dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] = "priority"
+    dl2_prefer_cached_account: bool = True
     strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
     proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
 
@@ -162,6 +165,8 @@ class DL302ConfigUpdateIn(BaseModel):
     cas_root_dir: str | None = Field(default=None)
     cas_workers: int | None = Field(default=None)
     dl2_strm_drives: list[str] | None = Field(default=None)
+    dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] | None = Field(default=None)
+    dl2_prefer_cached_account: bool | None = Field(default=None)
     proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
 
 

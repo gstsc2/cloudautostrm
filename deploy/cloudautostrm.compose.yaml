@@ -11,7 +11,7 @@
 #
 # 快速启动：
 #   1. 准备镜像（二选一）：
-#        ./build-image.sh                                  # 从源码或构建包构建 cloudautostrm:latest
+#        docker compose -f cloudautostrm.compose.yaml pull   # 直接拉取 ghcr.io/hufangchao123/cloudautostrm:latest
 #        # 或直接管道构建：docker build -t cloudautostrm:latest - < cloudautostrm-build-context.tar.gz
 #   2. 启动服务：
 #        mkdir -p data strm
@@ -27,7 +27,7 @@
 
 services:
   cloudautostrm:
-    image: ${CLOUDAUTOSTRM_IMAGE:-cloudautostrm:latest}
+    image: ${CLOUDAUTOSTRM_IMAGE:-ghcr.io/hufangchao123/cloudautostrm:latest}
     # 若在包含 .. 源码目录的环境直接本地构建，可取消下面 build 注释后执行 up -d --build
     # build:
     #   context: ..
