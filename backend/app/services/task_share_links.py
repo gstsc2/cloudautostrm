@@ -30,19 +30,38 @@ def _now_iso() -> str:
 import re
 
 _SHAREURL_EXTRACT_CODE_FRAG_RE = re.compile(r"^[A-Za-z0-9]{4,8}$")
+# Issue #6: 移动云盘分享链接的必填 hash 路由（如 https://yun.139.com/shareweb/#/w/i/xxxx 或含 ?fid= 子目录参数）
+_CLOUD139_HOSTS = ("yun.139.com", "caiyun.139.com", "mcloud.139.com")
+_CLOUD139_HASH_PREFIXES = ("/w/", "/m/", "/share/")
+_SUBDIR_SHARE_FRAG_RE = re.compile(r"^/list/share/[^/\s#]+", re.IGNORECASE)
 
 
 def sanitize_shareurl(raw_url: str | None) -> str:
-    """DQ-01: 清洗分享链接中的网页前端路由片段（如 #/list/share/...），保留磁力链、天翼 #/t/... 路由及纯提取码 #abcd。"""
+    """DQ-01 + Issue #6: 清洗分享链接中无意义的网页锚点，但按网盘白名单保留必填路由与子目录定位片段。
+
+    保留范围：
+    - 磁力/电驴链（magnet: / ed2k:）；
+    - 天翼云盘 h5 分享必填路由（cloud.189.cn 的 #/t/...）；
+    - 移动云盘分享必填路由（yun.139.com / caiyun.139.com / mcloud.139.com 的 #/w/...、#/m/...、#/share/...）；
+    - 各网盘进入子目录后的非空定位片段（#/list/share/<fid>...，空壳 #/list/share 仍裁除）；
+    - 115 / 百度等 4–8 位纯提取码片段（如 #abcd）。
+    """
     url = str(raw_url or "").strip()
     if not url or url.lower().startswith(("magnet:", "ed2k:")) or "#" not in url:
         return url
     base, frag = url.split("#", 1)
+    base_low = base.lower()
     frag_stripped = frag.strip()
-    # 保留天翼云盘 h5 分享必填路由（https://h5.cloud.189.cn/share.html#/t/xxxx）
-    if "cloud.189.cn" in base.lower() and frag_stripped.startswith("/t/"):
+    # 1. 天翼云盘 h5 分享必填路由（https://h5.cloud.189.cn/share.html#/t/xxxx）
+    if "cloud.189.cn" in base_low and frag_stripped.startswith("/t/"):
         return url
-    # 保留 115/百度 4-8 位纯提取码片段（如 #abcd）
+    # 2. 移动云盘分享必填路由（https://yun.139.com/shareweb/#/w/i/xxxx 及 ?fid=... 子目录定位）
+    if any(h in base_low for h in _CLOUD139_HOSTS) and frag_stripped.lower().startswith(_CLOUD139_HASH_PREFIXES):
+        return url
+    # 3. 夸克/UC/阿里云/百度/115/迅雷等子目录定位片段（必须带非空 fid，空壳 #/list/share 仍清洗掉）
+    if _SUBDIR_SHARE_FRAG_RE.match(frag_stripped):
+        return url
+    # 4. 115/百度 4-8 位纯提取码片段（如 #abcd）
     if _SHAREURL_EXTRACT_CODE_FRAG_RE.match(frag_stripped):
         return url
     return base.strip()

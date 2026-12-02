@@ -117,3 +117,122 @@ def update_variety_episode_mode(db: Session, *, mode: str) -> str:
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
     return raw["variety_episode_mode"]
+
+
+def get_variety_extra_config(db: Session) -> tuple[str, list[str]]:
+    """v2.38.4 (Issue #4): 读取全局综艺加更/衍生版处理策略与自定义附加关键词（零迁移存储）。"""
+    from app.services.monitor_organize.episode_seq import (
+        normalize_variety_extra_keywords,
+        normalize_variety_extra_policy,
+    )
+
+    _item, raw = _monitor_organize_payload(db)
+    policy = normalize_variety_extra_policy(raw.get("variety_extra_policy"))
+    keywords = normalize_variety_extra_keywords(raw.get("variety_extra_keywords"))
+    return policy, keywords
+
+
+def update_variety_extra_config(
+    db: Session,
+    *,
+    policy: str | None = None,
+    keywords: list[str] | str | None = None,
+) -> tuple[str, list[str]]:
+    """v2.38.4 (Issue #4): 更新全局综艺加更/衍生版处理策略与自定义关键词。"""
+    from app.services.monitor_organize.episode_seq import (
+        VARIETY_EXTRA_POLICIES,
+        normalize_variety_extra_keywords,
+        normalize_variety_extra_policy,
+    )
+
+    item, raw = _monitor_organize_payload(db)
+    if policy is not None:
+        text = str(policy or "").strip().lower()
+        if text not in VARIETY_EXTRA_POLICIES:
+            raise ValueError(f"不支持的综艺加更版策略：{policy}（可选 {'/'.join(VARIETY_EXTRA_POLICIES)}）")
+        raw["variety_extra_policy"] = normalize_variety_extra_policy(text)
+    if keywords is not None:
+        raw["variety_extra_keywords"] = normalize_variety_extra_keywords(keywords)
+    item.config_json = json.dumps(raw, ensure_ascii=False)
+    db.flush()
+    return (
+        normalize_variety_extra_policy(raw.get("variety_extra_policy")),
+        normalize_variety_extra_keywords(raw.get("variety_extra_keywords")),
+    )
+
+
+def get_task_variety_extra_override(db: Session, task_id: int) -> tuple[str | None, list[str]]:
+    """读取单条整理任务的综艺加更/衍生版覆盖配置（None 表示继承全局）。"""
+    from app.services.monitor_organize.episode_seq import (
+        VARIETY_EXTRA_POLICIES,
+        normalize_variety_extra_keywords,
+    )
+
+    _item, raw = _monitor_organize_payload(db)
+    overrides = raw.get("task_variety_extra_overrides")
+    if not isinstance(overrides, dict):
+        return None, []
+    entry = overrides.get(str(int(task_id)))
+    if not isinstance(entry, dict):
+        return None, []
+    raw_pol = str(entry.get("policy") or "").strip().lower()
+    pol = raw_pol if raw_pol in VARIETY_EXTRA_POLICIES else None
+    kws = normalize_variety_extra_keywords(entry.get("keywords"))
+    return pol, kws
+
+
+def set_task_variety_extra_override(
+    db: Session,
+    task_id: int,
+    *,
+    policy: str | None = None,
+    keywords: list[str] | str | None = None,
+    policy_set: bool = False,
+    keywords_set: bool = False,
+) -> tuple[str | None, list[str]]:
+    """写入单条整理任务的综艺加更/衍生版覆盖配置（零 DB 迁移）。"""
+    from app.services.monitor_organize.episode_seq import (
+        VARIETY_EXTRA_POLICIES,
+        normalize_variety_extra_keywords,
+    )
+
+    item, raw = _monitor_organize_payload(db)
+    overrides = raw.get("task_variety_extra_overrides")
+    if not isinstance(overrides, dict):
+        overrides = {}
+    key = str(int(task_id))
+    cur = dict(overrides.get(key) or {}) if isinstance(overrides.get(key), dict) else {}
+    if policy_set:
+        raw_pol = str(policy or "").strip().lower()
+        if not raw_pol:
+            cur.pop("policy", None)
+        elif raw_pol not in VARIETY_EXTRA_POLICIES:
+            raise ValueError(f"不支持的综艺加更版策略：{policy}（可选 {'/'.join(VARIETY_EXTRA_POLICIES)}，留空=继承全局）")
+        else:
+            cur["policy"] = raw_pol
+    if keywords_set:
+        kws = normalize_variety_extra_keywords(keywords)
+        if kws:
+            cur["keywords"] = kws
+        else:
+            cur.pop("keywords", None)
+    if cur:
+        overrides[key] = cur
+    else:
+        overrides.pop(key, None)
+    raw["task_variety_extra_overrides"] = overrides
+    item.config_json = json.dumps(raw, ensure_ascii=False)
+    db.flush()
+    return get_task_variety_extra_override(db, task_id)
+
+
+def resolve_task_variety_extra_config(db: Session, task_id: int) -> tuple[str, list[str]]:
+    """解析整理任务最终生效的 (variety_extra_policy, variety_extra_keywords)：任务级 > 全局。"""
+    g_policy, g_kws = get_variety_extra_config(db)
+    t_policy, t_kws = get_task_variety_extra_override(db, task_id)
+    eff_policy = t_policy or g_policy
+    eff_kws = list(g_kws)
+    for kw in t_kws:
+        if kw not in eff_kws:
+            eff_kws.append(kw)
+    return eff_policy, eff_kws

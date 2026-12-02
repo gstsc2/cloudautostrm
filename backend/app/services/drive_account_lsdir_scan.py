@@ -31,9 +31,11 @@ from app.services.drive_account_lsdir_cache import (
 from app.services.drive_account_lsdir_static_state import (
     clear_lsdir_scan_state,
     clear_static_scan_state,
+    get_lsdir_checkpoint_summary,
     load_lsdir_scan_checkpoint,
     mark_lsdir_scan_completed,
     mark_lsdir_scan_failed,
+    mark_lsdir_scan_paused,
     mark_lsdir_scan_running,
     mark_static_scan_completed,
     mark_static_scan_failed,
@@ -98,10 +100,39 @@ _DRIVE_DEFAULT_SCAN_RPS: dict[str, float] = {
     "cloud189": 1.0,
     "guangya": 1.0,
 }
-_MIN_ADAPTIVE_SCAN_RPS = 0.2
+_MIN_ADAPTIVE_SCAN_RPS = 0.03
 _CHECKPOINT_SAVE_INTERVAL = 20
 _MAX_CONSECUTIVE_DIR_FAILURES = 5
 _LSDIR_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 10.0, 25.0)
+
+_account_pause_lock = threading.Lock()
+_account_pause_events: dict[int, threading.Event] = {}
+
+
+def _get_account_pause_event(account_id: int) -> threading.Event:
+    key = int(account_id)
+    with _account_pause_lock:
+        ev = _account_pause_events.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _account_pause_events[key] = ev
+        return ev
+
+
+def request_account_scan_pause(account_id: int) -> None:
+    """请求正在扫盘的指定账号安全暂停并落盘当前断点。"""
+    _get_account_pause_event(account_id).set()
+
+
+def clear_account_scan_pause(account_id: int) -> None:
+    """开始新一轮扫盘前复位账号暂停信号。"""
+    _get_account_pause_event(account_id).clear()
+
+
+def _is_pause_requested(account_id: int, cancel_event: threading.Event | None) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    return _get_account_pause_event(account_id).is_set()
 
 
 @contextmanager
@@ -132,14 +163,22 @@ def _acquire_global_scan_slot(account_id: int, source: str) -> Iterator[None]:
             _global_scan_slots_cond.notify()
 
 
-def _resolve_initial_scan_rps(drive_type: str) -> float:
+def _resolve_initial_scan_rps(drive_type: str, *, request_interval_sec: float | None = None) -> float:
+    if request_interval_sec is not None:
+        try:
+            iv = float(request_interval_sec)
+            if iv > 0:
+                clamped_iv = max(0.2, min(30.0, iv))
+                return round(1.0 / clamped_iv, 4)
+        except (TypeError, ValueError) as exc:
+            logger.debug("ignore invalid request_interval_sec=%r: %s", request_interval_sec, exc)
     configured = float(getattr(settings, "drive_account_lsdir_scan_rate_limit_per_second", 1.0) or 1.0)
     dt = str(drive_type or "").strip().lower()
     drive_cap = _DRIVE_DEFAULT_SCAN_RPS.get(dt, 1.0)
     # 仅在未显式调高全局速率（<= 1.0）时应用盘型更保守上限；若全局本身更低则取更低值
     if configured <= 1.0:
-        return max(_MIN_ADAPTIVE_SCAN_RPS, min(configured, drive_cap))
-    return max(_MIN_ADAPTIVE_SCAN_RPS, configured)
+        return max(0.2, min(configured, drive_cap))
+    return max(0.2, configured)
 
 
 def _is_fatal_auth_error(exc: Exception) -> bool:
@@ -244,6 +283,8 @@ class ScanStats:
     visited_total: int = 0
     rate_limited_events: int = 0
     final_rps: float = 0.0
+    paused: bool = False
+    pending_dirs: int = 0
 
 
 def scan_is_complete(
@@ -257,18 +298,18 @@ def scan_is_complete(
 
     任一条件不完整均返回 False：
     1. `refresh_errors` 非空；
-    2. `stats.failed_dirs > 0`；
-    3. 指定账号的磁盘 `lsdir_scan_state` 处于 `running`/`failed` 或仍有未完成断点。
+    2. `stats.failed_dirs > 0` 或 `stats.paused`；
+    3. 指定账号的磁盘 `lsdir_scan_state` 处于 `running`/`failed`/`paused` 或仍有未完成断点。
     """
     if refresh_errors:
         return False
-    if stats is not None and int(getattr(stats, "failed_dirs", 0) or 0) > 0:
+    if stats is not None and (int(getattr(stats, "failed_dirs", 0) or 0) > 0 or bool(getattr(stats, "paused", False))):
         return False
     if account_id is not None and drive_type:
         st = load_lsdir_scan_state(int(account_id), str(drive_type))
         if isinstance(st, dict):
             status = str(st.get("status") or "").strip().lower()
-            if status in ("running", "failed"):
+            if status in ("running", "failed", "paused"):
                 return False
             if isinstance(st.get("checkpoint"), dict) and (st["checkpoint"].get("pending_queue") or []):
                 return False
@@ -711,6 +752,8 @@ def refresh_drive_account_lsdir_paths(
     include_static_base: bool = False,
     status_kind: str = "",
     trigger_strm: bool = True,
+    request_interval_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ScanStats:
     account_key = int(account_id)
     normalized_savepath = _normalize_parent_path(savepath)
@@ -794,6 +837,7 @@ def refresh_drive_account_lsdir_paths(
             include_static_base=include_static_base,
             include_cas_root_dir=include_cas_root_dir,
         )
+        clear_account_scan_pause(account_key)
         stats = _refresh_account_paths(
             account_id=context.account_id,
             drive_type=context.drive_type,
@@ -801,6 +845,8 @@ def refresh_drive_account_lsdir_paths(
             target_paths=target_specs,
             lsdir_scope=context.lsdir_scope,
             progress_hook=_build_refresh_progress_hook(account_key, progress_hook),
+            request_interval_sec=request_interval_sec,
+            cancel_event=cancel_event,
         )
         def _post_scan_commit() -> None:
             # R2-65: 只在短事务里落运行日志并立刻提交，绝不在同一写事务内执行 18-27s 的 STRM 重建
@@ -809,16 +855,22 @@ def refresh_drive_account_lsdir_paths(
                     try:
                         from app.services import operation_logs
 
+                        log_status = "skipped" if stats.paused else ("success" if int(stats.scanned_dirs or 0) > 0 else "skipped")
+                        summary_text = (
+                            f"目录缓存刷新已安全暂停（已保留断点）：{normalized_savepath}（已扫 {stats.scanned_dirs} 目录，待续扫 {stats.pending_dirs} 目录，条目 {stats.cached_items}）"
+                            if stats.paused
+                            else f"目录缓存刷新：{normalized_savepath}（目录 {stats.scanned_dirs}，条目 {stats.cached_items}）"
+                        )
                         operation_logs.write_operation_log(
                             db,
                             module="lsdir_cache",
                             action="refresh_paths",
-                            status="success" if int(stats.scanned_dirs or 0) > 0 else "skipped",
+                            status=log_status,
                             trigger=str(source or "scan")[:64],
                             target_type="drive_account",
                             target_id=str(context.account_id),
                             target_name=context.account_name,
-                            summary=f"目录缓存刷新：{normalized_savepath}（目录 {stats.scanned_dirs}，条目 {stats.cached_items}）",
+                            summary=summary_text,
                             duration_ms=int((time.monotonic() - started_at) * 1000),
                         )
                     except Exception:
@@ -829,7 +881,7 @@ def refresh_drive_account_lsdir_paths(
                     raise
 
         _with_lock_retry(_post_scan_commit)
-        if trigger_strm:
+        if trigger_strm and not stats.paused:
             with SessionLocal() as strm_db:
                 _trigger_dl302_strm_after_scan(
                     db=strm_db,
@@ -1135,6 +1187,15 @@ def _finalize_refresh_status(account_id: int, *, stats: ScanStats, error: str, s
             duration_ms=duration_ms,
         )
         return
+    if bool(getattr(stats, "paused", False)):
+        refresh_status.mark_paused(
+            int(account_id),
+            scanned_dirs=scanned_dirs,
+            cached_items=cached_items,
+            pending_dirs=int(getattr(stats, "pending_dirs", 0) or 0),
+            duration_ms=duration_ms,
+        )
+        return
     refresh_status.mark_completed(
         int(account_id),
         scanned_dirs=scanned_dirs,
@@ -1191,6 +1252,7 @@ def _scan_drive_account_worker(account_id: int, source: str) -> None:
                     )
                     scan_error = "adapter_init_failed"
                     return
+            clear_account_scan_pause(int(account_id))
             stats = _walk_account_tree(
                 account_id=context.account_id,
                 drive_type=context.drive_type,
@@ -1198,13 +1260,14 @@ def _scan_drive_account_worker(account_id: int, source: str) -> None:
                 lsdir_scope=context.lsdir_scope,
                 progress_hook=_build_refresh_progress_hook(int(account_id)),
             )
-            with SessionLocal() as db:
-                _trigger_dl302_strm_after_scan(
-                    db=db,
-                    source=f"{source}.full",
-                    prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
-                )
-                db.commit()
+            if not stats.paused:
+                with SessionLocal() as db:
+                    _trigger_dl302_strm_after_scan(
+                        db=db,
+                        source=f"{source}.full",
+                        prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
+                    )
+                    db.commit()
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__
@@ -1474,8 +1537,10 @@ def _refresh_account_paths(
     target_paths: list[TargetPathSpec],
     lsdir_scope: dict[str, Any],
     progress_hook=None,
+    request_interval_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ScanStats:
-    current_rps = _resolve_initial_scan_rps(drive_type)
+    current_rps = _resolve_initial_scan_rps(drive_type, request_interval_sec=request_interval_sec)
     stats = ScanStats(final_rps=round(current_rps, 3))
     queue: deque[tuple[str, TargetPathSpec]] = deque()
     visited_paths: set[tuple[str, bool]] = set()
@@ -1504,6 +1569,41 @@ def _refresh_account_paths(
                 static_path=normalized_spec.full_path,
                 signature=str(static_signature or "") or None,
             )
+            # 80T 静态归档大库同样支持断点续扫（当动态路径为空或未提前恢复断点时检查静态路径断点）
+            if not cache_base_path and normalized_spec.recursive:
+                cp = load_lsdir_scan_checkpoint(
+                    int(account_id),
+                    str(drive_type or ""),
+                    base_path=normalized_spec.full_path,
+                    signature=str(static_signature or "") or None,
+                )
+                mark_lsdir_scan_running(
+                    int(account_id),
+                    str(drive_type or ""),
+                    base_path=normalized_spec.full_path,
+                    signature=str(static_signature or "") or None,
+                )
+                if cp is not None:
+                    restored_q = _deserialize_queue_from_checkpoint(cp.get("pending_queue") or [])
+                    if restored_q:
+                        queue.extend(restored_q)
+                        for item in cp.get("visited_keys") or []:
+                            if isinstance(item, (list, tuple)) and len(item) == 2:
+                                visited_paths.add((str(item[0]), bool(item[1])))
+                        resumed_lsdir_base = normalized_spec.full_path
+                        stats.resumed_from_checkpoint = True
+                        stats.visited_total = int(cp.get("visited_total") or len(visited_paths))
+                        if bool(cp.get("truncated")):
+                            stats.resume_partial = True
+                        logger.info(
+                            "drive account static lsdir scan resumed from checkpoint account_id=%s drive_type=%s base_path=%s pending=%s visited=%s",
+                            account_id,
+                            drive_type,
+                            normalized_spec.full_path,
+                            len(restored_q),
+                            len(visited_paths),
+                        )
+                        continue
         elif cache_base_path and normalized_spec.full_path == cache_base_path and normalized_spec.recursive:
             lsdir_targets.append(normalized_spec)
             # 防护 3：启动全量递归扫盘前检查同路径+同签名的未完成断点，命中则跳过已扫目录直接续扫
@@ -1596,15 +1696,26 @@ def _refresh_account_paths(
             "visited_keys": [[k[0], k[1]] for k in visited_paths],
         }
 
-    def _persist_checkpoint_if_full() -> None:
-        if not lsdir_targets or not cache_base_path or not queue:
-            return
+    checkpoint_base_path = (
+        cache_base_path
+        if (lsdir_targets and cache_base_path)
+        else (static_targets[0].full_path if (static_targets and static_targets[0].recursive) else None)
+    )
+    checkpoint_signature = (
+        str(lsdir_signature or "") or None
+        if (lsdir_targets and cache_base_path)
+        else (str(static_signature or "") or None)
+    )
+
+    def _persist_checkpoint_if_full() -> dict[str, Any] | None:
+        if not checkpoint_base_path or not queue:
+            return None
         try:
-            save_lsdir_scan_checkpoint(
+            return save_lsdir_scan_checkpoint(
                 int(account_id),
                 str(drive_type or ""),
-                base_path=cache_base_path,
-                signature=str(lsdir_signature or "") or None,
+                base_path=checkpoint_base_path,
+                signature=checkpoint_signature,
                 pending_queue=_serialize_queue_for_checkpoint(queue),
                 visited_keys=[[k[0], k[1]] for k in visited_paths],
                 scanned_dirs=stats.scanned_dirs,
@@ -1613,8 +1724,34 @@ def _refresh_account_paths(
             )
         except Exception as cp_exc:
             logger.warning("save lsdir scan checkpoint failed account_id=%s err=%s", account_id, cp_exc)
+            return None
+
+    def _handle_manual_pause() -> ScanStats:
+        stats.paused = True
+        stats.pending_dirs = len(queue)
+        stats.final_rps = round(current_rps, 3)
+        saved_state = _persist_checkpoint_if_full()
+        if checkpoint_base_path:
+            mark_lsdir_scan_paused(
+                int(account_id),
+                str(drive_type or ""),
+                base_path=checkpoint_base_path,
+                signature=checkpoint_signature,
+                checkpoint=(saved_state.get("checkpoint") if isinstance(saved_state, dict) else None),
+            )
+        logger.info(
+            "lsdir scan safely paused account_id=%s drive_type=%s scanned_dirs=%s pending_dirs=%s cached_items=%s",
+            account_id,
+            drive_type,
+            stats.scanned_dirs,
+            stats.pending_dirs,
+            stats.cached_items,
+        )
+        return stats
 
     while queue:
+        if _is_pause_requested(account_id, cancel_event):
+            return _handle_manual_pause()
         parent_fid, spec = queue.popleft()
         visited_key = (str(parent_fid), bool(spec.is_static))
         if visited_key in visited_paths:
@@ -1628,8 +1765,15 @@ def _refresh_account_paths(
         max_attempts = 1 + len(backoffs)
 
         for attempt in range(max_attempts):
+            if _is_pause_requested(account_id, cancel_event):
+                visited_paths.discard(visited_key)
+                queue.appendleft((parent_fid, spec))
+                return _handle_manual_pause()
             try:
-                _wait_for_account_rate_limit(int(account_id), current_rps)
+                if not _wait_for_account_rate_limit(int(account_id), current_rps, cancel_event=cancel_event):
+                    visited_paths.discard(visited_key)
+                    queue.appendleft((parent_fid, spec))
+                    return _handle_manual_pause()
                 listing = adapter.ls_dir(str(parent_fid), max_items=0) or {}
                 raw_items = _extract_listing_items("ls_dir", listing)
                 # scanned_at 经 normalize_api_datetime 输出为 lsdir_cache_updated_at，
@@ -1690,7 +1834,13 @@ def _refresh_account_paths(
                         delay,
                         exc,
                     )
-                    time.sleep(delay)
+                    sleep_end = time.monotonic() + delay
+                    while time.monotonic() < sleep_end:
+                        if _is_pause_requested(account_id, cancel_event):
+                            visited_paths.discard(visited_key)
+                            queue.appendleft((parent_fid, spec))
+                            return _handle_manual_pause()
+                        time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
                     continue
                 break
 
@@ -1702,12 +1852,12 @@ def _refresh_account_paths(
                 # 将未完成的当前目录塞回队头并落盘最终断点（含分片），下次恢复直接从此处续扫
                 visited_paths.discard(visited_key)
                 queue.appendleft((parent_fid, spec))
-                if lsdir_targets and cache_base_path:
+                if checkpoint_base_path:
                     saved_state = save_lsdir_scan_checkpoint(
                         int(account_id),
                         str(drive_type or ""),
-                        base_path=cache_base_path,
-                        signature=str(lsdir_signature or "") or None,
+                        base_path=checkpoint_base_path,
+                        signature=checkpoint_signature,
                         pending_queue=_serialize_queue_for_checkpoint(queue),
                         visited_keys=[[k[0], k[1]] for k in visited_paths],
                         scanned_dirs=stats.scanned_dirs,
@@ -1717,8 +1867,8 @@ def _refresh_account_paths(
                     mark_lsdir_scan_failed(
                         int(account_id),
                         str(drive_type or ""),
-                        base_path=cache_base_path,
-                        signature=str(lsdir_signature or "") or None,
+                        base_path=checkpoint_base_path,
+                        signature=checkpoint_signature,
                         error=str(dir_exc),
                         checkpoint=saved_state.get("checkpoint"),
                     )
@@ -1780,6 +1930,7 @@ def _refresh_account_paths(
             _persist_checkpoint_if_full()
 
     stats.final_rps = round(current_rps, 3)
+    stats.pending_dirs = 0
     for spec in static_targets:
         if stats.failed_dirs == 0:
             mark_static_scan_completed(
@@ -1788,6 +1939,13 @@ def _refresh_account_paths(
                 static_path=spec.full_path,
                 signature=str(static_signature or "") or None,
             )
+            if not lsdir_targets and checkpoint_base_path == spec.full_path:
+                mark_lsdir_scan_completed(
+                    int(account_id),
+                    str(drive_type or ""),
+                    base_path=spec.full_path,
+                    signature=checkpoint_signature,
+                )
         else:
             mark_static_scan_failed(
                 int(account_id),
@@ -1821,7 +1979,8 @@ def _wait_for_account_rate_limit(
     rate_limit_per_second: float,
     *,
     jitter_ratio: float | None = None,
-) -> None:
+    cancel_event: threading.Event | None = None,
+) -> bool:
     rps = max(float(rate_limit_per_second or 0.0), 0.0001)
     base_interval = 1.0 / rps
     if jitter_ratio is None:
@@ -1831,14 +1990,16 @@ def _wait_for_account_rate_limit(
     interval = base_interval * random.uniform(1.0 - eff_jitter, 1.0 + eff_jitter) if eff_jitter > 0 else base_interval
     account_key = int(account_id)
     while True:
+        if _is_pause_requested(account_key, cancel_event):
+            return False
         with _last_request_lock:
             now = time.monotonic()
             last = _last_request_at.get(account_key, 0.0)
             remaining = interval - (now - last)
             if remaining <= 0:
                 _last_request_at[account_key] = now
-                return
-        time.sleep(remaining)
+                return True
+        time.sleep(min(0.2, remaining))
 
 
 def _resolve_dir_fid(adapter, dir_path: str) -> str | None:

@@ -28,6 +28,11 @@ class LibraryRepairPreviewIn(BaseModel):
     ai_enabled: bool = True
     include_variety: bool = False
     ignore_path_prior: bool = False
+    do_rename: bool = True
+    do_move: bool = True
+    target_dir: str | None = Field(default=None, max_length=512)
+    do_scrape: bool = False
+    scrape_overwrite: bool = True
     async_mode: bool = False
 
 
@@ -35,12 +40,16 @@ class LibraryRepairApplyIn(BaseModel):
     plan_id: int | None = None
     items: list[dict[str, Any]] | None = None
     root: str = Field(default="/媒体库", max_length=512)
+    target_dir: str | None = Field(default=None, max_length=512)
     account_id: int | None = None
     account_name: str | None = Field(default=None, max_length=128)
     dry_run: bool = False
     cleanup_empty_dirs: bool = False
     refresh_strm: bool = True
     refresh_emby: bool = False
+    do_scrape: bool | None = None
+    scrape_overwrite: bool | None = None
+    download_images: bool = True
     force: bool = False
     async_mode: bool = False
 
@@ -83,6 +92,11 @@ def post_preview(
             ai_enabled=payload.ai_enabled,
             include_variety=payload.include_variety,
             ignore_path_prior=payload.ignore_path_prior,
+            do_rename=payload.do_rename,
+            do_move=payload.do_move,
+            target_dir=payload.target_dir,
+            do_scrape=payload.do_scrape,
+            scrape_overwrite=payload.scrape_overwrite,
         )
     res = library_repair.preview_library_repair(
         db,
@@ -96,6 +110,11 @@ def post_preview(
         ai_enabled=payload.ai_enabled,
         include_variety=payload.include_variety,
         ignore_path_prior=payload.ignore_path_prior,
+        do_rename=payload.do_rename,
+        do_move=payload.do_move,
+        target_dir=payload.target_dir,
+        do_scrape=payload.do_scrape,
+        scrape_overwrite=payload.scrape_overwrite,
     )
     db.commit()
     return res
@@ -114,12 +133,16 @@ def post_apply(
             plan_id=payload.plan_id,
             items=payload.items,
             root=payload.root,
+            target_dir=payload.target_dir,
             account_id=payload.account_id,
             account_name=payload.account_name,
             dry_run=payload.dry_run,
             cleanup_empty_dirs=payload.cleanup_empty_dirs,
             refresh_strm=payload.refresh_strm,
             refresh_emby=payload.refresh_emby,
+            do_scrape=payload.do_scrape,
+            scrape_overwrite=payload.scrape_overwrite,
+            download_images=payload.download_images,
             force=payload.force,
         )
     return library_repair.apply_library_repair(
@@ -127,12 +150,16 @@ def post_apply(
         plan_id=payload.plan_id,
         items=payload.items,
         root=payload.root,
+        target_dir=payload.target_dir,
         account_id=payload.account_id,
         account_name=payload.account_name,
         dry_run=payload.dry_run,
         cleanup_empty_dirs=payload.cleanup_empty_dirs,
         refresh_strm=payload.refresh_strm,
         refresh_emby=payload.refresh_emby,
+        do_scrape=payload.do_scrape,
+        scrape_overwrite=payload.scrape_overwrite,
+        download_images=payload.download_images,
         force=payload.force,
     )
 

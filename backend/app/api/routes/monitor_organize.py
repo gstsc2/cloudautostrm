@@ -147,8 +147,8 @@ def _encode_redundant_config(cfg: dict[str, Any] | None) -> str | None:
     return json.dumps(cfg, ensure_ascii=False)
 
 
-def _task_out(task: MonitorOrganizeTask) -> OrganizeTaskOut:
-    """ORM → 响应模型：把 post_actions_json / redundant_config 还原成结构化字段。"""
+def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeTaskOut:
+    """ORM → 响应模型：把 post_actions_json / redundant_config 及零迁移综艺加更版覆盖还原成结构化字段。"""
     # Avoid Pydantic failing validation when ORM redundant_config is a raw JSON str
     raw_rc = getattr(task, "redundant_config", None)
     data = {
@@ -158,6 +158,13 @@ def _task_out(task: MonitorOrganizeTask) -> OrganizeTaskOut:
     }
     data["post_actions"] = _decode_post_actions(getattr(task, "post_actions_json", None))
     data["redundant_config"] = _decode_redundant_config(raw_rc) if isinstance(raw_rc, str) else raw_rc
+    if db is not None and getattr(task, "id", None) is not None:
+        t_pol, t_kws = system_settings.get_task_variety_extra_override(db, int(task.id))
+        data["variety_extra_policy"] = t_pol
+        data["variety_extra_keywords"] = t_kws
+    else:
+        data["variety_extra_policy"] = None
+        data["variety_extra_keywords"] = []
     return OrganizeTaskOut.model_validate(data)
 
 
@@ -309,7 +316,7 @@ def scan_source_endpoint(
 @router.get("/tasks", response_model=list[OrganizeTaskOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_tasks(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     tasks = db.scalars(select(MonitorOrganizeTask).order_by(MonitorOrganizeTask.id.asc())).all()
-    return [_task_out(task) for task in tasks]
+    return [_task_out(task, db=db) for task in tasks]
 
 
 def _assert_source_supports_move(db: Session, source: MonitorSource, action_type: str | None) -> None:
@@ -381,14 +388,28 @@ def create_task(
         data["redundant_config"] = None
     # post_actions 是列表形态，落库进 post_actions_json 列
     data["post_actions_json"] = _encode_post_actions(data.pop("post_actions", None))
+    v_extra_pol = data.pop("variety_extra_policy", None)
+    v_extra_kws = data.pop("variety_extra_keywords", None)
 
     task = MonitorOrganizeTask(**data)
     db.add(task)
     db.flush()
+    if v_extra_pol is not None or v_extra_kws is not None:
+        try:
+            system_settings.set_task_variety_extra_override(
+                db,
+                int(task.id),
+                policy=v_extra_pol,
+                keywords=v_extra_kws,
+                policy_set=(v_extra_pol is not None),
+                keywords_set=(v_extra_kws is not None),
+            )
+        except ValueError as exc:
+            raise bad_request("MONITOR_EPISODE_MODE_INVALID", str(exc)) from exc
     _audit(db, current, request, action="monitor_organize.task.create", target_type="monitor_organize_task", target_id=str(task.id))
     db.commit()
     db.refresh(task)
-    return _task_out(task)
+    return _task_out(task, db=db)
 
 
 @router.post("/tasks/{task_id:int}/clone", response_model=OrganizeTaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -434,10 +455,20 @@ def clone_task(
     )
     db.add(cloned)
     db.flush()
+    orig_pol, orig_kws = system_settings.get_task_variety_extra_override(db, int(orig.id))
+    if orig_pol is not None or orig_kws:
+        system_settings.set_task_variety_extra_override(
+            db,
+            int(cloned.id),
+            policy=orig_pol,
+            keywords=orig_kws,
+            policy_set=(orig_pol is not None),
+            keywords_set=bool(orig_kws),
+        )
     _audit(db, current, request, action="monitor_organize.task.clone", target_type="monitor_organize_task", target_id=str(cloned.id))
     db.commit()
     db.refresh(cloned)
-    return _task_out(cloned)
+    return _task_out(cloned, db=db)
 
 
 @router.patch("/tasks/{task_id:int}", response_model=OrganizeTaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -510,12 +541,28 @@ def update_task(
             data["redundant_config"] = _encode_redundant_config(merged_rc)
         else:
             data["redundant_config"] = None
+    has_extra_pol = "variety_extra_policy" in data
+    has_extra_kws = "variety_extra_keywords" in data
+    v_extra_pol = data.pop("variety_extra_policy", None)
+    v_extra_kws = data.pop("variety_extra_keywords", None)
     for key, value in data.items():
         setattr(task, key, value)
+    if has_extra_pol or has_extra_kws:
+        try:
+            system_settings.set_task_variety_extra_override(
+                db,
+                int(task.id),
+                policy=v_extra_pol,
+                keywords=v_extra_kws,
+                policy_set=has_extra_pol,
+                keywords_set=has_extra_kws,
+            )
+        except ValueError as exc:
+            raise bad_request("MONITOR_EPISODE_MODE_INVALID", str(exc)) from exc
     _audit(db, current, request, action="monitor_organize.task.update", target_type="monitor_organize_task", target_id=str(task_id))
     db.commit()
     db.refresh(task)
-    return _task_out(task)
+    return _task_out(task, db=db)
 
 
 @router.delete("/tasks/{task_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1381,7 +1428,9 @@ def purge_identify_cache_endpoint(
 # F-149：综艺/多版本资源的「集号分配策略」
 # ---------------------------------------------------------------------------
 class EpisodeModeIn(BaseModel):
-    mode: str = Field(default="per_period", max_length=32)
+    mode: str | None = Field(default=None, max_length=32)
+    extra_policy: str | None = Field(default=None, max_length=32)
+    extra_keywords: list[str] | str | None = None
 
 
 class EpisodeModeOut(BaseModel):
@@ -1389,6 +1438,11 @@ class EpisodeModeOut(BaseModel):
     source: str
     supported: list[str]
     description: str
+    extra_policy: str = "same_season"
+    extra_keywords: list[str] = Field(default_factory=list)
+    supported_extra_policies: list[str] = Field(default_factory=list)
+    default_extra_keywords: list[str] = Field(default_factory=list)
+    extra_policy_description: str = ""
 
 
 _EPISODE_MODE_DESC = {
@@ -1397,31 +1451,51 @@ _EPISODE_MODE_DESC = {
     "slot": "Emby 槽位编号（推荐综艺：按 期号×100+档位 固定为 S01E0301/0310/0330/0340，乱序补全零漂移，NFO 自动按真实期号查 TMDB 并锁定防覆盖）",
 }
 
+_EXTRA_POLICY_DESC = {
+    "same_season": "加更/花絮/衍生版与正片同季存放（按当前集号策略分配集号或固定槽位）",
+    "season00": "自动把加更版/先导片/纯享版/未播版等衍生内容独立归入 Season 00 (Specials) 并编号 S00E...",
+    "exclude": "匹配到加更版/花絮等衍生关键词的文件直接跳过不入库（保留原位置不动）",
+}
 
-@router.get("/episode-mode", response_model=EpisodeModeOut, dependencies=[Depends(require_permissions(TASK_READ))])
-def get_episode_mode(db: Session = Depends(get_db)) -> EpisodeModeOut:
-    mode, source = system_settings.get_variety_episode_mode_with_source(db)
+
+def _build_episode_mode_out(db: Session, *, mode: str, source: str) -> EpisodeModeOut:
+    extra_policy, extra_keywords = system_settings.get_variety_extra_config(db)
     return EpisodeModeOut(
         mode=mode,
         source=source,
         supported=list(episode_seq.VARIETY_EPISODE_MODES),
         description=_EPISODE_MODE_DESC.get(mode, ""),
+        extra_policy=extra_policy,
+        extra_keywords=extra_keywords,
+        supported_extra_policies=list(episode_seq.VARIETY_EXTRA_POLICIES),
+        default_extra_keywords=list(episode_seq.DEFAULT_VARIETY_EXTRA_KEYWORDS),
+        extra_policy_description=_EXTRA_POLICY_DESC.get(extra_policy, ""),
     )
+
+
+@router.get("/episode-mode", response_model=EpisodeModeOut, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_episode_mode(db: Session = Depends(get_db)) -> EpisodeModeOut:
+    mode, source = system_settings.get_variety_episode_mode_with_source(db)
+    return _build_episode_mode_out(db, mode=mode, source=source)
 
 
 @router.put("/episode-mode", response_model=EpisodeModeOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def update_episode_mode(payload: EpisodeModeIn, db: Session = Depends(get_db)) -> EpisodeModeOut:
+    mode, source = system_settings.get_variety_episode_mode_with_source(db)
     try:
-        mode = system_settings.update_variety_episode_mode(db, mode=payload.mode)
+        if payload.mode is not None:
+            mode = system_settings.update_variety_episode_mode(db, mode=payload.mode)
+            source = "db"
+        if payload.extra_policy is not None or payload.extra_keywords is not None:
+            system_settings.update_variety_extra_config(
+                db,
+                policy=payload.extra_policy,
+                keywords=payload.extra_keywords,
+            )
     except ValueError as exc:
         raise bad_request("MONITOR_EPISODE_MODE_INVALID", str(exc)) from exc
     db.commit()
-    return EpisodeModeOut(
-        mode=mode,
-        source="db",
-        supported=list(episode_seq.VARIETY_EPISODE_MODES),
-        description=_EPISODE_MODE_DESC.get(mode, ""),
-    )
+    return _build_episode_mode_out(db, mode=mode, source=source)
 
 # ---------------------------------------------------------------- 存量库重编号（F-149 / R2-156）
 
@@ -1431,6 +1505,8 @@ class RenumberIn(BaseModel):
     account_name: str | None = Field(default=None, max_length=128)
     dry_run: bool = True
     strategy: Literal["sequential", "slot"] = "sequential"
+    extra_policy: Literal["same_season", "season00", "exclude"] = "same_season"
+    extra_keywords: list[str] | None = None
     max_depth: int = Field(default=5, ge=1, le=8)
     max_dirs: int = Field(default=200, ge=1, le=2000)
     # 只处理前 N 个改动就停（0=不限），便于小步试跑
@@ -1482,6 +1558,8 @@ def renumber_library(
             account_name=(payload.account_name or "").strip(),
             dry_run=bool(payload.dry_run),
             strategy=str(payload.strategy or "sequential"),
+            extra_policy=str(payload.extra_policy or "same_season"),
+            extra_keywords=payload.extra_keywords,
             max_depth=int(payload.max_depth),
             max_dirs=int(payload.max_dirs),
             stop_after=int(payload.stop_after),
@@ -1499,6 +1577,7 @@ def renumber_library(
                     "job_id": job.get("job_id"),
                     "dry_run": bool(payload.dry_run),
                     "strategy": job.get("strategy"),
+                    "extra_policy": job.get("extra_policy"),
                     "account_name": job.get("account_name"),
                 },
                 ensure_ascii=False,
@@ -1514,6 +1593,8 @@ def renumber_library(
             account_name=(payload.account_name or "").strip(),
             dry_run=bool(payload.dry_run),
             strategy=str(payload.strategy or "sequential"),
+            extra_policy=str(payload.extra_policy or "same_season"),
+            extra_keywords=payload.extra_keywords,
             max_depth=int(payload.max_depth),
             max_dirs=int(payload.max_dirs),
             stop_after=int(payload.stop_after),
@@ -1533,9 +1614,12 @@ def renumber_library(
             {
                 "dry_run": bool(payload.dry_run),
                 "strategy": result.get("strategy"),
+                "extra_policy": result.get("extra_policy"),
                 "account_name": result.get("account_name"),
                 "dirs_scanned": result.get("dirs_scanned"),
                 "changed": result.get("changed"),
+                "moved_to_specials": result.get("moved_to_specials"),
+                "excluded": result.get("excluded"),
                 "failed": result.get("failed"),
             },
             ensure_ascii=False,

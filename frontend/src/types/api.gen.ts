@@ -1512,6 +1512,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/strm/sync/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Sync Job
+         * @description 提交后台异步 STRM 全量/增量同步任务（支持大库进度条、可调间隔/并发与手动安全暂停续扫）。
+         */
+        post: operations["post_dl302_strm_sync_job_api_dl302_strm_sync_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/sync/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Sync Job Detail
+         * @description 轮询指定后台 STRM 同步任务实时进度。
+         */
+        get: operations["get_dl302_strm_sync_job_detail_api_dl302_strm_sync_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/sync/jobs/{job_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Sync Job Pause
+         * @description 安全暂停运行中的后台 STRM 同步任务并落盘断点，供下次继续续扫。
+         */
+        post: operations["post_dl302_strm_sync_job_pause_api_dl302_strm_sync_jobs__job_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/sync/jobs/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Sync Job Active
+         * @description 查询当前活动/最近一次后台 STRM 同步任务及未完成扫盘断点列表。
+         */
+        get: operations["get_dl302_strm_sync_job_active_api_dl302_strm_sync_jobs_active_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/sync/state": {
         parameters: {
             query?: never;
@@ -8811,6 +8891,12 @@ export interface components {
              */
             quark_download_api: "auto" | "tv" | "web";
             /**
+             * Quark Intranet Transport
+             * @default auto
+             * @enum {string}
+             */
+            quark_intranet_transport: "auto" | "redirect" | "proxy";
+            /**
              * Quark Wan Default Quality
              * @default super
              * @enum {string}
@@ -8886,6 +8972,8 @@ export interface components {
             proxy_url?: string | null;
             /** Quark Download Api */
             quark_download_api?: ("auto" | "tv" | "web") | null;
+            /** Quark Intranet Transport */
+            quark_intranet_transport?: ("auto" | "redirect" | "proxy") | null;
             /** Quark Wan Default Quality */
             quark_wan_default_quality?: ("4k" | "super" | "high" | "low") | null;
             /** Quark Wan Streaming Enabled */
@@ -9225,6 +9313,8 @@ export interface components {
              * @default false
              */
             include_staging: boolean;
+            /** Max Concurrency */
+            max_concurrency?: number | null;
             /**
              * Mode
              * @default incremental
@@ -9240,6 +9330,10 @@ export interface components {
              * @default true
              */
             refresh_first: boolean;
+            /** Request Interval Sec */
+            request_interval_sec?: number | null;
+            /** Skip Static If Cached */
+            skip_static_if_cached?: boolean | null;
         };
         /** DL302SupportedAccountOut */
         DL302SupportedAccountOut: {
@@ -10095,22 +10189,39 @@ export interface components {
         };
         /** EpisodeModeIn */
         EpisodeModeIn: {
-            /**
-             * Mode
-             * @default per_period
-             */
-            mode: string;
+            /** Extra Keywords */
+            extra_keywords?: string[] | string | null;
+            /** Extra Policy */
+            extra_policy?: string | null;
+            /** Mode */
+            mode?: string | null;
         };
         /** EpisodeModeOut */
         EpisodeModeOut: {
+            /** Default Extra Keywords */
+            default_extra_keywords?: string[];
             /** Description */
             description: string;
+            /** Extra Keywords */
+            extra_keywords?: string[];
+            /**
+             * Extra Policy
+             * @default same_season
+             */
+            extra_policy: string;
+            /**
+             * Extra Policy Description
+             * @default
+             */
+            extra_policy_description: string;
             /** Mode */
             mode: string;
             /** Source */
             source: string;
             /** Supported */
             supported: string[];
+            /** Supported Extra Policies */
+            supported_extra_policies?: string[];
         };
         /** HDHiveAccountCreateIn */
         HDHiveAccountCreateIn: {
@@ -10762,6 +10873,13 @@ export interface components {
              * @default false
              */
             cleanup_empty_dirs: boolean;
+            /** Do Scrape */
+            do_scrape?: boolean | null;
+            /**
+             * Download Images
+             * @default true
+             */
+            download_images: boolean;
             /**
              * Dry Run
              * @default false
@@ -10793,6 +10911,10 @@ export interface components {
              * @default /媒体库
              */
             root: string;
+            /** Scrape Overwrite */
+            scrape_overwrite?: boolean | null;
+            /** Target Dir */
+            target_dir?: string | null;
         };
         /** LibraryRepairPreviewIn */
         LibraryRepairPreviewIn: {
@@ -10810,6 +10932,21 @@ export interface components {
              * @default false
              */
             async_mode: boolean;
+            /**
+             * Do Move
+             * @default true
+             */
+            do_move: boolean;
+            /**
+             * Do Rename
+             * @default true
+             */
+            do_rename: boolean;
+            /**
+             * Do Scrape
+             * @default false
+             */
+            do_scrape: boolean;
             /**
              * Ignore Path Prior
              * @default false
@@ -10837,6 +10974,13 @@ export interface components {
             root: string;
             /** Scope */
             scope?: string | null;
+            /**
+             * Scrape Overwrite
+             * @default true
+             */
+            scrape_overwrite: boolean;
+            /** Target Dir */
+            target_dir?: string | null;
             /**
              * Use Tmdb
              * @default true
@@ -12113,6 +12257,10 @@ export interface components {
             use_tmdb: boolean;
             /** Variety Episode Mode */
             variety_episode_mode?: string | null;
+            /** Variety Extra Keywords */
+            variety_extra_keywords?: string[] | null;
+            /** Variety Extra Policy */
+            variety_extra_policy?: string | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -12193,6 +12341,10 @@ export interface components {
             use_tmdb: boolean;
             /** Variety Episode Mode */
             variety_episode_mode?: string | null;
+            /** Variety Extra Keywords */
+            variety_extra_keywords?: string[];
+            /** Variety Extra Policy */
+            variety_extra_policy?: string | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -12254,6 +12406,10 @@ export interface components {
             use_tmdb?: boolean | null;
             /** Variety Episode Mode */
             variety_episode_mode?: string | null;
+            /** Variety Extra Keywords */
+            variety_extra_keywords?: string[] | null;
+            /** Variety Extra Policy */
+            variety_extra_policy?: string | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -13088,6 +13244,14 @@ export interface components {
              * @default true
              */
             dry_run: boolean;
+            /** Extra Keywords */
+            extra_keywords?: string[] | null;
+            /**
+             * Extra Policy
+             * @default same_season
+             * @enum {string}
+             */
+            extra_policy: "same_season" | "season00" | "exclude";
             /**
              * Max Depth
              * @default 5
@@ -18728,6 +18892,121 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_sync_job_api_dl302_strm_sync_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmSyncIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_sync_job_detail_api_dl302_strm_sync_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_sync_job_pause_api_dl302_strm_sync_jobs__job_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_sync_job_active_api_dl302_strm_sync_jobs_active_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };

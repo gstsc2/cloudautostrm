@@ -231,6 +231,11 @@ def _tool_preview_library_repair(db: Session, _current: CurrentUser, args: dict[
         ai_enabled=bool(args.get("ai_enabled", True)),
         include_variety=bool(args.get("include_variety", False)),
         ignore_path_prior=bool(args.get("ignore_path_prior", False)),
+        do_rename=bool(args.get("do_rename", True)),
+        do_move=bool(args.get("do_move", True)),
+        target_dir=str(args.get("target_dir") or "").strip() or None,
+        do_scrape=bool(args.get("do_scrape", False)),
+        scrape_overwrite=bool(args.get("scrape_overwrite", True)),
     )
     db.commit()
     items = list(res.get("items") or [])
@@ -240,6 +245,13 @@ def _tool_preview_library_repair(db: Session, _current: CurrentUser, args: dict[
         "plan_id": res.get("plan_id"),
         "root": res.get("root"),
         "account_name": res.get("account_name"),
+        "options": {
+            "do_rename": res.get("do_rename"),
+            "do_move": res.get("do_move"),
+            "target_dir": res.get("target_dir"),
+            "do_scrape": res.get("do_scrape"),
+            "scrape_overwrite": res.get("scrape_overwrite"),
+        },
         "summary": res.get("summary") or {
             "total": len(items),
             "planned": len(planned),
@@ -268,10 +280,18 @@ def _tool_apply_library_repair(db: Session, _current: CurrentUser, args: dict[st
         plan_id=int(plan_id),
         root=str(args.get("root") or "/媒体库"),
         account_name=str(args.get("account_name") or "").strip() or None,
+        target_dir=str(args.get("target_dir") or "").strip() or None,
         dry_run=False,
         cleanup_empty_dirs=bool(args.get("cleanup_empty_dirs", False)),
         refresh_strm=bool(args.get("refresh_strm", True)),
         refresh_emby=bool(args.get("refresh_emby", False)),
+        do_scrape=(bool(args["do_scrape"]) if "do_scrape" in args and args["do_scrape"] is not None else None),
+        scrape_overwrite=(
+            bool(args["scrape_overwrite"])
+            if "scrape_overwrite" in args and args["scrape_overwrite"] is not None
+            else None
+        ),
+        download_images=bool(args.get("download_images", True)),
     )
     return {"ok": True, "result": res}
 
@@ -282,12 +302,22 @@ def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dic
     strategy = str(args.get("strategy") or "slot").strip().lower()
     if strategy not in ("slot", "sequential"):
         strategy = "slot"
+    extra_policy = str(args.get("extra_policy") or "same_season").strip().lower()
+    if extra_policy not in ("same_season", "season00", "exclude"):
+        extra_policy = "same_season"
+    extra_keywords = args.get("extra_keywords")
+    if isinstance(extra_keywords, str):
+        extra_keywords = [seg.strip() for seg in extra_keywords.replace("，", ",").split(",") if seg.strip()]
+    elif not isinstance(extra_keywords, list):
+        extra_keywords = None
     res = renumber_variety(
         db,
         root=str(args.get("root") or "/媒体库"),
         account_name=str(args.get("account_name") or "").strip(),
         dry_run=bool(args.get("dry_run", True)),
         strategy=strategy,
+        extra_policy=extra_policy,
+        extra_keywords=extra_keywords,
     )
     return {"ok": True, "result": res}
 
@@ -1302,7 +1332,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category="organize",
             category_label="整理与刮削",
             label="预览库内重命名与重整计划",
-            description="扫描指定网盘媒体库目录，生成规范重命名/目录合并预览计划（只读，返回 plan_id）。建议在 apply_library_repair 前先调用。",
+            description="扫描指定网盘媒体库目录，按可选开关组合生成重命名/移动位置（可指定 target_dir）/定向重刮削预览计划（只读，返回 plan_id）。建议在 apply_library_repair 前先调用。",
             default_risk="read",
             required_permission=TASK_READ,
             parameters={
@@ -1312,6 +1342,11 @@ def _build_registry() -> list[AgentToolSpec]:
                     "scope": {"type": "string", "description": "可选子目录范围，如 /媒体库/电视剧/韩剧"},
                     "account_name": {"type": "string", "description": "网盘账号名，如 夸克 / 电信网盘"},
                     "include_variety": {"type": "boolean", "default": False, "description": "是否包含综艺目录"},
+                    "do_rename": {"type": "boolean", "default": True, "description": "是否执行规范重命名"},
+                    "do_move": {"type": "boolean", "default": True, "description": "是否执行移动位置"},
+                    "target_dir": {"type": "string", "description": "可选自定义移动目标目录（留空则按标准媒体库目录归档）"},
+                    "do_scrape": {"type": "boolean", "default": False, "description": "是否在执行阶段对该目录触发定向重刮削（NFO+海报）"},
+                    "scrape_overwrite": {"type": "boolean", "default": True, "description": "定向重刮削时是否覆盖已有 NFO/海报"},
                     "max_items": {"type": "integer", "default": 100, "description": "最大扫描文件数"},
                 },
             },
@@ -1322,7 +1357,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category="organize",
             category_label="整理与刮削",
             label="执行库内重命名与重整",
-            description="按 preview_library_repair 返回的 plan_id 执行网盘文件重命名/目录规整，并可选重建 STRM。",
+            description="按 preview_library_repair 返回的 plan_id 执行网盘文件重命名/移动位置，并可选重建 STRM、定向重刮削（NFO+海报）与刷新 Emby/媒体库。",
             default_risk="medium",
             required_permission=TASK_WRITE,
             parameters={
@@ -1331,16 +1366,20 @@ def _build_registry() -> list[AgentToolSpec]:
                     "plan_id": {"type": "integer", "description": "preview_library_repair 返回的计划 ID"},
                     "root": {"type": "string", "default": "/媒体库"},
                     "account_name": {"type": "string", "description": "网盘账号名"},
+                    "target_dir": {"type": "string", "description": "可选自定义移动目标目录（默认继承预览批次设置）"},
                     "cleanup_empty_dirs": {"type": "boolean", "default": False},
                     "refresh_strm": {"type": "boolean", "default": True},
+                    "do_scrape": {"type": "boolean", "description": "是否定向重刮削受影响视频（默认继承预览批次设置）"},
+                    "scrape_overwrite": {"type": "boolean", "description": "重刮削是否覆盖已有 NFO/海报"},
+                    "download_images": {"type": "boolean", "default": True},
                     "refresh_emby": {"type": "boolean", "default": False},
                 },
                 "required": ["plan_id"],
             },
             handler=_tool_apply_library_repair,
             summary_builder=lambda a: (
-                f"应用库内重整与批量重命名（plan #{a.get('plan_id')}）",
-                f"将按预览批次 #{a.get('plan_id')} 对 {a.get('account_name') or '默认账号'} 的 {a.get('root') or '/媒体库'} 执行重命名/移动。",
+                f"应用库内重整与定向重刮削（plan #{a.get('plan_id')}）",
+                f"将按预览批次 #{a.get('plan_id')} 对 {a.get('account_name') or '默认账号'} 的 {a.get('root') or '/媒体库'} 执行重命名/移动/定向重刮削。",
             ),
         ),
         AgentToolSpec(
@@ -1348,7 +1387,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category="organize",
             category_label="整理与刮削",
             label="综艺存量库一键重编号",
-            description="按综艺期号/版本对存量剧集重新编号（默认 strategy='slot' 生成 Emby 稳定槽位 S01E0301/0310/0330/0340，也可传 'sequential' 连续重编）。dry_run=true 为只读预览，dry_run=false 为真实网盘重命名。",
+            description="按综艺期号/版本对存量剧集重新编号（默认 strategy='slot' 生成 Emby 稳定槽位 S01E0301/0310/0330/0340，也可传 'sequential' 连续重编），并支持 extra_policy 把加更/衍生版归入 Season 00 或排除跳过。dry_run=true 为只读预览，dry_run=false 为真实网盘改名/移动。",
             default_risk="medium",
             required_permission=TASK_WRITE,
             parameters={
@@ -1357,14 +1396,25 @@ def _build_registry() -> list[AgentToolSpec]:
                     "root": {"type": "string", "default": "/媒体库", "description": "待重编号目录"},
                     "account_name": {"type": "string", "description": "可选网盘账号名"},
                     "strategy": {"type": "string", "enum": ["slot", "sequential"], "default": "slot", "description": "重编策略：slot=Emby 槽位编号（推荐），sequential=连续编号"},
-                    "dry_run": {"type": "boolean", "default": True, "description": "true=只读预览，false=真实重命名"},
+                    "extra_policy": {
+                        "type": "string",
+                        "enum": ["same_season", "season00", "exclude"],
+                        "default": "same_season",
+                        "description": "加更/花絮/衍生版处理策略：same_season=同季保留，season00=归入 Season 00 特别篇，exclude=排除跳过不改名",
+                    },
+                    "extra_keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选自定义加更/衍生版识别关键词（追加到内置词表）",
+                    },
+                    "dry_run": {"type": "boolean", "default": True, "description": "true=只读预览，false=真实重命名/移动"},
                 },
             },
             handler=_tool_renumber_variety_library,
             risk_resolver=lambda a: "read" if bool(a.get("dry_run", True)) else "medium",
             summary_builder=lambda a: (
                 f"执行综艺库重编号：{a.get('root') or '/媒体库'}",
-                f"将对账号 {a.get('account_name') or '默认账号'} 目录 {a.get('root') or '/媒体库'} 按 {a.get('strategy') or 'slot'} 策略执行真实重编号重命名。",
+                f"将对账号 {a.get('account_name') or '默认账号'} 目录 {a.get('root') or '/媒体库'} 按 strategy={a.get('strategy') or 'slot'} / extra_policy={a.get('extra_policy') or 'same_season'} 执行真实重编号。",
             ),
         ),
         AgentToolSpec(

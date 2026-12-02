@@ -800,11 +800,61 @@ def _require_wecom_menu_creds(cfg: dict[str, Any]) -> tuple[str, str, str, str]:
     return origin, corp_id, corp_secret, agent_id
 
 
+def _load_wecom_menu_snapshot(db: Session) -> tuple[list[dict[str, Any]] | None, str | None]:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
+    ).scalars().first()
+    if not row or not row.config_json:
+        return None, None
+    try:
+        parsed = json.loads(row.config_json)
+        if not isinstance(parsed, dict):
+            return None, None
+        buttons = parsed.get("last_synced_menu_buttons")
+        synced_at = str(parsed.get("last_synced_menu_at") or "").strip() or None
+        if isinstance(buttons, list) and buttons:
+            return buttons, synced_at
+    except Exception as exc:
+        logger.debug("parse wecom menu snapshot failed: %s", exc)
+    return None, None
+
+
+def _save_wecom_menu_snapshot(db: Session, buttons: list[dict[str, Any]] | None) -> str | None:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
+    ).scalars().first()
+    stored: dict[str, Any] = {}
+    if row and row.config_json:
+        try:
+            parsed = json.loads(row.config_json)
+            if isinstance(parsed, dict):
+                stored = parsed
+        except Exception as exc:
+            logger.debug("parse existing wecom_agent_config for menu snapshot failed: %s", exc)
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z") if buttons else None
+    if buttons:
+        stored["last_synced_menu_buttons"] = buttons
+        stored["last_synced_menu_at"] = now_iso
+    else:
+        stored.pop("last_synced_menu_buttons", None)
+        stored.pop("last_synced_menu_at", None)
+    data_json = json.dumps(stored, ensure_ascii=False)
+    if row is None:
+        db.add(SystemConfig(config_key=WECOM_AGENT_CONFIG_KEY, config_json=data_json))
+    else:
+        row.config_json = data_json
+    db.commit()
+    return now_iso
+
+
 def get_wecom_agent_menu(db: Session) -> dict[str, Any]:
-    """返回内置默认菜单模板及当前企业微信应用线上的自定义菜单。"""
+    """返回内置默认菜单模板、本地最近同步快照及当前企业微信应用线上的自定义菜单。"""
     cfg = load_wecom_agent_config(db)
+    local_synced_buttons, local_synced_at = _load_wecom_menu_snapshot(db)
     remote_buttons: list[dict[str, Any]] | None = None
     remote_error: str | None = None
+    remote_unsupported = False
+    remote_note: str | None = None
     if cfg.get("corp_id") and cfg.get("corp_secret") and cfg.get("agent_id"):
         try:
             origin, corp_id, corp_secret, agent_id = _require_wecom_menu_creds(cfg)
@@ -815,16 +865,20 @@ def get_wecom_agent_menu(db: Session) -> dict[str, Any]:
                 timeout=(8, 15),
                 allow_redirects=False,
             )
-            resp.raise_for_status()
-            data = resp.json() if resp.text else {}
-            if isinstance(data, dict):
-                errcode = int(data.get("errcode") or 0)
-                if errcode == 0 and isinstance(data.get("button"), list):
-                    remote_buttons = data["button"]
-                elif errcode in (46003, 60011):  # 菜单不存在属正常空态
-                    remote_buttons = []
-                else:
-                    remote_error = mask_secrets(str(data.get("errmsg") or f"errcode={errcode}"))[:200]
+            if resp.status_code == 404:
+                remote_unsupported = True
+                remote_note = "当前企业微信 API 代理未转发 /cgi-bin/menu/get（常见于 MoviePilot 类代理），不影响下方「一键同步默认菜单」下发。"
+            else:
+                resp.raise_for_status()
+                data = resp.json() if resp.text else {}
+                if isinstance(data, dict):
+                    errcode = int(data.get("errcode") or 0)
+                    if errcode == 0 and isinstance(data.get("button"), list):
+                        remote_buttons = data["button"]
+                    elif errcode in (46003, 60011):  # 菜单不存在属正常空态
+                        remote_buttons = []
+                    else:
+                        remote_error = mask_secrets(str(data.get("errmsg") or f"errcode={errcode}"))[:200]
         except Exception as exc:
             remote_error = mask_secrets(str(exc))[:200]
     return {
@@ -832,6 +886,10 @@ def get_wecom_agent_menu(db: Session) -> dict[str, Any]:
         "default_buttons": DEFAULT_WECOM_MENU_BUTTONS,
         "remote_buttons": remote_buttons,
         "remote_error": remote_error,
+        "remote_unsupported": remote_unsupported,
+        "remote_note": remote_note,
+        "local_synced_buttons": local_synced_buttons,
+        "local_synced_at": local_synced_at,
     }
 
 
@@ -850,14 +908,18 @@ def sync_wecom_agent_menu(db: Session, *, buttons: list[dict[str, Any]] | None =
         timeout=(8, 15),
         allow_redirects=False,
     )
+    if resp.status_code == 404:
+        raise RuntimeError("当前企业微信 API 代理未转发 /cgi-bin/menu/create，请在代理端放开 /cgi-bin/menu/create 或 /cgi-bin/ 转发后重试。")
     resp.raise_for_status()
     data = resp.json() if resp.text else {}
     if not isinstance(data, dict) or int(data.get("errcode") or 0) != 0:
         errmsg = mask_secrets(str((data or {}).get("errmsg") or f"errcode={(data or {}).get('errcode')}"))[:200]
         raise RuntimeError(f"同步企业微信菜单失败：{errmsg}")
+    synced_at = _save_wecom_menu_snapshot(db, target_buttons)
     return {
         "ok": True,
         "buttons": target_buttons,
+        "synced_at": synced_at,
         "message": f"已成功同步 {len(target_buttons)} 组自定义菜单至企业微信应用（若微信端未立即刷新，退出应用聊天窗口重新进入即可看到）",
     }
 
@@ -873,10 +935,13 @@ def delete_wecom_agent_menu(db: Session) -> dict[str, Any]:
         timeout=(8, 15),
         allow_redirects=False,
     )
+    if resp.status_code == 404:
+        raise RuntimeError("当前企业微信 API 代理未转发 /cgi-bin/menu/delete（常见于 MoviePilot 类代理），无法通过该代理清空菜单；请在代理端放开该路径转发，或前往企业微信后台关闭自定义菜单。")
     resp.raise_for_status()
     data = resp.json() if resp.text else {}
     errcode = int((data or {}).get("errcode") or 0) if isinstance(data, dict) else -1
     if errcode not in (0, 46003):
         errmsg = mask_secrets(str((data or {}).get("errmsg") or f"errcode={errcode}"))[:200]
         raise RuntimeError(f"清空企业微信菜单失败：{errmsg}")
+    _save_wecom_menu_snapshot(db, None)
     return {"ok": True, "message": "已清空企业微信应用自定义菜单"}

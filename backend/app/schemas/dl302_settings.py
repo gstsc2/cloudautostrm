@@ -146,6 +146,7 @@ class DL302ConfigOut(BaseModel):
     dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] = "priority"
     dl2_prefer_cached_account: bool = True
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
+    quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
     quark_wan_streaming_enabled: bool = False
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] = "super"
     dl2_url_token: str = ""
@@ -172,6 +173,7 @@ class DL302ConfigUpdateIn(BaseModel):
     dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] | None = Field(default=None)
     dl2_prefer_cached_account: bool | None = Field(default=None)
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
+    quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
     quark_wan_streaming_enabled: bool | None = Field(default=None)
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
     dl2_url_token: str | None = Field(default=None, max_length=128)

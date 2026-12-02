@@ -2100,6 +2100,7 @@ def resolve_or_convert_legacy_cas_from_cloud(
         )
         sources: list[dict[str, Any]] = []
         tried_drives: list[str] = []
+        tried_details: list[str] = []
         rel_parent = str(PurePosixPath(norm_rel).parent).strip(".")
         dst_dir = "/" + "/".join(p for p in [eff_cas_root, "_legacy_casx", rel_parent.strip("/")] if p)
 
@@ -2148,10 +2149,13 @@ def resolve_or_convert_legacy_cas_from_cloud(
                         }
                     )
                     break
+                tried_details.append(f"{acc.name}({t_dtype}): {str(r_res.reason or '未命中秒传')[:200]}")
             except Exception as exc:
                 logger.debug("legacy casx rapid materialize failed acc=%s drive=%s err=%s", acc.id, t_dtype, exc)
+                tried_details.append(f"{acc.name}({t_dtype}): {str(exc).strip()[:200] or type(exc).__name__}")
 
         if not sources:
+            detail_suffix = ("；详情：" + " | ".join(tried_details[:5])) if tried_details else ""
             return {
                 "ok": False,
                 "format": "legacy_casx_hash",
@@ -2161,9 +2165,14 @@ def resolve_or_convert_legacy_cas_from_cloud(
                 "owner_account": str(owner_acc.name) if owner_acc else "",
                 "cloud_path": cloud_path,
                 "tried_drives": tried_drives,
+                "attempt_details": tried_details,
                 "reason": (
                     f"旧版 CASX 哈希侧车（sha256={hashes.sha256[:12]}…）缺少 sources 清单，"
-                    + (f"已尝试秒传 {','.join(tried_drives)} 未命中" if tried_drives else "当前无支持对应哈希的已启用网盘")
+                    + (
+                        f"已尝试秒传 {','.join(tried_drives)} 未命中{detail_suffix}"
+                        if tried_drives
+                        else "当前无支持对应哈希的已启用网盘"
+                    )
                 ),
             }
 

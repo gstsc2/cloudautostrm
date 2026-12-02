@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import re
 import secrets
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
@@ -53,6 +54,50 @@ class Dl2ResolveIn(BaseModel):
     nocache: bool = False
 
 
+_QUARK_BOUNDED_REDIRECT_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB：夸克 CDN 实测 <=64MB 有界 Range 高速，无界 bytes=N- 限速 ~100KB/s
+_SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$", re.IGNORECASE)
+
+
+def should_force_quark_windowed_proxy(
+    range_header: str | None,
+    *,
+    is_head: bool,
+    transport_mode: str = "auto",
+    is_m3u8: bool = False,
+) -> tuple[bool, str]:
+    """根据客户端 Range 形态与 QuarkIntranetTransport 策略决定夸克是否强制走 8MiB 窗口反代。
+
+    - `HEAD` 与 `.m3u8` 转码流不走窗口反代；
+    - `redirect`：强制尊重 307 重定向；
+    - `proxy`：始终走 8MiB 窗口反代；
+    - `auto`（默认）：仅对有界且 <= 64 MiB 的小 Range 走 307 重定向；
+      无 Range、无界 `bytes=N-` 或超大 Range（> 64 MiB）一律强制走 8MiB 窗口反代，避免夸克对无界长连接限速 ~100KB/s。
+    """
+    if is_head or is_m3u8:
+        return False, ""
+    mode = str(transport_mode or "auto").strip().lower()
+    if mode == "redirect":
+        return False, ""
+    if mode == "proxy":
+        return True, "quark-forced-proxy"
+    raw_range = str(range_header or "").strip()
+    if not raw_range:
+        return True, "quark-unbounded-range-proxy"
+    m = _SINGLE_BYTE_RANGE_RE.match(raw_range)
+    if not m:
+        return True, "quark-unbounded-range-proxy"
+    start_str, end_str = m.group(1), m.group(2)
+    if not end_str:
+        return True, "quark-unbounded-range-proxy"
+    start_b = int(start_str)
+    end_b = int(end_str)
+    if end_b < start_b:
+        return True, "quark-unbounded-range-proxy"
+    if (end_b - start_b + 1) > _QUARK_BOUNDED_REDIRECT_MAX_BYTES:
+        return True, "quark-large-range-proxy"
+    return False, ""
+
+
 def _safe_header_value(raw: str) -> str:
     text = str(raw or "").strip()
     if not text:
@@ -73,6 +118,7 @@ async def dl2_redirect_endpoint(
     nocache: int = Query(default=0),
     v: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    mode: str | None = Query(default=None),
     token: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
@@ -159,10 +205,40 @@ async def dl2_redirect_endpoint(
                 user_agent=ua,
                 quality=eff_quality,
             )
+        effective_mode = str(link.mode or "redirect")
+        transport_reason = ""
+        is_m3u8_link = ".m3u8" in str(link.url or "").lower()
+        is_quark_target = drive_key == "quark" or "quark.cn" in urlsplit(str(link.url or "")).netloc.lower()
+        raw_mode_override = str(mode or "").strip().lower()
+        if raw_mode_override == "302":
+            eff_quark_transport = "redirect"
+        elif raw_mode_override in {"auto", "redirect", "proxy"}:
+            eff_quark_transport = raw_mode_override
+        else:
+            eff_quark_transport = str(playback_opts.get("quark_intranet_transport") or "auto")
+        if is_quark_target:
+            if effective_mode == "redirect":
+                force_proxy, transport_reason = should_force_quark_windowed_proxy(
+                    request.headers.get("range"),
+                    is_head=is_head,
+                    transport_mode=eff_quark_transport,
+                    is_m3u8=is_m3u8_link,
+                )
+                if force_proxy:
+                    effective_mode = "proxy"
+            elif raw_mode_override == "proxy" and not is_head:
+                transport_reason = "quark-query-mode-proxy"
+            if not is_head:
+                dl2_stats.record_quark_playback(
+                    api_source=str(link.api_source or ""),
+                    transport="proxy" if effective_mode == "proxy" else "302",
+                    fallback=(str(link.quality or "").strip().lower() == "fallback-raw"),
+                )
+
         headers = {
             "Cache-Control": f"private, max-age={cache_ttl}",
             "X-DL2-Drive": drive_key,
-            "X-DL2-Mode": link.mode,
+            "X-DL2-Mode": effective_mode,
             "X-DL2-Fid": _safe_header_value(link.fid),
             "X-DL2-Cache": cache_state,
             "X-DL2-Elapsed-Ms": f"{elapsed_ms:.2f}",
@@ -170,11 +246,13 @@ async def dl2_redirect_endpoint(
             "X-DL2-Hop-Ms": f"{hop_ms:.2f}",
             "X-DL2-Account-Id": str(int(link.account_id or 0)),
         }
+        if transport_reason:
+            headers["X-DL2-Transport-Reason"] = transport_reason
         if link.quality:
             headers["X-DL2-Quality"] = _safe_header_value(link.quality)
         if link.api_source:
             headers["X-DL2-Api-Source"] = _safe_header_value(link.api_source)
-        if link.mode == "proxy":
+        if effective_mode == "proxy":
             from app.services.dl2_redirect import record_dl2_auth_failure
 
             active_account = {"id": int(link.account_id or 0), "name": str(link.account_name or "")}

@@ -42,14 +42,17 @@ import ThreeWayReconcileCard from './ThreeWayReconcileCard.vue'
 import StrmDirectoryPreviewCard from './StrmDirectoryPreviewCard.vue'
 import {
   clearStreamHeadCache,
+  fetchActiveStrmSyncJob,
   fetchPlaybackSessions,
   fetchStreamCacheStats,
   fetchStrmPrefixAudit,
+  fetchStrmSyncJob,
   fetchStrmSyncState,
+  pauseStrmSyncJob,
   reconcileStrmOrphans,
   rewriteStrmPrefix,
   runStrmHealthCheck,
-  triggerStrmSync,
+  submitStrmSyncJob,
   updatePlaybackAccelConfig,
   type PlaybackSessionItem,
   type StreamCacheStatsResult,
@@ -57,6 +60,8 @@ import {
   type StrmPrefixAuditResult,
   type StrmReconcileResult,
   type StrmRewriteResult,
+  type StrmScanCheckpointItem,
+  type StrmSyncJobState,
   type StrmSyncResult,
   type StrmSyncStateResult,
 } from '@/api/opsCenter'
@@ -262,6 +267,7 @@ const form = reactive({
   dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart',
   dl2_prefer_cached_account: true,
   quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
+  quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
   quark_wan_streaming_enabled: false,
   quark_wan_default_quality: 'super' as '4k' | 'super' | 'high' | 'low',
   dl2_url_token: '',
@@ -421,6 +427,10 @@ function applyConfig(data: DL302Config) {
   form.quark_download_api =
     data.quark_download_api === 'tv' || data.quark_download_api === 'web'
       ? data.quark_download_api
+      : 'auto'
+  form.quark_intranet_transport =
+    data.quark_intranet_transport === 'redirect' || data.quark_intranet_transport === 'proxy'
+      ? data.quark_intranet_transport
       : 'auto'
   form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
   form.quark_wan_default_quality =
@@ -733,6 +743,7 @@ async function saveDl302() {
       dl2_route_strategy: form.dl2_route_strategy,
       dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
       quark_download_api: form.quark_download_api,
+      quark_intranet_transport: form.quark_intranet_transport,
       quark_wan_streaming_enabled: Boolean(form.quark_wan_streaming_enabled),
       quark_wan_default_quality: form.quark_wan_default_quality,
       dl2_url_token: form.dl2_url_token.trim(),
@@ -934,12 +945,59 @@ async function handleRollbackMigration() {
 const strmSyncState = ref<StrmSyncStateResult | null>(null)
 const strmSyncing = ref(false)
 const strmFullPruneOrphans = ref(false)
+const strmSkipStaticIfCached = ref(true)
+const strmSyncAccountId = ref<string>('')
+const strmScanIntervalSec = ref<string>('')
+const strmScanConcurrency = ref<number>(2)
 const strmSyncResult = ref<StrmSyncResult | null>(null)
+const strmSyncJob = ref<StrmSyncJobState | null>(null)
+const strmCheckpoints = ref<StrmScanCheckpointItem[]>([])
+const strmSyncAccounts = ref<Array<{ id: number; name: string; drive_type: string }>>([])
+const strmPausing = ref(false)
+let strmJobPollTimer: number | null = null
 
 const globalSyncState = computed(() => {
   const list = strmSyncState.value?.states || []
   return list.find((s) => s.account_id === 0) || list[0] || null
 })
+
+function stopStrmJobPoll() {
+  if (strmJobPollTimer !== null) {
+    window.clearTimeout(strmJobPollTimer)
+    strmJobPollTimer = null
+  }
+}
+
+function scheduleStrmJobPoll(jobId: string) {
+  stopStrmJobPoll()
+  strmJobPollTimer = window.setTimeout(async () => {
+    try {
+      const latest = await fetchStrmSyncJob(jobId)
+      if (!latest?.found) {
+        strmSyncing.value = false
+        return
+      }
+      strmSyncJob.value = latest
+      if (latest.finished) {
+        strmSyncing.value = false
+        strmPausing.value = false
+        if (latest.result) strmSyncResult.value = latest.result
+        if (latest.paused) {
+          toast.info(latest.message || '已安全暂停并保存扫盘断点')
+        } else if (latest.status === 'success') {
+          toast.success(latest.message || 'STRM 同步完成')
+        } else {
+          toast.error(latest.error || latest.message || 'STRM 同步失败')
+        }
+        await Promise.all([loadStrmSyncState(), loadActiveStrmSyncJob(), loadPrefixAudit(), refreshConfig()])
+        return
+      }
+      scheduleStrmJobPoll(jobId)
+    } catch {
+      scheduleStrmJobPoll(jobId)
+    }
+  }, 1500)
+}
 
 async function loadStrmSyncState() {
   try {
@@ -949,26 +1007,73 @@ async function loadStrmSyncState() {
   }
 }
 
-async function handleStrmSync(mode: 'full' | 'incremental') {
-  if (!canWrite.value) return
-  strmSyncing.value = true
+async function loadActiveStrmSyncJob() {
   try {
-    const res = await strmLongJob.run(() =>
-      triggerStrmSync({
-        mode,
-        prune_orphans: mode === 'full' ? strmFullPruneOrphans.value : false,
-        refresh_first: true,
-      }),
-    )
-    if (!res) return
-    strmSyncResult.value = res
-    if (res.ok) toast.success(res.message)
-    else toast.error(res.message)
-    await Promise.all([loadStrmSyncState(), loadPrefixAudit(), refreshConfig()])
+    const res = await fetchActiveStrmSyncJob()
+    strmCheckpoints.value = res.checkpoints || []
+    strmSyncAccounts.value = res.accounts || []
+    if (res.active_job && !res.active_job.finished) {
+      strmSyncJob.value = res.active_job
+      strmSyncing.value = true
+      scheduleStrmJobPoll(res.active_job.job_id)
+    } else if (res.latest_job) {
+      strmSyncJob.value = res.latest_job
+      if (res.latest_job.result) strmSyncResult.value = res.latest_job.result
+      strmSyncing.value = false
+    }
+  } catch {
+    // 忽略初始化前
+  }
+}
+
+async function handleStrmSync(mode: 'full' | 'incremental', overrideAccountId?: number) {
+  if (!canWrite.value) return
+  const parsedInterval = Number(strmScanIntervalSec.value.trim())
+  const validInterval =
+    strmScanIntervalSec.value.trim() !== '' && Number.isFinite(parsedInterval) && parsedInterval > 0
+      ? Math.max(0.2, Math.min(30, parsedInterval))
+      : undefined
+  const selectedId = overrideAccountId ?? (strmSyncAccountId.value ? Number(strmSyncAccountId.value) : undefined)
+  const accountIds = selectedId && Number.isFinite(selectedId) ? [selectedId] : undefined
+
+  strmSyncing.value = true
+  strmPausing.value = false
+  try {
+    const job = await submitStrmSyncJob({
+      mode,
+      account_ids: accountIds,
+      prune_orphans: mode === 'full' ? strmFullPruneOrphans.value : false,
+      refresh_first: true,
+      request_interval_sec: validInterval,
+      max_concurrency: Math.max(1, Math.min(4, Number(strmScanConcurrency.value) || 2)),
+      skip_static_if_cached: mode === 'incremental' ? strmSkipStaticIfCached.value : false,
+    })
+    if (!job.ok) {
+      strmSyncing.value = false
+      toast.error(job.message || '提交 STRM 同步任务失败')
+      return
+    }
+    strmSyncJob.value = job
+    toast.info(job.reused ? '已有运行中的 STRM 同步任务，已自动接入实时进度' : `已启动后台 STRM ${mode === 'full' ? '全量' : '增量'}同步任务`)
+    scheduleStrmJobPoll(job.job_id)
   } catch (e) {
-    toast.error(extractErrorMessage(e, 'STRM 同步失败'))
-  } finally {
     strmSyncing.value = false
+    toast.error(extractErrorMessage(e, 'STRM 同步启动失败'))
+  }
+}
+
+async function handlePauseStrmSync() {
+  if (!strmSyncJob.value?.job_id || strmSyncJob.value.finished) return
+  strmPausing.value = true
+  try {
+    const res = await pauseStrmSyncJob(strmSyncJob.value.job_id)
+    if (res.ok) {
+      strmSyncJob.value = res
+      toast.info('已发送安全暂停信号，正在落盘断点...')
+    }
+  } catch (e) {
+    strmPausing.value = false
+    toast.error(extractErrorMessage(e, '暂停任务失败'))
   }
 }
 
@@ -976,10 +1081,14 @@ onMounted(() => {
   void loadPage()
   void loadPrefixAudit()
   void loadStrmSyncState()
+  void loadActiveStrmSyncJob()
   void loadDl2Stats()
   strmLongJob.restoreIfActive()
 })
-onBeforeUnmount(stopPoller)
+onBeforeUnmount(() => {
+  stopPoller()
+  stopStrmJobPoll()
+})
 </script>
 
 <template>
@@ -1487,7 +1596,18 @@ onBeforeUnmount(stopPoller)
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
                   </div>
                   <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    账号具备 TV <code>refresh_token + device_id</code> 时自动走高速真 302（实测 30–39 MB/s），无凭据或失败时自动回退网页反代。
+                    账号具备 TV <code>refresh_token + device_id</code> 时优先用 TV 链接，无凭据或失败时自动回退网页反代。
+                  </p>
+                </div>
+                <div>
+                  <span class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放传输策略（防无界 Range 100KB/s 限速）</span>
+                  <div class="mp-tabs flex w-full">
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'auto'">自动（推荐）</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'proxy' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'proxy'">强制窗口反代</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'redirect' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'redirect'">强制 307 直链</button>
+                  </div>
+                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    自动模式：小有界 Range（≤64MB）走 307 直连，播放器默认无界 <code>bytes=N-</code> 强制走 8MiB 窗口反代，彻底消除播放几秒卡停。
                   </p>
                 </div>
                 <div>
@@ -1850,8 +1970,8 @@ onBeforeUnmount(stopPoller)
         <!-- 子卡 2：全量 / 增量同步 -->
         <SettingCard
           v-show="strmSubTab === 'sync'"
-          title="STRM 全量 / 增量同步"
-          description="首次建库用「全量同步」（默认不删旧文件，勾选才清孤儿）；日常新增用「增量同步」（先刷新缓存、合并清单绝不删）"
+          title="STRM 全量 / 增量同步（后台异步 · 断点续扫）"
+          description="首次大库建库用「全量同步」（后台运行不超时，支持手动安全暂停保留断点）；日常新增用「增量同步」（默认跳过已扫完的静态归档库）"
           :icon="RefreshCw"
         >
           <div class="space-y-3 text-xs">
@@ -1860,10 +1980,195 @@ onBeforeUnmount(stopPoller)
               <span>｜</span>
               <span>上次增量：{{ globalSyncState?.last_incremental_at ? formatTime(globalSyncState.last_incremental_at) : '尚未执行' }}</span>
             </div>
-            <label class="inline-flex items-center gap-2 cursor-pointer text-[hsl(var(--foreground))]">
-              <input v-model="strmFullPruneOrphans" type="checkbox" class="rounded" :disabled="!canWrite" />
-              全量同步时同时清理源端已不存在的旧 .strm（默认不勾，勾选时先自动备份清单）
-            </label>
+
+            <!-- 未完成断点提示横幅 -->
+            <div
+              v-if="strmCheckpoints.length > 0 && !strmSyncing"
+              class="rounded-xl border border-amber-500/35 bg-amber-500/8 p-3 space-y-2"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="font-medium text-amber-700 dark:text-amber-300">
+                  检测到 {{ strmCheckpoints.length }} 个网盘存在未完成的扫盘断点（可从暂停/中断处直接继续）
+                </div>
+              </div>
+              <div class="space-y-1.5">
+                <div
+                  v-for="cp in strmCheckpoints"
+                  :key="`${cp.account_id}-${cp.base_path}`"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[hsl(var(--background)/0.7)] px-2.5 py-1.5"
+                >
+                  <div class="min-w-0 flex-1 text-[11px] text-[hsl(var(--foreground))]">
+                    <span class="font-semibold">{{ cp.account_name }}</span>
+                    <span class="mx-1 text-[hsl(var(--muted-foreground))]">({{ cp.base_path }})</span>
+                    <span>已扫 {{ cp.scanned_dirs }} 目录 · 待续扫 {{ cp.pending_dirs }} 目录 · 已缓存 {{ cp.cached_items }} 项</span>
+                  </div>
+                  <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('full', cp.account_id)">
+                    <Play class="mr-1 h-3 w-3" />
+                    从断点继续
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 实时可视化进度面板 -->
+            <div
+              v-if="strmSyncJob && (strmSyncJob.status === 'running' || strmSyncJob.status === 'paused')"
+              class="rounded-xl border p-3.5 space-y-2.5"
+              :class="strmSyncJob.status === 'paused' ? 'border-amber-500/35 bg-amber-500/6' : 'border-sky-500/35 bg-sky-500/6'"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span
+                    class="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                    :class="
+                      strmSyncJob.status === 'paused'
+                        ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                        : 'bg-sky-500/20 text-sky-700 dark:text-sky-300'
+                    "
+                  >
+                    {{
+                      strmSyncJob.status === 'paused'
+                        ? '已安全暂停（断点已保留）'
+                        : strmSyncJob.stage === 'write_files'
+                          ? '正在写入 .strm'
+                          : '后台扫盘建缓存中'
+                    }}
+                  </span>
+                  <span
+                    v-if="strmSyncJob.resumed_from_checkpoint"
+                    class="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                  >
+                    已命中断点续扫
+                  </span>
+                  <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    已耗时 {{ Math.round(strmSyncJob.elapsed_sec || 0) }}s
+                  </span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="font-mono text-xs font-semibold text-[hsl(var(--foreground))]">
+                    {{ Math.max(0, Math.min(100, strmSyncJob.percent || 0)) }}%
+                  </span>
+                  <Button
+                    v-if="strmSyncJob.status === 'running'"
+                    size="sm"
+                    variant="outline"
+                    class="h-7 px-2.5 text-xs border-amber-500/40 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+                    :disabled="strmPausing || strmSyncJob.pause_requested"
+                    @click="handlePauseStrmSync"
+                  >
+                    <Pause class="mr-1 h-3 w-3" />
+                    {{ strmPausing || strmSyncJob.pause_requested ? '正在存断点...' : '安全暂停（保留断点）' }}
+                  </Button>
+                  <Button
+                    v-else-if="strmSyncJob.status === 'paused'"
+                    size="sm"
+                    class="h-7 px-2.5 text-xs"
+                    :disabled="!canWrite || strmSyncing"
+                    @click="handleStrmSync(strmSyncJob.mode, strmSyncJob.account_ids?.length === 1 ? strmSyncJob.account_ids[0] : undefined)"
+                  >
+                    <Play class="mr-1 h-3 w-3" />
+                    从断点继续
+                  </Button>
+                </div>
+              </div>
+
+              <!-- 进度条轨道 -->
+              <div class="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+                <div
+                  class="h-full rounded-full transition-all duration-300"
+                  :class="strmSyncJob.status === 'paused' ? 'bg-amber-500' : 'bg-sky-500'"
+                  :style="{ width: `${Math.max(2, Math.min(100, strmSyncJob.percent || 0))}%` }"
+                />
+              </div>
+
+              <div class="grid grid-cols-2 gap-2 sm:grid-cols-4 text-[11px]">
+                <div class="rounded-lg bg-[hsl(var(--background)/0.65)] px-2.5 py-1.5">
+                  <div class="text-[hsl(var(--muted-foreground))]">已扫目录 / 队列剩余</div>
+                  <div class="font-semibold tabular-nums">{{ strmSyncJob.scanned_dirs }} / {{ strmSyncJob.pending_dirs }}</div>
+                </div>
+                <div class="rounded-lg bg-[hsl(var(--background)/0.65)] px-2.5 py-1.5">
+                  <div class="text-[hsl(var(--muted-foreground))]">已缓存条目</div>
+                  <div class="font-semibold tabular-nums">{{ strmSyncJob.cached_items }}</div>
+                </div>
+                <div class="rounded-lg bg-[hsl(var(--background)/0.65)] px-2.5 py-1.5">
+                  <div class="text-[hsl(var(--muted-foreground))]">扫盘速率 / 限流次数</div>
+                  <div class="font-semibold tabular-nums">
+                    {{ strmSyncJob.current_rps ? `${strmSyncJob.current_rps} req/s` : '自适应' }}
+                    <span v-if="strmSyncJob.rate_limited_events > 0" class="text-amber-600 dark:text-amber-300">
+                      (退避 {{ strmSyncJob.rate_limited_events }})
+                    </span>
+                  </div>
+                </div>
+                <div class="rounded-lg bg-[hsl(var(--background)/0.65)] px-2.5 py-1.5">
+                  <div class="text-[hsl(var(--muted-foreground))]">写入 .strm 进度</div>
+                  <div class="font-semibold tabular-nums">
+                    {{ strmSyncJob.write_total > 0 ? `${strmSyncJob.write_done} / ${strmSyncJob.write_total}` : '待扫盘后写入' }}
+                  </div>
+                </div>
+              </div>
+
+              <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]" :title="strmSyncJob.current_path || strmSyncJob.message">
+                {{ strmSyncJob.message }}
+              </div>
+            </div>
+
+            <!-- 扫盘范围、节奏间隔与跨账号并发配置 -->
+            <div class="grid gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3 sm:grid-cols-3">
+              <label class="space-y-1">
+                <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">同步账号范围</span>
+                <select
+                  v-model="strmSyncAccountId"
+                  :disabled="!canWrite || strmSyncing"
+                  class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                >
+                  <option value="">全部启用网盘账号</option>
+                  <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
+                    {{ acc.name }} ({{ acc.drive_type }})
+                  </option>
+                </select>
+              </label>
+              <label class="space-y-1">
+                <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">单账号请求间隔（秒，防风控）</span>
+                <Input
+                  v-model="strmScanIntervalSec"
+                  type="number"
+                  min="0.2"
+                  max="30"
+                  step="0.2"
+                  placeholder="留空按网盘默认（115 为 2.0s）"
+                  class="h-8 text-xs"
+                  :disabled="!canWrite || strmSyncing"
+                />
+              </label>
+              <label class="space-y-1">
+                <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">跨账号并发线程数（1~4）</span>
+                <select
+                  v-model.number="strmScanConcurrency"
+                  :disabled="!canWrite || strmSyncing"
+                  class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                >
+                  <option :value="1">1 线程（逐账号串行，最稳）</option>
+                  <option :value="2">2 线程（默认，双盘并行）</option>
+                  <option :value="3">3 线程（多网盘同时扫）</option>
+                  <option :value="4">4 线程（上限）</option>
+                </select>
+              </label>
+              <p class="sm:col-span-3 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                防风控说明：单账号内部严格串行扫描（115 不建议并发，建议间隔 ≥ 1.5~2.0s，遇限流自动降速并每 20 目录保存断点）；跨账号并发仅在同时同步多个不同网盘时生效。
+              </p>
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="inline-flex items-center gap-2 cursor-pointer text-[hsl(var(--foreground))]">
+                <input v-model="strmSkipStaticIfCached" type="checkbox" class="rounded" :disabled="!canWrite || strmSyncing" />
+                增量同步跳过已完成首扫的「静态归档库」（80T 大库推荐勾选，避免重复全扫；新整理入库文件由定向刷新自动秒出 STRM）
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer text-[hsl(var(--foreground))]">
+                <input v-model="strmFullPruneOrphans" type="checkbox" class="rounded" :disabled="!canWrite || strmSyncing" />
+                全量同步时同时清理源端已不存在的旧 .strm（默认不勾，且扫盘未完成/暂停时自动保护禁删）
+              </label>
+            </div>
+
             <div v-if="strmSyncResult" class="grid grid-cols-2 gap-2 sm:grid-cols-5">
               <div class="rounded-lg bg-[hsl(var(--muted)/0.45)] p-2">
                 <div class="text-[11px] text-[hsl(var(--muted-foreground))]">候选</div>

@@ -251,19 +251,82 @@ export interface StrmSyncStateResult {
 
 export interface StrmSyncResult {
   ok: boolean
+  paused?: boolean
   mode: 'full' | 'incremental'
   dry_run?: boolean
   prune_orphans?: boolean
   reason?: string
+  scanned_dirs?: number
+  scanned_files?: number
+  pending_dirs?: number
   candidates?: number
   added?: number
   updated?: number
   unchanged?: number
   pruned?: number
   skipped_orphans?: number
+  skipped_static_accounts?: string[]
   total_files?: number
   duration_ms?: number
   message: string
+}
+
+export interface StrmScanCheckpointItem {
+  account_id: number
+  account_name: string
+  drive_type: string
+  status: string
+  base_path: string
+  saved_at?: string | null
+  scanned_dirs: number
+  pending_dirs: number
+  cached_items: number
+  failed_dirs: number
+}
+
+export interface StrmSyncJobState {
+  ok?: boolean
+  found?: boolean
+  reused?: boolean
+  job_id: string
+  status: 'running' | 'paused' | 'success' | 'failed' | string
+  finished: boolean
+  paused: boolean
+  pause_requested?: boolean
+  mode: 'full' | 'incremental'
+  account_ids?: number[]
+  request_interval_sec?: number | null
+  max_concurrency?: number
+  skip_static_if_cached?: boolean
+  stage: string
+  percent: number
+  accounts_total: number
+  accounts_done: number
+  current_account: string
+  current_path: string
+  scanned_dirs: number
+  pending_dirs: number
+  cached_items: number
+  current_rps: number
+  rate_limited_events: number
+  resumed_from_checkpoint: boolean
+  write_done: number
+  write_total: number
+  elapsed_sec: number
+  message: string
+  error?: string | null
+  result?: StrmSyncResult | null
+  started_at?: string | null
+  updated_at?: string | null
+  finished_at?: string | null
+}
+
+export interface StrmSyncActiveJobResponse {
+  ok: boolean
+  active_job: StrmSyncJobState | null
+  latest_job: StrmSyncJobState | null
+  checkpoints: StrmScanCheckpointItem[]
+  accounts: Array<{ id: number; name: string; drive_type: string }>
 }
 
 export async function fetchStrmSyncState() {
@@ -273,11 +336,48 @@ export async function fetchStrmSyncState() {
 
 export async function triggerStrmSync(payload: {
   mode: 'full' | 'incremental'
+  account_ids?: number[]
   dry_run?: boolean
   prune_orphans?: boolean
   refresh_first?: boolean
+  request_interval_sec?: number
+  max_concurrency?: number
+  skip_static_if_cached?: boolean
 }) {
   const { data } = await http.post<StrmSyncResult>('/dl302/strm/sync', payload, { timeout: 180000 })
+  return data
+}
+
+export async function submitStrmSyncJob(payload: {
+  mode: 'full' | 'incremental'
+  account_ids?: number[]
+  dry_run?: boolean
+  prune_orphans?: boolean
+  refresh_first?: boolean
+  request_interval_sec?: number
+  max_concurrency?: number
+  skip_static_if_cached?: boolean
+}) {
+  const { data } = await http.post<StrmSyncJobState>('/dl302/strm/sync/jobs', payload)
+  return data
+}
+
+export async function fetchActiveStrmSyncJob() {
+  const { data } = await http.get<StrmSyncActiveJobResponse>('/dl302/strm/sync/jobs/active', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function fetchStrmSyncJob(jobId: string) {
+  const { data } = await http.get<StrmSyncJobState>(`/dl302/strm/sync/jobs/${encodeURIComponent(jobId)}`, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function pauseStrmSyncJob(jobId: string) {
+  const { data } = await http.post<StrmSyncJobState>(`/dl302/strm/sync/jobs/${encodeURIComponent(jobId)}/pause`)
   return data
 }
 
@@ -975,7 +1075,7 @@ export async function fetchResourceSearchHealth() {
 }
 
 // ---------------- F-062 Library Repair ----------------
-export type LibraryRepairAction = 'same' | 'rename_only' | 'move' | 'merge' | 'conflict' | 'needs_confirm'
+export type LibraryRepairAction = 'same' | 'rename_only' | 'move' | 'merge' | 'scrape_only' | 'conflict' | 'needs_confirm'
 
 export interface LibraryRepairPlanItem {
   src_fid: string
@@ -1002,6 +1102,7 @@ export interface LibraryRepairPreviewSummary {
   move: number
   merge: number
   rename_only: number
+  scrape_only?: number
   conflict: number
   needs_confirm: number
 }
@@ -1011,6 +1112,11 @@ export interface LibraryRepairPreviewResult {
   plan_id: number
   root: string
   scope: string
+  target_dir?: string | null
+  do_rename?: boolean
+  do_move?: boolean
+  do_scrape?: boolean
+  scrape_overwrite?: boolean
   account_id: number
   account_name: string
   include_variety: boolean
@@ -1030,11 +1136,14 @@ export interface LibraryRepairApplyResult {
   unchanged: number
   moved: number
   renamed: number
+  scraped?: number
   skipped: number
   failed: number
   conflicts: number
   cleaned_empty_dirs: string[]
   strm?: Record<string, any> | null
+  scrape?: Record<string, any> | null
+  emby_refresh?: Record<string, any> | null
   errors: string[]
   elapsed_ms: number
 }
@@ -1125,6 +1234,11 @@ export async function previewLibraryRepair(payload: {
   ai_enabled?: boolean
   include_variety?: boolean
   ignore_path_prior?: boolean
+  do_rename?: boolean
+  do_move?: boolean
+  target_dir?: string | null
+  do_scrape?: boolean
+  scrape_overwrite?: boolean
   async_mode?: boolean
 }) {
   const { data } = await http.post<LibraryRepairPreviewResult & { job_id?: string; accepted?: boolean }>(
@@ -1139,12 +1253,16 @@ export async function applyLibraryRepair(payload: {
   plan_id?: number | null
   items?: LibraryRepairPlanItem[]
   root?: string
+  target_dir?: string | null
   account_id?: number | null
   account_name?: string | null
   dry_run?: boolean
   cleanup_empty_dirs?: boolean
   refresh_strm?: boolean
   refresh_emby?: boolean
+  do_scrape?: boolean | null
+  scrape_overwrite?: boolean | null
+  download_images?: boolean
   force?: boolean
   async_mode?: boolean
 }) {

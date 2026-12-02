@@ -277,6 +277,60 @@ def mark_lsdir_scan_failed(
     return _write_lsdir_scan_state(account_id, drive_type, payload)
 
 
+def mark_lsdir_scan_paused(
+    account_id: int,
+    drive_type: str,
+    *,
+    base_path: str,
+    signature: str | None,
+    checkpoint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """手动安全暂停扫盘：落盘 status=paused 并保留完整 checkpoint，供下次断点续扫。"""
+    existing = load_lsdir_scan_state(account_id, drive_type) or {}
+    now = _now().isoformat()
+    preserved_cp = checkpoint if isinstance(checkpoint, dict) else existing.get("checkpoint")
+    payload = {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "base_path": str(base_path or ""),
+        "signature": signature,
+        "status": "paused",
+        "started_at": existing.get("started_at") or now,
+        "updated_at": now,
+        "completed_at": None,
+        "last_error": None,
+        "checkpoint": preserved_cp if isinstance(preserved_cp, dict) else None,
+    }
+    return _write_lsdir_scan_state(account_id, drive_type, payload)
+
+
+def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, Any] | None:
+    """轻量读取账号未完成断点摘要（不展开 visited 分片，适合页面轮询与续扫提示）。"""
+    state = load_lsdir_scan_state(account_id, drive_type)
+    if not state:
+        return None
+    status = str(state.get("status") or "").strip().lower()
+    if status == "completed":
+        return None
+    cp = state.get("checkpoint")
+    if not isinstance(cp, dict):
+        return None
+    pending = cp.get("pending_queue")
+    if not isinstance(pending, list) or not pending:
+        return None
+    return {
+        "account_id": int(account_id),
+        "drive_type": str(drive_type or ""),
+        "status": status or "paused",
+        "base_path": str(state.get("base_path") or ""),
+        "saved_at": str(cp.get("saved_at") or state.get("updated_at") or "") or None,
+        "scanned_dirs": int(cp.get("scanned_dirs") or 0),
+        "pending_dirs": len(pending),
+        "cached_items": int(cp.get("cached_items") or 0),
+        "failed_dirs": int(cp.get("failed_dirs") or 0),
+    }
+
+
 _CHECKPOINT_VISITED_SHARD_SIZE = 10000
 _MAX_CHECKPOINT_VISITED_SHARDS = 50
 _MAX_CHECKPOINT_QUEUE = 10000

@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 STATUS_IDLE = "idle"
 STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
+STATUS_PAUSED = "paused"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
 STATUS_INTERRUPTED = "interrupted"
@@ -251,6 +252,36 @@ def mark_completed(
                 "cached_items": int(cached_items or 0),
                 "current_path": "",
                 "pending_dirs": 0,
+                "duration_ms": int(duration_ms or 0),
+                "updated_at": _now_text(),
+                "finished_at": _now_text(),
+                "waiting": False,
+                "last_error": None,
+                "dedup_key": "",
+            }
+        )
+        snapshot = dict(state)
+    _persist(snapshot)
+
+
+def mark_paused(
+    account_id: int,
+    *,
+    scanned_dirs: int = 0,
+    cached_items: int = 0,
+    pending_dirs: int = 0,
+    current_path: str = "",
+    duration_ms: int = 0,
+) -> None:
+    with _lock:
+        state = _state_locked(account_id)
+        state.update(
+            {
+                "status": STATUS_PAUSED,
+                "scanned_dirs": int(scanned_dirs or 0),
+                "cached_items": int(cached_items or 0),
+                "current_path": str(current_path or ""),
+                "pending_dirs": int(pending_dirs or 0),
                 "duration_ms": int(duration_ms or 0),
                 "updated_at": _now_text(),
                 "finished_at": _now_text(),

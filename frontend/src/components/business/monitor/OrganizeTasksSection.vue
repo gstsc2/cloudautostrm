@@ -42,6 +42,7 @@ import type {
   OrganizeTaskItem,
   OrganizeTaskPayload,
   VarietyEpisodeMode,
+  VarietyExtraPolicy,
 } from '@/types/monitorOrganize'
 
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -76,6 +77,27 @@ const GLOBAL_EPISODE_MODE_OPTIONS: { value: VarietyEpisodeMode; label: string }[
   { value: 'per_period', label: '每期同号 (per_period · 默认)' },
 ]
 
+const VARIETY_EXTRA_POLICY_OPTIONS: { value: '' | VarietyExtraPolicy; label: string }[] = [
+  { value: '', label: '继承全局策略' },
+  { value: 'same_season', label: '同季保留（按集号/槽位留在当季）' },
+  { value: 'season00', label: '独立归入 Season 00（特别篇 S00E...）' },
+  { value: 'exclude', label: '排除跳过（加更/花絮不入库）' },
+]
+
+const GLOBAL_EXTRA_POLICY_OPTIONS: { value: VarietyExtraPolicy; label: string }[] = [
+  { value: 'same_season', label: '同季保留 (same_season · 默认)' },
+  { value: 'season00', label: '归入 Season 00 特别篇 (season00)' },
+  { value: 'exclude', label: '排除跳过不入库 (exclude)' },
+]
+
+function parseExtraKeywords(raw: string): string[] {
+  return String(raw || '')
+    .replace(/，/g, ',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 const VARIETY_MODE_DETAIL_MAP: Record<
   VarietyEpisodeMode,
   { badge: string; title: string; summary: string; example: string; tip: string }
@@ -108,6 +130,9 @@ const VARIETY_MODE_DETAIL_MAP: Record<
 
 const globalEpisodeMode = ref<VarietyEpisodeMode>('per_period')
 const globalEpisodeModeDesc = ref('')
+const globalExtraPolicy = ref<VarietyExtraPolicy>('same_season')
+const globalExtraPolicyDesc = ref('')
+const globalExtraKeywordsText = ref('')
 const savingEpisodeMode = ref(false)
 
 const selectedTaskVarietyModeDetail = computed(() => {
@@ -164,6 +189,8 @@ const taskDialog = reactive({
     ai_enabled: true,
     period_tag: true,
     variety_episode_mode: '' as '' | VarietyEpisodeMode,
+    variety_extra_policy: '' as '' | VarietyExtraPolicy,
+    variety_extra_keywords_text: '',
     words_replace: '',
     enabled: true,
   },
@@ -245,6 +272,10 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.ai_enabled = row ? Boolean(row.ai_enabled) : true
   taskDialog.form.period_tag = row ? Boolean(row.period_tag) : true
   taskDialog.form.variety_episode_mode = (row?.variety_episode_mode as VarietyEpisodeMode) || ''
+  taskDialog.form.variety_extra_policy = (row?.variety_extra_policy as VarietyExtraPolicy) || ''
+  taskDialog.form.variety_extra_keywords_text = Array.isArray(row?.variety_extra_keywords)
+    ? row.variety_extra_keywords.join(',')
+    : ''
   taskDialog.form.words_replace = row?.words_replace || ''
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
   taskDialog.visible = true
@@ -297,6 +328,8 @@ async function submitTask() {
     ai_enabled: Boolean(form.ai_enabled),
     period_tag: Boolean(form.period_tag),
     variety_episode_mode: form.variety_episode_mode || null,
+    variety_extra_policy: form.variety_extra_policy || null,
+    variety_extra_keywords: parseExtraKeywords(form.variety_extra_keywords_text),
     words_replace: form.words_replace.trim() || null,
     enabled: Boolean(form.enabled),
   }
@@ -423,6 +456,9 @@ async function loadEpisodeMode() {
     const res = await fetchEpisodeMode()
     globalEpisodeMode.value = res.mode
     globalEpisodeModeDesc.value = res.description || ''
+    if (res.extra_policy) globalExtraPolicy.value = res.extra_policy
+    globalExtraPolicyDesc.value = res.extra_policy_description || ''
+    globalExtraKeywordsText.value = Array.isArray(res.extra_keywords) ? res.extra_keywords.join(',') : ''
   } catch {
     // 非阻断
   }
@@ -432,12 +468,30 @@ async function handleGlobalEpisodeModeChange(mode: VarietyEpisodeMode) {
   if (!canWrite.value || savingEpisodeMode.value) return
   savingEpisodeMode.value = true
   try {
-    const res = await updateEpisodeMode(mode)
+    const res = await updateEpisodeMode({ mode })
     globalEpisodeMode.value = res.mode
     globalEpisodeModeDesc.value = res.description || ''
     toast.success(`全局综艺集号策略已切换为 ${res.mode}`)
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存全局综艺集号策略失败'))
+  } finally {
+    savingEpisodeMode.value = false
+  }
+}
+
+async function handleGlobalExtraPolicyChange(extraPolicy: VarietyExtraPolicy) {
+  if (!canWrite.value || savingEpisodeMode.value) return
+  savingEpisodeMode.value = true
+  try {
+    const res = await updateEpisodeMode({
+      extra_policy: extraPolicy,
+      extra_keywords: parseExtraKeywords(globalExtraKeywordsText.value),
+    })
+    if (res.extra_policy) globalExtraPolicy.value = res.extra_policy
+    globalExtraPolicyDesc.value = res.extra_policy_description || ''
+    toast.success(`全局综艺加更处理策略已切换为 ${res.extra_policy || extraPolicy}`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '保存全局综艺加更处理策略失败'))
   } finally {
     savingEpisodeMode.value = false
   }
@@ -480,15 +534,18 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- 全局综艺集号策略（slot / per_file / per_period） -->
+    <!-- 全局综艺集号与加更策略（slot / per_file / per_period + same_season / season00 / exclude） -->
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs">
       <div class="min-w-0 space-y-0.5">
-        <div class="font-medium text-[hsl(var(--foreground))]">全局综艺集号策略</div>
+        <div class="font-medium text-[hsl(var(--foreground))]">全局综艺集号与加更/特辑策略</div>
         <p class="text-[hsl(var(--muted-foreground))]">
           {{ globalEpisodeModeDesc || '控制未单独指定策略的整理任务如何给同期的上/下、抢先版、加更版分配集号；普通电视剧零影响。' }}
         </p>
+        <p v-if="globalExtraPolicyDesc" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          加更策略：{{ globalExtraPolicyDesc }}
+        </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <select
           :value="globalEpisodeMode"
           :disabled="!canWrite || savingEpisodeMode"
@@ -496,6 +553,16 @@ onMounted(async () => {
           @change="(e) => handleGlobalEpisodeModeChange((e.target as HTMLSelectElement).value as VarietyEpisodeMode)"
         >
           <option v-for="opt in GLOBAL_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
+        <select
+          :value="globalExtraPolicy"
+          :disabled="!canWrite || savingEpisodeMode"
+          class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
+          @change="(e) => handleGlobalExtraPolicyChange((e.target as HTMLSelectElement).value as VarietyExtraPolicy)"
+        >
+          <option v-for="opt in GLOBAL_EXTRA_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
             {{ opt.label }}
           </option>
         </select>
@@ -829,6 +896,24 @@ onMounted(async () => {
             <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
               💡 {{ selectedTaskVarietyModeDetail.tip }}
             </p>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="field-label">综艺加更/衍生版处理策略（Issue #4）</span>
+              <select v-model="taskDialog.form.variety_extra_policy" :class="selectClass">
+                <option v-for="opt in VARIETY_EXTRA_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="field-label">附加衍生版关键词（可选，逗号分隔）</span>
+              <Input
+                v-model="taskDialog.form.variety_extra_keywords_text"
+                placeholder="默认内置：加更版,先导片,花絮,纯享版,未播版等"
+              />
+            </label>
           </div>
         </div>
 

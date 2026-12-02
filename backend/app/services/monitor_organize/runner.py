@@ -1278,6 +1278,9 @@ def run_task(
                 log.append(f"综艺集号策略：{_task_mode}（任务级覆盖）")
             else:
                 log.append(f"综艺集号策略：任务配置 {_task_mode!r} 非法，已回落全局 {variety_episode_mode}")
+        variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
+        if variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
+            log.append(f"综艺加更/衍生版策略：{variety_extra_policy}" + (f"（自定义词：{','.join(variety_extra_keywords)}）" if variety_extra_keywords else ""))
         prepared: list[dict] = []
         for record in todo:
             if (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db):
@@ -1472,6 +1475,29 @@ def run_task(
             version_tag_value = str(state.get("version_tag") or "").strip()
             has_explicit_episode = bool(state.get("has_explicit_episode"))
             is_slot_episode = False
+            # v2.38.4 (Issue #4): 综艺加更/衍生版策略（exclude 排除不入库 / season00 独立归入 Season 00 特别篇）
+            variety_extra_excluded_reason = ""
+            if media_type == "tv" and not state.get("is_pack") and locked_ov is None:
+                is_variety_candidate = (
+                    episode_seq.has_variety_slot_signal(state)
+                    or "综艺" in str(category or "")
+                    or "综艺" in str(category_dir or "")
+                )
+                if is_variety_candidate and variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
+                    is_extra_hit, matched_extra_kw = episode_seq.is_variety_extra_file(
+                        record.name,
+                        version_tag=version_tag_value,
+                        extra_keywords=variety_extra_keywords,
+                    )
+                    if is_extra_hit:
+                        if variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
+                            variety_extra_excluded_reason = f"综艺加更/衍生版按策略排除不入库（命中：{matched_extra_kw}）"
+                        elif variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SEASON00:
+                            state["original_season"] = season_value if (season_value is not None and season_value > 0) else 1
+                            state["variety_extra_special"] = True
+                            season_value = 0
+                            state["season"] = 0
+
             # 集号口径：
             # 1. 人工覆盖了 episode → 优先尊重人工值；
             # 2. slot 模式且命中综艺特征 → 按「期号×100 + 档位偏移」计算 Emby 稳定槽位（同季撞槽顺延 +1），普通剧集零影响；
@@ -1583,7 +1609,15 @@ def run_task(
             )
             if locked_ov is not None:
                 stats["overrides"] += 1
-            if plan is not None:
+            if variety_extra_excluded_reason:
+                item = MonitorOrganizePlanItem(
+                    **common,
+                    action="none",
+                    status="skipped",
+                    category=category,
+                    reason=variety_extra_excluded_reason,
+                )
+            elif plan is not None:
                 # rename：目标目录 = 源文件所属目录（仍用「相对监控根」表示，执行时以源目录为基准）；
                 # 其它布局由 naming.derive_dir_parts 按 auto/flat/source/keep_category 推导
                 if action_type == "rename":

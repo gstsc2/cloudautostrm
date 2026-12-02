@@ -49,13 +49,17 @@ from app.services.dl302_strm import (
     audit_strm_prefixes,
     cleanup_dl302_strm_outputs,
     ensure_strm_prefix_url,
+    get_active_strm_sync_job,
     get_dl302_strm_summary,
+    get_strm_sync_job,
     get_strm_sync_states,
+    pause_strm_sync_job,
     preview_strm_directory,
     preview_strm_file,
     rebuild_dl302_strm,
     rewrite_strm_prefix,
     run_strm_sync,
+    submit_strm_sync_job,
 )
 from app.services.dl302_settings import get_or_create_dl302_setting, list_supported_dl302_drivers, load_dl302_config, update_dl302_setting
 from app.thirdparty.dl302_grpc_client import reload_dl302
@@ -284,6 +288,9 @@ class DL302StrmSyncIn(BaseModel):
     prune_orphans: bool = False
     refresh_first: bool = True
     include_staging: bool = False
+    request_interval_sec: float | None = Field(default=None, ge=0.2, le=30.0)
+    max_concurrency: int | None = Field(default=None, ge=1, le=4)
+    skip_static_if_cached: bool | None = None
 
 
 @router.get("/strm/prefix-audit", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -540,6 +547,9 @@ def post_dl302_strm_sync(
         prune_orphans=bool(body.prune_orphans),
         refresh_first=bool(body.refresh_first),
         include_staging=bool(body.include_staging),
+        request_interval_sec=body.request_interval_sec,
+        max_concurrency=body.max_concurrency,
+        skip_static_if_cached=body.skip_static_if_cached,
         trigger="manual",
     )
     audit.write_audit_log(
@@ -552,6 +562,80 @@ def post_dl302_strm_sync(
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"mode={body.mode} added={res.get('added', 0)} updated={res.get('updated', 0)} pruned={res.get('pruned', 0)}",
+    )
+    db.commit()
+    return res
+
+
+@router.post("/strm/sync/jobs", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_sync_job(
+    request: Request,
+    payload: DL302StrmSyncIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """提交后台异步 STRM 全量/增量同步任务（支持大库进度条、可调间隔/并发与手动安全暂停续扫）。"""
+    body = payload or DL302StrmSyncIn()
+    res = submit_strm_sync_job(
+        db,
+        request=request,
+        mode=body.mode,
+        account_ids=body.account_ids,
+        dry_run=bool(body.dry_run),
+        prune_orphans=bool(body.prune_orphans),
+        refresh_first=bool(body.refresh_first),
+        include_staging=bool(body.include_staging),
+        request_interval_sec=body.request_interval_sec,
+        max_concurrency=body.max_concurrency,
+        skip_static_if_cached=body.skip_static_if_cached,
+        trigger="manual",
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action=f"dl302.strm.sync.job.{body.mode}",
+        target_type="dl302_setting",
+        target_id=str(res.get("job_id") or "strm"),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=f"mode={body.mode} accounts={body.account_ids or 'all'} interval={body.request_interval_sec} conc={body.max_concurrency}",
+    )
+    db.commit()
+    return res
+
+
+@router.get("/strm/sync/jobs/active", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_sync_job_active(db: Session = Depends(get_db)):
+    """查询当前活动/最近一次后台 STRM 同步任务及未完成扫盘断点列表。"""
+    return get_active_strm_sync_job(db)
+
+
+@router.get("/strm/sync/jobs/{job_id}", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_sync_job_detail(job_id: str):
+    """轮询指定后台 STRM 同步任务实时进度。"""
+    return get_strm_sync_job(job_id)
+
+
+@router.post("/strm/sync/jobs/{job_id}/pause", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_sync_job_pause(
+    request: Request,
+    job_id: str,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """安全暂停运行中的后台 STRM 同步任务并落盘断点，供下次继续续扫。"""
+    res = pause_strm_sync_job(job_id)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.sync.job.pause",
+        target_type="dl302_setting",
+        target_id=str(job_id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
     )
     db.commit()
     return res

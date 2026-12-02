@@ -46,14 +46,41 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 
 def normalize_base_url(raw: str | None) -> str:
-    """规范化 OpenAI 兼容网关地址：去掉尾斜杠，并容忍用户误贴 `/chat/completions` 或 `/responses` 后缀。"""
+    """规范化 OpenAI 兼容网关地址：去掉尾斜杠，并容忍用户误贴 `/chat/completions`、`/responses` 或 `/messages` 后缀。"""
     text = str(raw or "").strip().rstrip("/")
     low = text.lower()
-    for suffix in ("/chat/completions", "/responses"):
+    for suffix in ("/chat/completions", "/responses", "/messages"):
         if low.endswith(suffix):
             text = text[: -len(suffix)].rstrip("/")
             break
     return text
+
+
+def _is_opencode_url(base_url: str) -> bool:
+    low = str(base_url or "").lower()
+    return "opencode.ai" in low
+
+
+def _default_opencode_session_id(base_url: str, model: str = "") -> str:
+    import hashlib
+
+    seed = f"{str(base_url or '').strip().lower()}|{str(model or '').strip().lower()}"
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    return f"cloudautostrm-{digest}"
+
+
+def _apply_opencode_headers(
+    headers: dict[str, str],
+    *,
+    base_url: str,
+    model: str = "",
+    session_id: str | None = None,
+) -> None:
+    """OpenCode Go (`https://opencode.ai/zen/go/v1`) 强制要求稳定 `x-opencode-session` 会话头与客户端标识，缺省将报 400 MissingSessionID。"""
+    sid = str(session_id or "").strip() or _default_opencode_session_id(base_url, model)
+    headers.setdefault("x-opencode-session", sid)
+    headers.setdefault("x-opencode-client", "cloudautostrm")
+    headers.setdefault("User-Agent", "opencode/1.20.0")
 
 
 def validate_base_url(raw: str | None) -> str:
@@ -571,6 +598,154 @@ def _normalize_responses_body(body: dict[str, Any], *, fallback_model: str) -> d
     }
 
 
+def _needs_anthropic_messages_endpoint(status_code: int, err_lower: str, base_url: str) -> bool:
+    if status_code in (400, 404, 422):
+        markers = (
+            "/messages",
+            "v1/messages",
+            "anthropic",
+            "messages api",
+            "use messages",
+        )
+        if any(m in err_lower for m in markers):
+            return True
+    if status_code == 404 and "opencode.ai/zen/go" in base_url.lower():
+        return True
+    return False
+
+
+def _messages_to_anthropic_payload(
+    messages: list[dict[str, Any]],
+    *,
+    model: str,
+    max_tokens: int | None,
+    temperature: float | None,
+    tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """将标准 OpenAI chat messages/tools 转换为 Anthropic `/messages` 请求体（适配 OpenCode Go 中 MiniMax/Claude/Qwen 模型）。"""
+    system_parts: list[str] = []
+    out_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        text = content if isinstance(content, str) else (json.dumps(content, ensure_ascii=False) if content else "")
+        if role == "system":
+            if text.strip():
+                system_parts.append(text.strip())
+            continue
+        if role == "tool":
+            call_id = str(msg.get("tool_call_id") or "").strip() or "tool_call"
+            out_msgs.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": call_id, "content": text or "{}"}],
+                }
+            )
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if text.strip():
+                blocks.append({"type": "text", "text": text})
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "").strip()
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_in = json.loads(raw_args) if raw_args.strip() else {}
+                        except ValueError:
+                            parsed_in = {}
+                    elif isinstance(raw_args, dict):
+                        parsed_in = raw_args
+                    else:
+                        parsed_in = {}
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": str(tc.get("id") or f"call_{len(blocks)}"),
+                            "name": name,
+                            "input": parsed_in if isinstance(parsed_in, dict) else {},
+                        }
+                    )
+            out_msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+            continue
+        out_msgs.append({"role": "user", "content": text or "ping"})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": int(max_tokens) if (max_tokens is not None and max_tokens > 0) else 1024,
+        "messages": out_msgs or [{"role": "user", "content": "ping"}],
+    }
+    if system_parts:
+        payload["system"] = "\n\n".join(system_parts)
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if tools:
+        a_tools: list[dict[str, Any]] = []
+        for t in tools:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if t.get("type") == "function" else None
+            if isinstance(fn, dict) and fn.get("name"):
+                a_tools.append(
+                    {
+                        "name": str(fn.get("name")),
+                        "description": str(fn.get("description") or ""),
+                        "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                    }
+                )
+        if a_tools:
+            payload["tools"] = a_tools
+    return payload
+
+
+def _normalize_anthropic_body(body: dict[str, Any], *, fallback_model: str) -> dict[str, Any]:
+    """将 Anthropic `/messages` 响应统一转换为标准 OpenAI Chat Completions `choices` 结构。"""
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for block in body.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype == "text" and block.get("text"):
+            text_parts.append(str(block.get("text")))
+        elif btype == "tool_use":
+            name = str(block.get("name") or "").strip()
+            if not name:
+                continue
+            inp = block.get("input")
+            args_str = inp if isinstance(inp, str) else json.dumps(inp if isinstance(inp, dict) else {}, ensure_ascii=False)
+            tool_calls.append(
+                {
+                    "id": str(block.get("id") or f"call_{len(tool_calls)}"),
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                }
+            )
+    return {
+        "model": str(body.get("model") or fallback_model),
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "\n".join(text_parts).strip(),
+                    "tool_calls": tool_calls,
+                }
+            }
+        ],
+        "usage": body.get("usage") if isinstance(body.get("usage"), dict) else {},
+        "_api_mode": "anthropic_messages",
+    }
+
+
 def post_openai_compatible(
     *,
     base_url: str,
@@ -583,16 +758,18 @@ def post_openai_compatible(
     use_response_format: bool = False,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
+    session_id: str | None = None,
     post_fn: Any = None,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
-    """统一 OpenAI 兼容请求器（兼容 OpenCode Zen / 推理模型 / `/responses` 端点）。
+    """统一 OpenAI 兼容请求器（兼容 OpenCode Zen / OpenCode Go / 推理模型 / `/responses` 与 `/messages` 端点）。
 
     自动处理常见 HTTP 400/404 兼容差异：
-    1. `response_format` 不支持 → 自动移除后重试；
-    2. `max_tokens` 不支持 → 自动切换 `max_completion_tokens`（或移除）重试；
-    3. `temperature` 不支持（如推理模型拒绝 `0.0`）→ 自动移除后重试；
-    4. `tool_choice` 不支持 → 自动移除后重试；`tools` 本身不支持时标记 `meta["tools_unsupported"]=True`；
-    5. 模型强制 `/responses` 端点（如 OpenCode Zen / OpenAI 推理模型）→ 自动转换并回退至 `POST {base_url}/responses`。
+    1. OpenCode Go 网关自动（及遇到 400 `MissingSessionID` / `x-opencode-session` 时被动自愈）注入稳定 `x-opencode-session` 与客户端标识头；
+    2. `response_format` 不支持 → 自动移除后重试；
+    3. `max_tokens` 不支持 → 自动切换 `max_completion_tokens`（或移除）重试；
+    4. `temperature` 不支持（如推理模型拒绝 `0.0`）→ 自动移除后重试；
+    5. `tool_choice` 不支持 → 自动移除后重试；`tools` 本身不支持时标记 `meta["tools_unsupported"]=True`；
+    6. 模型强制 `/responses` 或 Anthropic `/messages` 端点 → 自动转换并回退。
     """
     meta: dict[str, Any] = {
         "api_mode": "chat_completions",
@@ -610,15 +787,75 @@ def post_openai_compatible(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    if _is_opencode_url(safe_base) or session_id:
+        _apply_opencode_headers(headers, base_url=safe_base, model=model, session_id=session_id)
     http_post = post_fn or requests.post
 
-    def _do_post(target_url: str, body_json: dict[str, Any]):
+    def _do_post(target_url: str, body_json: dict[str, Any], *, extra_headers: dict[str, str] | None = None):
+        req_headers = {**headers, **(extra_headers or {})} if extra_headers else headers
         try:
-            return http_post(target_url, headers=headers, json=body_json, timeout=timeout, allow_redirects=False)
+            return http_post(target_url, headers=req_headers, json=body_json, timeout=timeout, allow_redirects=False)
         except TypeError as exc:
             if "allow_redirects" in str(exc):
-                return http_post(target_url, headers=headers, json=body_json, timeout=timeout)
+                return http_post(target_url, headers=req_headers, json=body_json, timeout=timeout)
             raise
+
+    def _call_anthropic_messages(
+        *,
+        include_temp: bool,
+        include_tools: bool,
+    ) -> tuple[dict[str, Any] | None, str]:
+        msg_url = f"{safe_base}/messages"
+        a_payload = _messages_to_anthropic_payload(
+            messages,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature if include_temp else None,
+            tools=tools if include_tools else None,
+        )
+        extra_h = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        for _attempt in range(3):
+            try:
+                r = _do_post(msg_url, a_payload, extra_headers=extra_h)
+            except Exception as exc:
+                logger.warning("AI /messages 请求失败：%s", exc)
+                return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
+            meta["status_code"] = r.status_code
+            if 300 <= r.status_code < 400:
+                return None, f"目标接口返回重定向 HTTP {r.status_code}（安全策略已禁止自动跳转）"
+            if r.status_code < 400:
+                try:
+                    raw_body = r.json()
+                    if not isinstance(raw_body, dict) or not isinstance(raw_body.get("content"), list):
+                        raise ValueError("缺少 content 列表")
+                except (ValueError, TypeError) as exc:
+                    logger.debug("AI /messages JSON 解析失败：%s", exc)
+                    return None, "目标响应不是合法的 Anthropic Messages JSON 格式"
+                meta["api_mode"] = "anthropic_messages"
+                return _normalize_anthropic_body(raw_body, fallback_model=model), ""
+
+            detail = extract_openai_error_detail(r)
+            meta["error_detail"] = detail
+            err_low = (detail or r.text or "").lower()
+            retried = False
+            if r.status_code == 400 and ("x-opencode-session" in err_low or "missingsessionid" in err_low) and "x-opencode-session" not in headers:
+                _apply_opencode_headers(headers, base_url=safe_base, model=model, session_id=session_id)
+                meta["adapted"].append("opencode_session_header")
+                retried = True
+            elif r.status_code == 400 and "temperature" in a_payload and "temperature" in err_low:
+                a_payload.pop("temperature", None)
+                meta["adapted"].append("drop_temperature")
+                retried = True
+            elif r.status_code == 400 and "tools" in a_payload and ("tool" in err_low or "function" in err_low):
+                meta["tools_unsupported"] = True
+                break
+            if not retried:
+                break
+        suffix = f"：{meta['error_detail']}" if meta["error_detail"] else "（请检查 API Key、模型名与接口权限）"
+        return None, f"网关返回 HTTP {meta['status_code']}{suffix}"
 
     def _call_responses(
         *,
@@ -730,7 +967,36 @@ def post_openai_compatible(
         meta["error_detail"] = detail
         err_low = (detail or response.text or "").lower()
 
-        # 优先检测是否需要切换到 /responses 端点（OpenCode Zen / OpenAI 新推理模型）
+        # 优先处理 OpenCode Go 缺失会话头（即便通过自建中转域名转发也可自动自愈）
+        if (
+            response.status_code == 400
+            and ("x-opencode-session" in err_low or "missingsessionid" in err_low)
+            and "x-opencode-session" not in headers
+        ):
+            _apply_opencode_headers(headers, base_url=safe_base, model=model, session_id=session_id)
+            meta["adapted"].append("opencode_session_header")
+            continue
+
+        # 优先检测是否需要切换到 Anthropic /messages 端点（如 OpenCode Go 的 MiniMax/Claude/Qwen 模型）
+        if _needs_anthropic_messages_endpoint(response.status_code, err_low, safe_base):
+            meta["adapted"].append("anthropic_messages_api")
+            norm_data, msg_err = _call_anthropic_messages(
+                include_temp=("temperature" in payload),
+                include_tools=bool(tools),
+            )
+            if norm_data is not None:
+                return norm_data, msg_err, meta
+            # OpenCode Go 404 时再尝试 /responses 兜底
+            if response.status_code == 404 and _needs_responses_endpoint(response.status_code, err_low, safe_base):
+                meta["adapted"].append("responses_api")
+                norm_data2, resp_err2 = _call_responses(
+                    include_temp=("temperature" in payload),
+                    include_tools=bool(tools),
+                )
+                return norm_data2, resp_err2, meta
+            return norm_data, msg_err, meta
+
+        # 检测是否需要切换到 /responses 端点（OpenCode Zen / OpenAI 新推理模型）
         if _needs_responses_endpoint(response.status_code, err_low, safe_base):
             meta["adapted"].append("responses_api")
             norm_data, resp_err = _call_responses(
@@ -915,7 +1181,11 @@ def test_ai_connection(config: AIConfig) -> dict[str, Any]:
             "parsed": None,
         }
 
-    mode_note = "，已自动适配 /responses 接口" if meta.get("api_mode") == "responses" else ""
+    mode_note = (
+        "，已自动适配 /responses 接口"
+        if meta.get("api_mode") == "responses"
+        else ("，已自动适配 /messages 接口" if meta.get("api_mode") == "anthropic_messages" else "")
+    )
     return {
         "ok": True,
         "latency_ms": latency_ms,
@@ -942,6 +1212,8 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
 
     url = f"{base_url}/models"
     headers = {"Authorization": f"Bearer {api_key}"}
+    if _is_opencode_url(base_url):
+        _apply_opencode_headers(headers, base_url=base_url)
     try:
         response = requests.get(url, headers=headers, timeout=min(float(config.timeout or 15.0), 15.0), allow_redirects=False)
     except Exception as exc:

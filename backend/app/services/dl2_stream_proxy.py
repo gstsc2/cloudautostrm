@@ -464,6 +464,10 @@ async def _proxy_windowed_stream_response(
                 except Exception as close_exc:
                     logger.debug("dl2 windowed close active_resp skipped: %s", close_exc)
             range_block_cache.record_proxied(total_sent, windowed=True)
+            if str(drive_key or "").strip().lower() == "quark" and total_sent > 0:
+                from app.services.dl2_redirect import dl2_stats
+
+                dl2_stats.record_quark_window_bytes(total_sent)
 
     return StreamingResponse(
         _iter_windowed(),

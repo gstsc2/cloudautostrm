@@ -103,6 +103,7 @@ export type DL302Config = {
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart'
   dl2_prefer_cached_account?: boolean
   quark_download_api?: 'auto' | 'tv' | 'web'
+  quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
   quark_wan_streaming_enabled?: boolean
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low'
   dl2_url_token?: string

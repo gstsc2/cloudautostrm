@@ -78,7 +78,14 @@ const PRESETS: ProviderPreset[] = [
     label: 'OpenCode Zen',
     baseUrl: 'https://opencode.ai/zen/v1',
     model: 'kimi-k2.5-free',
-    hint: 'OpenCode Zen 官方网关（已自动适配 /chat/completions、/responses 与 max_completion_tokens；请勿填本地 OpenCode 服务端口）',
+    hint: 'OpenCode Zen 按量网关（自动适配 /chat/completions、/responses 与 max_completion_tokens）',
+  },
+  {
+    key: 'opencode_go',
+    label: 'OpenCode Go',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    model: 'deepseek-v4-flash',
+    hint: 'OpenCode Go 订阅网关（已自动注入稳定 x-opencode-session 会话头并兼容 /chat/completions、/responses 与 /messages）',
   },
   {
     key: 'openrouter',

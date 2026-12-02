@@ -335,8 +335,9 @@ def _call_llm_completion(
     *,
     messages: list[dict[str, Any]],
     tools_schema: list[dict[str, Any]],
+    session_id: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any], bool]:
-    """调用 OpenAI 兼容接口（自动适配 `/chat/completions`、`/responses` 及 400 参数差异），返回 (content, tool_calls, usage_meta, used_fallback)。"""
+    """调用 OpenAI 兼容接口（自动适配 `/chat/completions`、`/responses`、`/messages` 及 OpenCode Go 会话头），返回 (content, tool_calls, usage_meta, used_fallback)。"""
     from app.services.monitor_organize.ai_provider import post_openai_compatible
 
     started = time.monotonic()
@@ -349,6 +350,7 @@ def _call_llm_completion(
         temperature=cfg.temperature,
         tools=tools_schema or None,
         tool_choice="auto" if tools_schema else None,
+        session_id=session_id,
         post_fn=requests.post,
     )
     used_fallback = False
@@ -368,6 +370,7 @@ def _call_llm_completion(
             temperature=cfg.temperature,
             tools=None,
             tool_choice=None,
+            session_id=session_id,
             post_fn=requests.post,
         )
 
@@ -437,6 +440,7 @@ def _run_agent_loop(
             cfg,
             messages=messages,
             tools_schema=[] if fallback_mode else tools_schema,
+            session_id=f"cloudautostrm-agent-{session.id}",
         )
         if used_fb:
             fallback_mode = True

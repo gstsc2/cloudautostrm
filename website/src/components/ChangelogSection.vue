@@ -6,13 +6,23 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
-    version: 'v2.38.3',
-    tag: '夸克 TV 302 · TG/企微统一 · 综艺槽位 · OpenCode · AI 32 工具',
-    title: '夸克 TV 真 302 与内外网多码率 + /dl/ Token 鉴权 + 旧版 CASX 139 秒传 + STRM 预览 + TG 出站代理/企微菜单合一 + 综艺 Emby 槽位编号 & NFO + OpenCode Zen + 账号日志 + 移动 2026 签到 + 22 项审计（零新迁移）',
+    version: 'v2.38.4',
+    tag: '指定文件夹三开关重整 · 综艺加更归 Season 00 / 排除',
+    title: '媒体库指定文件夹「重命名 / 移动位置 / 定向重刮削」三开关自由组合 + Issue #4 综艺加更/衍生版独立归入 Season 00 或排除不入库（零新迁移）',
     highlights: [
-      '播放与 CAS / STRM：QuarkAdapter 新增 TV OpenAPI 真 302 与多码率转码流（外网降级原画）、空静态缓存首扫与 _tv_refresh_lock；打通 dl2_url_token 全链路鉴权、Nginx $uri 脱敏与旧版 CASX 迁移 139 本盘 SHA256 秒传；新增 STRM 磁盘 vs 计划目录预览（/api/dl302/strm/preview）',
-      'TG/企微/通知 & AI 32 工具 & OpenCode：TG Bot/MTProto/通知统一复用「设置 → 出站代理」并优化 409 诊断文案；通知页常用置顶并收发合一企微应用与自定义菜单；AI 智能体扩至 32 项工具（新增通知/企微/账号日志与运维）；Issue #3 新增 OpenCode Zen 预设与 /responses + max_completion_tokens 自动回退',
-      '综艺槽位 NFO + 账号日志 + 移动签到 + 验证：新增 variety_episode_mode="slot"（期号×100+档位）与真实期号 NFO/STRM 刮削双链路、修复 Issue #4 renumber_variety 崩溃并支持异步进度与安全停止；补全网盘账号全生命周期日志抽屉与移动 2026 新版签到；关联回归、4 门禁（F823=0/SWALLOW new=0）、OpenAPI 409 路由与 pnpm build 全绿',
+      '指定文件夹三开关一站式重整（/api/library-repair/* & AI 工具）：新增 do_rename（可选改名）、do_move + 自定义 target_dir（可选移库或指定目录，拦截 / 与 .. 穿越）、do_scrape + scrape_overwrite（仅匹配本批次选中 .strm 精准重刮 NFO+海报），7 种非空组合自由搭配，并真正接通 refresh_emby 刷新外部媒体库',
+      'GitHub Issue #4 彻底收口：新增 variety_extra_policy（same_season 同季 / season00 归入 Season 00 特别篇 / exclude 排除不入库）及自定义 variety_extra_keywords，不影响正片上/中/下；打通全局默认、单整理任务覆写、实时整理/NFO 回退查原季 TMDB 剧照与存量综艺异步重编号',
+      '全链路验证：新增 test_v2384_features.py，35/35 关联测试、四道静态门禁（F823=0 / SWALLOW new=0）、OpenAPI 413 路由与 pnpm build 全绿（零新迁移）',
+    ],
+  },
+  {
+    version: 'v2.38.3',
+    tag: '夸克 TV 302 · TG/企微/OpenCode · Issue #3/#5/#6 收口',
+    title: '夸克 TV 302 与 L1~L4 分级/80T 异步 STRM + /dl/ Token + 旧 CASX 139 秒传 + TG 出站代理/企微菜单合一 + OpenCode Zen/Go + 移动分享链修复 + 综艺槽位 NFO + AI 32 工具（零新迁移）',
+    highlights: [
+      '播放/大库扫盘 & 移动分享链（Issue #5/#6）：QuarkAdapter 接通 TV OpenAPI 302 与多码率（Range>64M/无界走 8M 反代，新增 ?mode= 与 quark_metrics）；新增 80T 后台异步断点 STRM 同步、旧版 CASX 分片补齐（139 秒传）与 STRM 目录预览；修复 sanitize_shareurl() 保留移动 #/w/i/ 等分享路由',
+      'TG/企微/通知 & AI 32 工具 & OpenCode（Issue #1/#3）：TG 统一复用「设置 → 出站代理」；通知页企微应用收发合一 + 自定义菜单；AI 智能体扩至 32 项工具（含通知/企微/账号日志运维抽屉）；新增 OpenCode Zen/Go 双预设与 MissingSessionID 自愈、/responses & /messages 自动回退',
+      '综艺槽位 NFO + 移动 2026 签到 + 安全审计：新增 variety_episode_mode="slot" 与真实期号 NFO 刮削（修复 renumber_variety 崩溃），移动云盘接入 2026 新版 tyrzLogin 签到协议；22 项审计收口、OpenAPI 扩至 413 路由',
     ],
   },
   {
@@ -270,7 +280,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.38.3）
+                更新记录（最新 v2.38.4）
               </h2>
             </div>
             <button

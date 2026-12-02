@@ -549,6 +549,10 @@ class _Dl2StatsCollector:
         self._cold_miss_samples: deque[dict[str, Any]] = deque(maxlen=20)
         self._failover_switches = 0
         self._auth_alerts_sent = 0
+        self._quark_link_method: dict[str, int] = {"tv": 0, "web": 0, "other": 0}
+        self._quark_transport: dict[str, int] = {"302": 0, "proxy": 0}
+        self._quark_window_bytes = 0
+        self._quark_fallback_total = 0
 
     def record_success(
         self,
@@ -606,6 +610,29 @@ class _Dl2StatsCollector:
         with self._lock:
             self._auth_alerts_sent += 1
 
+    def record_quark_playback(
+        self,
+        *,
+        api_source: str = "",
+        transport: str = "",
+        fallback: bool = False,
+    ) -> None:
+        src = str(api_source or "").strip().lower()
+        method_key = "tv" if src == "tv" else ("web" if src == "web" else "other")
+        t_raw = str(transport or "").strip().lower()
+        t_key = "proxy" if t_raw == "proxy" else "302"
+        with self._lock:
+            self._quark_link_method[method_key] = int(self._quark_link_method.get(method_key, 0)) + 1
+            self._quark_transport[t_key] = int(self._quark_transport.get(t_key, 0)) + 1
+            if fallback:
+                self._quark_fallback_total += 1
+
+    def record_quark_window_bytes(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._lock:
+            self._quark_window_bytes += int(nbytes)
+
     def record_error(self, *, drive: str, code: str, elapsed_ms: float) -> None:
         _ = elapsed_ms
         with self._lock:
@@ -629,6 +656,12 @@ class _Dl2StatsCollector:
             cold_miss_samples = list(self._cold_miss_samples)
             failover_switches = self._failover_switches
             auth_alerts_sent = self._auth_alerts_sent
+            quark_metrics = {
+                "link_method": dict(self._quark_link_method),
+                "transport": dict(self._quark_transport),
+                "window_bytes": int(self._quark_window_bytes),
+                "fallback_total": int(self._quark_fallback_total),
+            }
 
         def _pct(vals: list[float], p: float) -> float | None:
             if not vals:
@@ -671,6 +704,7 @@ class _Dl2StatsCollector:
             "by_drive": by_drive,
             "failover_switches": failover_switches,
             "auth_alerts_sent": auth_alerts_sent,
+            "quark_metrics": quark_metrics,
             "sample_count": len(samples),
             "p50_ms": _pct(samples, 0.50),
             "p95_ms": _pct(samples, 0.95),
@@ -828,6 +862,7 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
 
     opts: dict[str, Any] = {
         "quark_download_api": "auto",
+        "quark_intranet_transport": "auto",
         "quark_wan_streaming_enabled": False,
         "quark_wan_default_quality": "super",
         "dl2_url_token": "",
@@ -840,6 +875,7 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
 
             cfg = load_dl302_config(get_or_create_dl302_setting(db))
             opts["quark_download_api"] = str(cfg.get("quark_download_api") or "auto").strip().lower()
+            opts["quark_intranet_transport"] = str(cfg.get("quark_intranet_transport") or "auto").strip().lower()
             opts["quark_wan_streaming_enabled"] = bool(cfg.get("quark_wan_streaming_enabled", False))
             opts["quark_wan_default_quality"] = str(cfg.get("quark_wan_default_quality") or "super").strip().lower()
             opts["dl2_url_token"] = str(cfg.get("dl2_url_token") or "").strip()

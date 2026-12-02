@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.38.3"
+    "version": "v2.38.4"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -1126,6 +1126,175 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/dl302/strm/sync/jobs": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Sync Job",
+        "description": "提交后台异步 STRM 全量/增量同步任务（支持大库进度条、可调间隔/并发与手动安全暂停续扫）。",
+        "operationId": "post_dl302_strm_sync_job_api_dl302_strm_sync_jobs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DL302StrmSyncIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/sync/jobs/active": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Sync Job Active",
+        "description": "查询当前活动/最近一次后台 STRM 同步任务及未完成扫盘断点列表。",
+        "operationId": "get_dl302_strm_sync_job_active_api_dl302_strm_sync_jobs_active_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/sync/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Sync Job Detail",
+        "description": "轮询指定后台 STRM 同步任务实时进度。",
+        "operationId": "get_dl302_strm_sync_job_detail_api_dl302_strm_sync_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/sync/jobs/{job_id}/pause": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Sync Job Pause",
+        "description": "安全暂停运行中的后台 STRM 同步任务并落盘断点，供下次继续续扫。",
+        "operationId": "post_dl302_strm_sync_job_pause_api_dl302_strm_sync_jobs__job_id__pause_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/dl302/strm/sync/state": {
@@ -25937,6 +26106,16 @@
             "title": "Quark Download Api",
             "default": "auto"
           },
+          "quark_intranet_transport": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "redirect",
+              "proxy"
+            ],
+            "title": "Quark Intranet Transport",
+            "default": "auto"
+          },
           "quark_wan_streaming_enabled": {
             "type": "boolean",
             "title": "Quark Wan Streaming Enabled",
@@ -26203,6 +26382,22 @@
               }
             ],
             "title": "Quark Download Api"
+          },
+          "quark_intranet_transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "redirect",
+                  "proxy"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Intranet Transport"
           },
           "quark_wan_streaming_enabled": {
             "anyOf": [
@@ -26757,6 +26952,43 @@
             "type": "boolean",
             "title": "Include Staging",
             "default": false
+          },
+          "request_interval_sec": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 30.0,
+                "minimum": 0.2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Interval Sec"
+          },
+          "max_concurrency": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 4.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrency"
+          },
+          "skip_static_if_cached": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Static If Cached"
           }
         },
         "type": "object",
@@ -29125,10 +29357,45 @@
       "EpisodeModeIn": {
         "properties": {
           "mode": {
-            "type": "string",
-            "maxLength": 32,
-            "title": "Mode",
-            "default": "per_period"
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "extra_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Policy"
+          },
+          "extra_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Keywords"
           }
         },
         "type": "object",
@@ -29154,6 +29421,37 @@
           "description": {
             "type": "string",
             "title": "Description"
+          },
+          "extra_policy": {
+            "type": "string",
+            "title": "Extra Policy",
+            "default": "same_season"
+          },
+          "extra_keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Extra Keywords"
+          },
+          "supported_extra_policies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Supported Extra Policies"
+          },
+          "default_extra_keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Default Extra Keywords"
+          },
+          "extra_policy_description": {
+            "type": "string",
+            "title": "Extra Policy Description",
+            "default": ""
           }
         },
         "type": "object",
@@ -30671,6 +30969,18 @@
             "title": "Root",
             "default": "/媒体库"
           },
+          "target_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          },
           "account_id": {
             "anyOf": [
               {
@@ -30713,6 +31023,33 @@
             "type": "boolean",
             "title": "Refresh Emby",
             "default": false
+          },
+          "do_scrape": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Do Scrape"
+          },
+          "scrape_overwrite": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scrape Overwrite"
+          },
+          "download_images": {
+            "type": "boolean",
+            "title": "Download Images",
+            "default": true
           },
           "force": {
             "type": "boolean",
@@ -30803,6 +31140,38 @@
             "type": "boolean",
             "title": "Ignore Path Prior",
             "default": false
+          },
+          "do_rename": {
+            "type": "boolean",
+            "title": "Do Rename",
+            "default": true
+          },
+          "do_move": {
+            "type": "boolean",
+            "title": "Do Move",
+            "default": true
+          },
+          "target_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          },
+          "do_scrape": {
+            "type": "boolean",
+            "title": "Do Scrape",
+            "default": false
+          },
+          "scrape_overwrite": {
+            "type": "boolean",
+            "title": "Scrape Overwrite",
+            "default": true
           },
           "async_mode": {
             "type": "boolean",
@@ -34481,6 +34850,32 @@
             ],
             "title": "Variety Episode Mode"
           },
+          "variety_extra_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Policy"
+          },
+          "variety_extra_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Keywords"
+          },
           "clean_empty_dirs": {
             "type": "boolean",
             "title": "Clean Empty Dirs",
@@ -34702,6 +35097,24 @@
               }
             ],
             "title": "Variety Episode Mode"
+          },
+          "variety_extra_policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Policy"
+          },
+          "variety_extra_keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Variety Extra Keywords"
           },
           "clean_empty_dirs": {
             "type": "boolean",
@@ -35095,6 +35508,32 @@
               }
             ],
             "title": "Variety Episode Mode"
+          },
+          "variety_extra_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Policy"
+          },
+          "variety_extra_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Keywords"
           },
           "clean_empty_dirs": {
             "anyOf": [
@@ -37529,6 +37968,30 @@
             ],
             "title": "Strategy",
             "default": "sequential"
+          },
+          "extra_policy": {
+            "type": "string",
+            "enum": [
+              "same_season",
+              "season00",
+              "exclude"
+            ],
+            "title": "Extra Policy",
+            "default": "same_season"
+          },
+          "extra_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Keywords"
           },
           "max_depth": {
             "type": "integer",

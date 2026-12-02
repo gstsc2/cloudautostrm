@@ -133,13 +133,48 @@ def _part_of(name: str) -> str:
     return ""
 
 
-def _plan_dir(files: list[dict[str, Any]], *, strategy: str = "sequential") -> list[dict[str, Any]]:
-    """单个目录内的重编号计划。files: [{fid,name}]；返回 [{fid,old,new,changed}]。
+_SEASON_DIR_RE = re.compile(r"^(?:Season\s*\d{1,2}|S\d{1,2}|Specials)$", re.IGNORECASE)
+
+
+def _derive_specials_dir(cur_dir: str) -> str:
+    """推导当前目录对应的 Emby 特别篇目录 `Season 00`（若本身已在 `Season XX` 则取同级 `../Season 00`，否则取 `<cur_dir>/Season 00`）。"""
+    clean = "/" + str(cur_dir or "").strip().replace("\\", "/").strip("/")
+    base = clean.rsplit("/", 1)[-1] if clean != "/" else ""
+    if base.lower() in ("season 00", "season 0", "s00", "specials"):
+        return clean
+    if _SEASON_DIR_RE.match(base) and "/" in clean.lstrip("/"):
+        parent = clean.rsplit("/", 1)[0] or "/"
+        return applier.norm_join(parent, "Season 00")
+    return applier.norm_join(clean, "Season 00")
+
+
+def _plan_dir(
+    files: list[dict[str, Any]],
+    *,
+    strategy: str = "sequential",
+    extra_policy: str = "same_season",
+    extra_keywords: list[str] | None = None,
+    cur_dir: str = "",
+) -> list[dict[str, Any]]:
+    """单个目录内的重编号计划。files: [{fid,name}]；返回 [{fid,old,new,changed,excluded,move_to_specials,target_dir,reason}]。
 
     strategy:
       - "sequential": 历史连续重编（S01E01..E0N）
       - "slot": Emby 综艺槽位重编（期号×100 + 档位偏移，如 S01E0301/0310/0330/0340，普通剧集保持原样）
+    extra_policy (Issue #4):
+      - "same_season": 默认，加更/衍生留在同季
+      - "season00": 将命中的加更/衍生版本单独归入同作品下的 `Season 00` 并编为 `S00E...`
+      - "exclude": 命中加更/衍生版本跳过不重编并标记 `excluded=True`
     """
+    eff_extra_policy = episode_seq.normalize_variety_extra_policy(extra_policy)
+    eff_extra_kws = episode_seq.normalize_variety_extra_keywords(extra_keywords)
+    in_specials_dir = bool(
+        cur_dir
+        and str(cur_dir).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+        in ("season 00", "season 0", "s00", "specials")
+    )
+    specials_dir = _derive_specials_dir(cur_dir) if cur_dir else ""
+
     parsed: list[dict[str, Any]] = []
     for item in files:
         name = item["name"]
@@ -150,6 +185,12 @@ def _plan_dir(files: list[dict[str, Any]], *, strategy: str = "sequential") -> l
         if not m:
             continue
         vtags = identify.parse_variety_tags(name)
+        variant_val = vtags["version_tag"] or _variant_of(name)
+        is_extra_hit, matched_extra_kw = episode_seq.is_variety_extra_file(
+            name,
+            version_tag=variant_val,
+            extra_keywords=eff_extra_kws,
+        )
         parsed.append(
             {
                 "fid": item["fid"],
@@ -163,13 +204,77 @@ def _plan_dir(files: list[dict[str, Any]], *, strategy: str = "sequential") -> l
                 "period_no": vtags["period_no"],
                 "date_period": vtags["date_period"],
                 "part": vtags["part"] or _part_of(name),
-                "variant": vtags["version_tag"] or _variant_of(name),
-                "is_variety_tagged": bool(vtags["is_variety_tagged"]),
+                "variant": variant_val,
+                "is_variety_tagged": bool(vtags["is_variety_tagged"] or is_extra_hit),
+                "is_extra": bool(is_extra_hit),
+                "extra_keyword": matched_extra_kw,
             }
         )
     plan: list[dict[str, Any]] = []
-    by_season: dict[int, list[dict[str, Any]]] = {}
+
+    # 1) 处理 extra_policy == "exclude"：命中的加更/衍生文件明确标为 excluded 跳过，不参与主季顺延
+    active_parsed: list[dict[str, Any]] = []
+    specials_group: list[dict[str, Any]] = []
     for item in parsed:
+        if item["is_extra"] and eff_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
+            plan.append(
+                {
+                    "fid": item["fid"],
+                    "old": item["old"],
+                    "new": item["old"],
+                    "changed": False,
+                    "excluded": True,
+                    "move_to_specials": False,
+                    "target_dir": cur_dir or None,
+                    "reason": f"按加更/衍生策略排除跳过（命中：{item['extra_keyword']}）",
+                }
+            )
+            continue
+        if item["is_extra"] and eff_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SEASON00:
+            specials_group.append(item)
+            continue
+        active_parsed.append(item)
+
+    # 2) 处理 extra_policy == "season00"：统一编入 S00 并归入同作品下 Season 00
+    if specials_group:
+        used_s00_slots: set[int] = set()
+        ordered_sp = sorted(specials_group, key=lambda x: (x["period"], x["ep"], x["old"]))
+        for idx_sp, item in enumerate(ordered_sp, start=1):
+            if strategy == "slot":
+                pno = item["period_no"]
+                if pno is None and item["date_period"] is None and 0 < item["ep"] < 100:
+                    pno = item["ep"]
+                slot = episode_seq.compute_variety_slot_episode(
+                    period_no=pno,
+                    date_period=item["date_period"],
+                    part=item["part"],
+                    version_tag=item["variant"],
+                )
+                if slot is None:
+                    slot = idx_sp
+                while slot in used_s00_slots:
+                    slot += 1
+                used_s00_slots.add(slot)
+                new_name = f"{item['prefix']}.S00E{slot:04d}{item['tail']}{item['ext']}"
+            else:
+                new_name = f"{item['prefix']}.S00E{idx_sp:02d}{item['tail']}{item['ext']}"
+            need_move = bool(specials_dir) and (not in_specials_dir) and (specials_dir != cur_dir)
+            changed_flag = (new_name != item["old"]) or need_move
+            plan.append(
+                {
+                    "fid": item["fid"],
+                    "old": item["old"],
+                    "new": new_name,
+                    "changed": changed_flag,
+                    "excluded": False,
+                    "move_to_specials": need_move,
+                    "target_dir": specials_dir if need_move else (cur_dir or None),
+                    "reason": f"归入 Season 00 特别篇（命中：{item['extra_keyword']}）",
+                }
+            )
+
+    by_season: dict[int, list[dict[str, Any]]] = {}
+    for item in active_parsed:
         by_season.setdefault(item["season"], []).append(item)
 
     for season, group in by_season.items():
@@ -268,15 +373,17 @@ def renumber_variety(
     account_name: str = "",
     dry_run: bool = True,
     strategy: str = "sequential",
+    extra_policy: str = "same_season",
+    extra_keywords: list[str] | None = None,
     max_depth: int = 5,
     max_dirs: int = 200,
     stop_after: int = 0,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """扫描 root 下的目录，对存量综艺文件按 sequential（连续重编）或 slot（Emby 槽位编号）重新编号。
+    """扫描 root 下的目录，对存量综艺文件按 sequential / slot 重编，并支持加更/衍生版归入 Season 00 或排除跳过。
 
-    dry_run=True（默认）只返回预览，不调用 rename。
+    dry_run=True（默认）只返回预览，不动网盘。
     支持 progress_cb 实时汇报阶段/done/total/当前文件与 cancel_event 安全中止。
     """
     root = str(root or "").strip()
@@ -285,6 +392,11 @@ def renumber_variety(
     strat = str(strategy or "sequential").strip().lower()
     if strat not in RENUMBER_STRATEGIES:
         raise ValueError(f"不支持的重编策略：{strategy}（可选 {'/'.join(RENUMBER_STRATEGIES)}）")
+    raw_ep = str(extra_policy or "same_season").strip().lower()
+    if raw_ep not in episode_seq.VARIETY_EXTRA_POLICIES:
+        raise ValueError(f"不支持的加更版策略：{extra_policy}（可选 {'/'.join(episode_seq.VARIETY_EXTRA_POLICIES)}）")
+    eff_extra_policy = raw_ep
+    eff_extra_kws = episode_seq.normalize_variety_extra_keywords(extra_keywords)
 
     def _emit(payload: dict[str, Any]) -> None:
         if progress_cb is not None:
@@ -326,12 +438,15 @@ def renumber_variety(
     dirs_scanned = 0
     files_seen = 0
     changed = 0
+    moved_to_specials = 0
+    excluded_count = 0
     skipped = 0
     failed = 0
     cancelled = False
     pending: list[dict[str, Any]] = []
+    excluded_items: list[dict[str, Any]] = []
 
-    # 阶段 1：扫描目录并计算待改名计划（先算清总待改数，以便阶段 2 展示精确 done/total 进度条）
+    # 阶段 1：扫描目录并计算待改名/移入 Season 00 计划
     queue: list[tuple[str, str, int]] = [(root_fid, root, 0)]
     while queue and dirs_scanned < max_dirs:
         if cancel_event is not None and cancel_event.is_set():
@@ -349,7 +464,7 @@ def renumber_variety(
                 "files_seen": files_seen,
                 "skipped": skipped,
                 "failed": failed,
-                "message": f"正在扫描目录 ({dirs_scanned})：{path}（已发现待改 {len(pending)} 个）",
+                "message": f"正在扫描目录 ({dirs_scanned})：{path}（已发现待处理 {len(pending)} 个）",
             }
         )
         try:
@@ -361,13 +476,48 @@ def renumber_variety(
         sub_dirs = [e for e in entries if e["is_dir"]]
         plain_files = [{"fid": e["fid"], "name": e["name"]} for e in entries if not e["is_dir"]]
         files_seen += len(plain_files)
-        plan = _plan_dir(plain_files, strategy=strat)
+        plan = _plan_dir(
+            plain_files,
+            strategy=strat,
+            extra_policy=eff_extra_policy,
+            extra_keywords=eff_extra_kws,
+            cur_dir=path,
+        )
         for row in plan:
+            if row.get("excluded"):
+                excluded_count += 1
+                skipped += 1
+                excluded_items.append(
+                    {
+                        "dir": path,
+                        "old": row["old"],
+                        "new": row["old"],
+                        "fid": row["fid"],
+                        "dst_path": applier.norm_join(path, row["old"]),
+                        "action": "excluded",
+                        "reason": row.get("reason") or "按策略排除跳过",
+                    }
+                )
+                continue
             if not row["changed"]:
                 skipped += 1
                 continue
-            target = applier.norm_join(path, row["new"])
-            pending.append({"dir": path, "old": row["old"], "new": row["new"], "fid": row["fid"], "dst_path": target})
+            dst_dir = str(row.get("target_dir") or path)
+            target = applier.norm_join(dst_dir, row["new"])
+            move_sp = bool(row.get("move_to_specials"))
+            pending.append(
+                {
+                    "dir": path,
+                    "dst_dir": dst_dir,
+                    "old": row["old"],
+                    "new": row["new"],
+                    "fid": row["fid"],
+                    "dst_path": target,
+                    "move_to_specials": move_sp,
+                    "action": "move_to_specials" if move_sp else "rename",
+                    "reason": row.get("reason") or "",
+                }
+            )
             if stop_after and len(pending) >= stop_after:
                 break
         if depth < max_depth and not (stop_after and len(pending) >= stop_after):
@@ -378,6 +528,7 @@ def renumber_variety(
 
     if dry_run:
         changed = len(pending)
+        moved_to_specials = sum(1 for x in pending if x.get("move_to_specials"))
         _emit(
             {
                 "stage": "done",
@@ -390,32 +541,41 @@ def renumber_variety(
                 "skipped": skipped,
                 "failed": failed,
                 "cancelled": cancelled,
-                "message": f"预览完成：扫描 {dirs_scanned} 个目录 / {files_seen} 个文件，待改 {changed} 个",
+                "message": f"预览完成：扫描 {dirs_scanned} 个目录 / {files_seen} 个文件，待处理 {changed} 个"
+                + (f"（含归入 Season 00 {moved_to_specials} 个）" if moved_to_specials else "")
+                + (f"，已排除 {excluded_count} 个" if excluded_count else ""),
             }
         )
+        preview_items = (pending + excluded_items)[:500]
         return {
             "ok": True,
             "dry_run": True,
             "strategy": strat,
+            "extra_policy": eff_extra_policy,
+            "extra_keywords": eff_extra_kws,
             "root": root,
             "account_name": resolved,
             "dirs_scanned": dirs_scanned,
             "files_seen": files_seen,
             "changed": changed,
+            "moved_to_specials": moved_to_specials,
+            "excluded": excluded_count,
             "skipped": skipped,
             "failed": failed,
             "cancelled": cancelled,
-            "items": pending[:500],
+            "items": preview_items,
         }
 
-    # 阶段 2：逐条执行网盘重命名并实时汇报进度
+    # 阶段 2：逐条执行网盘重命名与（可选）跨目录移入 Season 00，并实时汇报进度
     items: list[dict[str, Any]] = []
+    dir_cache: dict[str, str] = {}
     total_to_rename = len(pending)
     for idx, entry in enumerate(pending, start=1):
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
-        pair_text = f"{entry['old']} → {entry['new']}"
+        move_sp = bool(entry.get("move_to_specials"))
+        pair_text = f"{entry['old']} → {'Season 00/' if move_sp else ''}{entry['new']}"
         _emit(
             {
                 "stage": "rename",
@@ -427,17 +587,45 @@ def renumber_variety(
                 "changed": changed,
                 "skipped": skipped,
                 "failed": failed,
-                "message": f"正在重命名 ({idx}/{total_to_rename})：{pair_text}",
+                "message": f"正在处理 ({idx}/{total_to_rename})：{pair_text}",
             }
         )
         try:
-            res = adapter.rename(entry["fid"], entry["new"]) or {}
-            code = res.get("code") if isinstance(res, dict) else 0
-            if code not in (None, 0, "0"):
-                entry["error"] = str(res.get("message") or res)[:200]
-                failed += 1
-            else:
-                changed += 1
+            cur_fid = str(entry["fid"])
+            dst_dir = str(entry.get("dst_dir") or entry["dir"])
+            if move_sp and getattr(adapter, "supports_move", True) is False:
+                raise RuntimeError("当前网盘不支持移动，无法跨目录移入 Season 00")
+            target_dir_fid = ""
+            if move_sp:
+                target_dir_fid = applier.ensure_dir_path(adapter, dst_dir, dir_cache, create=True) or ""
+                if not target_dir_fid:
+                    raise RuntimeError(f"无法创建目标目录：{dst_dir}")
+                existing_sp_names = set(applier.list_dir_names(adapter, target_dir_fid, only_files=True) or ())
+                if entry["new"] in existing_sp_names:
+                    raise RuntimeError(f"目标目录已存在同名文件（安全不覆盖）：{entry['dst_path']}")
+            if entry["new"] != entry["old"]:
+                res = adapter.rename(cur_fid, entry["new"]) or {}
+                code = res.get("code") if isinstance(res, dict) else 0
+                if code not in (None, 0, "0"):
+                    raise RuntimeError(str(res.get("message") or res)[:200])
+                rdata = res.get("data") if isinstance(res, dict) else None
+                if isinstance(rdata, dict) and rdata.get("fid"):
+                    cur_fid = str(rdata["fid"])
+            if move_sp:
+                r_mv = adapter.move_files([cur_fid], target_dir_fid) or {}
+                m_code = r_mv.get("code") if isinstance(r_mv, dict) else 0
+                if m_code not in (None, 0, "0"):
+                    raise RuntimeError(str(r_mv.get("message") or r_mv)[:200])
+                ok_land, land_err = applier.verify_move_landed(
+                    adapter,
+                    target_dir_fid,
+                    moved_fid=cur_fid,
+                    expected_name=entry["new"],
+                )
+                if not ok_land:
+                    raise RuntimeError(land_err)
+                moved_to_specials += 1
+            changed += 1
         except Exception as exc:  # noqa: BLE001 单条失败不影响整批
             entry["error"] = str(exc)[:200]
             failed += 1
@@ -459,9 +647,12 @@ def renumber_variety(
         )
 
     final_msg = (
-        f"已安全停止：已改名 {changed}/{total_to_rename}，跳过 {skipped}，失败 {failed}"
+        f"已安全停止：已处理 {changed}/{total_to_rename}，跳过 {skipped}，失败 {failed}"
         if cancelled
-        else f"重编号完成：已改名 {changed}，跳过 {skipped}，失败 {failed}"
+        else f"重编号完成：已处理 {changed}"
+        + (f"（含归入 Season 00 {moved_to_specials} 个）" if moved_to_specials else "")
+        + (f"，已排除 {excluded_count} 个" if excluded_count else "")
+        + f"，跳过 {skipped}，失败 {failed}"
     )
     _emit(
         {
@@ -484,15 +675,19 @@ def renumber_variety(
         "ok": True,
         "dry_run": False,
         "strategy": strat,
+        "extra_policy": eff_extra_policy,
+        "extra_keywords": eff_extra_kws,
         "root": root,
         "account_name": resolved,
         "dirs_scanned": dirs_scanned,
         "files_seen": files_seen,
         "changed": changed,
+        "moved_to_specials": moved_to_specials,
+        "excluded": excluded_count,
         "skipped": skipped,
         "failed": failed,
         "cancelled": cancelled,
-        "items": items[:500],
+        "items": (items + excluded_items)[:500],
     }
 
 
@@ -603,6 +798,8 @@ def submit_renumber_job(
     account_name: str = "",
     dry_run: bool = True,
     strategy: str = "slot",
+    extra_policy: str = "same_season",
+    extra_keywords: list[str] | None = None,
     max_depth: int = 5,
     max_dirs: int = 200,
     stop_after: int = 0,
@@ -617,6 +814,10 @@ def submit_renumber_job(
     strat = str(strategy or "sequential").strip().lower()
     if strat not in RENUMBER_STRATEGIES:
         raise bad_request("MONITOR_RENUMBER_INVALID", f"不支持的重编策略：{strategy}（可选 {'/'.join(RENUMBER_STRATEGIES)}）")
+    raw_ep = str(extra_policy or "same_season").strip().lower()
+    if raw_ep not in episode_seq.VARIETY_EXTRA_POLICIES:
+        raise bad_request("MONITOR_RENUMBER_INVALID", f"不支持的加更版策略：{extra_policy}")
+    eff_extra_kws = episode_seq.normalize_variety_extra_keywords(extra_keywords)
     clean_acct = str(account_name or "").strip()
     action = "preview" if dry_run else "apply"
 
@@ -674,6 +875,8 @@ def submit_renumber_job(
                     account_name=clean_acct,
                     dry_run=bool(dry_run),
                     strategy=strat,
+                    extra_policy=raw_ep,
+                    extra_keywords=eff_extra_kws,
                     max_depth=int(max_depth),
                     max_dirs=int(max_dirs),
                     stop_after=int(stop_after),

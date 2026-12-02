@@ -294,6 +294,37 @@ def _rapid_123pan(
     return RapidUploadResult(drive_type="123pan", matched=False, reason="123 云端未命中秒传")
 
 
+_CLOUD139_PART_SIZE_SMALL = 100 * 1024 * 1024  # 100 MiB（<= 30 GiB）
+_CLOUD139_PART_SIZE_LARGE = 512 * 1024 * 1024  # 512 MiB（> 30 GiB，如 50GB+ 蓝光原盘）
+_CLOUD139_LARGE_FILE_THRESHOLD = 30 * 1024 * 1024 * 1024
+_CLOUD139_MAX_INIT_PARTS = 100
+
+
+def _build_cloud139_part_infos(file_size: int) -> list[dict[str, Any]]:
+    """按移动云盘个人云 /hcy/file/create 协议构造分片元数据（对齐 OpenList drivers/139）。"""
+    size = max(0, int(file_size or 0))
+    if size == 0:
+        return [{"partNumber": 1, "partSize": 0, "start": 0, "end": 0, "parallelHashCtx": {"partOffset": 0}}]
+    part_size = _CLOUD139_PART_SIZE_LARGE if size > _CLOUD139_LARGE_FILE_THRESHOLD else _CLOUD139_PART_SIZE_SMALL
+    parts: list[dict[str, Any]] = []
+    offset = 0
+    part_no = 1
+    while offset < size and len(parts) < _CLOUD139_MAX_INIT_PARTS:
+        cur_size = min(part_size, size - offset)
+        parts.append(
+            {
+                "partNumber": part_no,
+                "partSize": cur_size,
+                "start": offset,
+                "end": offset + cur_size,
+                "parallelHashCtx": {"partOffset": offset},
+            }
+        )
+        offset += cur_size
+        part_no += 1
+    return parts
+
+
 def _rapid_cloud139(
     adapter: Any,
     *,
@@ -315,21 +346,32 @@ def _rapid_cloud139(
     legacy_post = getattr(adapter, "_personal_post", None) or getattr(adapter, "_post_hcy", None)
     if not callable(kd_post) and not callable(legacy_post):
         return RapidUploadResult(drive_type="cloud139", matched=False, reason="移动云盘适配器未开放 hcy 创建接口")
+    file_size = int(hashes.size)
+    part_infos = _build_cloud139_part_infos(file_size)
     payload = {
         "parentFileId": parent_fid,
         "name": file_name,
         "type": "file",
-        "size": int(hashes.size),
+        "size": file_size,
         "fileRenameMode": "auto_rename",
         "contentHash": hashes.sha256.lower(),
         "contentHashAlgorithm": "SHA256",
-        "contentType": "application/octet-stream",
+        "contentType": "application/oct-stream",
         "parallelUpload": True,
+        "partInfos": part_infos,
     }
-    if callable(kd_post):
-        resp = kd_post("/hcy/file/create", payload, parent_fid)
-    else:
-        resp = legacy_post("/hcy/file/create", payload)
+    try:
+        if callable(kd_post):
+            resp = kd_post("/hcy/file/create", payload, parent_fid)
+        else:
+            resp = legacy_post("/hcy/file/create", payload)
+    except Exception as exc:
+        err_text = str(exc).strip() or type(exc).__name__
+        return RapidUploadResult(
+            drive_type="cloud139",
+            matched=False,
+            reason=f"移动云盘 /hcy/file/create 失败：{err_text[:240]}",
+        )
     data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else (resp if isinstance(resp, dict) else {})
     file_id = str(data.get("fileId") or data.get("file_id") or data.get("id") or "").strip()
     if (data.get("rapidUpload") or data.get("exist")) and file_id:
@@ -343,7 +385,17 @@ def _rapid_cloud139(
             remote_path=remote_path,
             reused=bool(data.get("exist")),
         )
-    return RapidUploadResult(drive_type="cloud139", matched=False, reason="移动云盘未命中秒传")
+    # 透出上游原始 code / desc / message，便于排障区分“云端无指纹”与“协议/参数报错”
+    up_code = str((resp.get("code") if isinstance(resp, dict) else "") or data.get("code") or "").strip()
+    up_desc = str(
+        (resp.get("desc") if isinstance(resp, dict) else "")
+        or (resp.get("message") if isinstance(resp, dict) else "")
+        or data.get("desc")
+        or data.get("message")
+        or ""
+    ).strip()
+    extra = f"（code={up_code} {up_desc}）".strip() if (up_code or up_desc) else "（rapidUpload=false，云端无匹配 SHA256 指纹）"
+    return RapidUploadResult(drive_type="cloud139", matched=False, reason=f"移动云盘未命中秒传{extra}")
 
 
 def _rapid_115(

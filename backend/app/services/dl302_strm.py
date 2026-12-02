@@ -6,10 +6,12 @@ import os
 import re
 import threading
 import time
+import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, unquote, urlparse
 
 from fastapi import Request
@@ -879,6 +881,7 @@ def _write_strm_files(
     dry_run: bool = False,
     protected_keys: set[str] | None = None,
     prune_predicate: Any = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     from app.core.net_safety import is_path_within
 
@@ -895,7 +898,10 @@ def _write_strm_files(
     unchanged_files = 0
     changed_urls: list[str] = []
     all_urls: list[str] = []
+    total_tree_items = len(tree)
+    processed_tree_items = 0
     for relative_strm_path, url in tree.items():
+        processed_tree_items += 1
         clean_parts = [p for p in PurePosixPath(str(relative_strm_path).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
         if not clean_parts:
             continue
@@ -922,6 +928,11 @@ def _write_strm_files(
         parent_rel = str(Path(safe_rel).parent)
         if parent_rel and parent_rel != ".":
             generated_dirs.add(parent_rel)
+        if progress_cb is not None and (processed_tree_items % 50 == 0 or processed_tree_items == total_tree_items):
+            try:
+                progress_cb(processed_tree_items, total_tree_items, safe_rel)
+            except Exception as cb_exc:
+                logger.debug("strm write progress_cb error: %s", cb_exc)
 
     # R2-130: 全量 prune 时合并 manifest 与磁盘实际 .strm 文件，防止曾脱管/残留的死链 .strm 漏删
     disk_strm_files: set[str] = set()
@@ -1296,11 +1307,25 @@ def run_strm_sync(
     refresh_first: bool = True,
     include_staging: bool = False,
     trigger: str = "manual",
+    request_interval_sec: float | None = None,
+    max_concurrency: int | None = None,
+    skip_static_if_cached: bool | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """F-060: 显式全量同步（full，默认不删孤儿）与增量同步（incremental，合并 manifest 绝不删）。"""
     sync_mode = "full" if str(mode or "").strip().lower() == "full" else "incremental"
     effective_prune = bool(prune_orphans) if sync_mode == "full" else False
+    effective_skip_static = (sync_mode == "incremental") if skip_static_if_cached is None else bool(skip_static_if_cached)
+    eff_concurrency = max(1, min(4, int(max_concurrency or 2)))
     started_mono = time.monotonic()
+
+    def _emit_progress(payload: dict[str, Any]) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(payload)
+            except Exception as cb_exc:
+                logger.debug("run_strm_sync progress_cb error: %s", cb_exc)
 
     config = load_effective_strm_config(db)
     if not bool(config.get("strm_enabled")):
@@ -1359,14 +1384,33 @@ def run_strm_sync(
                 db.rollback()
 
             from app.services.drive_account_lsdir_scan import scan_is_complete
+            from app.services.drive_account_lsdir_static_state import (
+                get_lsdir_checkpoint_summary,
+                load_static_scan_state,
+            )
 
             scanned_dirs = 0
             scanned_files = 0
+            pending_dirs_total = 0
             refresh_failed_dirs = 0
             cache_refreshed = False
             refresh_errors: list[str] = []
+            skipped_static_accounts: list[str] = []
             scan_incomplete = False
+            paused_by_user = False
             prune_downgraded_reason: str | None = None
+
+            _emit_progress(
+                {
+                    "stage": "refresh_cache" if (refresh_first and accounts) else "build_tree",
+                    "accounts_total": len(accounts),
+                    "accounts_done": 0,
+                    "scanned_dirs": 0,
+                    "pending_dirs": 0,
+                    "cached_items": 0,
+                    "message": f"准备同步 {len(accounts)} 个网盘账号...",
+                }
+            )
 
             if refresh_first and accounts:
                 from app.services.drive_account_lsdir_scan import (
@@ -1375,43 +1419,247 @@ def run_strm_sync(
                     refresh_drive_account_lsdir_paths,
                 )
 
-                for idx_acc, acc in enumerate(accounts, start=1):
-                    hb.beat(f"refresh:{acc.name}", progress=f"{idx_acc}/{len(accounts)} 账号")
-                    refresh_roots = extract_dl302_cache_base_paths(acc)
-                    if not refresh_roots:
-                        fallback_root = extract_dl302_static_cache_base_path(acc) or "/"
-                        refresh_roots = [fallback_root]
+                # 预统计每个账号的既有缓存数（用于判定纯静态库是否已完成首扫、增量模式可安全跳过重扫）
+                acc_cache_counts: dict[int, int] = {}
+                for acc in accounts:
+                    cnt = int(
+                        db.execute(
+                            select(func.count()).select_from(DriveAccountLsdirCache).where(
+                                DriveAccountLsdirCache.account_id == int(acc.id)
+                            )
+                        ).scalar()
+                        or 0
+                    )
+                    acc_cache_counts[int(acc.id)] = cnt
+
+                progress_lock = threading.Lock()
+                per_acc_progress: dict[int, dict[str, Any]] = {}
+                accounts_done_count = 0
+
+                def _aggregate_progress(curr_acc_name: str, curr_path: str) -> None:
+                    with progress_lock:
+                        tot_scanned = sum(int(v.get("scanned_dirs") or 0) for v in per_acc_progress.values())
+                        tot_pending = sum(int(v.get("pending_dirs") or 0) for v in per_acc_progress.values())
+                        tot_items = sum(int(v.get("cached_items") or 0) for v in per_acc_progress.values())
+                        resumed_any = any(bool(v.get("resumed")) for v in per_acc_progress.values())
+                        rl_events = sum(int(v.get("rate_limited_events") or 0) for v in per_acc_progress.values())
+                        latest_rps = 0.0
+                        for v in per_acc_progress.values():
+                            if float(v.get("rps") or 0.0) > 0:
+                                latest_rps = float(v.get("rps") or 0.0)
+                        done_cnt = accounts_done_count
+                    denom = max(1, tot_scanned + tot_pending)
+                    est_pct = min(85, int(round((tot_scanned / denom) * 85))) if tot_scanned > 0 else 2
+                    _emit_progress(
+                        {
+                            "stage": "refresh_cache",
+                            "accounts_total": len(accounts),
+                            "accounts_done": done_cnt,
+                            "current_account": curr_acc_name,
+                            "current_path": curr_path,
+                            "scanned_dirs": tot_scanned,
+                            "pending_dirs": tot_pending,
+                            "cached_items": tot_items,
+                            "current_rps": round(latest_rps, 3),
+                            "rate_limited_events": rl_events,
+                            "resumed_from_checkpoint": resumed_any,
+                            "percent": est_pct,
+                            "message": f"正在扫盘 [{curr_acc_name}]：{curr_path or '/'}（已扫 {tot_scanned} 目录 / 队列剩 {tot_pending} / 已缓存 {tot_items} 项）",
+                        }
+                    )
+
+                def _refresh_one_account(acc: DriveAccount) -> dict[str, Any]:
+                    nonlocal accounts_done_count
+                    acc_id = int(acc.id)
+                    acc_name = str(acc.name or f"#{acc_id}")
+                    acc_dtype = str(acc.drive_type or "")
+                    res_local: dict[str, Any] = {
+                        "scanned_dirs": 0,
+                        "scanned_files": 0,
+                        "pending_dirs": 0,
+                        "failed_dirs": 0,
+                        "errors": [],
+                        "incomplete": False,
+                        "refreshed": False,
+                        "paused": False,
+                        "skipped_static": False,
+                    }
+                    if cancel_event is not None and cancel_event.is_set():
+                        res_local["paused"] = True
+                        return res_local
+
+                    dynamic_roots = extract_dl302_cache_base_paths(acc)
+                    static_root = extract_dl302_static_cache_base_path(acc)
+                    cp_summary = get_lsdir_checkpoint_summary(acc_id, acc_dtype)
+                    has_unfinished_cp = cp_summary is not None
+
+                    refresh_roots: list[str] = []
+                    allow_static_here = sync_mode == "full" and not effective_skip_static
+                    include_static_here = sync_mode == "full" and not effective_skip_static
+                    if dynamic_roots:
+                        refresh_roots = list(dynamic_roots)
+                    elif static_root:
+                        static_st = load_static_scan_state(acc_id, acc_dtype) or {}
+                        static_done = (
+                            str(static_st.get("status") or "").strip().lower() == "completed"
+                            and str(static_st.get("static_path") or "").strip() == static_root
+                            and acc_cache_counts.get(acc_id, 0) > 0
+                            and not has_unfinished_cp
+                        )
+                        if effective_skip_static and static_done:
+                            res_local["skipped_static"] = True
+                            with progress_lock:
+                                accounts_done_count += 1
+                            _emit_progress(
+                                {
+                                    "stage": "refresh_cache",
+                                    "accounts_total": len(accounts),
+                                    "accounts_done": accounts_done_count,
+                                    "current_account": acc_name,
+                                    "message": f"[{acc_name}] 静态归档库（{static_root}）已完成首扫，增量模式跳过重扫直接复用缓存",
+                                }
+                            )
+                            return res_local
+                        refresh_roots = [static_root]
+                        allow_static_here = True
+                        include_static_here = True
+                    else:
+                        refresh_roots = ["/"]
+
+                    def _on_acc_progress(st_obj: Any, cur_path: str, pending_q: int) -> None:
+                        with progress_lock:
+                            per_acc_progress[acc_id] = {
+                                "scanned_dirs": int(getattr(st_obj, "scanned_dirs", 0) or 0),
+                                "pending_dirs": int(pending_q or 0),
+                                "cached_items": int(getattr(st_obj, "cached_items", 0) or 0),
+                                "rps": float(getattr(st_obj, "final_rps", 0.0) or 0.0),
+                                "rate_limited_events": int(getattr(st_obj, "rate_limited_events", 0) or 0),
+                                "resumed": bool(getattr(st_obj, "resumed_from_checkpoint", False)),
+                            }
+                        hb.beat(
+                            f"refresh:{acc_name}",
+                            progress=f"已扫 {getattr(st_obj, 'scanned_dirs', 0)} / 队列 {pending_q}",
+                        )
+                        _aggregate_progress(acc_name, cur_path)
+
                     for r_idx, savepath in enumerate(refresh_roots):
+                        if cancel_event is not None and cancel_event.is_set():
+                            res_local["paused"] = True
+                            break
                         try:
                             st = refresh_drive_account_lsdir_paths(
-                                int(acc.id),
+                                acc_id,
                                 savepath=savepath,
                                 relative_dir_paths=None,
                                 source=f"strm_sync.{sync_mode}",
                                 recursive_savepath=True,
-                                allow_static_path_rescan=True,
-                                include_static_base=(sync_mode == "full" and r_idx == 0),
+                                allow_static_path_rescan=allow_static_here,
+                                include_static_base=(include_static_here and r_idx == 0),
                                 wait_if_busy=True,
                                 max_wait_seconds=60.0,
                                 trigger_strm=False,
+                                progress_hook=_on_acc_progress,
+                                request_interval_sec=request_interval_sec,
+                                cancel_event=cancel_event,
                             )
-                            scanned_dirs += int(getattr(st, "scanned_dirs", 0) or 0)
-                            scanned_files += int(getattr(st, "cached_items", 0) or 0)
+                            res_local["scanned_dirs"] += int(getattr(st, "scanned_dirs", 0) or 0)
+                            res_local["scanned_files"] += int(getattr(st, "cached_items", 0) or 0)
+                            res_local["pending_dirs"] += int(getattr(st, "pending_dirs", 0) or 0)
+                            if bool(getattr(st, "paused", False)):
+                                res_local["paused"] = True
+                                res_local["incomplete"] = True
+                                break
                             fd = int(getattr(st, "failed_dirs", 0) or 0)
                             if fd > 0:
-                                refresh_failed_dirs += fd
-                                refresh_errors.append(f"{acc.name}({savepath}): {fd} 个子目录刷新失败已跳过")
-                            if not scan_is_complete(st, account_id=int(acc.id), drive_type=str(acc.drive_type or "")):
-                                scan_incomplete = True
-                            cache_refreshed = True
+                                res_local["failed_dirs"] += fd
+                                res_local["errors"].append(f"{acc_name}({savepath}): {fd} 个子目录刷新失败已跳过")
+                            if not scan_is_complete(st, account_id=acc_id, drive_type=acc_dtype):
+                                res_local["incomplete"] = True
+                            res_local["refreshed"] = True
                         except Exception as exc:
+                            res_local["incomplete"] = True
+                            res_local["errors"].append(f"{acc_name}({savepath}): {exc}")
+
+                    with progress_lock:
+                        accounts_done_count += 1
+                    return res_local
+
+                if eff_concurrency > 1 and len(accounts) > 1:
+                    with ThreadPoolExecutor(max_workers=min(eff_concurrency, len(accounts)), thread_name_prefix="strm-scan") as pool:
+                        futs = {pool.submit(_refresh_one_account, acc): acc for acc in accounts}
+                        for fut in as_completed(futs):
+                            acc_ref = futs[fut]
+                            local = fut.result()
+                            scanned_dirs += local["scanned_dirs"]
+                            scanned_files += local["scanned_files"]
+                            pending_dirs_total += local["pending_dirs"]
+                            refresh_failed_dirs += local["failed_dirs"]
+                            refresh_errors.extend(local["errors"])
+                            if local["incomplete"]:
+                                scan_incomplete = True
+                            if local["refreshed"]:
+                                cache_refreshed = True
+                            if local["paused"]:
+                                paused_by_user = True
+                            if local["skipped_static"]:
+                                skipped_static_accounts.append(str(acc_ref.name or acc_ref.id))
+                else:
+                    for acc in accounts:
+                        local = _refresh_one_account(acc)
+                        scanned_dirs += local["scanned_dirs"]
+                        scanned_files += local["scanned_files"]
+                        pending_dirs_total += local["pending_dirs"]
+                        refresh_failed_dirs += local["failed_dirs"]
+                        refresh_errors.extend(local["errors"])
+                        if local["incomplete"]:
                             scan_incomplete = True
-                            refresh_errors.append(f"{acc.name}({savepath}): {exc}")
+                        if local["refreshed"]:
+                            cache_refreshed = True
+                        if local["paused"]:
+                            paused_by_user = True
+                            break
+                        if local["skipped_static"]:
+                            skipped_static_accounts.append(str(acc.name or acc.id))
 
                 # R2-130: 刷新由独立 SessionLocal 提交，此处立即 expire_all() 确保当前事务读到最新差集回收后的缓存
                 db.expire_all()
 
-                if refresh_errors and scanned_dirs == 0:
+                if paused_by_user or (cancel_event is not None and cancel_event.is_set()):
+                    duration_ms = int((time.monotonic() - started_mono) * 1000)
+                    pause_msg = (
+                        f"已安全暂停并保存扫盘断点（已扫 {scanned_dirs} 目录，待续扫 {pending_dirs_total} 目录，已缓存 {scanned_files} 项），"
+                        "未删除任何现有 .strm；下次点击「从断点继续」将接着扫描。"
+                    )
+                    _emit_progress(
+                        {
+                            "stage": "paused",
+                            "paused": True,
+                            "scanned_dirs": scanned_dirs,
+                            "pending_dirs": pending_dirs_total,
+                            "cached_items": scanned_files,
+                            "message": pause_msg,
+                        }
+                    )
+                    return {
+                        "ok": True,
+                        "paused": True,
+                        "mode": sync_mode,
+                        "dry_run": bool(dry_run),
+                        "root_dir": root_dir,
+                        "scanned_dirs": scanned_dirs,
+                        "scanned_files": scanned_files,
+                        "pending_dirs": pending_dirs_total,
+                        "candidates": 0,
+                        "added": 0,
+                        "updated": 0,
+                        "unchanged": 0,
+                        "pruned": 0,
+                        "duration_ms": duration_ms,
+                        "cache_refreshed": cache_refreshed,
+                        "message": pause_msg,
+                    }
+
+                if refresh_errors and scanned_dirs == 0 and not skipped_static_accounts:
                     err_text = "；".join(refresh_errors[:3])
                     duration_ms = int((time.monotonic() - started_mono) * 1000)
                     fail_payload = {
@@ -1596,6 +1844,29 @@ def run_strm_sync(
                             prune_predicate = _flat_route_predicate
 
             hb.beat("write_files", progress=f"{len(tree)} 文件")
+            _emit_progress(
+                {
+                    "stage": "write_files",
+                    "write_done": 0,
+                    "write_total": len(tree),
+                    "percent": 86,
+                    "message": f"正在写入本地 .strm 文件（共 {len(tree)} 个候选）...",
+                }
+            )
+
+            def _on_write_progress(done_cnt: int, tot_cnt: int, rel_file: str) -> None:
+                pct = 86 + int(round((done_cnt / max(1, tot_cnt)) * 13))
+                _emit_progress(
+                    {
+                        "stage": "write_files",
+                        "write_done": done_cnt,
+                        "write_total": tot_cnt,
+                        "current_path": rel_file,
+                        "percent": min(99, pct),
+                        "message": f"正在写入 .strm：{done_cnt}/{tot_cnt}",
+                    }
+                )
+
             with write_gate(
                 db,
                 task=f"STRM {label}",
@@ -1613,6 +1884,7 @@ def run_strm_sync(
                     dry_run=bool(dry_run),
                     protected_keys=protected_keys,
                     prune_predicate=prune_predicate,
+                    progress_cb=_on_write_progress,
                 )
             duration_ms = int((time.monotonic() - started_mono) * 1000)
             orphan_note = (
@@ -1646,6 +1918,8 @@ def run_strm_sync(
                 )
             if sync_skipped_unmanaged_cas > 0:
                 warn_notes.append(f"已跳过 {sync_skipped_unmanaged_cas} 个未转换旧版 .cas（避免 404）")
+            if skipped_static_accounts:
+                warn_notes.append(f"静态归档库直接复用已有缓存（未重扫）：{'、'.join(skipped_static_accounts)}")
             warn_suffix = ("；" + "；".join(warn_notes)) if warn_notes else ""
             msg = (
                 f"{'[预览] ' if dry_run else ''}STRM {label}完成：候选 {len(tree)}，新增 {stats['added_files']}，"
@@ -1671,6 +1945,7 @@ def run_strm_sync(
                 "pruned_paths": stats.get("pruned_paths", []),
                 "total_files": int(stats["generated_files"]),
                 "skipped": [{"path": "", "reason": err} for err in refresh_errors],
+                "skipped_static_accounts": skipped_static_accounts,
                 "account_breakdown": sync_account_breakdown,
                 "empty_cache_accounts": sync_empty_cache_accounts,
                 "skipped_unmanaged_cas_count": sync_skipped_unmanaged_cas,
@@ -2927,3 +3202,298 @@ def preview_strm_file(
         "sync_state": sync_state,
         "siblings": siblings,
     }
+
+
+# =============================================================================
+# 后台异步 STRM 全量/增量同步任务管理器（支持大库进度条、手动安全暂停与断点续扫）
+# =============================================================================
+
+_STRM_SYNC_JOBS_LOCK = threading.Lock()
+_STRM_SYNC_JOBS: dict[str, dict[str, Any]] = {}
+_STRM_SYNC_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_STRM_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="strm-sync-job")
+_MAX_RETAINED_STRM_SYNC_JOBS = 20
+
+
+def _now_utc_z() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _prune_old_strm_sync_jobs_locked() -> None:
+    if len(_STRM_SYNC_JOBS) <= _MAX_RETAINED_STRM_SYNC_JOBS:
+        return
+    finished = [
+        (jid, float(item.get("_started_mono") or 0.0))
+        for jid, item in _STRM_SYNC_JOBS.items()
+        if item.get("finished")
+    ]
+    finished.sort(key=lambda pair: pair[1])
+    for jid, _ in finished[: max(0, len(_STRM_SYNC_JOBS) - _MAX_RETAINED_STRM_SYNC_JOBS)]:
+        _STRM_SYNC_JOBS.pop(jid, None)
+        _STRM_SYNC_CANCEL_EVENTS.pop(jid, None)
+
+
+def _public_strm_sync_job(job: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in job.items() if not k.startswith("_")}
+    started_mono = float(job.get("_started_mono") or 0.0)
+    finished_mono = float(job.get("_finished_mono") or 0.0)
+    if started_mono > 0:
+        end_mono = finished_mono if finished_mono > 0 else time.monotonic()
+        out["elapsed_sec"] = round(max(0.0, end_mono - started_mono), 1)
+    else:
+        out["elapsed_sec"] = 0.0
+    return out
+
+
+def _update_strm_sync_job(job_id: str, **updates: Any) -> None:
+    with _STRM_SYNC_JOBS_LOCK:
+        job = _STRM_SYNC_JOBS.get(job_id)
+        if not job:
+            return
+        job.update(updates)
+        job["updated_at"] = _now_utc_z()
+        if updates.get("finished") and not job.get("_finished_mono"):
+            job["_finished_mono"] = time.monotonic()
+
+
+def list_strm_scan_checkpoints(db: Session) -> list[dict[str, Any]]:
+    """汇总全部启用网盘账号尚未完成的扫盘断点，供前端展示「从断点继续」横幅。"""
+    from app.services.drive_account_lsdir_static_state import get_lsdir_checkpoint_summary
+
+    items: list[dict[str, Any]] = []
+    for acc in list_strm_source_accounts(db):
+        cp = get_lsdir_checkpoint_summary(int(acc.id), str(acc.drive_type or ""))
+        if cp:
+            cp["account_name"] = str(acc.name or f"#{acc.id}")
+            items.append(cp)
+    return items
+
+
+def get_strm_sync_job(job_id: str) -> dict[str, Any]:
+    with _STRM_SYNC_JOBS_LOCK:
+        job = _STRM_SYNC_JOBS.get(str(job_id or "").strip())
+        if not job:
+            return {"ok": False, "found": False, "job_id": str(job_id or ""), "message": "同步任务不存在或已过期"}
+        return {"ok": True, "found": True, **_public_strm_sync_job(job)}
+
+
+def get_active_strm_sync_job(db: Session) -> dict[str, Any]:
+    """返回当前正在运行或最近一次的后台 STRM 同步任务、可续扫断点列表及已启用账号清单。"""
+    active: dict[str, Any] | None = None
+    latest: dict[str, Any] | None = None
+    with _STRM_SYNC_JOBS_LOCK:
+        ordered = sorted(
+            _STRM_SYNC_JOBS.values(),
+            key=lambda it: float(it.get("_started_mono") or 0.0),
+            reverse=True,
+        )
+        for item in ordered:
+            if not item.get("finished"):
+                active = _public_strm_sync_job(item)
+                break
+        if ordered:
+            latest = _public_strm_sync_job(ordered[0])
+
+    accounts_meta = [
+        {
+            "id": int(a.id),
+            "name": str(a.name or f"#{a.id}"),
+            "drive_type": str(a.drive_type or ""),
+        }
+        for a in list_strm_source_accounts(db)
+    ]
+    return {
+        "ok": True,
+        "active_job": active,
+        "latest_job": latest,
+        "checkpoints": list_strm_scan_checkpoints(db),
+        "accounts": accounts_meta,
+    }
+
+
+def pause_strm_sync_job(job_id: str) -> dict[str, Any]:
+    """安全暂停运行中的 STRM 同步任务：通知扫盘线程立即落盘断点并优雅中止。"""
+    from app.services.drive_account_lsdir_scan import request_account_scan_pause
+
+    jid = str(job_id or "").strip()
+    with _STRM_SYNC_JOBS_LOCK:
+        job = _STRM_SYNC_JOBS.get(jid)
+        ev = _STRM_SYNC_CANCEL_EVENTS.get(jid)
+        if not job or ev is None:
+            return {"ok": False, "found": False, "job_id": jid, "message": "同步任务不存在或已结束"}
+        if job.get("finished"):
+            return {"ok": True, "already_finished": True, **_public_strm_sync_job(job)}
+        ev.set()
+        job["pause_requested"] = True
+        job["message"] = "正在安全暂停并保存当前扫盘断点，请稍候..."
+        job["updated_at"] = _now_utc_z()
+        target_account_ids = list(job.get("account_ids") or [])
+        snap = _public_strm_sync_job(job)
+
+    for aid in target_account_ids:
+        try:
+            request_account_scan_pause(int(aid))
+        except Exception as exc:
+            logger.debug("request_account_scan_pause failed account_id=%s err=%s", aid, exc)
+    return {"ok": True, **snap}
+
+
+def submit_strm_sync_job(
+    db: Session,
+    *,
+    request: Request | None = None,
+    mode: str = "full",
+    account_ids: list[int] | None = None,
+    dry_run: bool = False,
+    prune_orphans: bool = False,
+    refresh_first: bool = True,
+    include_staging: bool = False,
+    request_interval_sec: float | None = None,
+    max_concurrency: int | None = None,
+    skip_static_if_cached: bool | None = None,
+    trigger: str = "manual",
+) -> dict[str, Any]:
+    """提交后台异步 STRM 全量/增量同步任务（彻底避免大库 HTTP 超时，支持实时进度条与安全暂停续扫）。"""
+    from app.db.session import SessionLocal
+
+    sync_mode = "full" if str(mode or "").strip().lower() == "full" else "incremental"
+    config = load_effective_strm_config(db)
+    if not bool(config.get("strm_enabled")):
+        return {
+            "ok": False,
+            "mode": sync_mode,
+            "reason": "strm_disabled",
+            "message": "STRM 未启用，请先开启「开启生成 STRM」并保存",
+        }
+    prefix_url = ensure_strm_prefix_url(db, request, persist_if_empty=True) or str(config.get("strm_prefix_url") or "").strip()
+    if not prefix_url:
+        return {
+            "ok": False,
+            "mode": sync_mode,
+            "reason": "no_prefix_url",
+            "message": "STRM 前缀 URL 为空，无法同步",
+        }
+
+    # 若已有同目录运行中的后台任务，直接返回正在运行的任务便于前端自动重连进度条
+    with _STRM_SYNC_JOBS_LOCK:
+        for existing in _STRM_SYNC_JOBS.values():
+            if not existing.get("finished"):
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "async": True,
+                    **_public_strm_sync_job(existing),
+                }
+
+    all_accounts = list_strm_source_accounts(db)
+    if account_ids:
+        id_set = {int(i) for i in account_ids}
+        selected_ids = [int(a.id) for a in all_accounts if int(a.id) in id_set]
+    else:
+        selected_ids = [int(a.id) for a in all_accounts]
+
+    eff_interval: float | None = None
+    if request_interval_sec is not None:
+        eff_interval = round(max(0.2, min(30.0, float(request_interval_sec))), 2)
+    eff_concurrency = max(1, min(4, int(max_concurrency or 2)))
+
+    job_id = uuid.uuid4().hex[:16]
+    cancel_event = threading.Event()
+    now_iso = _now_utc_z()
+    job_record: dict[str, Any] = {
+        "job_id": job_id,
+        "status": "running",
+        "finished": False,
+        "paused": False,
+        "pause_requested": False,
+        "mode": sync_mode,
+        "dry_run": bool(dry_run),
+        "prune_orphans": bool(prune_orphans) if sync_mode == "full" else False,
+        "refresh_first": bool(refresh_first),
+        "account_ids": selected_ids,
+        "request_interval_sec": eff_interval,
+        "max_concurrency": eff_concurrency,
+        "skip_static_if_cached": (sync_mode == "incremental") if skip_static_if_cached is None else bool(skip_static_if_cached),
+        "stage": "init",
+        "percent": 1,
+        "accounts_total": len(selected_ids),
+        "accounts_done": 0,
+        "current_account": "",
+        "current_path": "",
+        "scanned_dirs": 0,
+        "pending_dirs": 0,
+        "cached_items": 0,
+        "current_rps": 0.0,
+        "rate_limited_events": 0,
+        "resumed_from_checkpoint": False,
+        "write_done": 0,
+        "write_total": 0,
+        "message": f"正在启动 STRM {'全量同步' if sync_mode == 'full' else '增量同步'}...",
+        "error": None,
+        "result": None,
+        "started_at": now_iso,
+        "updated_at": now_iso,
+        "finished_at": None,
+        "_started_mono": time.monotonic(),
+        "_finished_mono": 0.0,
+    }
+    with _STRM_SYNC_JOBS_LOCK:
+        _STRM_SYNC_JOBS[job_id] = job_record
+        _STRM_SYNC_CANCEL_EVENTS[job_id] = cancel_event
+        _prune_old_strm_sync_jobs_locked()
+
+    def _on_progress(payload: dict[str, Any]) -> None:
+        if isinstance(payload, dict):
+            _update_strm_sync_job(job_id, **payload)
+
+    def _runner() -> None:
+        try:
+            with SessionLocal() as bg_db:
+                res = run_strm_sync(
+                    bg_db,
+                    request=None,
+                    mode=sync_mode,
+                    account_ids=selected_ids or None,
+                    dry_run=bool(dry_run),
+                    prune_orphans=bool(prune_orphans),
+                    refresh_first=bool(refresh_first),
+                    include_staging=bool(include_staging),
+                    trigger=trigger,
+                    request_interval_sec=eff_interval,
+                    max_concurrency=eff_concurrency,
+                    skip_static_if_cached=skip_static_if_cached,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                )
+                bg_db.commit()
+            is_paused = bool(res.get("paused"))
+            ok = bool(res.get("ok"))
+            _update_strm_sync_job(
+                job_id,
+                status="paused" if is_paused else ("success" if ok else "failed"),
+                finished=True,
+                paused=is_paused,
+                stage="paused" if is_paused else "done",
+                percent=job_record.get("percent", 0) if is_paused else (100 if ok else job_record.get("percent", 0)),
+                scanned_dirs=int(res.get("scanned_dirs", job_record.get("scanned_dirs", 0)) or 0),
+                pending_dirs=int(res.get("pending_dirs", 0) or 0),
+                cached_items=int(res.get("scanned_files", job_record.get("cached_items", 0)) or 0),
+                message=str(res.get("message") or ("已暂停" if is_paused else ("同步完成" if ok else "同步失败"))),
+                error=None if (ok or is_paused) else str(res.get("message") or "同步失败"),
+                result=res,
+                finished_at=_now_utc_z(),
+            )
+        except Exception as exc:
+            logger.exception("async strm sync job failed job_id=%s", job_id)
+            _update_strm_sync_job(
+                job_id,
+                status="failed",
+                finished=True,
+                stage="done",
+                message=f"同步异常：{exc}",
+                error=str(exc),
+                finished_at=_now_utc_z(),
+            )
+
+    _STRM_SYNC_EXECUTOR.submit(_runner)
+    return {"ok": True, "async": True, **get_strm_sync_job(job_id)}

@@ -201,6 +201,24 @@ def _norm_root(path: str | None) -> str:
     return "/" + cleaned.strip("/") if cleaned != "/" else "/"
 
 
+def _normalize_optional_target_dir(target_dir: str | None) -> str | None:
+    """校验可选自定义移动目标目录：留空返 None，非空必须为绝对路径且禁止包含 `..` 路径穿越。"""
+    raw = str(target_dir or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    from app.core.errors import bad_request
+
+    if not raw.startswith("/") or any(part == ".." for part in raw.split("/")):
+        raise bad_request(
+            "LIBRARY_REPAIR_INVALID_TARGET_DIR",
+            f"目标目录路径不合法：{raw}（必须以 / 开头且不能包含 ..）",
+        )
+    norm = _norm_root(raw)
+    if norm == "/":
+        raise bad_request("LIBRARY_REPAIR_INVALID_TARGET_DIR", "目标目录不能直接设置为网盘根目录 /")
+    return norm
+
+
 def _is_within_root(path: str, root: str) -> bool:
     p = _norm_root(path)
     r = _norm_root(root)
@@ -305,31 +323,38 @@ def _refresh_cache_and_rebuild_strm(
     *,
     account_id: int | None,
     root_norm: str,
+    extra_refresh_dirs: list[str] | None = None,
     trigger: str,
     adapter_override: Any = None,
 ) -> dict[str, Any]:
-    """R2-60: 重整/回滚提交事务后，先刷新目标网盘 lsdir 缓存再调用 rebuild_dl302_strm（自动清理孤儿）。"""
+    """R2-60: 重整/回滚提交事务后，先刷新目标网盘 lsdir 缓存（含自定义目标目录子树）再调用 rebuild_dl302_strm。"""
     from app.services.dl302_strm import rebuild_dl302_strm
 
     db.commit()
     cache_refreshed = False
     cache_refresh_error: str | None = None
+    refresh_targets: list[str] = [root_norm]
+    for d in extra_refresh_dirs or []:
+        nd = _norm_root(d)
+        if nd and nd not in refresh_targets and not any(_is_within_root(nd, existing) for existing in refresh_targets):
+            refresh_targets.append(nd)
     if adapter_override is None and account_id and int(account_id) > 0:
         try:
             from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 
-            refresh_drive_account_lsdir_paths(
-                int(account_id),
-                savepath=root_norm,
-                relative_dir_paths=None,
-                source=trigger,
-                recursive_savepath=True,
-                allow_static_path_rescan=True,
-                include_static_base=False,
-                wait_if_busy=True,
-                max_wait_seconds=60.0,
-                trigger_strm=False,
-            )
+            for dir_to_refresh in refresh_targets:
+                refresh_drive_account_lsdir_paths(
+                    int(account_id),
+                    savepath=dir_to_refresh,
+                    relative_dir_paths=None,
+                    source=trigger,
+                    recursive_savepath=True,
+                    allow_static_path_rescan=True,
+                    include_static_base=False,
+                    wait_if_busy=True,
+                    max_wait_seconds=60.0,
+                    trigger_strm=False,
+                )
             cache_refreshed = True
             db.expire_all()
         except Exception as exc:
@@ -352,6 +377,113 @@ def _refresh_cache_and_rebuild_strm(
         if cache_refresh_error:
             strm_res["cache_refresh_error"] = cache_refresh_error
     return strm_res
+
+
+def _run_scoped_strm_scrape(
+    db: Session,
+    *,
+    target_paths: list[str],
+    overwrite: bool = True,
+    download_images: bool = True,
+) -> dict[str, Any]:
+    """精准刮削指定文件夹/视频对应的本地 .strm 条目（绝不盲扫全库，零伪绿）。"""
+    from app.models.strm_scrape import StrmScrapeItem
+    from app.services.strm_scrape import scraper as strm_scraper
+
+    clean_paths = [_norm_root(p) for p in target_paths if str(p or "").strip()]
+    if not clean_paths:
+        return {"ok": True, "matched": 0, "scraped": 0, "skipped": 0, "failed": 0, "message": "无待刮削文件"}
+
+    try:
+        strm_scraper.refresh_index(db)
+        db.commit()
+    except Exception as exc:
+        logger.warning("library_repair scoped strm refresh_index failed: %s", exc)
+        return {
+            "ok": False,
+            "matched": 0,
+            "scraped": 0,
+            "skipped": 0,
+            "failed": len(clean_paths),
+            "error": f"刷新本地 STRM 索引失败：{exc}",
+            "message": f"刷新本地 STRM 索引失败：{exc}",
+        }
+
+    # 为每个目标网盘视频路径生成精确 .strm 相对后缀候选（兼容 flat / account 两种 STRM 布局）
+    exact_rels: set[str] = set()
+    tail_suffixes: set[str] = set()
+    base_stems: set[str] = set()
+    for p in clean_paths:
+        rel_no_lead = p.lstrip("/")
+        stem_rel, _ = posixpath.splitext(rel_no_lead)
+        if not stem_rel:
+            continue
+        strm_rel = f"{stem_rel}.strm"
+        exact_rels.add(strm_rel.lower())
+        parts = [seg for seg in strm_rel.split("/") if seg]
+        if len(parts) >= 2:
+            tail_suffixes.add("/" + "/".join(parts[-2:]).lower())
+            exact_rels.add("/".join(parts[-2:]).lower())
+        if len(parts) >= 3:
+            tail_suffixes.add("/" + "/".join(parts[-3:]).lower())
+            exact_rels.add("/".join(parts[-3:]).lower())
+        base_stems.add(parts[-1].lower())
+
+    all_rows = list(db.scalars(select(StrmScrapeItem)).all())
+    matched_ids: list[int] = []
+    # 优先精确路径或 2~3 级目录后缀匹配
+    for row in all_rows:
+        r_low = str(row.rel_path or "").strip().lstrip("/").lower()
+        r_with_slash = "/" + r_low
+        if r_low in exact_rels or any(r_with_slash.endswith(suf) for suf in tail_suffixes):
+            matched_ids.append(int(row.id))
+
+    # 若精确后缀未命中但文件名唯一匹配，做兜底匹配（仅限单条唯一同名）
+    if not matched_ids and base_stems:
+        by_name: dict[str, list[int]] = {}
+        for row in all_rows:
+            fn = str(row.file_name or "").strip().lower()
+            if fn in base_stems:
+                by_name.setdefault(fn, []).append(int(row.id))
+        for ids in by_name.values():
+            if len(ids) == 1:
+                matched_ids.extend(ids)
+
+    matched_ids = sorted(set(matched_ids))
+    if not matched_ids:
+        msg = "未在本地 STRM 索引中匹配到该文件夹的 .strm 文件（请确认已开启 STRM 生成并先同步目录）"
+        return {
+            "ok": False,
+            "matched": 0,
+            "scraped": 0,
+            "skipped": 0,
+            "failed": 0,
+            "message": msg,
+        }
+
+    res = strm_scraper.scrape_items(
+        db,
+        item_ids=matched_ids,
+        mode="overwrite" if overwrite else "missing_only",
+        download_images=bool(download_images),
+    )
+    db.commit()
+    res["matched"] = len(matched_ids)
+    return res
+
+
+def _refresh_emby_targets(db: Session, *, paths: list[str]) -> dict[str, Any]:
+    """通知已启用的外部媒体库（Emby/Plex/飞牛）刷新指定路径。"""
+    try:
+        from app.services.media_post.refresh import refresh_all_enabled
+
+        uniq_dirs = sorted({_norm_root(posixpath.dirname(p)) for p in paths if str(p or "").strip()})
+        res = refresh_all_enabled(db, paths=uniq_dirs or None, trigger="library_repair")
+        db.commit()
+        return res
+    except Exception as exc:
+        logger.warning("library_repair refresh_emby failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
 
 
 def get_repair_state() -> dict[str, Any]:
@@ -417,12 +549,23 @@ def preview_library_repair(
     ai_enabled: bool = True,
     include_variety: bool = False,
     ignore_path_prior: bool = False,
+    do_rename: bool = True,
+    do_move: bool = True,
+    target_dir: str | None = None,
+    do_scrape: bool = False,
+    scrape_overwrite: bool = True,
     adapter_override: Any = None,
     job_id: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """F-062 预览：只读扫描库内文件 → 识别 + R2-27 组级归一 + R2-64 综艺保护与重名冲突防护 → 输出差异清单并落台账 plan_id。"""
+    """F-062 + v2.38.4 预览：支持指定文件夹自由组合「重新命名 / 移动位置（标准或指定目录）/ 重新刮削」三个独立可选开关。"""
+    if not do_rename and not do_move and not do_scrape:
+        from app.core.errors import bad_request
+
+        raise bad_request("LIBRARY_REPAIR_NO_ACTION", "请至少勾选「重新命名」「移动位置」或「重新刮削」中的一项")
+
     root_norm = _norm_root(root)
+    target_dir_norm = _normalize_optional_target_dir(target_dir) if do_move else None
     scan_root, scope_clean = _resolve_preview_scope(root_norm, scope)
     if not _is_within_root(scan_root, root_norm):
         from app.core.errors import bad_request
@@ -463,6 +606,11 @@ def preview_library_repair(
             ai_enabled=ai_enabled,
             include_variety=include_variety,
             ignore_path_prior=ignore_path_prior,
+            do_rename=bool(do_rename),
+            do_move=bool(do_move),
+            target_dir_norm=target_dir_norm,
+            do_scrape=bool(do_scrape),
+            scrape_overwrite=bool(scrape_overwrite),
             adapter_override=adapter_override,
             job_id=job_id,
             cancel_event=cancel_event,
@@ -486,6 +634,11 @@ def _preview_library_repair_impl(
     ai_enabled: bool,
     include_variety: bool,
     ignore_path_prior: bool = False,
+    do_rename: bool = True,
+    do_move: bool = True,
+    target_dir_norm: str | None = None,
+    do_scrape: bool = False,
+    scrape_overwrite: bool = True,
     adapter_override: Any,
     job_id: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -537,6 +690,127 @@ def _preview_library_repair_impl(
             db.rollback()
         rules_by_type = classify.load_rules(db)
         templates = naming.resolve_templates(db)
+
+        # 纯「仅重新刮削」或「仅移动到指定目录（不改名）」快速路径：无需强制逐文件 TMDB/AI 识别
+        fast_scrape_only = (not do_rename) and (not do_move) and do_scrape
+        fast_direct_move_only = do_move and (not do_rename) and bool(target_dir_norm)
+        if fast_scrape_only or fast_direct_move_only:
+            summary = {
+                "same": 0,
+                "rename_only": 0,
+                "move": 0,
+                "merge": 0,
+                "scrape_only": 0,
+                "conflict": 0,
+                "needs_confirm": 0,
+            }
+            flat_items: list[dict[str, Any]] = []
+            existing_paths: dict[str, tuple[str, int]] = {f["full_path"]: (f["fid"], int(f["size"] or 0)) for f in files}
+            for f in files:
+                src_path = f["full_path"]
+                src_dir = posixpath.dirname(src_path)
+                if fast_scrape_only:
+                    dst_path = src_path
+                    action = "scrape_only"
+                    reason = "仅重新刮削（保留原文件名与目录位置，覆盖更新 NFO/海报）" if scrape_overwrite else "仅补齐缺失刮削（保留原文件名与目录位置）"
+                else:
+                    dst_path = applier.norm_join(str(target_dir_norm), f["name"])
+                    if dst_path == src_path:
+                        action = "scrape_only" if do_scrape else "same"
+                        reason = "已在目标目录内，仅执行重新刮削" if do_scrape else "已在目标目录内，无需移动"
+                    elif dst_path in existing_paths and existing_paths[dst_path][0] != f["fid"]:
+                        action = "conflict"
+                        reason = "目标目录已存在同名文件"
+                    else:
+                        action = "move"
+                        reason = f"仅移动至指定目录 {target_dir_norm}（保留原文件名）" + (" + 重新刮削" if do_scrape else "")
+                summary[action] += 1
+                flat_items.append(
+                    {
+                        "src_fid": f["fid"],
+                        "src_path": src_path,
+                        "dst_path": dst_path,
+                        "old_name": f["name"],
+                        "new_name": posixpath.basename(dst_path),
+                        "action": action,
+                        "media_type": media_type or "auto",
+                        "title": os.path.splitext(f["name"])[0],
+                        "year": None,
+                        "tmdb_id": None,
+                        "stage": "direct",
+                        "confidence": 1.0,
+                        "reason": reason,
+                        "size": f["size"],
+                        "selected": action in ("move", "scrape_only"),
+                    }
+                )
+
+            # 同批目标名重名冲突保护
+            dst_occ: dict[str, list[dict[str, Any]]] = {}
+            for entry in flat_items:
+                if entry["action"] == "move":
+                    nd = _norm_root(entry["dst_path"])
+                    dst_occ.setdefault(nd, []).append(entry)
+            for nd, occ in dst_occ.items():
+                if len(occ) >= 2:
+                    for entry in occ:
+                        summary["move"] -= 1
+                        summary["conflict"] += 1
+                        entry["action"] = "conflict"
+                        entry["selected"] = False
+                        entry["reason"] = f"目标名冲突：{len(occ)} 个源文件指向同一目标"
+
+            returned_items = flat_items[: max(200, capped_max)]
+            plan_log = operation_logs.write_operation_log(
+                db,
+                module="library_repair",
+                action="preview",
+                status="success",
+                trigger="manual",
+                target_type="library",
+                target_id=str(account_id_val),
+                target_name=scan_root,
+                summary=f"指定文件夹重整预览：{scan_root} 共 {len(flat_items)} 文件（移动 {summary['move']} / 仅刮削 {summary['scrape_only']} / 冲突 {summary['conflict']}）",
+                detail={
+                    "root": root_norm,
+                    "scope": scope_clean,
+                    "scan_root": scan_root,
+                    "account_id": account_id_val,
+                    "account_name": account_name_val,
+                    "include_variety": bool(include_variety),
+                    "skipped_variety": 0,
+                    "do_rename": bool(do_rename),
+                    "do_move": bool(do_move),
+                    "target_dir": target_dir_norm,
+                    "do_scrape": bool(do_scrape),
+                    "scrape_overwrite": bool(scrape_overwrite),
+                    "summary": summary,
+                    "item_total": len(flat_items),
+                    "items": returned_items,
+                },
+            )
+            db.flush()
+            plan_id_val = int(plan_log) if isinstance(plan_log, int) else (int(plan_log.id) if getattr(plan_log, "id", None) is not None else 0)
+            return {
+                "ok": True,
+                "plan_id": plan_id_val,
+                "root": root_norm,
+                "scope": scope_clean,
+                "account_id": account_id_val,
+                "account_name": account_name_val,
+                "include_variety": bool(include_variety),
+                "skipped_variety": 0,
+                "do_rename": bool(do_rename),
+                "do_move": bool(do_move),
+                "target_dir": target_dir_norm,
+                "do_scrape": bool(do_scrape),
+                "scrape_overwrite": bool(scrape_overwrite),
+                "total_scanned": len(files),
+                "item_total": len(flat_items),
+                "batches": [],
+                "items": returned_items,
+                "summary": summary,
+            }
 
         # 1. 逐文件识别
         analyzed: list[dict[str, Any]] = []
@@ -670,7 +944,7 @@ def _preview_library_repair_impl(
             key = norm_t or f"raw:{row['file']['fid']}"
             group_buckets.setdefault((mt, key), []).append(row)
 
-    summary = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "conflict": 0, "needs_confirm": 0}
+    summary = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "scrape_only": 0, "conflict": 0, "needs_confirm": 0}
     skipped_variety = 0
     batches: list[dict[str, Any]] = []
     flat_items: list[dict[str, Any]] = []
@@ -692,7 +966,7 @@ def _preview_library_repair_impl(
         a_cat = anchor["category_dir"]
         source_dirs: set[str] = set()
         batch_files: list[dict[str, Any]] = []
-        batch_stats = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "conflict": 0, "needs_confirm": 0}
+        batch_stats = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "scrape_only": 0, "conflict": 0, "needs_confirm": 0}
         target_dir_sample = ""
 
         # 判断是否多源目录合并
@@ -736,29 +1010,43 @@ def _preview_library_repair_impl(
                     action = "needs_confirm"
                     dst_path = src_path
                 else:
-                    rel_dir = "/".join(
-                        naming.derive_dir_parts(
-                            layout="auto",
-                            category=a_cat,
-                            folder_name=plan.folder_name,
-                            season_folder=plan.season_folder,
-                            source_parent_rel=m["parent_rel_from_root"],
+                    if not do_move:
+                        # 仅原地改名（不移动目录位置）
+                        dst_dir = src_dir
+                    elif target_dir_norm:
+                        # 移动到用户指定的自定义目标目录
+                        dst_dir = target_dir_norm
+                    else:
+                        rel_dir = "/".join(
+                            naming.derive_dir_parts(
+                                layout="auto",
+                                category=a_cat,
+                                folder_name=plan.folder_name,
+                                season_folder=plan.season_folder,
+                                source_parent_rel=m["parent_rel_from_root"],
+                            )
                         )
-                    )
-                    dst_dir = applier.norm_join(root_norm, rel_dir)
+                        dst_dir = applier.norm_join(root_norm, rel_dir)
                     target_dir_sample = dst_dir
-                    # R2-64: 显式纳入综艺时，仅整理目录、保留原文件名（完整保留沉浸版/加更版/抢鲜版/上下期语义，杜绝撞名）
-                    planned_file_name = f["name"] if is_variety_row else plan.file_name
+                    # R2-64: 显式纳入综艺或用户关闭「重新命名」时，保留原文件名
+                    planned_file_name = f["name"] if (is_variety_row or not do_rename) else plan.file_name
                     dst_path = applier.norm_join(dst_dir, planned_file_name)
-                    if not _is_within_root(dst_path, root_norm):
+                    dst_in_allowed = _is_within_root(dst_path, root_norm) or (
+                        bool(target_dir_norm) and _is_within_root(dst_path, str(target_dir_norm))
+                    )
+                    if not dst_in_allowed:
                         action = "needs_confirm"
                     elif dst_path == src_path:
-                        action = "same"
+                        if do_scrape:
+                            action = "scrape_only"
+                            item_reason = (item_reason + "；" if item_reason else "") + "路径已规范，将仅执行重新刮削"
+                        else:
+                            action = "same"
                     elif dst_path in existing_paths and existing_paths[dst_path][0] != f["fid"]:
                         action = "conflict"
                     elif dst_dir == src_dir:
                         action = "rename_only"
-                    elif is_multi_dir:
+                    elif is_multi_dir and not target_dir_norm:
                         action = "merge"
                     else:
                         action = "move"
@@ -780,7 +1068,7 @@ def _preview_library_repair_impl(
                 "confidence": round(m["confidence"], 3),
                 "reason": item_reason,
                 "size": f["size"],
-                "selected": action in ("rename_only", "move", "merge"),
+                "selected": action in ("rename_only", "move", "merge", "scrape_only"),
             }
             batch_files.append(item_entry)
             flat_items.append(item_entry)
@@ -835,7 +1123,7 @@ def _preview_library_repair_impl(
         target_type="library",
         target_id=str(account_id_val),
         target_name=scan_root,
-        summary=f"库内重整预览：{scan_root} 共 {len(flat_items)} 文件（移动 {summary['move'] + summary['merge']} / 改名 {summary['rename_only']} / 冲突 {summary['conflict']} / 待确认 {summary['needs_confirm']}）",
+        summary=f"库内重整预览：{scan_root} 共 {len(flat_items)} 文件（移动 {summary['move'] + summary['merge']} / 改名 {summary['rename_only']} / 仅刮削 {summary['scrape_only']} / 冲突 {summary['conflict']} / 待确认 {summary['needs_confirm']}）",
         detail={
             "root": root_norm,
             "scope": scope_clean,
@@ -844,6 +1132,11 @@ def _preview_library_repair_impl(
             "account_name": account_name_val,
             "include_variety": bool(include_variety),
             "skipped_variety": skipped_variety,
+            "do_rename": bool(do_rename),
+            "do_move": bool(do_move),
+            "target_dir": target_dir_norm,
+            "do_scrape": bool(do_scrape),
+            "scrape_overwrite": bool(scrape_overwrite),
             "summary": summary,
             "item_total": len(flat_items),
             "items": returned_items,
@@ -860,6 +1153,11 @@ def _preview_library_repair_impl(
         "account_name": account_name_val,
         "include_variety": bool(include_variety),
         "skipped_variety": skipped_variety,
+        "do_rename": bool(do_rename),
+        "do_move": bool(do_move),
+        "target_dir": target_dir_norm,
+        "do_scrape": bool(do_scrape),
+        "scrape_overwrite": bool(scrape_overwrite),
         "total_scanned": len(files),
         "item_total": len(flat_items),
         "batches": batches,
@@ -868,8 +1166,12 @@ def _preview_library_repair_impl(
     }
 
 
-def _validate_apply_items_within_root(actionable: list[dict[str, Any]], root_norm: str) -> None:
-    """D-48: 执行/提交前整体校验所有待操作项的 src_path 与 dst_path 必须位于 root 内，越界直接 400 不落 job 失败计数。"""
+def _validate_apply_items_within_root(
+    actionable: list[dict[str, Any]],
+    root_norm: str,
+    target_dir_norm: str | None = None,
+) -> None:
+    """D-48: 执行/提交前整体校验所有待操作项的 src_path 位于 root 内、dst_path 位于 root 或自定义 target_dir 内。"""
     from app.core.errors import bad_request
 
     for it in actionable:
@@ -884,10 +1186,13 @@ def _validate_apply_items_within_root(actionable: list[dict[str, Any]], root_nor
                 )
         if raw_dst:
             dst_norm = _norm_root(raw_dst)
-            if not _is_within_root(dst_norm, root_norm):
+            dst_ok = _is_within_root(dst_norm, root_norm) or (
+                bool(target_dir_norm) and _is_within_root(dst_norm, str(target_dir_norm))
+            )
+            if not dst_ok:
                 raise bad_request(
                     "LIBRARY_REPAIR_PATH_OUT_OF_ROOT",
-                    f"路径越界已拒绝：目标路径 {dst_norm} 不在根目录 {root_norm} 内",
+                    f"路径越界已拒绝：目标路径 {dst_norm} 不在根目录 {root_norm} 或目标目录 {target_dir_norm or '-'} 内",
                 )
 
 
@@ -897,40 +1202,54 @@ def apply_library_repair(
     plan_id: int | None = None,
     items: list[dict[str, Any]] | None = None,
     root: str = "/媒体库",
+    target_dir: str | None = None,
     account_id: int | None = None,
     account_name: str | None = None,
     dry_run: bool = False,
     cleanup_empty_dirs: bool = False,
     refresh_strm: bool = True,
     refresh_emby: bool = False,
+    do_scrape: bool | None = None,
+    scrape_overwrite: bool | None = None,
+    download_images: bool = True,
     force: bool = False,
     adapter_override: Any = None,
     job_id: str | None = None,
     cancel_event: threading.Event | None = None,
     max_consecutive_failures: int = _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT,
 ) -> dict[str, Any]:
-    """F-062 执行库内重整：串行 rename/move + 每条提交 + 驱动节流/429退避/连续失败熔断/目录查重缓存 + 写台账 + 重建 STRM。"""
+    """F-062 + v2.38.4 执行库内重整：支持独立或组合执行改名/移动/精准重刮削 + 重建 STRM + 外部媒体库刷新。"""
     from app.core.errors import bad_request
 
     started = time.monotonic()
     root_norm = _norm_root(root)
     plan_items: list[dict[str, Any]] = []
+    plan_target_dir: str | None = None
+    plan_do_scrape = False
+    plan_scrape_overwrite = True
     if plan_id:
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
         pdetail = json.loads(plan_row.detail_json or "{}")
         root_norm = _norm_root(pdetail.get("root") or root_norm)
+        plan_target_dir = pdetail.get("target_dir")
+        plan_do_scrape = bool(pdetail.get("do_scrape", False))
+        plan_scrape_overwrite = bool(pdetail.get("scrape_overwrite", True))
         account_id = account_id or pdetail.get("account_id")
         account_name = account_name or pdetail.get("account_name")
         plan_items = list(pdetail.get("items") or [])
     if items is not None:
         plan_items = list(items)
 
-    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge")]
+    target_dir_norm = _normalize_optional_target_dir(target_dir if target_dir is not None else plan_target_dir)
+    eff_do_scrape = plan_do_scrape if do_scrape is None else bool(do_scrape)
+    eff_scrape_overwrite = plan_scrape_overwrite if scrape_overwrite is None else bool(scrape_overwrite)
+
+    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge", "scrape_only")]
     if len(actionable) > 200 and not force:
         raise bad_request("LIBRARY_REPAIR_LIMIT_EXCEEDED", f"单次重整超过 200 个文件（当前 {len(actionable)}），请分批或显式传 force=true")
-    _validate_apply_items_within_root(actionable, root_norm)
+    _validate_apply_items_within_root(actionable, root_norm, target_dir_norm)
 
     with _REPAIR_LOCK:
         active_info = _ACTIVE_ROOTS.get(root_norm)
@@ -995,9 +1314,10 @@ def apply_library_repair(
         pacing_min, pacing_max = _DRIVE_WRITE_PACING.get(drive_type, _DEFAULT_WRITE_PACING)
         enable_pacing = (adapter_override is None) and (not dry_run)
 
-        # 按 rename_only → move → merge 顺序串行执行
-        order = {"rename_only": 1, "move": 2, "merge": 3}
+        # 按 rename_only → move → merge → scrape_only 顺序串行执行
+        order = {"rename_only": 1, "move": 2, "merge": 3, "scrape_only": 4}
         ordered = sorted(plan_items, key=lambda x: order.get(str(x.get("action") or ""), 9))
+        scrape_target_paths: list[str] = []
 
         # R2-64 执行端重名冲突二次校验：同一 dst_path 在批次中出现 >=2 次时全部拦截跳过，绝不允许覆盖丢数据
         batch_dst_counts: dict[str, int] = {}
@@ -1028,6 +1348,26 @@ def apply_library_repair(
             if act == "same":
                 unchanged += 1
                 continue
+            if act == "scrape_only":
+                done_actionable += 1
+                if dst_path:
+                    scrape_target_paths.append(dst_path)
+                if dry_run:
+                    planned += 1
+                else:
+                    executed_records.append(
+                        {
+                            "src_fid": src_fid,
+                            "dst_fid": src_fid,
+                            "src_path": src_path,
+                            "dst_path": dst_path or src_path,
+                            "old_name": posixpath.basename(src_path),
+                            "new_name": posixpath.basename(dst_path or src_path),
+                            "action": "scrape_only",
+                            "status": "scrape_queued",
+                        }
+                    )
+                continue
             if act not in ("rename_only", "move", "merge"):
                 skipped += 1
                 continue
@@ -1057,7 +1397,10 @@ def apply_library_repair(
             if not src_fid or not src_path or not dst_path or src_path == dst_path:
                 skipped += 1
                 continue
-            if not _is_within_root(src_path, root_norm) or not _is_within_root(dst_path, root_norm):
+            dst_allowed = _is_within_root(dst_path, root_norm) or (
+                bool(target_dir_norm) and _is_within_root(dst_path, str(target_dir_norm))
+            )
+            if not _is_within_root(src_path, root_norm) or not dst_allowed:
                 if dry_run:
                     skipped += 1
                 else:
@@ -1142,6 +1485,8 @@ def apply_library_repair(
                 existing_names.add(new_name)
                 consecutive_failures = 0
                 claimed_dst_paths.add(dst_path)
+                if eff_do_scrape:
+                    scrape_target_paths.append(dst_path)
                 executed_records.append(
                     {
                         "src_fid": src_fid,
@@ -1204,7 +1549,11 @@ def apply_library_repair(
             )
 
         strm_result: dict[str, Any] = {}
-        if refresh_strm and (moved + renamed) > 0 and not dry_run:
+        need_strm_rebuild = (not dry_run) and (
+            (refresh_strm and (moved + renamed) > 0)
+            or (eff_do_scrape and bool(scrape_target_paths) and refresh_strm)
+        )
+        if need_strm_rebuild:
             hb_apply.beat("refresh_strm", progress="正在刷新网盘缓存并重建 STRM...", done=done_actionable, total=total_actionable)
             _update_repair_job(
                 job_id,
@@ -1214,18 +1563,56 @@ def apply_library_repair(
                 moved=moved,
                 renamed=renamed,
                 failed=failed,
-                message="文件整理完成，正在刷新网盘缓存并重建 STRM...",
+                message="正在刷新网盘缓存并同步 STRM...",
             )
             try:
+                extra_dirs = [target_dir_norm] if target_dir_norm else None
                 strm_result = _refresh_cache_and_rebuild_strm(
                     db,
                     account_id=acc_id,
                     root_norm=root_norm,
+                    extra_refresh_dirs=extra_dirs,
                     trigger="library_repair",
                     adapter_override=adapter_override,
                 )
             except Exception as exc:
                 strm_result = {"ok": False, "error": str(exc)}
+
+        scrape_result: dict[str, Any] = {}
+        scraped_count = 0
+        if eff_do_scrape and scrape_target_paths and not dry_run and not cancelled_early:
+            hb_apply.beat("scrape", progress="正在精准重新刮削所选文件夹 NFO 与海报...", done=done_actionable, total=total_actionable)
+            _update_repair_job(
+                job_id,
+                stage="scrape",
+                done=done_actionable,
+                total=total_actionable,
+                moved=moved,
+                renamed=renamed,
+                failed=failed,
+                message=f"正在重新刮削所选文件夹（{len(scrape_target_paths)} 个目标）...",
+            )
+            try:
+                scrape_result = _run_scoped_strm_scrape(
+                    db,
+                    target_paths=scrape_target_paths,
+                    overwrite=eff_scrape_overwrite,
+                    download_images=download_images,
+                )
+                scraped_count = int(scrape_result.get("scraped") or 0)
+                if not scrape_result.get("ok") and scrape_result.get("message"):
+                    errors.append(f"重新刮削：{scrape_result.get('message')}")
+            except Exception as exc:
+                scrape_result = {"ok": False, "error": str(exc), "message": str(exc)}
+                errors.append(f"重新刮削异常：{exc}")
+
+        emby_refresh_result: dict[str, Any] = {}
+        if refresh_emby and not dry_run and ((moved + renamed + scraped_count) > 0):
+            hb_apply.beat("refresh_emby", progress="正在通知媒体服务器刷新...", done=done_actionable, total=total_actionable)
+            emby_refresh_result = _refresh_emby_targets(
+                db,
+                paths=scrape_target_paths or [r["dst_path"] for r in executed_records if r.get("dst_path")],
+            )
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
         suffix_tag = ""
@@ -1233,10 +1620,12 @@ def apply_library_repair(
             suffix_tag = "（已安全停止）"
         elif circuit_broken:
             suffix_tag = "（已触发连续失败熔断）"
+        scrape_ok = (not eff_do_scrape) or (not scrape_target_paths) or bool(scrape_result.get("ok", True))
+        scrape_part = f" / 刮削 {scraped_count}" if eff_do_scrape else ""
         summary_text = (
             f"库内重整预演完成：计划执行 {planned} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
             if dry_run
-            else f"库内重整完成{suffix_tag}：移动 {moved} / 改名 {renamed} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
+            else f"库内重整完成{suffix_tag}：移动 {moved} / 改名 {renamed}{scrape_part} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
         )
         batch_log = operation_logs.write_operation_log(
             db,
@@ -1245,7 +1634,7 @@ def apply_library_repair(
             status=(
                 "aborted"
                 if cancelled_early
-                else ("success" if (failed == 0 and not circuit_broken) else ("partial" if (moved + renamed + planned) > 0 else "failed"))
+                else ("success" if (failed == 0 and not circuit_broken and scrape_ok) else ("partial" if (moved + renamed + planned + scraped_count) > 0 else "failed"))
             ),
             trigger="manual",
             target_type="library",
@@ -1255,14 +1644,18 @@ def apply_library_repair(
             summary=summary_text,
             detail={
                 "root": root_norm,
+                "target_dir": target_dir_norm,
                 "account_id": acc_id,
                 "account_name": acc_name,
                 "plan_id": plan_id,
                 "dry_run": bool(dry_run),
+                "do_scrape": bool(eff_do_scrape),
+                "scrape_overwrite": bool(eff_scrape_overwrite),
                 "planned": planned,
                 "unchanged": unchanged,
                 "moved": moved,
                 "renamed": renamed,
+                "scraped": scraped_count,
                 "skipped": skipped,
                 "failed": failed,
                 "conflicts": conflicts,
@@ -1271,19 +1664,22 @@ def apply_library_repair(
                 "cleaned_empty_dirs": cleaned_dirs,
                 "records": executed_records,
                 "strm": strm_result,
+                "scrape": scrape_result,
+                "emby_refresh": emby_refresh_result,
                 "errors": errors[:30],
             },
         )
         db.commit()
         batch_id_val = int(batch_log) if isinstance(batch_log, int) else (int(batch_log.id) if getattr(batch_log, "id", None) is not None else 0)
         return {
-            "ok": failed == 0 and not cancelled_early and not circuit_broken,
+            "ok": failed == 0 and not cancelled_early and not circuit_broken and scrape_ok,
             "dry_run": bool(dry_run),
             "batch_id": batch_id_val,
             "planned": planned,
             "unchanged": unchanged,
             "moved": moved,
             "renamed": renamed,
+            "scraped": scraped_count,
             "skipped": skipped,
             "failed": failed,
             "conflicts": conflicts,
@@ -1291,6 +1687,8 @@ def apply_library_repair(
             "circuit_broken": circuit_broken,
             "cleaned_empty_dirs": cleaned_dirs,
             "strm": strm_result,
+            "scrape": scrape_result,
+            "emby_refresh": emby_refresh_result,
             "errors": errors[:30],
             "elapsed_ms": elapsed_ms,
         }
@@ -1311,11 +1709,21 @@ def submit_library_repair_preview_job(
     ai_enabled: bool = True,
     include_variety: bool = False,
     ignore_path_prior: bool = False,
+    do_rename: bool = True,
+    do_move: bool = True,
+    target_dir: str | None = None,
+    do_scrape: bool = False,
+    scrape_overwrite: bool = True,
     adapter_override: Any = None,
 ) -> dict[str, Any]:
     """提交异步后台预览任务到有界线程池，立即返回 job_id（避免同步长请求断联与假卡死）。"""
     from app.core.errors import bad_request, conflict
     from app.db.session import SessionLocal
+
+    if not do_rename and not do_move and not do_scrape:
+        raise bad_request("LIBRARY_REPAIR_NO_ACTION", "请至少勾选「重新命名」「移动位置」或「重新刮削」中的一项")
+    if do_move:
+        _normalize_optional_target_dir(target_dir)
 
     root_norm = _norm_root(root)
     scan_root, _ = _resolve_preview_scope(root_norm, scope)
@@ -1381,6 +1789,11 @@ def submit_library_repair_preview_job(
                     ai_enabled=ai_enabled,
                     include_variety=include_variety,
                     ignore_path_prior=ignore_path_prior,
+                    do_rename=do_rename,
+                    do_move=do_move,
+                    target_dir=target_dir,
+                    do_scrape=do_scrape,
+                    scrape_overwrite=scrape_overwrite,
                     adapter_override=adapter_override,
                     job_id=job_id,
                     cancel_event=cancel_ev,
@@ -1438,12 +1851,16 @@ def submit_library_repair_apply_job(
     plan_id: int | None = None,
     items: list[dict[str, Any]] | None = None,
     root: str = "/媒体库",
+    target_dir: str | None = None,
     account_id: int | None = None,
     account_name: str | None = None,
     dry_run: bool = False,
     cleanup_empty_dirs: bool = False,
     refresh_strm: bool = True,
     refresh_emby: bool = False,
+    do_scrape: bool | None = None,
+    scrape_overwrite: bool | None = None,
+    download_images: bool = True,
     force: bool = False,
     adapter_override: Any = None,
     max_consecutive_failures: int = _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT,
@@ -1454,22 +1871,25 @@ def submit_library_repair_apply_job(
 
     root_norm = _norm_root(root)
     plan_items: list[dict[str, Any]] = []
+    plan_target_dir: str | None = None
     if plan_id:
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
         pdetail = json.loads(plan_row.detail_json or "{}")
         root_norm = _norm_root(pdetail.get("root") or root_norm)
+        plan_target_dir = pdetail.get("target_dir")
         account_id = account_id or pdetail.get("account_id")
         account_name = account_name or pdetail.get("account_name")
         plan_items = list(pdetail.get("items") or [])
     if items is not None:
         plan_items = list(items)
 
-    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge")]
+    target_dir_norm = _normalize_optional_target_dir(target_dir if target_dir is not None else plan_target_dir)
+    actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge", "scrape_only")]
     if len(actionable) > 200 and not force:
         raise bad_request("LIBRARY_REPAIR_LIMIT_EXCEEDED", f"单次重整超过 200 个文件（当前 {len(actionable)}），请分批或显式传 force=true")
-    _validate_apply_items_within_root(actionable, root_norm)
+    _validate_apply_items_within_root(actionable, root_norm, target_dir_norm)
 
     with _REPAIR_LOCK:
         active_info = _ACTIVE_ROOTS.get(root_norm)
@@ -1525,12 +1945,16 @@ def submit_library_repair_apply_job(
                     plan_id=plan_id,
                     items=items_copy,
                     root=root_norm,
+                    target_dir=target_dir_norm,
                     account_id=account_id,
                     account_name=account_name,
                     dry_run=dry_run,
                     cleanup_empty_dirs=cleanup_empty_dirs,
                     refresh_strm=refresh_strm,
                     refresh_emby=refresh_emby,
+                    do_scrape=do_scrape,
+                    scrape_overwrite=scrape_overwrite,
+                    download_images=download_images,
                     force=force,
                     adapter_override=adapter_override,
                     job_id=job_id,

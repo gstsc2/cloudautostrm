@@ -21,6 +21,7 @@ import type {
   RenumberResult,
   RenumberResultItem,
   RenumberStrategy,
+  VarietyExtraPolicy,
 } from '@/types/monitorOrganize'
 
 const auth = useAuthStore()
@@ -33,9 +34,26 @@ const form = reactive({
   account_name: '',
   root: '/媒体库',
   strategy: 'slot' as RenumberStrategy,
+  extra_policy: 'same_season' as VarietyExtraPolicy,
+  extra_keywords_text: '',
   max_depth: 5,
   stop_after: 0,
 })
+
+function parseKeywordsInput(raw: string): string[] | null {
+  const items = String(raw || '')
+    .replace(/，/g, ',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return items.length > 0 ? items : null
+}
+
+const EXTRA_POLICY_LABELS: Record<VarietyExtraPolicy, string> = {
+  same_season: '同季保留（按策略分配集号/槽位）',
+  season00: '独立归入 Season 00（特别篇 S00E...）',
+  exclude: '排除跳过（保留原位置不改名）',
+}
 
 const STRATEGY_INFO: Record<
   RenumberStrategy,
@@ -204,6 +222,8 @@ async function handlePreview() {
         account_name: form.account_name.trim() || null,
         dry_run: true,
         strategy: form.strategy,
+        extra_policy: form.extra_policy,
+        extra_keywords: parseKeywordsInput(form.extra_keywords_text),
         max_depth: form.max_depth,
         stop_after: form.stop_after,
         async_mode: true,
@@ -231,6 +251,8 @@ async function confirmAndStartApply() {
         account_name: form.account_name.trim() || null,
         dry_run: false,
         strategy: form.strategy,
+        extra_policy: form.extra_policy,
+        extra_keywords: parseKeywordsInput(form.extra_keywords_text),
         max_depth: form.max_depth,
         stop_after: form.stop_after,
         async_mode: true,
@@ -381,6 +403,29 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- Issue #4：加更版 / 衍生版处理策略 -->
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">加更/衍生版处理策略（Issue #4）</label>
+          <select
+            v-model="form.extra_policy"
+            class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          >
+            <option value="same_season">同季保留（按策略分配集号/槽位）</option>
+            <option value="season00">归入 Season 00 特别篇（自动改 S00E... 并移入 Season 00）</option>
+            <option value="exclude">排除跳过（保留加更/花絮原文件不动）</option>
+          </select>
+        </div>
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">附加衍生关键词（可选，逗号分隔，追加到内置词表）</label>
+          <Input
+            v-model="form.extra_keywords_text"
+            placeholder="默认已内置：加更版,先导片,花絮,纯享版,未播版,彩蛋,番外等"
+            class="h-9 text-xs"
+          />
+        </div>
+      </div>
+
       <!-- 动态策略说明卡片 -->
       <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs space-y-1">
         <div class="font-medium text-[hsl(var(--foreground))]">{{ currentStrategyInfo.title }}</div>
@@ -431,7 +476,7 @@ onBeforeUnmount(() => {
               确认对目录「{{ form.root }}」真实重命名 {{ result.changed }} 个文件？
             </div>
             <p class="mt-0.5 opacity-90">
-              策略：{{ form.strategy === 'slot' ? 'Emby 槽位编号 (slot)' : '连续编号 (sequential)' }}，执行过程中会实时展示进度条与当前文件，可随时点「安全停止」。
+              策略：{{ form.strategy === 'slot' ? 'Emby 槽位编号 (slot)' : '连续编号 (sequential)' }} · 加更策略：{{ EXTRA_POLICY_LABELS[form.extra_policy] }}，执行过程中会实时展示进度条与当前文件，可随时点「安全停止」。
             </p>
           </div>
         </div>
@@ -455,6 +500,12 @@ onBeforeUnmount(() => {
           <span>扫描文件：{{ result.files_seen }}</span>
           <span class="font-medium text-emerald-600 dark:text-emerald-400">
             {{ result.dry_run ? '待改' : '已改' }}：{{ result.changed }}
+          </span>
+          <span v-if="result.moved_to_specials" class="font-medium text-sky-600 dark:text-sky-400">
+            归入 Season 00：{{ result.moved_to_specials }}
+          </span>
+          <span v-if="result.excluded" class="font-medium text-amber-600 dark:text-amber-400">
+            已排除：{{ result.excluded }}
           </span>
           <span>跳过：{{ result.skipped }}</span>
           <span v-if="result.failed" class="font-medium text-rose-600 dark:text-rose-400">失败：{{ result.failed }}</span>
@@ -483,9 +534,17 @@ onBeforeUnmount(() => {
               <td class="px-3 py-2 font-mono text-[hsl(var(--muted-foreground))]">{{ idx + 1 }}</td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))] max-w-[200px] truncate" :title="it.dir">{{ it.dir }}</td>
               <td class="px-3 py-2 font-mono text-[hsl(var(--muted-foreground))]">{{ it.old }}</td>
-              <td class="px-3 py-2 font-mono text-emerald-700 dark:text-emerald-300">{{ it.new }}</td>
+              <td class="px-3 py-2 font-mono text-emerald-700 dark:text-emerald-300">
+                <div>{{ it.new }}</div>
+                <div v-if="it.move_to_specials && it.dst_dir" class="text-[10px] text-sky-600 dark:text-sky-400">
+                  → {{ it.dst_dir }}
+                </div>
+              </td>
               <td class="px-3 py-2">
                 <span v-if="it.error" class="text-rose-600 dark:text-rose-400" :title="it.error">失败：{{ it.error }}</span>
+                <span v-else-if="it.action === 'excluded' || it.action === 'exclude'" class="text-amber-600 dark:text-amber-400">已排除</span>
+                <span v-else-if="it.move_to_specials && result.dry_run" class="text-sky-600 dark:text-sky-400">待移 Season 00</span>
+                <span v-else-if="it.move_to_specials" class="text-sky-600 dark:text-sky-400">已移 Season 00</span>
                 <span v-else-if="result.dry_run" class="text-[hsl(var(--muted-foreground))]">待改</span>
                 <span v-else class="text-emerald-600 dark:text-emerald-400">已改名</span>
               </td>

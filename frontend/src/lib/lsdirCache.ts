@@ -65,6 +65,14 @@ export function lsdirRefreshBadge(status?: DriveAccountLsdirCacheStatus | null):
       title,
     }
   }
+  if (status.status === 'paused') {
+    const pending = status.pending_dirs ? `，待续扫 ${status.pending_dirs}` : ''
+    return {
+      label: `扫盘已暂停（已保留断点·已扫 ${scanned} 目录${pending}）`,
+      className: 'border-transparent bg-amber-500/15 text-amber-700 dark:text-amber-300',
+      title,
+    }
+  }
   if (status.status === 'completed') {
     return {
       label: `缓存刷新完成（${scanned} 目录/${cached} 项·${formatDateTime(status.finished_at)}）`,

@@ -40,6 +40,96 @@ VARIETY_EPISODE_MODES = (
 )
 DEFAULT_VARIETY_EPISODE_MODE = VARIETY_EPISODE_MODE_PER_PERIOD
 
+# v2.38.4 (Issue #4): 综艺加更/衍生版处理策略
+VARIETY_EXTRA_POLICY_SAME_SEASON = "same_season"
+VARIETY_EXTRA_POLICY_SEASON00 = "season00"
+VARIETY_EXTRA_POLICY_EXCLUDE = "exclude"
+VARIETY_EXTRA_POLICIES = (
+    VARIETY_EXTRA_POLICY_SAME_SEASON,
+    VARIETY_EXTRA_POLICY_SEASON00,
+    VARIETY_EXTRA_POLICY_EXCLUDE,
+)
+DEFAULT_VARIETY_EXTRA_POLICY = VARIETY_EXTRA_POLICY_SAME_SEASON
+
+# 默认识别为「加更 / 衍生 / 特别篇」的关键词（正片、上/中/下、沉浸版、未删减、加长版、完整版 默认保留在正片季）
+DEFAULT_VARIETY_EXTRA_KEYWORDS: tuple[str, ...] = (
+    "加更版",
+    "加更",
+    "纯享版",
+    "纯享",
+    "超前企划",
+    "超前版",
+    "抢先版",
+    "抢鲜版",
+    "会员版",
+    "花絮版",
+    "花絮",
+    "番外",
+    "特辑",
+    "未播版",
+    "未播",
+    "彩蛋版",
+    "彩蛋",
+    "衍生",
+    "加料版",
+    "惊喜版",
+    "舞台版",
+    "精简版",
+    "陪看",
+    "先导片",
+)
+
+
+def normalize_variety_extra_policy(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in VARIETY_EXTRA_POLICIES else DEFAULT_VARIETY_EXTRA_POLICY
+
+
+def normalize_variety_extra_keywords(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace("，", ",").replace("\n", ",").split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(p or "").strip() for p in raw]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        if not p or len(p) > 40:
+            continue
+        low = p.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(p)
+    return out[:30]
+
+
+def is_variety_extra_file(
+    name: str,
+    *,
+    version_tag: str = "",
+    extra_keywords: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, str]:
+    """判断综艺文件是否属于「加更 / 衍生 / 特别篇」版本，返回 (命中, 命中关键词)。"""
+    keywords = list(DEFAULT_VARIETY_EXTRA_KEYWORDS)
+    for kw in normalize_variety_extra_keywords(extra_keywords):
+        if kw not in keywords:
+            keywords.append(kw)
+    vtag = str(version_tag or "").strip()
+    fname = str(name or "").strip()
+    vtag_low = vtag.lower()
+    fname_low = fname.lower()
+    for kw in keywords:
+        kl = kw.lower()
+        if vtag and (vtag_low == kl or kl in vtag_low):
+            return True, kw
+    for kw in keywords:
+        if kw.lower() in fname_low:
+            return True, kw
+    return False, ""
+
 # 排序用：上/中/下 依次，无分段排最后（同一期先出「上」再出「下」）
 PART_RANK = {"上": 0, "中": 1, "下": 2}
 VERSION_RANK = {"": 0, "先导片": 0, "抢先版": 1, "抢鲜版": 1, "加更版": 2, "沉浸版": 3, "未删减": 4, "加长版": 5}

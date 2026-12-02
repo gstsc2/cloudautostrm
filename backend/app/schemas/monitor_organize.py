@@ -150,6 +150,8 @@ class OrganizeTaskBase(BaseModel):
     period_tag: bool = True
     # F-149：综艺集号策略（None=继承全局）
     variety_episode_mode: str | None = Field(default=None, max_length=16)
+    variety_extra_policy: str | None = Field(default=None, max_length=16)
+    variety_extra_keywords: list[str] | None = None
     clean_empty_dirs: bool = False
     dedupe_policy: DedupePolicy = "off"
     move_sidecars: bool = False
@@ -187,6 +189,8 @@ class OrganizeTaskUpdateIn(BaseModel):
     ai_enabled: bool | None = None
     period_tag: bool | None = None
     variety_episode_mode: str | None = Field(default=None, max_length=16)
+    variety_extra_policy: str | None = Field(default=None, max_length=16)
+    variety_extra_keywords: list[str] | None = None
     clean_empty_dirs: bool | None = None
     dedupe_policy: DedupePolicy | None = None
     move_sidecars: bool | None = None
@@ -219,6 +223,8 @@ class OrganizeTaskOut(_Out):
     ai_enabled: bool
     period_tag: bool
     variety_episode_mode: str | None = None
+    variety_extra_policy: str | None = None
+    variety_extra_keywords: list[str] = Field(default_factory=list)
     clean_empty_dirs: bool = False
     dedupe_policy: str = "off"
     move_sidecars: bool = False

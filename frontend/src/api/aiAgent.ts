@@ -257,6 +257,10 @@ export interface WecomMenuResponse {
   default_buttons: Array<Record<string, any>>
   remote_buttons: Array<Record<string, any>> | null
   remote_error?: string | null
+  remote_unsupported?: boolean
+  remote_note?: string | null
+  local_synced_buttons?: Array<Record<string, any>> | null
+  local_synced_at?: string | null
 }
 
 export async function fetchWecomAgentMenu() {
@@ -265,7 +269,7 @@ export async function fetchWecomAgentMenu() {
 }
 
 export async function syncWecomAgentMenu(buttons?: Array<Record<string, any>>) {
-  const { data } = await http.post<{ ok: boolean; buttons: Array<Record<string, any>>; message: string }>(
+  const { data } = await http.post<{ ok: boolean; buttons: Array<Record<string, any>>; synced_at?: string | null; message: string }>(
     '/ai-agent/wecom/menu/sync',
     buttons ? { buttons } : {},
   )

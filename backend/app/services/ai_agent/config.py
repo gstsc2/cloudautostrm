@@ -33,6 +33,7 @@ AGENT_PROVIDER_PRESETS: list[dict[str, str]] = [
     {"id": "deepseek", "label": "DeepSeek 官方", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
     {"id": "openai", "label": "OpenAI 官方", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
     {"id": "opencode_zen", "label": "OpenCode Zen", "base_url": "https://opencode.ai/zen/v1", "model": "kimi-k2.5-free"},
+    {"id": "opencode_go", "label": "OpenCode Go", "base_url": "https://opencode.ai/zen/go/v1", "model": "deepseek-v4-flash"},
     {"id": "openrouter", "label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "anthropic/claude-sonnet-4"},
     {"id": "dashscope", "label": "阿里云百炼 (Qwen)", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus"},
     {"id": "siliconflow", "label": "硅基流动", "base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3"},

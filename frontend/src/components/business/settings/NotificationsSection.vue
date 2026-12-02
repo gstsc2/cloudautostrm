@@ -211,7 +211,12 @@ async function loadWecomMenu() {
   try {
     const res = await fetchWecomAgentMenu()
     wecomMenuData.value = res
-    const source = (res.remote_buttons && res.remote_buttons.length > 0 ? res.remote_buttons : res.default_buttons) || []
+    const source =
+      (res.remote_buttons && res.remote_buttons.length > 0
+        ? res.remote_buttons
+        : res.local_synced_buttons && res.local_synced_buttons.length > 0
+          ? res.local_synced_buttons
+          : res.default_buttons) || []
     wecomMenuJson.value = JSON.stringify(source, null, 2)
   } catch {
     // 忽略加载异常
@@ -1069,10 +1074,25 @@ const summary = computed(() => {
                 <div v-if="wecomMenuLoading" class="text-[11px] text-[hsl(var(--muted-foreground))]">正在读取企业微信线上菜单...</div>
                 <div v-else class="space-y-2">
                   <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                    <span class="text-[hsl(var(--muted-foreground))]">线上状态：</span>
+                    <span class="text-[hsl(var(--muted-foreground))]">菜单状态：</span>
                     <span v-if="wecomMenuData?.remote_buttons && wecomMenuData.remote_buttons.length > 0" class="text-emerald-600 dark:text-emerald-400 font-medium">
                       已配置 {{ wecomMenuData.remote_buttons.length }} 组一级菜单（{{ wecomMenuData.remote_buttons.map((b: any) => b.name).join(' / ') }}）
                     </span>
+                    <template v-else-if="wecomMenuData?.remote_unsupported">
+                      <span
+                        v-if="wecomMenuData?.local_synced_buttons && wecomMenuData.local_synced_buttons.length > 0"
+                        class="text-emerald-600 dark:text-emerald-400 font-medium"
+                      >
+                        已下发 {{ wecomMenuData.local_synced_buttons.length }} 组一级菜单（{{ wecomMenuData.local_synced_buttons.map((b: any) => b.name).join(' / ') }}）
+                      </span>
+                      <span class="text-[hsl(var(--muted-foreground))]">
+                        {{
+                          wecomMenuData?.local_synced_buttons && wecomMenuData.local_synced_buttons.length > 0
+                            ? '· 当前代理仅支持下发，不支持回查线上菜单'
+                            : (wecomMenuData.remote_note || '当前代理未转发 /cgi-bin/menu/get（常见于 MoviePilot 类代理），不影响点上方「一键同步默认菜单」下发')
+                        }}
+                      </span>
+                    </template>
                     <span v-else-if="wecomMenuData?.remote_error" class="text-amber-600 dark:text-amber-400">
                       查询失败：{{ wecomMenuData.remote_error }}
                     </span>
@@ -1081,7 +1101,13 @@ const summary = computed(() => {
 
                   <div class="grid gap-2 sm:grid-cols-3 text-[11px]">
                     <div
-                      v-for="(grp, gIdx) in (wecomMenuData?.default_buttons || [])"
+                      v-for="(grp, gIdx) in (
+                        (wecomMenuData?.remote_buttons && wecomMenuData.remote_buttons.length > 0
+                          ? wecomMenuData.remote_buttons
+                          : wecomMenuData?.local_synced_buttons && wecomMenuData.local_synced_buttons.length > 0
+                            ? wecomMenuData.local_synced_buttons
+                            : wecomMenuData?.default_buttons) || []
+                      )"
                       :key="gIdx"
                       class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-2.5 py-2"
                     >

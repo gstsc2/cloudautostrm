@@ -335,10 +335,17 @@ def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
     tmdb_episode = _as_int(vmeta.get("tmdb_episode"))
     is_variety_nfo = bool(vmeta.get("is_variety_tagged"))
 
-    # 综艺槽位（如 S01E0340.第3期.加更版）：必须拿真实期号 3 去查 TMDB，而 <episode> 仍写最终槽位号 340
+    # 综艺槽位（如 S01E0340.第3期.加更版）或 Season 00 特别篇（S00E0340）：
+    # 必须拿真实期号 3 去查 TMDB，而 <season>/<episode> 仍写最终落盘值（如 0 / 340）
     ep = _episode_details(details, season, tmdb_episode)
     if ep is None and tmdb_episode != episode:
         ep = _episode_details(details, season, episode)
+    original_season = _as_int(getattr(item, "original_season", None))
+    if ep is None and season == 0:
+        fallback_season = original_season if (original_season is not None and original_season > 0) else 1
+        ep = _episode_details(details, fallback_season, tmdb_episode)
+        if ep is None and tmdb_episode != episode:
+            ep = _episode_details(details, fallback_season, episode)
 
     episode_runtime = details.get("episode_run_time") if isinstance(details.get("episode_run_time"), list) else []
     show_runtime = _as_int(episode_runtime[0]) if episode_runtime else None

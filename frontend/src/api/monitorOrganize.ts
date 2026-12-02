@@ -9,6 +9,7 @@ import type {
   BatchOverridePayload,
   CategoryRules,
   CategoryRulesPayload,
+  EpisodeModeUpdatePayload,
   IdentifyCachePurgeResult,
   IdentifyCacheStats,
   IdentifyOverridePayload,
@@ -185,8 +186,9 @@ export async function fetchEpisodeMode() {
   return data
 }
 
-export async function updateEpisodeMode(mode: VarietyEpisodeMode) {
-  const { data } = await http.put<VarietyEpisodeModeOut>('/monitor-organize/episode-mode', { mode }, SILENT)
+export async function updateEpisodeMode(payloadOrMode: VarietyEpisodeMode | EpisodeModeUpdatePayload) {
+  const body = typeof payloadOrMode === 'string' ? { mode: payloadOrMode } : payloadOrMode
+  const { data } = await http.put<VarietyEpisodeModeOut>('/monitor-organize/episode-mode', body, SILENT)
   return data
 }
 

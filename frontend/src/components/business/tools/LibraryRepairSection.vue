@@ -69,6 +69,11 @@ const form = reactive({
   root: '/媒体库',
   scope: '',
   media_type: 'auto',
+  do_rename: true,
+  do_move: true,
+  target_dir: '',
+  do_scrape: false,
+  scrape_overwrite: true,
   use_tmdb: true,
   ai_enabled: true,
   include_variety: false,
@@ -91,6 +96,8 @@ const JOB_STAGE_LABELS: Record<string, string> = {
   apply: '整理文件',
   cleanup_dirs: '清理空目录',
   refresh_strm: '重建 STRM',
+  scrape: '定向重刮削',
+  refresh_emby: '刷新 Emby/媒体库',
   done: '已完成',
 }
 
@@ -111,14 +118,15 @@ function applyPreviewResultToView(res: LibraryRepairPreviewResult) {
 
 async function applyExecuteResultToView(res: LibraryRepairApplyResult) {
   applyResult.value = res
+  const scrapePart = typeof res.scraped === 'number' && res.scraped > 0 ? ` / 刮削 ${res.scraped}` : ''
   if ((res as any).cancelled) {
-    toast.info(`已安全停止（批次 #${res.batch_id}）：已完成移动 ${res.moved} / 改名 ${res.renamed}（可回滚）`)
+    toast.info(`已安全停止（批次 #${res.batch_id}）：已完成移动 ${res.moved} / 改名 ${res.renamed}${scrapePart}（可回滚）`)
   } else if ((res as any).circuit_broken) {
     toast.error(`已触发连续失败熔断（批次 #${res.batch_id}）：已完成 ${res.moved + res.renamed} / 失败 ${res.failed}`)
   } else if (res.ok) {
-    toast.success(`重整完成（批次 #${res.batch_id}）：移动 ${res.moved} / 改名 ${res.renamed}`)
+    toast.success(`重整完成（批次 #${res.batch_id}）：移动 ${res.moved} / 改名 ${res.renamed}${scrapePart}`)
   } else {
-    toast.error(`重整存在失败项（失败 ${res.failed} / 冲突 ${res.conflicts}）`)
+    toast.error(`重整存在失败项（失败 ${res.failed} / 冲突 ${res.conflicts}${res.scrape && res.scrape.ok === false ? ' / 刮削异常' : ''}）`)
   }
   await loadRuns()
 }
@@ -225,16 +233,17 @@ const previewResult = ref<LibraryRepairPreviewResult | null>(null)
 const planItems = ref<LibraryRepairPlanItem[]>([])
 const applyResult = ref<LibraryRepairApplyResult | null>(null)
 
-type ActionTab = 'all' | 'move' | 'merge' | 'rename_only' | 'conflict' | 'needs_confirm'
+type ActionTab = 'all' | 'move' | 'merge' | 'rename_only' | 'scrape_only' | 'conflict' | 'needs_confirm'
 const activeTab = ref<ActionTab>('all')
 
-const AUTO_SELECTABLE_ACTIONS = new Set<LibraryRepairAction>(['move', 'merge', 'rename_only'])
+const AUTO_SELECTABLE_ACTIONS = new Set<LibraryRepairAction>(['move', 'merge', 'rename_only', 'scrape_only'])
 const RISKY_ACTIONS = new Set<LibraryRepairAction>(['conflict', 'needs_confirm'])
 
 const ACTION_META: Record<LibraryRepairAction, { label: string; cls: string }> = {
   move: { label: '移动', cls: 'border-sky-500/35 bg-sky-500/12 text-sky-600 dark:text-sky-400' },
   merge: { label: '合并', cls: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-600 dark:text-indigo-400' },
   rename_only: { label: '仅改名', cls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
+  scrape_only: { label: '仅重刮削', cls: 'border-violet-500/35 bg-violet-500/12 text-violet-600 dark:text-violet-400' },
   conflict: { label: '冲突', cls: 'border-rose-500/35 bg-rose-500/12 text-rose-600 dark:text-rose-400' },
   needs_confirm: { label: '待确认', cls: 'border-amber-500/35 bg-amber-500/12 text-amber-600 dark:text-amber-400' },
   same: { label: '无需变动', cls: 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.5)] text-[hsl(var(--muted-foreground))]' },
@@ -246,6 +255,8 @@ function stageLabel(stage?: string): string {
     ai: 'AI 兜底',
     rule: '规则解析',
     manual: '人工纠正',
+    scrape: '定向重刮削',
+    move: '自定义移动',
     none: '未识别',
   }
   return map[String(stage || '').toLowerCase()] || stage || '-'
@@ -261,6 +272,7 @@ const tabCounts = computed(() => {
     move: s?.move ?? nonSameItems.value.filter((i) => i.action === 'move').length,
     merge: s?.merge ?? nonSameItems.value.filter((i) => i.action === 'merge').length,
     rename_only: s?.rename_only ?? nonSameItems.value.filter((i) => i.action === 'rename_only').length,
+    scrape_only: s?.scrape_only ?? nonSameItems.value.filter((i) => i.action === 'scrape_only').length,
     conflict: s?.conflict ?? nonSameItems.value.filter((i) => i.action === 'conflict').length,
     needs_confirm: s?.needs_confirm ?? nonSameItems.value.filter((i) => i.action === 'needs_confirm').length,
     same: s?.same ?? planItems.value.filter((i) => i.action === 'same').length,
@@ -278,17 +290,19 @@ const selectedBreakdown = computed(() => {
   let move = 0
   let merge = 0
   let renameOnly = 0
+  let scrapeOnly = 0
   let conflict = 0
   let needsConfirm = 0
   for (const it of selectedItems.value) {
     if (it.action === 'move') move++
     else if (it.action === 'merge') merge++
     else if (it.action === 'rename_only') renameOnly++
+    else if (it.action === 'scrape_only') scrapeOnly++
     else if (it.action === 'conflict') conflict++
     else if (it.action === 'needs_confirm') needsConfirm++
   }
   const skippedConflict = Math.max(0, tabCounts.value.conflict - conflict)
-  return { move, merge, renameOnly, conflict, needsConfirm, skippedConflict }
+  return { move, merge, renameOnly, scrapeOnly, conflict, needsConfirm, skippedConflict }
 })
 
 const hasRiskySelected = computed(
@@ -317,6 +331,10 @@ const isTruncated = computed(() => totalReportedItems.value > planItems.value.le
 
 async function handlePreview() {
   if (isBusy.value) return
+  if (!form.do_rename && !form.do_move && !form.do_scrape) {
+    toast.error('请至少勾选「重新命名」「移动位置」「重新刮削」中的一项操作')
+    return
+  }
   applyResult.value = null
   try {
     await previewJob.run(() =>
@@ -325,6 +343,11 @@ async function handlePreview() {
         root: form.root.trim() || '/媒体库',
         scope: form.scope.trim() || undefined,
         media_type: form.media_type,
+        do_rename: form.do_rename,
+        do_move: form.do_move,
+        target_dir: form.do_move ? form.target_dir.trim() || undefined : undefined,
+        do_scrape: form.do_scrape,
+        scrape_overwrite: form.scrape_overwrite,
         use_tmdb: form.use_tmdb,
         ai_enabled: form.ai_enabled,
         include_variety: form.include_variety,
@@ -364,11 +387,15 @@ async function confirmExecuteApply() {
         plan_id: previewResult.value!.plan_id,
         items: payloadItems,
         root: previewResult.value!.root,
+        target_dir: previewResult.value!.target_dir || (form.do_move ? form.target_dir.trim() || undefined : undefined),
         account_id: previewResult.value!.account_id,
         dry_run: false,
         cleanup_empty_dirs: form.cleanup_empty_dirs,
         refresh_strm: form.refresh_strm,
         refresh_emby: form.refresh_emby,
+        do_scrape: form.do_scrape,
+        scrape_overwrite: form.scrape_overwrite,
+        download_images: true,
         async_mode: true,
       }),
     )
@@ -609,6 +636,51 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 三大独立可选动作开关：重新命名 + 移动位置（含自定义目标目录）+ 重新刮削 -->
+      <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.25)] p-3 space-y-2.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium text-[hsl(var(--foreground))]">执行动作（三项可自由组合，至少勾选一项）</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">支持只重刮削、只原地改名、只移动位置或三合一</span>
+        </div>
+        <div class="grid gap-3 md:grid-cols-3">
+          <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.75)] p-2.5">
+            <input v-model="form.do_rename" type="checkbox" class="mt-0.5 rounded" />
+            <div class="min-w-0">
+              <div class="font-medium text-[hsl(var(--foreground))]">重新命名</div>
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">按 TMDB / AI 识别结果规范视频文件名</div>
+            </div>
+          </label>
+          <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.75)] p-2.5 space-y-2">
+            <label class="flex cursor-pointer items-start gap-2">
+              <input v-model="form.do_move" type="checkbox" class="mt-0.5 rounded" />
+              <div class="min-w-0">
+                <div class="font-medium text-[hsl(var(--foreground))]">移动位置</div>
+                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">归入标准媒体库目录，或移动到下方自定义目录</div>
+              </div>
+            </label>
+            <Input
+              v-if="form.do_move"
+              v-model="form.target_dir"
+              placeholder="自定义目标目录（留空=按标准媒体库归档）"
+              class="h-8 text-xs"
+            />
+          </div>
+          <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.75)] p-2.5 space-y-2">
+            <label class="flex cursor-pointer items-start gap-2">
+              <input v-model="form.do_scrape" type="checkbox" class="mt-0.5 rounded" />
+              <div class="min-w-0">
+                <div class="font-medium text-[hsl(var(--foreground))]">重新刮削（NFO + 海报）</div>
+                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">仅对本批次选中文件精准重刮削，不扫整库</div>
+              </div>
+            </label>
+            <label v-if="form.do_scrape" class="inline-flex cursor-pointer items-center gap-1.5 pl-5 text-[11px] text-[hsl(var(--muted-foreground))]">
+              <input v-model="form.scrape_overwrite" type="checkbox" class="rounded" />
+              强制覆盖已有 NFO 与海报/剧照
+            </label>
+          </div>
+        </div>
+      </div>
+
       <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
         <div class="flex flex-wrap items-center gap-4 text-xs text-[hsl(var(--foreground))]">
           <label class="inline-flex cursor-pointer items-center gap-1.5">
@@ -648,6 +720,7 @@ onBeforeUnmount(() => {
               { key: 'move', label: `移动 (${tabCounts.move})` },
               { key: 'merge', label: `合并 (${tabCounts.merge})` },
               { key: 'rename_only', label: `仅改名 (${tabCounts.rename_only})` },
+              { key: 'scrape_only', label: `仅重刮削 (${tabCounts.scrape_only})` },
               { key: 'conflict', label: `冲突 (${tabCounts.conflict})` },
               { key: 'needs_confirm', label: `待确认 (${tabCounts.needs_confirm})` },
             ] as Array<{ key: ActionTab; label: string }>)"
@@ -800,7 +873,7 @@ onBeforeUnmount(() => {
         <Button size="sm" variant="ghost" @click="applyResult = null">关闭</Button>
       </div>
 
-      <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+      <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
         <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-2.5">
           <div class="text-[11px] text-[hsl(var(--muted-foreground))]">移动</div>
           <div class="mt-0.5 text-base font-bold text-sky-500">{{ applyResult.moved }}</div>
@@ -808,6 +881,10 @@ onBeforeUnmount(() => {
         <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-2.5">
           <div class="text-[11px] text-[hsl(var(--muted-foreground))]">仅改名</div>
           <div class="mt-0.5 text-base font-bold text-emerald-500">{{ applyResult.renamed }}</div>
+        </div>
+        <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-2.5">
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">重刮削</div>
+          <div class="mt-0.5 text-base font-bold text-violet-500">{{ applyResult.scraped ?? 0 }}</div>
         </div>
         <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-2.5">
           <div class="text-[11px] text-[hsl(var(--muted-foreground))]">跳过</div>
@@ -829,6 +906,26 @@ onBeforeUnmount(() => {
 
       <div v-if="applyResult.strm && Object.keys(applyResult.strm).length" class="rounded-xl bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]">
         STRM 同步：新增 {{ applyResult.strm.added ?? applyResult.strm.added_files ?? 0 }} / 更新 {{ applyResult.strm.updated ?? applyResult.strm.updated_files ?? 0 }} / 清理 {{ applyResult.strm.removed ?? applyResult.strm.removed_files ?? 0 }} / 总计 {{ applyResult.strm.total_files ?? applyResult.strm.generated_files ?? 0 }}
+      </div>
+
+      <div
+        v-if="applyResult.scrape && Object.keys(applyResult.scrape).length"
+        class="rounded-xl px-3 py-2 text-[11px]"
+        :class="
+          applyResult.scrape.ok === false
+            ? 'border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+            : 'bg-violet-500/10 text-violet-700 dark:text-violet-300'
+        "
+      >
+        定向重刮削：匹配 {{ applyResult.scrape.matched ?? 0 }} / 完成 {{ applyResult.scrape.scraped ?? 0 }} / 失败 {{ applyResult.scrape.failed ?? 0 }}
+        <span v-if="applyResult.scrape.message">（{{ applyResult.scrape.message }}）</span>
+      </div>
+
+      <div
+        v-if="applyResult.emby_refresh && Object.keys(applyResult.emby_refresh).length"
+        class="rounded-xl bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+      >
+        媒体库刷新：触发 {{ applyResult.emby_refresh.triggered ?? 0 }} / 失败 {{ applyResult.emby_refresh.failed ?? 0 }}
       </div>
 
       <div
@@ -966,7 +1063,12 @@ onBeforeUnmount(() => {
             即将对根目录 <code class="font-mono text-[hsl(var(--foreground))]">{{ previewResult?.root }}</code> 执行以下操作：
           </p>
           <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 font-medium text-[hsl(var(--foreground))]">
-            移动 {{ selectedBreakdown.move }} / 合并 {{ selectedBreakdown.merge }} / 仅改名 {{ selectedBreakdown.renameOnly }} / 跳过冲突 {{ selectedBreakdown.skippedConflict }}
+            移动 {{ selectedBreakdown.move }} / 合并 {{ selectedBreakdown.merge }} / 仅改名 {{ selectedBreakdown.renameOnly }}
+            <span v-if="selectedBreakdown.scrapeOnly > 0"> / 仅重刮削 {{ selectedBreakdown.scrapeOnly }}</span>
+            / 跳过冲突 {{ selectedBreakdown.skippedConflict }}
+            <div v-if="form.do_scrape" class="mt-1 text-[11px] font-normal text-violet-600 dark:text-violet-400">
+              执行完成后将对所选 {{ selectedItems.length }} 项触发定向重刮削（{{ form.scrape_overwrite ? '覆盖已有 NFO/海报' : '仅补缺' }}）
+            </div>
           </div>
           <div
             v-if="hasRiskySelected"

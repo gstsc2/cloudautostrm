@@ -35,6 +35,7 @@ export async function patchDL302Config(payload: {
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | null
   dl2_prefer_cached_account?: boolean | null
   quark_download_api?: 'auto' | 'tv' | 'web' | null
+  quark_intranet_transport?: 'auto' | 'redirect' | 'proxy' | null
   quark_wan_streaming_enabled?: boolean | null
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
   dl2_url_token?: string | null

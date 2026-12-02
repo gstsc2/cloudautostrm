@@ -780,5 +780,501 @@ def test_drive_account_logs_and_agent_tools(db_session, monkeypatch):
     assert m_res["enabled"] is False
 
 
+def test_wecom_menu_moviepilot_proxy_404_graceful(db_session, monkeypatch):
+    """回归：MoviePilot 类企微代理未转发 /cgi-bin/menu/get 与 delete 时不误报 404 错误，且保留本地同步快照。"""
+    from app.services import wecom_agent
+
+    wecom_agent.save_wecom_agent_config(
+        db_session,
+        {
+            "enabled": True,
+            "corp_id": "ww_mp_test",
+            "agent_id": "1000006",
+            "corp_secret": "secret_mp_test",
+            "api_origin": "http://203.0.113.49:8080",
+        },
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(wecom_agent, "_get_wecom_access_token", lambda *a, **kw: "fake_tok")
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict | None = None):
+            self.status_code = status_code
+            self._body = body or {}
+            self.text = json.dumps(self._body)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._body
+
+    monkeypatch.setattr(wecom_agent.requests, "get", lambda url, **kw: _Resp(404))
+    monkeypatch.setattr(wecom_agent.requests, "post", lambda url, **kw: _Resp(200, {"errcode": 0, "errmsg": "ok"}))
+
+    # 1) 首次查询：menu/get 返回 404 → remote_unsupported=True 且无 remote_error
+    info1 = wecom_agent.get_wecom_agent_menu(db_session)
+    assert info1["ok"] is True
+    assert info1["remote_unsupported"] is True
+    assert info1["remote_error"] is None
+    assert "MoviePilot" in (info1["remote_note"] or "")
+    assert info1["local_synced_buttons"] is None
+
+    # 2) 下发菜单：menu/create 200 成功并写入本地快照
+    synced = wecom_agent.sync_wecom_agent_menu(db_session)
+    assert synced["ok"] is True
+    assert synced["synced_at"] and synced["synced_at"].endswith("Z")
+
+    # 3) 再次查询：仍识别为 remote_unsupported，但带回本地最近已同步菜单快照
+    info2 = wecom_agent.get_wecom_agent_menu(db_session)
+    assert info2["remote_unsupported"] is True
+    assert info2["remote_error"] is None
+    assert isinstance(info2["local_synced_buttons"], list) and len(info2["local_synced_buttons"]) == 3
+
+    # 4) 清空菜单遇到 404 给出友好中文提示而非原始 traceback
+    with pytest.raises(RuntimeError, match="未转发 /cgi-bin/menu/delete"):
+        wecom_agent.delete_wecom_agent_menu(db_session)
+
+
+def test_strm_sync_static_archive_skip_and_pause_checkpoint(db_session, tmp_path, monkeypatch):
+    """回归：80T 纯静态归档库支持手动安全暂停存断点续扫，且增量同步不再误回退重扫已完成静态库。"""
+    from app.services import dl302_strm, drive_account_lsdir_scan, drive_account_lsdir_static_state
+
+    # 1) 测试静态目录扫描支持手动 pause 存断点 + 下次自动从断点续扫完成
+    acc = DriveAccount(
+        name="115大库测试",
+        drive_type="115",
+        cookie="UID=1;CID=2;SEID=3",
+        config_json=json.dumps({"cookie": "UID=1;CID=2;SEID=3", "static_lsdir_cache_path": "/媒体库", "strm_scan_path": "/媒体库"}),
+        enabled=True,
+        runtime_status="active",
+    )
+    db_session.add(acc)
+    db_session.commit()
+    db_session.refresh(acc)
+
+    monkeypatch.setenv("XXM_TESTING", "1")
+    monkeypatch.setattr(drive_account_lsdir_scan, "SessionLocal", lambda: db_session)
+    # 防止测试内 close 关闭共享 db_session
+    orig_close = db_session.close
+    monkeypatch.setattr(db_session, "close", lambda: None)
+
+    ls_calls: list[str] = []
+
+    class _Fake115Adapter:
+        def ls_dir(self, fid: str, max_items: int = 0):
+            ls_calls.append(str(fid))
+            if str(fid) == "fid_root":
+                return {
+                    "data": {
+                        "list": [
+                            {"fid": "fid_d1", "file_name": "电影", "dir": True},
+                            {"fid": "fid_d2", "file_name": "剧集", "dir": True},
+                        ]
+                    }
+                }
+            if str(fid) == "fid_d1":
+                return {"data": {"list": [{"fid": "f1", "file_name": "A.mkv", "dir": False, "size": 100}]}}
+            if str(fid) == "fid_d2":
+                return {"data": {"list": [{"fid": "f2", "file_name": "B.mkv", "dir": False, "size": 200}]}}
+            return {"data": {"list": []}}
+
+    monkeypatch.setattr(drive_account_lsdir_scan, "_resolve_dir_fid", lambda ad, p: "fid_root")
+    cancel_ev = threading.Event()
+
+    def _pause_after_first(st, cur_path, pending_q):
+        if st.scanned_dirs >= 1:
+            cancel_ev.set()
+
+    scope = {
+        "cache_base_path": None,
+        "static_cache_base_path": "/媒体库",
+        "static_signature": "sig_80t",
+        "lsdir_signature": None,
+    }
+    target = drive_account_lsdir_scan.TargetPathSpec(full_path="/媒体库", recursive=True, is_static=True)
+
+    # 第一次扫描：扫完根目录（发现 电影/剧集 2 个待扫子目录）后触发安全暂停
+    st1 = drive_account_lsdir_scan._refresh_account_paths(
+        account_id=int(acc.id),
+        drive_type="115",
+        adapter=_Fake115Adapter(),
+        target_paths=[target],
+        lsdir_scope=scope,
+        progress_hook=_pause_after_first,
+        request_interval_sec=0.2,
+        cancel_event=cancel_ev,
+    )
+    assert st1.paused is True
+    assert st1.scanned_dirs == 1
+    assert st1.pending_dirs == 2
+    assert drive_account_lsdir_scan.scan_is_complete(st1, account_id=int(acc.id), drive_type="115") is False
+
+    cp_summary = drive_account_lsdir_static_state.get_lsdir_checkpoint_summary(int(acc.id), "115")
+    assert cp_summary is not None
+    assert cp_summary["status"] == "paused"
+    assert cp_summary["pending_dirs"] == 2
+
+    # 第二次扫描（无暂停信号）：命中静态断点续扫，不重复扫 fid_root，直接扫完 fid_d1 与 fid_d2
+    ls_calls.clear()
+    st2 = drive_account_lsdir_scan._refresh_account_paths(
+        account_id=int(acc.id),
+        drive_type="115",
+        adapter=_Fake115Adapter(),
+        target_paths=[target],
+        lsdir_scope=scope,
+        request_interval_sec=0.2,
+    )
+    assert st2.paused is False
+    assert st2.resumed_from_checkpoint is True
+    assert "fid_root" not in ls_calls
+    assert set(ls_calls) == {"fid_d1", "fid_d2"}
+    assert drive_account_lsdir_static_state.get_lsdir_checkpoint_summary(int(acc.id), "115") is None
+
+    # 2) 验证增量同步（mode="incremental"）对已完成首扫的静态归档库跳过重扫（不调用 refresh_drive_account_lsdir_paths）
+    update_dl302_setting(
+        db_session,
+        payload={
+            "strm_enabled": True,
+            "strm_root_dir": "/strm_80t_test",
+            "strm_prefix_url": "http://127.0.0.1:5115",
+        },
+    )
+    db_session.commit()
+
+    refresh_invoked: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        drive_account_lsdir_scan,
+        "refresh_drive_account_lsdir_paths",
+        lambda acc_id, **kw: (refresh_invoked.append((acc_id, str(kw.get("savepath")))), drive_account_lsdir_scan.ScanStats())[1],
+    )
+    inc_res = dl302_strm.run_strm_sync(
+        db_session,
+        mode="incremental",
+        account_ids=[int(acc.id)],
+        dry_run=True,
+        refresh_first=True,
+    )
+    assert inc_res["ok"] is True
+    assert refresh_invoked == []
+    assert "115大库测试" in (inc_res.get("skipped_static_accounts") or [])
+    monkeypatch.setattr(db_session, "close", orig_close)
+
+
+def test_cas_cloud139_rapid_upload_partinfos_and_error_surface():
+    """回归 1（CAS 移动 139）：/hcy/file/create 必带合规 partInfos（53.3GB 用 512MiB 分片且封顶 100 片），报错必透传原始 desc。"""
+    from app.services import cas_rapid_upload
+
+    # 1) 53.3 GB 蓝光原盘分片构造
+    size_53g = int(53.3 * 1024 * 1024 * 1024)
+    parts_53g = cas_rapid_upload._build_cloud139_part_infos(size_53g)
+    assert len(parts_53g) == 100
+    assert parts_53g[0]["partNumber"] == 1
+    assert parts_53g[0]["partSize"] == 512 * 1024 * 1024
+    assert parts_53g[0]["start"] == 0
+    assert parts_53g[0]["end"] == 512 * 1024 * 1024
+    assert parts_53g[0]["parallelHashCtx"]["partOffset"] == 0
+    assert parts_53g[1]["partNumber"] == 2
+    assert parts_53g[1]["parallelHashCtx"]["partOffset"] == 512 * 1024 * 1024
+
+    # 2) 普通 250 MB 文件使用 100 MiB 分片（共 3 片）
+    parts_250m = cas_rapid_upload._build_cloud139_part_infos(250 * 1024 * 1024)
+    assert len(parts_250m) == 3
+    assert [p["partSize"] for p in parts_250m] == [100 * 1024 * 1024, 100 * 1024 * 1024, 50 * 1024 * 1024]
+
+    # 3) 验证 _rapid_cloud139 真实发送 partInfos 且命中 rapidUpload 返回 matched=True
+    captured: list[dict] = []
+
+    class _Ok139Adapter:
+        is_active = True
+
+        def _ensure_authenticated(self):
+            return None
+
+        def get_fids(self, paths):
+            return [{"fid": "fid_dir_1"}]
+
+        def _personal_kd_post(self, path, payload, parent_fid):
+            captured.append({"path": path, "payload": payload, "parent_fid": parent_fid})
+            return {"fileId": "fid_53g_ok", "fileName": "Remux.mkv", "rapidUpload": True}
+
+    hashes = cas_rapid_upload.FileHashes(
+        size=size_53g,
+        md5="",
+        sha1="",
+        sha256="a" * 64,
+        pre_sha1="",
+        pre_md5="",
+        slice_md5="",
+    )
+    res_ok = cas_rapid_upload._rapid_cloud139(
+        _Ok139Adapter(),
+        parent_path="/cas/_legacy_casx/Movies",
+        file_name="Remux.mkv",
+        hashes=hashes,
+    )
+    assert res_ok.matched is True
+    assert res_ok.file_id == "fid_53g_ok"
+    assert len(captured) == 1
+    sent_payload = captured[0]["payload"]
+    assert isinstance(sent_payload.get("partInfos"), list) and len(sent_payload["partInfos"]) == 100
+    assert sent_payload["contentHash"] == "a" * 64
+    assert sent_payload["contentHashAlgorithm"] == "SHA256"
+
+    # 4) 上游报错时必须透传真实原因（不再吞成模糊未命中）
+    class _Fail139Adapter(_Ok139Adapter):
+        def _personal_kd_post(self, path, payload, parent_fid):
+            raise RuntimeError("分片列表不允许为空")
+
+    res_err = cas_rapid_upload._rapid_cloud139(
+        _Fail139Adapter(),
+        parent_path="/cas/_legacy_casx/Movies",
+        file_name="Remux.mkv",
+        hashes=hashes,
+    )
+    assert res_err.matched is False
+    assert "分片列表不允许为空" in res_err.reason
+
+
+def test_quark_intranet_transport_range_decision_and_config(db_session):
+    """回归 2（夸克 302 限速）：auto 下无界/超大 Range 强制窗口反代，小有界 Range 与 HEAD 保持 307；配置可保存。"""
+    from app.api.routes.dl2 import should_force_quark_windowed_proxy
+
+    # auto 模式
+    assert should_force_quark_windowed_proxy(None, is_head=False, transport_mode="auto")[0] is True
+    assert should_force_quark_windowed_proxy("bytes=0-", is_head=False, transport_mode="auto") == (True, "quark-unbounded-range-proxy")
+    assert should_force_quark_windowed_proxy("bytes=2000000000-", is_head=False, transport_mode="auto") == (True, "quark-unbounded-range-proxy")
+    assert should_force_quark_windowed_proxy("bytes=0-104857600", is_head=False, transport_mode="auto") == (True, "quark-large-range-proxy")
+    # <= 64 MiB 有界 Range 走 307
+    assert should_force_quark_windowed_proxy("bytes=0-1048575", is_head=False, transport_mode="auto") == (False, "")
+    assert should_force_quark_windowed_proxy("bytes=0-67108863", is_head=False, transport_mode="auto") == (False, "")
+    # HEAD 和 .m3u8 不走窗口反代
+    assert should_force_quark_windowed_proxy("bytes=0-", is_head=True, transport_mode="auto") == (False, "")
+    assert should_force_quark_windowed_proxy("bytes=0-", is_head=False, transport_mode="auto", is_m3u8=True) == (False, "")
+    # proxy / redirect 显式模式
+    assert should_force_quark_windowed_proxy("bytes=0-1023", is_head=False, transport_mode="proxy") == (True, "quark-forced-proxy")
+    assert should_force_quark_windowed_proxy("bytes=0-", is_head=False, transport_mode="redirect") == (False, "")
+
+    # 配置持久化与读取
+    update_dl302_setting(db_session, payload={"quark_intranet_transport": "proxy"})
+    db_session.commit()
+    dl2_redirect.invalidate_dl2_routing_policy_cache()
+    opts = dl2_redirect.get_dl2_playback_options(db_session)
+    assert opts["quark_intranet_transport"] == "proxy"
+    update_dl302_setting(db_session, payload={"quark_intranet_transport": "auto"})
+    db_session.commit()
+
+
+def test_reverse_proxy_listen_addr_parse_real_bind_and_conflict(db_session, monkeypatch):
+    """回归 3（反代 8097）：兼容 listen_addr ':PORT'、子线程真正监听可 TCP 连接，端口冲突时报 running=False + last_error。"""
+    import socket
+
+    # 1) 字段解析兼容 listen_addr / listen_port / enabled=False
+    assert dl2_reverse_proxy.parse_proxy_target_listen_addr({"listen_addr": ":8097", "enabled": True}) == ("0.0.0.0", 8097)
+    assert dl2_reverse_proxy.parse_proxy_target_listen_addr({"listen_addr": "127.0.0.1:8098", "enabled": True}) == ("127.0.0.1", 8098)
+    assert dl2_reverse_proxy.parse_proxy_target_listen_addr({"listen_port": 8099, "enabled": True}) == ("0.0.0.0", 8099)
+    assert dl2_reverse_proxy.parse_proxy_target_listen_addr({"listen_addr": ":8097", "enabled": False}) == ("", 0)
+
+    # 2) 找一个本机空闲高端口，验证子线程 uvicorn 真正 bind 且 TCP 可连
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    update_dl302_setting(
+        db_session,
+        payload={
+            "proxy_targets": [
+                {
+                    "id": "emby_test",
+                    "name": "Emby反代",
+                    "type": "emby",
+                    "target_url": "http://127.0.0.1:8096",
+                    "listen_addr": f"127.0.0.1:{free_port}",
+                    "path_offset": 0,
+                    "enabled": True,
+                }
+            ]
+        },
+    )
+    db_session.commit()
+
+    monkeypatch.setenv("REVERSE_PROXY_302_ENABLED", "1")
+    from app.db import session as db_session_mod
+
+    orig_close = db_session.close
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", lambda: db_session)
+
+    try:
+        st = dl2_reverse_proxy.reload_reverse_proxy()
+        assert st["enabled"] is True
+        assert st["running"] is True
+        assert st["last_error"] is None
+        assert len(st["listeners"]) == 1
+        assert st["listeners"][0]["port"] == free_port
+        assert st["listeners"][0]["listening"] is True
+
+        # 真实 TCP 连接确认不是假活
+        with socket.create_connection(("127.0.0.1", free_port), timeout=1.5) as conn:
+            assert conn is not None
+
+        # 3) 占用端口后重载，绝不能伪绿 running=True，必须落 last_error
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+            update_dl302_setting(
+                db_session,
+                payload={
+                    "proxy_targets": [
+                        {
+                            "id": "emby_busy",
+                            "name": "冲突端口",
+                            "type": "emby",
+                            "target_url": "http://127.0.0.1:8096",
+                            "listen_addr": f"127.0.0.1:{busy_port}",
+                            "path_offset": 0,
+                            "enabled": True,
+                        }
+                    ]
+                },
+            )
+            db_session.commit()
+            st_fail = dl2_reverse_proxy.reload_reverse_proxy()
+            assert st_fail["running"] is False
+            assert st_fail["last_error"]
+            assert st_fail["listeners"][0]["listening"] is False
+    finally:
+        monkeypatch.setenv("REVERSE_PROXY_302_ENABLED", "0")
+        dl2_reverse_proxy.reload_reverse_proxy()
+        monkeypatch.setattr(db_session, "close", orig_close)
+
+
+def test_issue6_sanitize_shareurl_cloud139_and_subdir_whitelist():
+    """回归（GitHub Issue #6 P0）：保留移动 139 #/w/i/... 必填分享路由与非空子目录 #/list/share/<fid>，不误裁为裸域名。"""
+    from app.services.task_share_links import sanitize_shareurl
+
+    assert (
+        sanitize_shareurl("https://yun.139.com/shareweb/#/w/i/2yA8NnRWUbpfj")
+        == "https://yun.139.com/shareweb/#/w/i/2yA8NnRWUbpfj"
+    )
+    assert (
+        sanitize_shareurl("https://yun.139.com/shareweb/#/w/i/2yA8NnRWUbpfj?fid=dir123")
+        == "https://yun.139.com/shareweb/#/w/i/2yA8NnRWUbpfj?fid=dir123"
+    )
+    assert (
+        sanitize_shareurl("https://h5.cloud.189.cn/share.html#/t/abc12345")
+        == "https://h5.cloud.189.cn/share.html#/t/abc12345"
+    )
+    assert (
+        sanitize_shareurl("https://pan.quark.cn/s/abc123#/list/share/fid999888")
+        == "https://pan.quark.cn/s/abc123#/list/share/fid999888"
+    )
+    assert (
+        sanitize_shareurl("https://115cdn.com/s/sw123#abcd")
+        == "https://115cdn.com/s/sw123#abcd"
+    )
+    # 空壳 #/list/share 与无意义锚点仍清洗掉
+    assert sanitize_shareurl("https://pan.quark.cn/s/abc123#/list/share") == "https://pan.quark.cn/s/abc123"
+    assert sanitize_shareurl("https://pan.quark.cn/s/abc123#top") == "https://pan.quark.cn/s/abc123"
+
+
+def test_issue3_opencode_go_session_header_and_anthropic_fallback():
+    """回归（GitHub Issue #3 OpenCode Go）：自动注入 x-opencode-session 头、自建中转 400 自愈重试及 Anthropic /messages 回退。"""
+    from app.services.monitor_organize import ai_provider
+
+    # 1) 直连 opencode.ai/zen/go/v1 主动携带稳定 x-opencode-session 与 UA
+    seen_headers: list[dict] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def json(self):
+            return self._body
+
+    def _ok_post(url, *, headers=None, json=None, timeout=None, allow_redirects=False):
+        seen_headers.append(dict(headers or {}))
+        return _Resp(200, {"model": "deepseek-v4-flash", "choices": [{"message": {"content": '{"ping":1}'}}]})
+
+    body, err, _meta = ai_provider.post_openai_compatible(
+        base_url="https://opencode.ai/zen/go/v1",
+        api_key="sk-test-go",
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        post_fn=_ok_post,
+    )
+    assert err == "" and body is not None
+    assert seen_headers[0].get("x-opencode-session", "").startswith("cloudautostrm-")
+    assert seen_headers[0].get("User-Agent", "").startswith("opencode/")
+
+    # 2) 自定义中转域名首次缺 x-opencode-session 返 400 MissingSessionID -> 自动补头重试成功
+    relay_calls: list[dict] = []
+
+    def _relay_post(url, *, headers=None, json=None, timeout=None, allow_redirects=False):
+        relay_calls.append(dict(headers or {}))
+        if "x-opencode-session" not in (headers or {}):
+            return _Resp(400, {"error": {"type": "MissingSessionID", "message": "Request is missing x-opencode-session"}})
+        return _Resp(200, {"model": "glm-5.3", "choices": [{"message": {"content": "ok"}}]})
+
+    body2, err2, meta2 = ai_provider.post_openai_compatible(
+        base_url="https://relay.example.com/v1",
+        api_key="sk-relay",
+        model="glm-5.3",
+        messages=[{"role": "user", "content": "hi"}],
+        post_fn=_relay_post,
+    )
+    assert err2 == "" and body2 is not None
+    assert len(relay_calls) == 2
+    assert "opencode_session_header" in meta2["adapted"]
+
+    # 3) OpenCode Go Anthropic /messages 回退（MiniMax/Claude 模型）
+    anth_urls: list[str] = []
+
+    def _anth_post(url, *, headers=None, json=None, timeout=None, allow_redirects=False):
+        anth_urls.append(url)
+        if url.endswith("/chat/completions"):
+            return _Resp(404, {"error": {"message": "This model uses Anthropic /v1/messages endpoint"}})
+        assert url.endswith("/messages")
+        assert headers.get("x-api-key") == "sk-go-anth"
+        assert headers.get("anthropic-version") == "2023-06-01"
+        assert "x-opencode-session" in headers
+        return _Resp(200, {"model": "minimax-m2.7", "content": [{"type": "text", "text": '{"ping":1}'}]})
+
+    body3, err3, meta3 = ai_provider.post_openai_compatible(
+        base_url="https://opencode.ai/zen/go/v1",
+        api_key="sk-go-anth",
+        model="minimax-m2.7",
+        messages=[{"role": "user", "content": "hi"}],
+        post_fn=_anth_post,
+    )
+    assert err3 == "" and body3 is not None
+    assert meta3["api_mode"] == "anthropic_messages"
+    assert body3["choices"][0]["message"]["content"] == '{"ping":1}'
+
+
+def test_issue5_quark_stats_metrics_snapshot():
+    """回归（GitHub Issue #5 L4）：dl2_stats 输出夸克 link_method / transport / window_bytes / fallback_total。"""
+    dl2_redirect.dl2_stats.record_quark_playback(api_source="tv", transport="302", fallback=False)
+    dl2_redirect.dl2_stats.record_quark_playback(api_source="web", transport="proxy", fallback=True)
+    dl2_redirect.dl2_stats.record_quark_window_bytes(8 * 1024 * 1024)
+    snap = dl2_redirect.dl2_stats.snapshot()
+    qm = snap.get("quark_metrics") or {}
+    assert qm["link_method"]["tv"] >= 1
+    assert qm["link_method"]["web"] >= 1
+    assert qm["transport"]["302"] >= 1
+    assert qm["transport"]["proxy"] >= 1
+    assert qm["window_bytes"] >= 8 * 1024 * 1024
+    assert qm["fallback_total"] >= 1
+
+
+
+
+
+
 
 

@@ -129,6 +129,8 @@ export type OrganizeTaskItem = {
   ai_enabled: boolean
   period_tag: boolean
   variety_episode_mode?: VarietyEpisodeMode | null
+  variety_extra_policy?: VarietyExtraPolicy | null
+  variety_extra_keywords?: string[] | null
   words_replace: string | null
   refresh_config: string | null
   enabled: boolean
@@ -164,6 +166,8 @@ export type OrganizeTaskPayload = {
   ai_enabled: boolean
   period_tag: boolean
   variety_episode_mode?: VarietyEpisodeMode | null
+  variety_extra_policy?: VarietyExtraPolicy | null
+  variety_extra_keywords?: string[] | null
   words_replace: string | null
   /**
    * 刷库钩子配置（JSON 字符串）。页面暂不提供编辑入口，且刻意不随保存提交：
@@ -175,11 +179,24 @@ export type OrganizeTaskPayload = {
 
 export type VarietyEpisodeMode = 'per_period' | 'per_file' | 'slot'
 
+export type VarietyExtraPolicy = 'same_season' | 'season00' | 'exclude'
+
 export type VarietyEpisodeModeOut = {
   mode: VarietyEpisodeMode
   source: string
   supported: string[]
   description: string
+  extra_policy?: VarietyExtraPolicy
+  extra_keywords?: string[]
+  supported_extra_policies?: string[]
+  default_extra_keywords?: string[]
+  extra_policy_description?: string
+}
+
+export type EpisodeModeUpdatePayload = {
+  mode?: VarietyEpisodeMode
+  extra_policy?: VarietyExtraPolicy
+  extra_keywords?: string[] | string
 }
 
 export type RenumberStrategy = 'slot' | 'sequential'
@@ -189,6 +206,8 @@ export type RenumberPayload = {
   account_name?: string | null
   dry_run: boolean
   strategy: RenumberStrategy
+  extra_policy?: VarietyExtraPolicy
+  extra_keywords?: string[] | null
   max_depth?: number
   max_dirs?: number
   stop_after?: number
@@ -197,10 +216,13 @@ export type RenumberPayload = {
 
 export type RenumberResultItem = {
   dir: string
+  dst_dir?: string
   old: string
   new: string
   fid: string
   dst_path: string
+  action?: 'rename' | 'move_specials' | 'exclude' | string
+  move_to_specials?: boolean
   error?: string
 }
 
@@ -208,11 +230,14 @@ export type RenumberResult = {
   ok: boolean
   dry_run: boolean
   strategy?: RenumberStrategy
+  extra_policy?: VarietyExtraPolicy
   root: string
   account_name: string
   dirs_scanned: number
   files_seen: number
   changed: number
+  moved_to_specials?: number
+  excluded?: number
   skipped: number
   failed: number
   cancelled?: boolean
@@ -227,6 +252,7 @@ export type RenumberJobStatus = {
   root: string
   account_name: string
   strategy: RenumberStrategy
+  extra_policy?: VarietyExtraPolicy
   dry_run: boolean
   status: 'running' | 'success' | 'failed' | 'cancelled' | string
   finished: boolean
@@ -238,6 +264,8 @@ export type RenumberJobStatus = {
   dirs_scanned: number
   files_seen: number
   changed: number
+  moved_to_specials?: number
+  excluded?: number
   skipped: number
   failed: number
   cancelled: boolean

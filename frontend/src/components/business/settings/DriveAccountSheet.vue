@@ -1065,7 +1065,20 @@ function handleSubmit() {
                 </div>
               </div>
 
-              <div v-for="field in currentDriveFields" :key="field.key" class="space-y-2">
+              <div v-for="(field, fieldIdx) in currentDriveFields" :key="field.key" class="space-y-2">
+                <!-- 路径类字段组前插入一次简明填写指南（动静分离避风控） -->
+                <div
+                  v-if="
+                    isPathField(field.key) &&
+                    currentDriveFields.findIndex((f) => isPathField(f.key)) === fieldIdx
+                  "
+                  class="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1"
+                >
+                  <div class="font-semibold text-[hsl(var(--foreground))]">💡 路径推荐填法（动静分离 · 防大库高频扫盘风控）</div>
+                  <div>• <b class="text-[hsl(var(--foreground))]">静态缓存路径</b>：填<b>已整理归档的大库</b>（如 <code>/媒体库</code>），仅首扫一次并支持断点续扫，日常不反复全扫；后续监控整理/迁移新片进该库时会自动秒刷单个目录并补出 STRM。</div>
+                  <div>• <b class="text-[hsl(var(--foreground))]">目录缓存路径</b>（动态）：只填<b>每天变动的追更/转存目录</b>（如 <code>/待整理</code>），不要把几十 T 归档大库放这里。</div>
+                  <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：填最终需要生成 <code>.strm</code> 给 Emby 播放的根目录（如 <code>/媒体库</code>），留空则沿用缓存路径。</div>
+                </div>
                 <label class="flex items-center justify-between text-sm text-[hsl(var(--muted-foreground))]">
                   <span>{{ field.label || field.key }}</span>
                   <a
