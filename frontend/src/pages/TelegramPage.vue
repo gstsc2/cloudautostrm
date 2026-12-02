@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { AlertTriangle, Bot, CheckCircle2, FileText, Globe, History, LogOut, MessageSquareCode, Radio, RefreshCw, Send, Shield, Users } from 'lucide-vue-next'
 import {
   fetchTelegramBotConfig,
@@ -35,8 +35,10 @@ import { NOTIFY_WRITE, TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 
-type TabKey = 'bot' | 'monitor' | 'captures' | 'logs'
+type TabKey = 'bot' | 'monitor' | 'captures'
+type CapturesSubTab = 'captures' | 'logs'
 
+const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE) || auth.permissions.includes(TASK_WRITE))
@@ -49,7 +51,31 @@ const activeProxySummary = computed(
 const activeProxySource = computed(() => botStatus.value?.proxy_source || monitorStatus.value?.proxy_source || 'direct')
 const isUsingGlobalProxy = computed(() => activeProxySource.value === 'outbound_proxy' || activeProxySource.value === 'env_proxy')
 
-const activeTab = ref<TabKey>('bot')
+function resolveInitialTab(qTab: unknown): TabKey {
+  const s = String(qTab || '')
+  if (s === 'monitor') return 'monitor'
+  if (s === 'captures' || s === 'logs') return 'captures'
+  return 'bot'
+}
+
+const activeTab = ref<TabKey>(resolveInitialTab(route.query.tab))
+const capturesSubTab = ref<CapturesSubTab>(String(route.query.tab || '') === 'logs' ? 'logs' : 'captures')
+
+function openLogsSub() {
+  activeTab.value = 'captures'
+  capturesSubTab.value = 'logs'
+}
+
+watch(
+  () => route.query.tab,
+  (val) => {
+    const s = String(val || '')
+    if (!s) return
+    activeTab.value = resolveInitialTab(s)
+    if (s === 'logs') capturesSubTab.value = 'logs'
+    else if (s === 'captures') capturesSubTab.value = 'captures'
+  },
+)
 const loading = ref(false)
 const botStatus = ref<TelegramBotStatus | null>(null)
 const monitorStatus = ref<TelegramUserMonitorStatus | null>(null)
@@ -420,16 +446,7 @@ onMounted(() => void loadAll())
             @click="activeTab = 'captures'"
           >
             <History class="h-4 w-4" />
-            <span>捕获记录与测试</span>
-          </button>
-          <button
-            type="button"
-            class="mp-tab shrink-0"
-            :class="{ 'mp-tab--active': activeTab === 'logs' }"
-            @click="activeTab = 'logs'"
-          >
-            <FileText class="h-4 w-4" />
-            <span>运行与诊断日志</span>
+            <span>捕获与诊断日志</span>
             <span
               v-if="failedLogCount > 0"
               class="ml-1 rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
@@ -501,7 +518,7 @@ onMounted(() => void loadAll())
           v-if="botStatus?.last_error"
           type="button"
           class="mt-1 flex items-center gap-1 text-left text-[11px] text-rose-600 hover:underline dark:text-rose-400"
-          @click="activeTab = 'logs'"
+          @click="openLogsSub"
         >
           <AlertTriangle class="h-3 w-3 shrink-0" />
           <span class="truncate">{{ botStatus.last_error_hint || botStatus.last_error }}</span>
@@ -553,7 +570,7 @@ onMounted(() => void loadAll())
       >
         <div class="flex flex-wrap items-center justify-between gap-2 font-medium">
           <span>{{ botTestResult.message }}</span>
-          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="activeTab = 'logs'">
+          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="openLogsSub">
             查看完整日志
           </button>
         </div>
@@ -571,7 +588,7 @@ onMounted(() => void loadAll())
             <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
             最近轮询失败：{{ botStatus.last_error_hint || botStatus.last_error }}
           </span>
-          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="activeTab = 'logs'">
+          <button type="button" class="text-[11px] underline opacity-80 hover:opacity-100" @click="openLogsSub">
             查看运行日志
           </button>
         </div>
@@ -751,8 +768,46 @@ onMounted(() => void loadAll())
       </div>
     </div>
 
-    <!-- Tab 3: Captures & Extract Test -->
-    <div v-else-if="activeTab === 'captures'" class="space-y-4 text-xs">
+    <!-- Tab 3: Captures & Diagnostic Logs (merged 4 -> 3 tabs) -->
+    <div v-else class="space-y-4 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="capturesSubTab === 'captures' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="capturesSubTab = 'captures'"
+          >
+            <History class="h-3.5 w-3.5" />
+            捕获记录与测试
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="capturesSubTab === 'logs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="capturesSubTab = 'logs'"
+          >
+            <FileText class="h-3.5 w-3.5" />
+            运行与诊断日志
+            <span
+              v-if="failedLogCount > 0"
+              class="rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
+            >
+              {{ failedLogCount }}
+            </span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="text-xs font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+          @click="router.push('/logs?module=telegram')"
+        >
+          前往统一日志中心查看全部 →
+        </button>
+      </div>
+
+      <template v-if="capturesSubTab === 'captures'">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
         <div class="flex items-center gap-2 text-sm font-semibold">
           <MessageSquareCode class="h-4 w-4 text-primary" />
@@ -810,11 +865,10 @@ onMounted(() => void loadAll())
           </tbody>
         </table>
       </div>
-    </div>
+      </template>
 
-    <!-- Tab 4: Runtime & Diagnostic Logs -->
-    <div v-else class="space-y-4 text-xs">
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
+      <!-- Runtime & Diagnostic Logs -->
+      <div v-else class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3">
           <div class="flex items-center gap-2 font-semibold text-sm">
             <FileText class="h-4 w-4 text-primary" />

@@ -46,6 +46,8 @@ import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
   initialMode?: 'repair' | 'variety_renumber'
+  initialAccountId?: number | null
+  initialPath?: string
 }>()
 
 const repairSubMode = ref<'repair' | 'variety_renumber'>(props.initialMode || 'repair')
@@ -65,8 +67,8 @@ const { data: accountsData } = useDriveAccountsQuery()
 const accounts = computed(() => (accountsData.value || []).filter((a) => a.enabled))
 
 const form = reactive({
-  account_id: null as number | null,
-  root: '/媒体库',
+  account_id: (props.initialAccountId ?? null) as number | null,
+  root: props.initialPath?.trim() || '/媒体库',
   scope: '',
   media_type: 'auto',
   do_rename: true,
@@ -83,6 +85,17 @@ const form = reactive({
   refresh_strm: true,
   refresh_emby: false,
 })
+
+watch(
+  () => [props.initialAccountId, props.initialPath] as const,
+  ([accId, dirPath]) => {
+    if (accId && accId > 0) form.account_id = accId
+    if (dirPath && dirPath.trim()) {
+      form.root = dirPath.trim()
+      form.scope = ''
+    }
+  },
+)
 
 // 后端运行态轮询（GET /api/library-repair/state）
 const remoteRunning = ref(false)

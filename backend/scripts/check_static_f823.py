@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from pathlib import Path
+import symtable
 import sys
 
 
@@ -118,6 +120,73 @@ def find_bare_datetime_stringify(root: Path) -> list[str]:
     return findings
 
 
+_BUILTINS_AND_SYNTHETIC: frozenset[str] = frozenset(dir(builtins)) | frozenset(
+    {
+        "__annotations__",
+        "__builtins__",
+        "__cached__",
+        "__class__",
+        "__classdict__",
+        "__conditional_annotations__",
+        "__doc__",
+        "__file__",
+        "__firstlineno__",
+        "__loader__",
+        "__name__",
+        "__package__",
+        "__path__",
+        "__spec__",
+        "__static_attributes__",
+    }
+)
+
+
+def _has_star_import(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return True
+    return False
+
+
+def _collect_module_defined_names(table: symtable.SymbolTable) -> set[str]:
+    defined: set[str] = set()
+    for sym in table.get_symbols():
+        if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace():
+            defined.add(sym.get_name())
+    return defined
+
+
+def find_undefined_names(root: Path) -> list[str]:
+    """F821 防回归静态检查：基于标准库 symtable 扫描全仓未定义全局/自由变量引用（防 NameError）。"""
+    findings: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        src = path.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(src, filename=str(path))
+            top_table = symtable.symtable(src, str(path), "exec")
+        except SyntaxError as exc:
+            findings.append(f"{path}:{exc.lineno or 0} syntax error: {exc.msg}")
+            continue
+        if _has_star_import(tree):
+            continue
+        module_defined = _collect_module_defined_names(top_table) | _BUILTINS_AND_SYNTHETIC
+
+        def _walk_table(tbl: symtable.SymbolTable, scope_chain: str) -> None:
+            for sym in tbl.get_symbols():
+                name = sym.get_name()
+                if name in module_defined:
+                    continue
+                # sym.is_referenced() + sym.is_global() 且既未在当前模块赋值/导入也不是内建符号 -> 真实 F821
+                if sym.is_referenced() and sym.is_global() and not sym.is_assigned() and not sym.is_imported():
+                    findings.append(f"{path} in {scope_chain} references undefined name '{name}'")
+            for child in tbl.get_children():
+                child_scope = f"{scope_chain}.{child.get_name()}" if scope_chain != "<module>" else child.get_name()
+                _walk_table(child, child_scope)
+
+        _walk_table(top_table, "<module>")
+    return findings
+
+
 def main() -> int:
     raw_args = sys.argv[1:]
     f823_only = "--f823-only" in raw_args
@@ -128,12 +197,17 @@ def main() -> int:
         for item in issues:
             print(f"[F823-SHADOW] {item}", file=sys.stderr)
         return 1
+    f821_issues = find_undefined_names(target)
+    if f821_issues:
+        for item in f821_issues:
+            print(f"[F821-UNDEFINED] {item}", file=sys.stderr)
+        return 1
     dt_issues = find_bare_datetime_stringify(target)
     if dt_issues:
         for item in dt_issues:
             print(f"[T15-BARE-DATETIME] {item}", file=sys.stderr)
         return 1
-    print(f"F823_STATIC_CHECK_OK ({target})")
+    print(f"F823_F821_STATIC_CHECK_OK ({target})")
     if f823_only:
         return 0
 

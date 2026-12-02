@@ -961,13 +961,13 @@ const allWidgetIds = computed(() => layout.order)
                 <span class="text-[12.5px] text-[hsl(var(--muted-foreground))]">· 轻触海报即可自动识别 TMDB 并一键追剧</span>
               </div>
 
-              <div class="flex items-center gap-3">
-                <div v-if="categories.length > 1" class="hidden items-center gap-0.5 rounded-full bg-[var(--apple-recessed)] p-[3px] sm:inline-flex">
+              <div class="flex max-w-full items-center gap-2.5 sm:gap-3">
+                <div v-if="categories.length > 1" class="flex max-w-[calc(100vw-8.5rem)] items-center gap-0.5 overflow-x-auto rounded-full bg-[var(--apple-recessed)] p-[3px] no-scrollbar sm:max-w-none">
                   <button
                     v-for="cat in categories.slice(0, 4)"
                     :key="cat.key"
                     type="button"
-                    class="rounded-full px-3.5 py-1 text-[12px] font-medium transition cursor-pointer"
+                    class="shrink-0 rounded-full px-3 py-1 text-[12px] font-medium transition cursor-pointer sm:px-3.5"
                     :class="hotCategory === cat.key
                       ? 'bg-[var(--apple-pill-active)] text-[hsl(var(--foreground))] font-semibold shadow-sm'
                       : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
@@ -978,7 +978,7 @@ const allWidgetIds = computed(() => layout.order)
                 </div>
                 <button
                   type="button"
-                  class="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--apple-gold)] transition hover:opacity-80 cursor-pointer"
+                  class="inline-flex shrink-0 items-center gap-1 text-[13px] font-medium text-[var(--apple-gold)] transition hover:opacity-80 cursor-pointer"
                   @click="router.push('/discover')"
                 >
                   <span>查看全部</span>
@@ -1010,7 +1010,7 @@ const allWidgetIds = computed(() => layout.order)
 
                   <div
                     v-if="item.rating?.value"
-                    class="absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-full bg-black/58 px-2.5 py-0.5 text-[11px] font-semibold text-[#f3cc7c] tabular-nums"
+                    class="absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/44 px-2.5 py-0.5 text-[11px] font-semibold text-[#f3cc7c] tabular-nums backdrop-blur-md"
                   >
                     <Star class="h-2.5 w-2.5 fill-[#f3cc7c] text-[#f3cc7c]" />
                     <span>{{ item.rating.value }}</span>
@@ -1024,17 +1024,23 @@ const allWidgetIds = computed(() => layout.order)
                     <Check class="h-3.5 w-3.5" />
                   </div>
 
-                  <div class="absolute inset-0 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/10 to-transparent p-2.5 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
-                    <button
-                      type="button"
-                      class="inline-flex h-8 w-full items-center justify-center gap-1 rounded-full bg-white/95 px-2.5 text-xs font-semibold text-[#1d1d1f] shadow-lg transition hover:bg-white disabled:opacity-60 cursor-pointer"
-                      :disabled="resolvingHotId === String(item.id || '')"
-                      @click.stop="handleAddFromDouban(item)"
-                    >
-                      <Loader2 v-if="resolvingHotId === String(item.id || '')" class="h-3.5 w-3.5 animate-spin" />
-                      <component v-else :is="itemTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
-                      <span>{{ resolvingHotId === String(item.id || '') ? '识别中' : (itemTracked(item) ? '编辑任务' : '一键追剧') }}</span>
-                    </button>
+                  <!-- Poster-bleed frosted glass bar + solid high-contrast CTA -->
+                  <div class="absolute inset-x-0 bottom-0 flex items-end bg-gradient-to-t from-black/55 via-black/15 to-transparent p-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+                    <div class="glass-poster-bar flex w-full items-center gap-2 rounded-[14px] p-1.5">
+                      <span class="hidden min-w-0 flex-1 truncate pl-1.5 text-[11px] font-medium opacity-90 sm:block">
+                        {{ item.year || '热播中' }}
+                      </span>
+                      <button
+                        type="button"
+                        class="glass-cta-solid inline-flex h-8 w-full shrink-0 items-center justify-center gap-1 rounded-full px-3 text-[12px] font-semibold transition active:scale-[0.98] disabled:opacity-60 cursor-pointer sm:w-auto"
+                        :disabled="resolvingHotId === String(item.id || '')"
+                        @click.stop="handleAddFromDouban(item)"
+                      >
+                        <Loader2 v-if="resolvingHotId === String(item.id || '')" class="h-3.5 w-3.5 animate-spin" />
+                        <component v-else :is="itemTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
+                        <span>{{ resolvingHotId === String(item.id || '') ? '识别中' : (itemTracked(item) ? '编辑' : '追剧') }}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 

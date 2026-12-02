@@ -1,17 +1,38 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { Save, Loader2, RefreshCw, Search, CalendarCheck } from 'lucide-vue-next'
+import { Save, Loader2, RefreshCw, Search, CalendarCheck, KeyRound } from 'lucide-vue-next'
+import HdhiveAccountSection from '@/components/business/settings/system/HdhiveAccountSection.vue'
 import { useToast } from '@/composables/useToast'
 import { useResourceSearchSourcesQuery } from '@/hooks/queries/settings'
 import { usePatchResourceSearchSourceMutation } from '@/hooks/mutations/settings'
 import { checkinJuyingSource, checkinRe0Source } from '@/api/resourceSearch'
 import type { ResourceSearchSourceKey } from '@/types/resourceSearch'
 
+const route = useRoute()
+const router = useRouter()
 const { toast } = useToast()
+
+const activeSubTab = ref<'sources' | 'hdhive'>(String(route.query.sub || '') === 'hdhive' ? 'hdhive' : 'sources')
+watch(
+  () => route.query.sub,
+  (val) => {
+    if (String(val || '') === 'hdhive') activeSubTab.value = 'hdhive'
+    else if (String(val || '') === 'sources') activeSubTab.value = 'sources'
+  },
+)
+
+function selectSubTab(next: 'sources' | 'hdhive') {
+  activeSubTab.value = next
+  void router.replace({
+    path: route.path,
+    query: { ...route.query, section: 'resource_search', sub: next === 'hdhive' ? 'hdhive' : undefined },
+  })
+}
 
 const { data: rsData, isLoading, isFetching, refetch } = useResourceSearchSourcesQuery()
 const mutation = usePatchResourceSearchSourceMutation()
@@ -268,24 +289,49 @@ async function handleRe0Checkin() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-6">
-    <div class="flex items-center justify-between">
+  <div class="mx-auto max-w-3xl space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索</h2>
-        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">配置资源搜索来源与服务端点</p>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索与 HDHive</h2>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">统一管理盘搜源、聚影 / RE0 搜索站点与 HDHive 多账号签到</p>
       </div>
-      <Button
-        variant="outline"
-        size="sm"
-        title="刷新资源搜索配置"
-        :disabled="refreshing || isFetching"
-        @click="handleRefresh"
-      >
-        <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
-      </Button>
+      <div class="flex items-center gap-2">
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="activeSubTab === 'sources' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectSubTab('sources')"
+          >
+            <Search class="h-3 w-3" />
+            搜索源配置
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="activeSubTab === 'hdhive' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectSubTab('hdhive')"
+          >
+            <KeyRound class="h-3 w-3" />
+            HDHive 账号
+          </button>
+        </div>
+        <Button
+          v-if="activeSubTab === 'sources'"
+          variant="outline"
+          size="sm"
+          title="刷新资源搜索配置"
+          :disabled="refreshing || isFetching"
+          @click="handleRefresh"
+        >
+          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
+        </Button>
+      </div>
     </div>
 
-    <div v-if="isLoading" class="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
+    <HdhiveAccountSection v-if="activeSubTab === 'hdhive'" />
+
+    <div v-else-if="isLoading" class="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
       <Loader2 class="h-4 w-4 animate-spin" /> 加载中...
     </div>
 

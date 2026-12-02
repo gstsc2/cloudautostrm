@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import {
   Activity,
+  BarChart3,
   Save,
   FolderOpen,
   FolderOutput,
@@ -37,6 +38,7 @@ import {
   History,
   ShieldAlert,
   GitCompareArrows,
+  Wrench,
 } from 'lucide-vue-next'
 import ThreeWayReconcileCard from './ThreeWayReconcileCard.vue'
 import StrmDirectoryPreviewCard from './StrmDirectoryPreviewCard.vue'
@@ -106,6 +108,7 @@ import {
 import Dl302CasTaskDialog from './Dl302CasTaskDialog.vue'
 import LongJobProgressBar from '@/components/common/LongJobProgressBar.vue'
 import PlaybackQualityTab from '@/components/business/playback/PlaybackQualityTab.vue'
+import PlaybackTelemetryTab from '@/components/business/playback/PlaybackTelemetryTab.vue'
 import { useLongJob } from '@/composables/useLongJob'
 import type { DL302Config, DL302CASTask, DL302SkippedAccount, DL302SupportedAccount, DL302SupportedDriver, DL302StrmGenerateResult, ProxyTarget } from '@/types/dl302'
 
@@ -114,16 +117,87 @@ const { toast } = useToast()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
-const TABS = [
-  { key: 'cas', label: 'CAS 管理', icon: Database },
-  { key: 'proxy', label: '反代设置', icon: Server },
-  { key: 'dl302', label: '302 设置与加速', icon: Globe },
+type Dl302TabKey = 'strm' | 'dl302' | 'telemetry' | 'sessions' | 'quality' | 'cas' | 'proxy'
+type PrimaryTabKey = 'strm' | 'dl302' | 'analytics' | 'advanced'
+
+const PRIMARY_TABS: ReadonlyArray<{ key: PrimaryTabKey; label: string; icon: any }> = [
   { key: 'strm', label: 'STRM 运维', icon: FileCode2 },
+  { key: 'dl302', label: '302 直链与加速', icon: Globe },
+  { key: 'analytics', label: '播放分析', icon: BarChart3 },
+  { key: 'advanced', label: '进阶工具（CAS / 反代）', icon: Wrench },
+]
+
+const ANALYTICS_SUB_TABS: ReadonlyArray<{ key: 'telemetry' | 'sessions' | 'quality'; label: string; icon: any }> = [
+  { key: 'telemetry', label: '播放统计', icon: BarChart3 },
   { key: 'sessions', label: '播放日志', icon: History },
-  { key: 'quality', label: '质量', icon: Activity },
-] as const
-const activeTab = ref<'cas' | 'proxy' | 'dl302' | 'strm' | 'sessions' | 'quality'>('strm')
-const strmSubTab = ref<'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile'>('preview')
+  { key: 'quality', label: '播放质量', icon: Activity },
+]
+
+const ADVANCED_SUB_TABS: ReadonlyArray<{ key: 'cas' | 'proxy'; label: string; icon: any }> = [
+  { key: 'cas', label: 'CAS 秒传管理', icon: Database },
+  { key: 'proxy', label: '播放器反代', icon: Server },
+]
+
+type StrmSubTabKey = 'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile'
+type StrmGroupKey = 'sync_group' | 'health_group' | 'config_group'
+const STRM_SUB_KEYS: readonly string[] = ['sync', 'preview', 'health', 'reconcile', 'config', 'migrate']
+
+const DL302_TAB_KEYS: readonly string[] = ['strm', 'dl302', 'telemetry', 'sessions', 'quality', 'cas', 'proxy']
+const route = useRoute()
+const activeTab = ref<Dl302TabKey>('strm')
+const lastAnalyticsSub = ref<'telemetry' | 'sessions' | 'quality'>('telemetry')
+const lastAdvancedSub = ref<'cas' | 'proxy'>('cas')
+const strmSubTab = ref<StrmSubTabKey>(
+  STRM_SUB_KEYS.includes(String(route.query.sub || '')) ? (String(route.query.sub) as StrmSubTabKey) : 'sync',
+)
+const lastStrmSync = ref<'sync' | 'preview'>('sync')
+const lastStrmHealth = ref<'health' | 'reconcile'>('health')
+const lastStrmConfig = ref<'config' | 'migrate'>('config')
+
+const activeStrmGroup = computed<StrmGroupKey>(() => {
+  if (strmSubTab.value === 'sync' || strmSubTab.value === 'preview') return 'sync_group'
+  if (strmSubTab.value === 'health' || strmSubTab.value === 'reconcile') return 'health_group'
+  return 'config_group'
+})
+
+function selectStrmSubTab(sub: StrmSubTabKey) {
+  strmSubTab.value = sub
+  if (sub === 'sync' || sub === 'preview') lastStrmSync.value = sub
+  else if (sub === 'health' || sub === 'reconcile') lastStrmHealth.value = sub
+  else lastStrmConfig.value = sub
+}
+
+function selectStrmGroup(group: StrmGroupKey) {
+  if (group === 'sync_group') selectStrmSubTab(lastStrmSync.value)
+  else if (group === 'health_group') selectStrmSubTab(lastStrmHealth.value)
+  else selectStrmSubTab(lastStrmConfig.value)
+}
+
+watch(
+  () => route.query.sub,
+  (val) => {
+    const sub = String(val || '')
+    if (STRM_SUB_KEYS.includes(sub)) {
+      selectStrmSubTab(sub as StrmSubTabKey)
+    }
+  },
+)
+
+const activePrimaryTab = computed<PrimaryTabKey>(() => {
+  if (activeTab.value === 'strm' || activeTab.value === 'dl302') return activeTab.value
+  if (activeTab.value === 'telemetry' || activeTab.value === 'sessions' || activeTab.value === 'quality') return 'analytics'
+  return 'advanced'
+})
+
+function handlePrimaryTabSelect(key: PrimaryTabKey) {
+  if (key === 'strm' || key === 'dl302') {
+    handleTabSelect(key)
+  } else if (key === 'analytics') {
+    handleTabSelect(lastAnalyticsSub.value)
+  } else {
+    handleTabSelect(lastAdvancedSub.value)
+  }
+}
 
 // F-053: 会话化播放申请日志
 const sessionsLoading = ref(false)
@@ -246,14 +320,37 @@ async function handleStrmReconcile(dryRun: boolean) {
   }
 }
 
-function handleTabSelect(key: 'cas' | 'proxy' | 'dl302' | 'strm' | 'sessions' | 'quality') {
+function handleTabSelect(key: Dl302TabKey) {
   activeTab.value = key
+  if (key === 'telemetry' || key === 'sessions' || key === 'quality') {
+    lastAnalyticsSub.value = key
+  } else if (key === 'cas' || key === 'proxy') {
+    lastAdvancedSub.value = key
+  }
   if (key === 'dl302') {
     void loadAccelStats()
     void loadDl2Stats()
   } else if (key === 'sessions') loadPlaybackSessions()
   else if (key === 'cas') loadCasEngine()
 }
+
+/** 支持 /dl302?tab=xxx 深链（同时兼容旧 7 Tab 键名与新 4 主 Tab + sub 参数） */
+function applyRouteTab(val: unknown) {
+  const key = String(val || '')
+  const sub = String(route.query.sub || '')
+  if (key === 'analytics') {
+    const target = sub === 'sessions' || sub === 'quality' || sub === 'telemetry' ? sub : lastAnalyticsSub.value
+    handleTabSelect(target)
+    return
+  }
+  if (key === 'advanced') {
+    const target = sub === 'proxy' || sub === 'cas' ? sub : lastAdvancedSub.value
+    handleTabSelect(target)
+    return
+  }
+  if (DL302_TAB_KEYS.includes(key) && key !== activeTab.value) handleTabSelect(key as Dl302TabKey)
+}
+watch(() => [route.query.tab, route.query.sub], ([t]) => applyRouteTab(t))
 
 const loading = ref(false)
 const drivers = ref<DL302SupportedDriver[]>([])
@@ -1078,6 +1175,7 @@ async function handlePauseStrmSync() {
 }
 
 onMounted(() => {
+  applyRouteTab(route.query.tab)
   void loadPage()
   void loadPrefixAudit()
   void loadStrmSyncState()
@@ -1105,20 +1203,62 @@ onBeforeUnmount(() => {
       </Button>
     </div>
 
-    <!-- iOS / macOS Segmented Tabs -->
-    <div class="mb-6 flex overflow-x-auto overscroll-x-contain">
+    <!-- 4 主 Tab（高频置顶：STRM 运维 / 302 直链 / 播放分析 / 进阶工具） -->
+    <div class="mb-4 flex overflow-x-auto overscroll-x-contain">
       <div class="mp-tabs">
         <button
-          v-for="tab in TABS"
+          v-for="tab in PRIMARY_TABS"
           :key="tab.key"
+          type="button"
           class="mp-tab shrink-0"
-          :class="activeTab === tab.key ? 'mp-tab--active' : ''"
-          @click="handleTabSelect(tab.key)"
+          :class="activePrimaryTab === tab.key ? 'mp-tab--active' : ''"
+          @click="handlePrimaryTabSelect(tab.key)"
         >
           <component :is="tab.icon" class="h-4 w-4" />
           {{ tab.label }}
         </button>
       </div>
+    </div>
+
+    <!-- 播放分析二级切换 -->
+    <div v-if="activePrimaryTab === 'analytics'" class="mb-5 flex flex-wrap items-center gap-2">
+      <button
+        v-for="sub in ANALYTICS_SUB_TABS"
+        :key="sub.key"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+        :class="
+          activeTab === sub.key
+            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
+            : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+        "
+        @click="handleTabSelect(sub.key)"
+      >
+        <component :is="sub.icon" class="h-3.5 w-3.5" />
+        {{ sub.label }}
+      </button>
+    </div>
+
+    <!-- 进阶工具二级切换（CAS / 反代） -->
+    <div v-if="activePrimaryTab === 'advanced'" class="mb-5 flex flex-wrap items-center gap-2">
+      <button
+        v-for="sub in ADVANCED_SUB_TABS"
+        :key="sub.key"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+        :class="
+          activeTab === sub.key
+            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
+            : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+        "
+        @click="handleTabSelect(sub.key)"
+      >
+        <component :is="sub.icon" class="h-3.5 w-3.5" />
+        {{ sub.label }}
+      </button>
+      <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        普通 STRM + 302 播放无需配置此页，仅在使用旧版 CAS 迁移或 8097 透明反代时按需开启
+      </span>
     </div>
 
     <!-- Loading -->
@@ -1146,6 +1286,11 @@ onBeforeUnmount(() => {
       <!-- T7: 播放质量回流看板 -->
       <div v-if="activeTab === 'quality'" class="space-y-6">
         <PlaybackQualityTab />
+      </div>
+
+      <!-- 302 播放遥测（原「订阅与播放」页迁入） -->
+      <div v-if="activeTab === 'telemetry'" class="space-y-6">
+        <PlaybackTelemetryTab />
       </div>
 
       <!-- ================= CAS 管理 ================= -->
@@ -1850,32 +1995,110 @@ onBeforeUnmount(() => {
           <Button size="sm" variant="outline" @click="router.push('/drives')">前往网盘账号</Button>
         </div>
 
-        <!-- STRM 运维首屏分栏开关 -->
-        <div class="flex flex-wrap items-center justify-between gap-3">
+        <!-- STRM 运维三级子页收敛：6 → 3 主分区 + 组内轻量切换 -->
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
           <div class="mp-tabs">
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'preview' ? 'mp-tab--active' : ''" @click="strmSubTab = 'preview'">
-              <FolderOpen class="h-3.5 w-3.5" />
-              目录预览与缓存对照
-            </button>
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'migrate' ? 'mp-tab--active' : ''" @click="strmSubTab = 'migrate'">
-              <Globe class="h-3.5 w-3.5" />
-              播放地址迁移（换 IP / 换机 / 切域名）
-            </button>
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'sync' ? 'mp-tab--active' : ''" @click="strmSubTab = 'sync'">
+            <button
+              type="button"
+              class="mp-tab text-xs"
+              :class="activeStrmGroup === 'sync_group' ? 'mp-tab--active' : ''"
+              @click="selectStrmGroup('sync_group')"
+            >
               <RefreshCw class="h-3.5 w-3.5" />
+              同步与预览
+            </button>
+            <button
+              type="button"
+              class="mp-tab text-xs"
+              :class="activeStrmGroup === 'health_group' ? 'mp-tab--active' : ''"
+              @click="selectStrmGroup('health_group')"
+            >
+              <ShieldAlert class="h-3.5 w-3.5" />
+              巡检与对账
+            </button>
+            <button
+              type="button"
+              class="mp-tab text-xs"
+              :class="activeStrmGroup === 'config_group' ? 'mp-tab--active' : ''"
+              @click="selectStrmGroup('config_group')"
+            >
+              <FileCode2 class="h-3.5 w-3.5" />
+              设置与地址迁移
+              <span
+                v-if="prefixAudit?.mismatch"
+                class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-500"
+                title="检测到播放地址前缀不一致"
+              />
+            </button>
+          </div>
+
+          <!-- 当前分区内的 2 项精细切换 -->
+          <div v-if="activeStrmGroup === 'sync_group'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'sync' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('sync')"
+            >
+              <RefreshCw class="h-3 w-3" />
               全量 / 增量同步
             </button>
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'config' ? 'mp-tab--active' : ''" @click="strmSubTab = 'config'">
-              <FileCode2 class="h-3.5 w-3.5" />
-              STRM 生成与设置
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'preview' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('preview')"
+            >
+              <FolderOpen class="h-3 w-3" />
+              目录预览与缓存对照
             </button>
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'health' ? 'mp-tab--active' : ''" @click="strmSubTab = 'health'">
-              <ShieldAlert class="h-3.5 w-3.5" />
+          </div>
+
+          <div v-else-if="activeStrmGroup === 'health_group'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'health' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('health')"
+            >
+              <ShieldAlert class="h-3 w-3" />
               死链巡检与自愈
             </button>
-            <button type="button" class="mp-tab text-xs" :class="strmSubTab === 'reconcile' ? 'mp-tab--active' : ''" @click="strmSubTab = 'reconcile'">
-              <GitCompareArrows class="h-3.5 w-3.5" />
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'reconcile' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('reconcile')"
+            >
+              <GitCompareArrows class="h-3 w-3" />
               三方差集对账
+            </button>
+          </div>
+
+          <div v-else class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'config' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('config')"
+            >
+              <FileCode2 class="h-3 w-3" />
+              STRM 生成与设置
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="strmSubTab === 'migrate' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="selectStrmSubTab('migrate')"
+            >
+              <Globe class="h-3 w-3" />
+              播放地址迁移（换 IP / 域名）
+              <span
+                v-if="prefixAudit?.mismatch"
+                class="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300"
+              >
+                待迁移
+              </span>
             </button>
           </div>
         </div>

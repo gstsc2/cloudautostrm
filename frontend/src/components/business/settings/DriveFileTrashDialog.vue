@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue'
+import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import {
   Folder,
+  FolderSync,
   FileText,
   Trash2,
   RotateCcw,
@@ -29,7 +31,18 @@ import {
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 
+const router = useRouter()
 const { toast } = useToast()
+
+function openInLibraryRepair(targetPath: string) {
+  if (!props.accountId) return
+  const clean = (targetPath || '/').trim() || '/'
+  emit('close')
+  void router.push({
+    path: '/tasks/monitor-organize',
+    query: { tab: 'repair', account_id: String(props.accountId), path: clean },
+  })
+}
 
 const props = defineProps<{
   open: boolean
@@ -429,16 +442,27 @@ watch(forcePermanent, () => {
 
         <!-- Files tab -->
         <template v-if="activeTab === 'files'">
-          <div class="flex items-center justify-between border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-5 py-2 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-5 py-2 text-xs">
             <span class="truncate text-[hsl(var(--muted-foreground))]">当前目录：{{ currentPath }}</span>
-            <button
-              type="button"
-              class="inline-flex shrink-0 items-center gap-1 text-[hsl(var(--primary))] hover:underline disabled:opacity-40 cursor-pointer"
-              :disabled="pathStack.length <= 1"
-              @click="goUp"
-            >
-              <ArrowUp class="h-3.5 w-3.5" /> 返回上级
-            </button>
+            <div class="flex shrink-0 items-center gap-3">
+              <button
+                v-if="accountId"
+                type="button"
+                class="inline-flex items-center gap-1 font-medium text-emerald-600 hover:underline dark:text-emerald-400 cursor-pointer"
+                title="携带当前账号与目录路径，直达「监控整理 → 库内重整」执行重命名 / 移动 / 重刮削"
+                @click="openInLibraryRepair(currentPath)"
+              >
+                <FolderSync class="h-3.5 w-3.5" /> 重整此目录
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 text-[hsl(var(--primary))] hover:underline disabled:opacity-40 cursor-pointer"
+                :disabled="pathStack.length <= 1"
+                @click="goUp"
+              >
+                <ArrowUp class="h-3.5 w-3.5" /> 返回上级
+              </button>
+            </div>
           </div>
 
           <!-- Secondary confirmation panel (R2-151 / R2-152) -->
@@ -555,6 +579,17 @@ watch(forcePermanent, () => {
                 <span class="shrink-0 text-[11px] tabular-nums text-[hsl(var(--muted-foreground))]">
                   {{ item.is_dir ? '目录' : formatBytes(item.size) }}
                 </span>
+                <Button
+                  v-if="item.is_dir && accountId"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
+                  title="在「监控整理 → 库内重整」中打开此目录（支持重命名 / 移动 / 重刮削）"
+                  :aria-label="`库内重整 ${item.name}`"
+                  @click.stop="openInLibraryRepair(item.path || `${currentPath.replace(/\/+$/, '')}/${item.name}`)"
+                >
+                  <FolderSync class="h-3.5 w-3.5" />
+                </Button>
                 <Button
                   v-if="canWrite"
                   size="sm"

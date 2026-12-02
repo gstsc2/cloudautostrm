@@ -1,29 +1,47 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { Activity, Database, RefreshCw } from 'lucide-vue-next'
+import { useRoute, useRouter } from 'vue-router'
+import { Activity, Database, FileSearch, RefreshCw } from 'lucide-vue-next'
 
 import LibraryHealthSection from '@/components/business/mediaTargets/LibraryHealthSection.vue'
 import MediaTargetsSection from '@/components/business/mediaTargets/MediaTargetsSection.vue'
+import StrmScrapeSection from '@/components/business/scrape/StrmScrapeSection.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
+type MediaTab = 'scrape' | 'health' | 'targets'
+
 const route = useRoute()
-const activeTab = ref<'targets' | 'health'>(String(route.query.tab || '') === 'health' ? 'health' : 'targets')
+const router = useRouter()
+
+function resolveTab(val: unknown): MediaTab {
+  const s = String(val || '')
+  if (s === 'scrape' || s === 'health' || s === 'targets') return s
+  return 'scrape'
+}
+
+const activeTab = ref<MediaTab>(resolveTab(route.query.tab))
 watch(
   () => route.query.tab,
   (val) => {
-    if (val === 'health' || val === 'targets') activeTab.value = val
+    const s = String(val || '')
+    if (s === 'scrape' || s === 'health' || s === 'targets') activeTab.value = s
   },
 )
+
+function selectTab(tab: MediaTab) {
+  activeTab.value = tab
+  void router.replace({ path: route.path, query: { ...route.query, tab } })
+}
+
 const refreshKey = ref(0)
 </script>
 
 <template>
   <div class="flex h-full flex-col">
     <PageHeader
-      title="媒体库目标"
-      subtitle="管理自建 Emby / Plex / 飞牛影视媒体库，查看每周只读库健康巡检周报"
+      title="媒体库与刮削"
+      subtitle="统一管理本地 STRM 的 NFO 与海报刮削、每周库健康巡检周报，以及 Emby / Plex / 飞牛影视连接目标"
       :icon="Database"
     >
       <template #actions>
@@ -38,20 +56,29 @@ const refreshKey = ref(0)
           <button
             type="button"
             class="mp-tab"
-            :class="{ 'mp-tab--active': activeTab === 'targets' }"
-            @click="activeTab = 'targets'"
+            :class="{ 'mp-tab--active': activeTab === 'scrape' }"
+            @click="selectTab('scrape')"
           >
-            <Database class="h-4 w-4" />
-            <span>媒体库目标</span>
+            <FileSearch class="h-4 w-4" />
+            <span>NFO 刮削</span>
           </button>
           <button
             type="button"
             class="mp-tab"
             :class="{ 'mp-tab--active': activeTab === 'health' }"
-            @click="activeTab = 'health'"
+            @click="selectTab('health')"
           >
             <Activity class="h-4 w-4" />
             <span>库健康周报</span>
+          </button>
+          <button
+            type="button"
+            class="mp-tab"
+            :class="{ 'mp-tab--active': activeTab === 'targets' }"
+            @click="selectTab('targets')"
+          >
+            <Database class="h-4 w-4" />
+            <span>媒体库目标</span>
           </button>
         </div>
       </template>
@@ -59,8 +86,9 @@ const refreshKey = ref(0)
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <MediaTargetsSection v-if="activeTab === 'targets'" :key="`targets-${refreshKey}`" />
-        <LibraryHealthSection v-else :key="`health-${refreshKey}`" />
+        <StrmScrapeSection v-if="activeTab === 'scrape'" :key="`scrape-${refreshKey}`" />
+        <LibraryHealthSection v-else-if="activeTab === 'health'" :key="`health-${refreshKey}`" />
+        <MediaTargetsSection v-else :key="`targets-${refreshKey}`" />
       </div>
     </div>
   </div>

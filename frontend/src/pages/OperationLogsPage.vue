@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
   Archive,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -65,6 +66,8 @@ import { Input } from '@/components/ui/input'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { SettingCard } from '@/components/ui/setting-card'
 import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
+import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
+import AuditLogSection from '@/components/business/settings/AuditLogSection.vue'
 import CredentialsHealthCard from '@/components/business/settings/CredentialsHealthCard.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE, USER_WRITE } from '@/constants/permissions'
@@ -80,14 +83,18 @@ const { toast } = useToast()
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canWriteUser = computed(() => auth.permissions.includes(USER_WRITE))
 
-type OpsTab = 'logs' | 'quota' | 'probes' | 'backup'
+type OpsTab = 'logs' | 'scheduler' | 'probes' | 'backup'
+type LogsSubTab = 'ops' | 'audit'
+type SchedulerSubTab = 'calendar' | 'quota'
 const activeTab = ref<OpsTab>('logs')
+const logsSubTab = ref<LogsSubTab>('ops')
+const schedulerSubTab = ref<SchedulerSubTab>('calendar')
 
 const TABS: Array<{ key: OpsTab; label: string; icon: Component }> = [
-  { key: 'logs', label: '运行日志中心', icon: ScrollText },
-  { key: 'quota', label: '调度与配额', icon: Gauge },
-  { key: 'probes', label: '系统探针与指标', icon: Activity },
-  { key: 'backup', label: '备份、配置与安全', icon: Archive },
+  { key: 'logs', label: '日志中心', icon: ScrollText },
+  { key: 'scheduler', label: '调度管理', icon: CalendarClock },
+  { key: 'probes', label: '系统探针', icon: Activity },
+  { key: 'backup', label: '备份与安全', icon: Archive },
 ]
 
 // ---------------- Tab 1: Operation Logs ----------------
@@ -602,10 +609,24 @@ function switchTab(tab: OpsTab) {
   }
   activeTab.value = tab
   stopRunningPoll()
-  if (tab === 'logs') loadLogs()
-  else if (tab === 'quota') loadQuota()
+  if (tab === 'logs' && logsSubTab.value === 'ops') loadLogs()
+  else if (tab === 'scheduler') loadQuota()
   else if (tab === 'probes') loadProbesAndMetrics()
   else if (tab === 'backup') loadBackupAndSecurity()
+}
+
+function selectLogsSubTab(sub: LogsSubTab) {
+  if (sub !== 'ops' && detailDrawerOpen.value) {
+    closeLogDrawer()
+  }
+  logsSubTab.value = sub
+  if (sub === 'ops') loadLogs()
+  else stopRunningPoll()
+}
+
+function selectSchedulerSubTab(sub: SchedulerSubTab) {
+  schedulerSubTab.value = sub
+  if (sub === 'quota') loadQuota()
 }
 
 function applyRouteQueryFilters() {
@@ -620,8 +641,26 @@ function applyRouteQueryFilters() {
   } else {
     logFilters.hours = null
   }
-  if (typeof q.tab === 'string' && (['logs', 'quota', 'probes', 'backup'] as OpsTab[]).includes(q.tab as OpsTab)) {
-    activeTab.value = q.tab as OpsTab
+  if (typeof q.tab === 'string') {
+    const t = q.tab.trim()
+    if (t === 'audit') {
+      activeTab.value = 'logs'
+      logsSubTab.value = 'audit'
+    } else if (t === 'logs') {
+      activeTab.value = 'logs'
+      logsSubTab.value = String(q.sub || '') === 'audit' ? 'audit' : 'ops'
+    } else if (t === 'calendar') {
+      activeTab.value = 'scheduler'
+      schedulerSubTab.value = 'calendar'
+    } else if (t === 'quota') {
+      activeTab.value = 'scheduler'
+      schedulerSubTab.value = 'quota'
+    } else if (t === 'scheduler') {
+      activeTab.value = 'scheduler'
+      schedulerSubTab.value = String(q.sub || '') === 'quota' ? 'quota' : 'calendar'
+    } else if (t === 'probes' || t === 'backup') {
+      activeTab.value = t
+    }
   }
 }
 
@@ -657,9 +696,14 @@ async function maybeAutoAckFromRoute() {
 watch(
   () => route.query,
   () => {
+    const prevTab = activeTab.value
     applyRouteQueryFilters()
     void maybeAutoAckFromRoute()
-    if (activeTab.value === 'logs') loadLogs()
+    if (activeTab.value !== prevTab) {
+      switchTab(activeTab.value)
+    } else if (activeTab.value === 'logs') {
+      loadLogs()
+    }
   },
 )
 
@@ -680,8 +724,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="space-y-6">
     <PageHeader
-      title="运行日志与运维中心"
-      subtitle="集中追踪各模块执行日志、全局调度与配额限流、依赖健康探针、备份快照与活跃会话管理。"
+      title="运维与日志中心"
+      subtitle="统一汇集模块运行日志、24 小时调度日历、配额限流、依赖健康探针、备份快照与系统审计日志。"
       :icon="ScrollText"
     >
       <template #tabs>
@@ -702,8 +746,42 @@ onBeforeUnmount(() => {
     </PageHeader>
 
     <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6 space-y-6">
-      <!-- ================= Tab 1: 运行日志中心 ================= -->
+      <!-- ================= Tab 1: 日志中心（运行日志 + 审计日志） ================= -->
       <div v-if="activeTab === 'logs'" class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+              :class="
+                logsSubTab === 'ops'
+                  ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                  : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+              "
+              @click="selectLogsSubTab('ops')"
+            >
+              <ScrollText class="h-3.5 w-3.5" />
+              模块运行日志
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+              :class="
+                logsSubTab === 'audit'
+                  ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                  : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+              "
+              @click="selectLogsSubTab('audit')"
+            >
+              <ShieldCheck class="h-3.5 w-3.5" />
+              系统审计日志
+            </button>
+          </div>
+        </div>
+
+        <AuditLogSection v-if="logsSubTab === 'audit'" />
+
+        <template v-else>
         <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div class="glass-tile">
             <div class="glass-tile__top"><span class="glass-tile__label">24h 总记录</span></div>
@@ -1077,10 +1155,12 @@ onBeforeUnmount(() => {
             </div>
           </Transition>
         </Teleport>
+        </template>
       </div>
 
-      <!-- ================= Tab 2: 调度与配额 ================= -->
-      <div v-if="activeTab === 'quota'" class="space-y-5 max-w-3xl">
+      <!-- ================= Tab 2: 调度管理（24h 日历 + 全局暂停与限流配额） ================= -->
+      <div v-if="activeTab === 'scheduler'" class="space-y-5">
+        <!-- 全局调度状态条（日历与配额共用，一眼掌握暂停/活跃槽位） -->
         <div
           v-if="quotaStatus"
           class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3"
@@ -1106,28 +1186,61 @@ onBeforeUnmount(() => {
           </Button>
         </div>
 
-        <SettingCard title="全局并发与单账号限流配额" description="保护网盘账号免受多任务同时扫盘/转存触发风控限流" :icon="Gauge">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">全局最大并发任务数 (1-64)</label>
-              <Input v-model.number="quotaForm.global_max_concurrency" type="number" min="1" max="64" :disabled="!canWriteTask" />
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              schedulerSubTab === 'calendar'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectSchedulerSubTab('calendar')"
+          >
+            <CalendarClock class="h-3.5 w-3.5" />
+            24 小时调度日历
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              schedulerSubTab === 'quota'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectSchedulerSubTab('quota')"
+          >
+            <Gauge class="h-3.5 w-3.5" />
+            并发与限流配额
+          </button>
+        </div>
+
+        <SchedulerCalendarSection v-if="schedulerSubTab === 'calendar'" />
+
+        <div v-else class="max-w-3xl">
+          <SettingCard title="全局并发与单账号限流配额" description="保护网盘账号免受多任务同时扫盘/转存触发风控限流" :icon="Gauge">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label class="mb-1.5 block text-xs font-medium">全局最大并发任务数 (1-64)</label>
+                <Input v-model.number="quotaForm.global_max_concurrency" type="number" min="1" max="64" :disabled="!canWriteTask" />
+              </div>
+              <div>
+                <label class="mb-1.5 block text-xs font-medium">单账号并发上限 (1-16)</label>
+                <Input v-model.number="quotaForm.per_account_max_concurrency" type="number" min="1" max="16" :disabled="!canWriteTask" />
+              </div>
+              <div>
+                <label class="mb-1.5 block text-xs font-medium">单账号 API QPS 上限 (0.2-30)</label>
+                <Input v-model.number="quotaForm.per_account_qps" type="number" step="0.2" min="0.2" max="30" :disabled="!canWriteTask" />
+              </div>
             </div>
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">单账号并发上限 (1-16)</label>
-              <Input v-model.number="quotaForm.per_account_max_concurrency" type="number" min="1" max="16" :disabled="!canWriteTask" />
-            </div>
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">单账号 API QPS 上限 (0.2-30)</label>
-              <Input v-model.number="quotaForm.per_account_qps" type="number" step="0.2" min="0.2" max="30" :disabled="!canWriteTask" />
-            </div>
-          </div>
-          <template #footer>
-            <Button size="sm" :disabled="!canWriteTask || quotaSaving" @click="handleSaveQuota">
-              {{ quotaSaving ? '保存中...' : '保存配额设置' }}
-            </Button>
-            <Button size="sm" variant="outline" :disabled="quotaLoading" @click="loadQuota">刷新实时状态</Button>
-          </template>
-        </SettingCard>
+            <template #footer>
+              <Button size="sm" :disabled="!canWriteTask || quotaSaving" @click="handleSaveQuota">
+                {{ quotaSaving ? '保存中...' : '保存配额设置' }}
+              </Button>
+              <Button size="sm" variant="outline" :disabled="quotaLoading" @click="loadQuota">刷新实时状态</Button>
+            </template>
+          </SettingCard>
+        </div>
       </div>
 
       <!-- ================= Tab 3: 系统探针与指标 ================= -->

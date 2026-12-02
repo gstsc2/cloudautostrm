@@ -25,10 +25,10 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '工作流编排', permission: TASK_READ },
       },
       {
+        // v2.39.0: 调度日历已并入「运维与日志 → 调度日历」Tab，旧书签自动跳转
         path: 'scheduler',
         name: 'scheduler',
-        component: () => import('@/pages/SchedulerPage.vue'),
-        meta: { title: '调度日历', permission: TASK_READ },
+        redirect: (to) => ({ path: '/logs', query: { ...to.query, tab: 'calendar' } }),
       },
       {
         path: 'agent',
@@ -71,28 +71,27 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '网盘账号', permission: DRIVE_ACCOUNT_READ },
       },
       {
+        // 库内重整独立页已并入「监控整理 → 库内重整」Tab，旧书签自动跳转
         path: 'tools/library-repair',
-        name: 'LibraryRepair',
-        component: () => import('@/pages/LibraryRepairPage.vue'),
-        meta: { title: '库内重整', permission: TASK_READ },
+        redirect: (to) => ({ path: '/tasks/monitor-organize', query: { ...to.query, tab: 'repair' } }),
       },
       {
         path: 'tools/media-targets',
         name: 'MediaTargets',
         component: () => import('@/pages/MediaTargetsPage.vue'),
-        meta: { title: '媒体库目标', permission: TASK_READ },
+        meta: { title: '媒体库与刮削', permission: TASK_READ },
       },
       {
+        // v2.39.0: NFO 刮削已并入「媒体库与刮削 → NFO 刮削」Tab，旧书签自动跳转
         path: 'tools/strm-scrape',
         name: 'StrmScrape',
-        component: () => import('@/pages/StrmScrapePage.vue'),
-        meta: { title: 'NFO 刮削', permission: TASK_READ },
+        redirect: (to) => ({ path: '/tools/media-targets', query: { ...to.query, tab: 'scrape' } }),
       },
       {
         path: 'tools/subscriptions-hub',
         name: 'SubscriptionsHub',
         component: () => import('@/pages/SubscriptionsHubPage.vue'),
-        meta: { title: '订阅与播放', permission: TASK_READ },
+        meta: { title: '订阅中心', permission: TASK_READ },
       },
       {
         path: 'dl302',
@@ -122,7 +121,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'logs',
         name: 'OperationLogs',
         component: () => import('@/pages/OperationLogsPage.vue'),
-        meta: { title: '运行日志与运维', permission: TASK_READ },
+        meta: { title: '运维与日志', permission: TASK_READ },
       },
     ],
   },

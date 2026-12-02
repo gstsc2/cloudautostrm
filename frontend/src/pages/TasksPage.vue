@@ -23,8 +23,11 @@ import {
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
 import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection.vue'
+import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tasks'
 import {
   useDeleteTaskMutation,
@@ -43,12 +46,32 @@ import { getDriveTypeLabel } from '@/utils/driveType'
 import { resolveTaskAccount, type ResolvedTaskAccount } from '@/utils/taskAccount'
 
 const route = useRoute()
+const auth = useAuthStore()
+const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const queryClient = useQueryClient()
 const { toast } = useToast()
 const launcher = useDramaTaskLauncher()
 
-const pageTab = ref<'drama' | 'offline'>(String(route.query.tab || '') === 'offline' ? 'offline' : 'drama')
+function resolvePageTab(qTab: unknown): 'drama' | 'offline' {
+  const t = String(qTab || '')
+  return t === 'offline' || t === 'magnet' ? 'offline' : 'drama'
+}
+
+function resolveOfflineSub(qTab: unknown, qSub: unknown): 'tasks' | 'subs' {
+  if (String(qTab || '') === 'magnet' || String(qSub || '') === 'subs') return 'subs'
+  return 'tasks'
+}
+
+const pageTab = ref<'drama' | 'offline'>(resolvePageTab(route.query.tab))
+const offlineSubTab = ref<'tasks' | 'subs'>(resolveOfflineSub(route.query.tab, route.query.sub))
 const searchQuery = ref(String(route.query.q || ''))
+watch(
+  () => [route.query.tab, route.query.sub],
+  ([t, s]) => {
+    if (t) pageTab.value = resolvePageTab(t)
+    if (t === 'magnet' || s) offlineSubTab.value = resolveOfflineSub(t, s)
+  },
+)
 watch(
   () => route.query.q,
   (val) => {
@@ -390,8 +413,8 @@ async function handleSaveTemplate(task: TaskItem) {
     <!-- Content -->
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-      <!-- Page Mode Tabs: 追剧转存 | 磁力离线下载 (v2.9.0 / F-067) -->
-      <div class="mb-4 flex items-center justify-between gap-3">
+      <!-- Page Mode Tabs: 追剧转存 | 115 磁力离线与自动订阅 -->
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div class="mp-tabs">
           <button type="button" class="mp-tab text-xs" :class="pageTab === 'drama' ? 'mp-tab--active' : ''" @click="pageTab = 'drama'">
             <Film class="h-3.5 w-3.5" />
@@ -399,12 +422,34 @@ async function handleSaveTemplate(task: TaskItem) {
           </button>
           <button type="button" class="mp-tab text-xs" :class="pageTab === 'offline' ? 'mp-tab--active' : ''" @click="pageTab = 'offline'">
             <Magnet class="h-3.5 w-3.5" />
-            磁力离线下载（115）
+            115 磁力与离线
+          </button>
+        </div>
+
+        <div v-if="pageTab === 'offline'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="offlineSubTab === 'tasks' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="offlineSubTab = 'tasks'"
+          >
+            离线下载任务
+          </button>
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="offlineSubTab === 'subs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="offlineSubTab = 'subs'"
+          >
+            磁力订阅与广告过滤
           </button>
         </div>
       </div>
 
-      <OfflineTasksSection v-if="pageTab === 'offline'" />
+      <template v-if="pageTab === 'offline'">
+        <OfflineTasksSection v-if="offlineSubTab === 'tasks'" />
+        <MagnetSubscriptionsTab v-else :can-write="canWriteTask" />
+      </template>
 
       <template v-else>
       <!-- Stat tiles -->

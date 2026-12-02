@@ -5,6 +5,70 @@
 
 ---
 
+## [v2.39.2] - 2026-12-03（系统设置二级子分类重组：4 组 11 项 → 3 组 9 项 + 通知/缓存内部降噪，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由；全部旧 `?section=` 书签自动兼容跳转）。
+>
+> **交付范围**：
+> 1. **系统设置侧栏瘦身（4 组 11 项 → 3 组 9 项）**：
+>    - [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 与 [CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue)：重组为 **`识别与规则`**（`TMDB 设置` / `AI 识别配置` / `转存与命名规则`）、**`通知与搜索`**（`通知与企微应用` / `资源搜索与 HDHive`）、**`网络与系统`**（`网络与连接` / `插件管理` / `缓存与维护` / `登录页外观`）3 大分组；
+>    - 移除与「运维与日志 → 备份与安全」100% 重复的「安全与凭据」空壳页，旧链接 `/settings?section=security` 自动跳转 `/logs?tab=backup`。
+> 2. **合并小页 & 拆分超长页**：
+>    - 新增 [NetworkAndConnectionsSection.vue](./frontend/src/components/business/settings/system/NetworkAndConnectionsSection.vue) 合并 `出站代理` 与仅 2 个输入框的 `OpenList 对接` 为「网络与连接」（旧 `?section=openlist` 自动落入 OpenList 子视图）；
+>    - [NotificationsSection.vue](./frontend/src/components/business/settings/NotificationsSection.vue) 拆为 **`推送渠道与企微`** \| **`事件模板与浏览器推送`**（F-042 模板/免打扰 + WebPush）2 个子 Tab，消除 1300 行单页长滚屏；
+>    - [CacheSection.vue](./frontend/src/components/business/settings/CacheSection.vue) 由 4 个零碎子 Tab 收敛为 **`缓存总览与清理`**（图片/分享/TMDB 缓存一屏总览清理）\| **`数据库维护`** 2 个子 Tab，并附直跳「运维中心 → 备份与安全」。
+
+---
+
+## [v2.39.1] - 2026-12-03（手机端玻璃拟态弹性胶囊底栏 UI 美化 + 6 项二级功能区合并降噪 + 3 项 MoviePilot 启发式轻量联动，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由；全部旧路由与 `?tab=` / `?section=` 书签自动兼容跳转）。
+>
+> **交付范围**：
+> 1. **手机端通透玻璃拟态 UI 与弹性胶囊底栏**：
+>    - [globals.css](./frontend/src/styles/globals.css)、[MobileNav.vue](./frontend/src/components/layout/MobileNav.vue)、[AppLayout.vue](./frontend/src/layouts/AppLayout.vue)：新增深/浅双主题玻璃拟态 Token（深色 `44%` / 浅色 `56%` + `22px` 背景模糊 + `1px` 内描边 + `15%` 上沿白光高光）；重构手机端底部悬浮导航为**弹性展宽胶囊底栏**（选中项平滑展宽显示图标+文案，未选中仅图标），统一二级弹出菜单与 `Ctrl+K` 快捷面板（[CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue)）为同材质玻璃浮层，并新增底栏 `⌘ 直达` 快捷入口；
+>    - [HomePage.vue](./frontend/src/pages/HomePage.vue) 与 [MediaDiscover.vue](./frontend/src/components/business/drama/MediaDiscover.vue)：手机端热门分类胶囊支持横向滑动；海报卡片底部升级为**底图透色磨砂信息条 + 实色高对比主操作按钮**（确保主 CTA 不被玻璃弱化）。
+> 2. **6 项二级功能区合并降噪（旧链接零破坏）**：
+>    - **STRM 运维 6 → 3**：[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 原 6 个三级子页收敛为 `同步与预览` / `巡检与对账` / `设置与地址迁移` 3 组（附前缀不一致琥珀提醒点，兼容 `?sub=` 参数）；
+>    - **运维与日志中心 6 → 4**：[OperationLogsPage.vue](./frontend/src/pages/OperationLogsPage.vue) 合并为 `日志中心`（运行+审计）、`调度管理`（顶部实时状态条 + 24h 日历 + 配额限流）、`系统探针`、`备份与安全` 4 个主 Tab（兼容旧 `?tab=calendar|quota|audit`）；
+>    - **115 磁力统一收口**：[TasksPage.vue](./frontend/src/pages/TasksPage.vue) 整合 `离线下载任务` 与 `磁力订阅与广告过滤` 至「追剧任务 → 115 磁力与离线」；
+>    - **HDHive 账号迁入资源搜索**：拆出 [HdhiveAccountSection.vue](./frontend/src/components/business/settings/system/HdhiveAccountSection.vue) 并入 [ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue)；[SubscriptionsHubPage.vue](./frontend/src/pages/SubscriptionsHubPage.vue) 彻底消除杂项分组，由 8 Tab（3 组）瘦身为 **6 Tab（2 组：`自动追更` + `协作与求片`）**（旧 `?tab=magnet|hdhive` 自动跳转）；
+>    - **Telegram 监控 4 → 3**：[TelegramPage.vue](./frontend/src/pages/TelegramPage.vue) 合并 `捕获记录与测试` 与 `运行与诊断日志` 为「捕获与诊断日志」并附直跳统一日志中心（兼容 `?tab=logs`）；
+>    - **系统设置「识别与整理」4 → 3**：新增 [TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue) 合并 `转存设置` 与 `重命名规则` 为「转存与命名规则」（全设置 12 → 11 项，兼容 `?section=magic_regex`）。
+> 3. **3 项轻量联动体验优化**：
+>    - [navigation.ts](./frontend/src/constants/navigation.ts)：将「工作流编排」从「整理」移入「系统」分组，使「整理」聚焦于「监控整理 + 媒体库与刮削」两大高频入口；
+>    - [TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue) 与 [MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue)：在规则与识别测试区互挂快捷关联导航条，一键横跳 TMDB 模板 / 重命名正则 / 转存策略 / 二级分类规则；
+>    - [DriveFileTrashDialog.vue](./frontend/src/components/business/settings/DriveFileTrashDialog.vue) 与 [LibraryRepairSection.vue](./frontend/src/components/business/tools/LibraryRepairSection.vue)：网盘文件浏览器顶栏与文件夹行新增一键 **「重整此目录」**，自动携带 `account_id` 与目录路径直达「监控整理 → 库内重整」。
+
+---
+
+## [v2.39.0] - 2026-12-03（前端信息架构全面重组 + AI 智能体 P0/OpenCode/Anthropic 协议修复 + 全仓 4 处 F821 地雷清零与 F821 静态门禁，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由；所有旧路由、旧 `?tab=` / `?section=` 参数自动重定向，零破坏外部书签）。
+>
+> **交付范围**：
+> 1. **主导航全面瘦身（17 项 → 12 项）与全局 `Ctrl+K` 功能直达面板**：
+>    - [navigation.ts](./frontend/src/constants/navigation.ts)、[routes.ts](./frontend/src/router/routes.ts)、[Header.vue](./frontend/src/components/layout/Header.vue)、[AppLayout.vue](./frontend/src/layouts/AppLayout.vue)、[OnboardingTour.vue](./frontend/src/components/onboarding/OnboardingTour.vue)：
+>      - 精简「整理」与「系统」分组二级菜单，将「说明文档」收拢至顶栏右上角用户菜单（路由 `/docs` 保留）；
+>      - 新增 [CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue)（顶栏 `⌘K` 按钮或全局快捷键 `Ctrl+K` / `Cmd+K` 随时呼出），内置 46 个覆盖全站页面、子 Tab 与设置项的带别名直达入口（支持键盘 `↑↓` / `Enter` / `Esc` 及无匹配时一键转入「影视发现」搜片）。
+> 2. **「媒体库与刮削」与「运维与日志」两大复合页合并**：
+>    - [MediaTargetsPage.vue](./frontend/src/pages/MediaTargetsPage.vue)：合并原「NFO 刮削」与「媒体库目标/库健康周报」为单一「媒体库与刮削」页（`NFO 刮削` / `库健康周报` / `媒体库目标` 3 Tab），旧路由 `/tools/strm-scrape` 自动跳转至 `/tools/media-targets?tab=scrape`；
+>    - [OperationLogsPage.vue](./frontend/src/pages/OperationLogsPage.vue) 与 [SchedulerCalendarSection.vue](./frontend/src/components/business/ops/SchedulerCalendarSection.vue)：合并原「运行日志与运维」「调度日历」「系统审计日志」为统一「运维与日志中心」（`运行日志` / `调度日历` / `调度与配额` / `系统探针` / `备份与安全` / `审计日志` 6 Tab），旧路由 `/scheduler` 与 `/settings?section=audit` 自动跳转。
+> 3. **三大高频多 Tab 页面精简降噪 & 「系统设置」4 分组实时搜索**：
+>    - [MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue)：原 8 个平铺 Tab 收敛为高频 **4 主 Tab**（默认落「整理任务」，依次为 `整理任务` / `监控源` / `库内重整` / `整理看板`）+ 右侧「规则与工具 ▾」收纳菜单（`分类规则` / `任务模板` / `冗余区` / `识别测试`）；
+>    - [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue)：原 7 个平铺 Tab 精简并按常用度重排为 **4 主 Tab**（`STRM 运维` 置顶第 1 位、`302 直链与加速`、`播放分析`[页内切换统计/日志/质量]、`进阶工具`[页内切换 CAS/反代]），兼容全部旧 `?tab=cas|proxy|telemetry|sessions|quality` 深链；
+>    - [SubscriptionsHubPage.vue](./frontend/src/pages/SubscriptionsHubPage.vue)：原 8 个平铺 Tab 按场景归类为 **3 组**（`自动追更` / `协作与求片` / `磁力与扩展`）+ 组内胶囊切换；
+>    - [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue)：将原 13 项平铺设置重组为 **4 大语义分组**（`识别与整理` / `通知与资源` / `网络与扩展` / `系统与外观`），默认落于高频「TMDB 设置」，顶部新增关键词实时过滤输入框（「审计日志」自动跳转至运维中心）。
+> 4. **P0 AI 智能体对话 500 根因修复 + 全仓 4 处 F821 地雷清零 + OpenCode / Anthropic 协议收口 + F821 静态门禁**：
+>    - **P0 修复**：[ai_agent/runtime.py](./backend/app/services/ai_agent/runtime.py) `_run_agent_loop()` 修正 `session.id` → `int(sess.id)`，根治 `/api/ai-agent/sessions/{id}/chat`、审批续跑、Telegram `/ai` 与企微 AI 对话 `NameError → HTTP 500`；
+>    - **4 处 F821 未定义名称清零**：[telegram_capture.py](./backend/app/services/telegram_capture.py) 补 `from app.models.task import Task`（修复 TG 捕获分享链接后台异步转存 `NameError`）；[aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py) 补 `import random`（修复限流/网络抖动重试 `NameError`）；[drive_accounts.py](./backend/app/services/drive_accounts.py) 与 [task_heartbeat.py](./backend/app/services/task_heartbeat.py) 补 `import logging` 与 `logger = logging.getLogger(__name__)`；
+>    - **OpenCode / Anthropic 协议修复**：[ai_provider.py](./backend/app/services/monitor_organize/ai_provider.py) 收窄主动注入 OpenCode 请求头条件为仅 `_is_opencode_url(safe_base)`（停止向 DeepSeek/OpenAI 等普通供应商注入 `x-opencode-*` 与伪装 UA），为 `_call_responses()` 补齐 400 `MissingSessionID` 被动自愈重试；`_messages_to_anthropic_payload()` 合并同一轮并行 `tool_calls` 的多条 `tool_result` 进单条 `user` 消息并过滤空 `assistant` 文本块；[ai_agent/config.py](./backend/app/services/ai_agent/config.py) `test_agent_connection()` 补全 `anthropic_messages` 提示文案；
+>    - **新增 F821 永久防回归门禁**：[check_static_f823.py](./backend/scripts/check_static_f823.py) 集成基于标准库 `symtable` 的全仓 F821 未定义名称扫描（兼容 Python 3.14 过滤 `__conditional_annotations__` 等合成符号）。
+> 5. **验证与基线**：
+>    - 新增 [test_v2390_fixes.py](./backend/tests/test_v2390_fixes.py)，`test_v2290_ai_agent.py` + `test_v2390_fixes.py` + `test_v2384_features.py` + `test_v2383_audit_fixes.py` 全部通过；F821 全仓扫描 **0 命中**，全部静态门禁与前端 `vue-tsc -b && vite build` 全绿，OpenAPI 保持 **413** 路由。
+
+---
+
 ## [v2.38.4] - 2026-12-02（媒体库指定文件夹「重命名 / 移动位置 / 定向重刮削」三开关一站式重整 + Issue #4 综艺加更/衍生版独立归入 Season 00 或排除不入库，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；全局及任务级综艺加更策略覆盖复用 `SystemConfig(config_key="monitor_organize_settings")`）。

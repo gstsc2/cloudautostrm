@@ -440,7 +440,7 @@ def _run_agent_loop(
             cfg,
             messages=messages,
             tools_schema=[] if fallback_mode else tools_schema,
-            session_id=f"cloudautostrm-agent-{session.id}",
+            session_id=f"cloudautostrm-agent-{int(sess.id)}",
         )
         if used_fb:
             fallback_mode = True

@@ -690,23 +690,54 @@ const summary = computed(() => {
   const enabled = channels.filter((c) => isChannelEnabled(c.id)).length
   return { total: channels.length, configured, enabled }
 })
+
+const activeSubTab = ref<'channels' | 'templates'>('channels')
 </script>
 
 <template>
   <div>
-    <!-- Header -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+    <!-- Header + 2-tab switcher (channels vs event templates & WebPush) -->
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🔔 通知配置</h2>
+        <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🔔 通知与企微应用</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">
-          管理消息通知渠道 ·
+          管理消息通知渠道与事件规则 ·
           <span class="text-[hsl(var(--foreground))]">{{ summary.enabled }}</span> 已启用 /
           <span class="text-[hsl(var(--foreground))]">{{ summary.configured }}</span> 已配置 /
           {{ summary.total }} 个渠道
         </p>
       </div>
+      <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+          :class="
+            activeSubTab === 'channels'
+              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="activeSubTab = 'channels'"
+        >
+          <Bell class="h-3.5 w-3.5" />
+          推送渠道与企微
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+          :class="
+            activeSubTab === 'templates'
+              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="activeSubTab = 'templates'"
+        >
+          <Settings2 class="h-3.5 w-3.5" />
+          事件模板与浏览器推送
+        </button>
+      </div>
     </div>
 
+    <template v-if="activeSubTab === 'channels'">
     <!-- 选型速览提示（解决企微机器人 vs 企微应用混淆） -->
     <div class="mb-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))] leading-relaxed">
       <strong class="text-[hsl(var(--foreground))]">怎么选？</strong>
@@ -867,6 +898,7 @@ const summary = computed(() => {
           </div>
         </div>
       </div>
+    </template>
     </template>
 
     <!-- Channel Config Modal（企业微信应用为收发合一统一面板，其它渠道通用字段渲染） -->
@@ -1237,8 +1269,9 @@ const summary = computed(() => {
       </div>
     </Transition>
 
+    <template v-if="activeSubTab === 'templates'">
     <!-- F-042 通知事件矩阵、模板与静默聚合 -->
-    <div v-if="notifyTemplates" class="mt-6 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4">
+    <div v-if="notifyTemplates" class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">事件通知模板与静默聚合（F-042）</h3>
@@ -1308,6 +1341,7 @@ const summary = computed(() => {
 
     <!-- T9: 浏览器 Web Push 推送开关 -->
     <WebPushCard class="mt-6" />
+    </template>
   </div>
 </template>
 

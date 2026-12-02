@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -21,6 +22,8 @@ from app.models.subscriptions import DoubanSubscription, MoviePilotSubscription
 from app.models.task import Task
 from app.services.drive_account_auth_sessions import create_auth_session
 from app.thirdparty.dl302_grpc_client import list_cloud189_families as list_cloud189_families_via_dl302
+
+logger = logging.getLogger(__name__)
 
 ACCOUNT_NAME_REFS: list[tuple[type, str, str]] = [
     (MonitorSource, "account_name", "监控源"),

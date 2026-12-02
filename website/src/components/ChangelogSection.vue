@@ -6,6 +6,36 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.2',
+    tag: '系统设置 3 组 9 项精简 · 通知/缓存降噪',
+    title: '系统设置二级子分类重组（4 组 11 项 → 3 组 9 项）+ 合并网络与连接 + 通知/缓存内部双页签降噪（零新迁移）',
+    highlights: [
+      '系统设置侧栏瘦身（3 组 9 项）：重组为「识别与规则 / 通知与搜索 / 网络与系统」，移除与运维中心重复的「安全与凭据」（旧 ?section=security 自动跳 /logs?tab=backup）并同步 CommandPalette 深链',
+      '合并小页 & 拆分超长页：新增 NetworkAndConnectionsSection.vue 合并「出站代理 + OpenList」为「网络与连接」；NotificationsSection 拆为「推送渠道与企微 | 事件模板与浏览器推送」2 子 Tab',
+      'CacheSection 收敛：原 4 个零碎子页合并为「缓存总览与清理（图片/分享/TMDB 一屏清理）| 数据库维护」2 子 Tab，OpenAPI 保持 413 路由，全部旧 ?section= 书签零破坏兼容',
+    ],
+  },
+  {
+    version: 'v2.39.1',
+    tag: '手机端玻璃拟态胶囊底栏 · 6 项降噪联动',
+    title: '手机端通透玻璃拟态弹性胶囊底栏 + 6 项二级功能区合并降噪 + 3 项轻量联动体验优化（零新迁移）',
+    highlights: [
+      '手机端玻璃拟态 UI：新增深 44% / 浅 56% 双主题玻璃 Token（22px 模糊 + 高光内描边），底部悬浮弹性展宽胶囊底栏 + 同材质二级菜单与 Ctrl+K 浮层，海报底部升级磨砂条 + 实色主按钮',
+      '6 项二级区合并：STRM 运维 6→3、运维日志中心 6→4、115 磁力并入追剧任务、HDHive 并入资源搜索（订阅中心 8→6 Tab）、TG 监控 4→3、系统设置合并「转存与命名规则」，旧参数自动兼容跳转',
+      '3 项轻量联动：「工作流编排」归入系统区让整理聚焦高频两项；规则/识别区互挂直达条；网盘文件浏览器新增一键「重整此目录」直达库内重整',
+    ],
+  },
+  {
+    version: 'v2.39.0',
+    tag: '前端架构重组 · Ctrl+K 直达 · AI P0 与 F821 门禁',
+    title: '主导航 17→12 项 + 全局 Ctrl+K 直达面板 + 复合页合并降噪 + AI 对话 500 根治 & 全仓 F821 静态门禁（零新迁移）',
+    highlights: [
+      '信息架构重构：主导航精简至 12 项，新增 Cmd/Ctrl+K 全局快捷面板（46 项直达入口 + 别名搜片）；合并「媒体库与刮削」「运维与日志中心」复合页，监控整理/302/订阅中心高频 Tab 全面降噪，旧深链零破坏',
+      'AI P0 & 协议收口：修复 runtime.py session.id → int(sess.id) 导致的 Web/TG/企微 AI 对话 500；收窄 OpenCode 请求头并补 /responses MissingSessionID 自愈与 Anthropic /messages 并行 tool_result 合并',
+      'F821 扫描门禁与单测：清零 telegram_capture / aliyun_adapter / drive_accounts / task_heartbeat 4 处 F821 符号，check_static_f823.py 集成 symtable 全仓 F821 门禁（0 命中），37/37 回归与 pnpm build 全绿',
+    ],
+  },
+  {
     version: 'v2.38.4',
     tag: '指定文件夹三开关重整 · 综艺加更归 Season 00 / 排除',
     title: '媒体库指定文件夹「重命名 / 移动位置 / 定向重刮削」三开关自由组合 + Issue #4 综艺加更/衍生版独立归入 Season 00 或排除不入库（零新迁移）',
@@ -280,7 +310,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.38.4）
+                更新记录（最新 v2.39.2）
               </h2>
             </div>
             <button

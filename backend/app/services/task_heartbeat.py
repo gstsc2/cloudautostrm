@@ -11,9 +11,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import logging
 import threading
 import time
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass

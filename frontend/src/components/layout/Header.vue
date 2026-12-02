@@ -3,8 +3,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowUpCircle,
+  BookOpen,
   Bot,
   ChevronDown,
+  Command,
   ExternalLink,
   HelpCircle,
   LogOut,
@@ -165,6 +167,11 @@ function toggleUserMenu() {
 function openGuide() {
   closeAllMenus()
   startOnboarding()
+}
+
+function openCommandPalette() {
+  closeAllMenus()
+  window.dispatchEvent(new CustomEvent('cloudautostrm:open-command-palette'))
 }
 
 async function handleLogout() {
@@ -407,6 +414,18 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- Global Ctrl+K Command Palette Quick Jump Trigger -->
+        <button
+          type="button"
+          class="cinema-ghost-ico gap-1.5 sm:w-auto sm:px-2.5"
+          title="功能快捷直达 (Ctrl+K)"
+          aria-label="功能快捷直达"
+          @click="openCommandPalette"
+        >
+          <Command :size="15" />
+          <kbd class="hidden font-mono text-[10.5px] text-[hsl(var(--muted-foreground))] min-[1280px]:inline">⌘K</kbd>
+        </button>
+
         <!-- Global AI Agent Quick Drawer Trigger -->
         <button
           v-if="canReadLogs"
@@ -545,6 +564,15 @@ onBeforeUnmount(() => {
               >
                 <Settings :size="14" class="text-[hsl(var(--muted-foreground))]" />
                 <span>系统设置</span>
+              </button>
+
+              <button
+                type="button"
+                class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[hsl(var(--foreground)/0.85)] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                @click="navigateChild('/docs')"
+              >
+                <BookOpen :size="14" class="text-[hsl(var(--muted-foreground))]" />
+                <span>说明文档</span>
               </button>
 
               <button

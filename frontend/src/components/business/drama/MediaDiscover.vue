@@ -480,7 +480,7 @@ function tmdbTracked(item: TMDBBrief): boolean {
             <!-- Floating rating badge -->
             <div
               v-if="item.rating?.value"
-              class="absolute top-2 left-2 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[11px] font-bold text-amber-400 backdrop-blur-md ring-1 ring-white/15"
+              class="absolute top-2 left-2 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/44 px-2 py-0.5 text-[11px] font-bold text-amber-400 backdrop-blur-md"
             >
               <Star class="h-3 w-3 fill-amber-400 text-amber-400" />
               <span>{{ item.rating.value }}</span>
@@ -495,18 +495,20 @@ function tmdbTracked(item: TMDBBrief): boolean {
               <Check class="h-3.5 w-3.5" />
             </div>
 
-            <!-- Overlay with add button -->
-            <div class="absolute inset-0 flex items-end justify-center bg-gradient-to-t from-black/85 via-black/25 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
-              <Button
-                size="sm"
-                class="h-8.5 w-full gap-1.5 rounded-xl text-xs font-semibold shadow-lg"
-                :disabled="resolvingDoubanId === String(item.id || '')"
-                @click.stop="handleAddFromDouban(item)"
-              >
-                <Loader2 v-if="resolvingDoubanId === String(item.id || '')" class="h-3.5 w-3.5 animate-spin" />
-                <component v-else :is="doubanTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
-                {{ resolvingDoubanId === String(item.id || '') ? '识别中' : (doubanTracked(item) ? '编辑任务' : '一键追剧') }}
-              </Button>
+            <!-- Poster-bleed frosted glass bar + solid high-contrast CTA -->
+            <div class="absolute inset-x-0 bottom-0 flex items-end bg-gradient-to-t from-black/58 via-black/16 to-transparent p-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+              <div class="glass-poster-bar w-full rounded-[14px] p-1.5">
+                <button
+                  type="button"
+                  class="glass-cta-solid inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+                  :disabled="resolvingDoubanId === String(item.id || '')"
+                  @click.stop="handleAddFromDouban(item)"
+                >
+                  <Loader2 v-if="resolvingDoubanId === String(item.id || '')" class="h-3.5 w-3.5 animate-spin" />
+                  <component v-else :is="doubanTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
+                  {{ resolvingDoubanId === String(item.id || '') ? '识别中' : (doubanTracked(item) ? '编辑任务' : '一键追剧') }}
+                </button>
+              </div>
             </div>
           </div>
           <!-- Info -->
@@ -755,17 +757,19 @@ function tmdbTracked(item: TMDBBrief): boolean {
               <Check class="h-3.5 w-3.5" />
             </div>
 
-            <!-- Overlay -->
-            <div class="absolute inset-0 flex items-end justify-center bg-gradient-to-t from-black/85 via-black/25 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
-              <Button
-                size="sm"
-                class="h-8.5 w-full gap-1.5 rounded-xl text-xs font-semibold shadow-lg"
-                :disabled="item.media_type !== 'movie' && item.media_type !== 'tv'"
-                @click.stop="handleAddFromTmdb(item)"
-              >
-                <component :is="tmdbTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
-                {{ tmdbTracked(item) ? '编辑任务' : '一键追剧' }}
-              </Button>
+            <!-- Poster-bleed frosted glass bar + solid high-contrast CTA -->
+            <div class="absolute inset-x-0 bottom-0 flex items-end bg-gradient-to-t from-black/58 via-black/16 to-transparent p-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+              <div class="glass-poster-bar w-full rounded-[14px] p-1.5">
+                <button
+                  type="button"
+                  class="glass-cta-solid inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+                  :disabled="item.media_type !== 'movie' && item.media_type !== 'tv'"
+                  @click.stop="handleAddFromTmdb(item)"
+                >
+                  <component :is="tmdbTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
+                  {{ tmdbTracked(item) ? '编辑任务' : '一键追剧' }}
+                </button>
+              </div>
             </div>
           </div>
           <!-- Info -->

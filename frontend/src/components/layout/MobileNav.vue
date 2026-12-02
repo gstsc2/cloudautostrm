@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { X } from 'lucide-vue-next'
+import { Command, X } from 'lucide-vue-next'
 import {
   filterVisibleNavItems,
   isNavGroupActive,
@@ -29,6 +29,13 @@ onMounted(() => {
   loadAuthInfo()
 })
 
+watch(
+  () => route.fullPath,
+  () => {
+    activeDrawerGroupId.value = null
+  },
+)
+
 const navItems = computed(() => filterVisibleNavItems(userPermissions.value))
 
 const activeDrawerGroup = computed<AppNavItem | null>(() => {
@@ -36,16 +43,23 @@ const activeDrawerGroup = computed<AppNavItem | null>(() => {
   return navItems.value.find((g) => g.id === activeDrawerGroupId.value) || null
 })
 
+function isItemExpanded(item: AppNavItem): boolean {
+  if (activeDrawerGroupId.value) {
+    return activeDrawerGroupId.value === item.id
+  }
+  return isNavGroupActive(route.path, item)
+}
+
 function handleTopClick(item: AppNavItem) {
   if (item.path) {
     activeDrawerGroupId.value = null
-    router.push(item.path)
+    void router.push(item.path)
     return
   }
   const children = item.children || []
   if (children.length === 1 && children[0].path) {
     activeDrawerGroupId.value = null
-    router.push(children[0].path)
+    void router.push(children[0].path)
     return
   }
   activeDrawerGroupId.value = activeDrawerGroupId.value === item.id ? null : item.id
@@ -54,88 +68,103 @@ function handleTopClick(item: AppNavItem) {
 function navigateChild(path?: string) {
   if (!path) return
   activeDrawerGroupId.value = null
-  router.push(path)
+  void router.push(path)
+}
+
+function openQuickJump() {
+  activeDrawerGroupId.value = null
+  window.dispatchEvent(new CustomEvent('cloudautostrm:open-command-palette'))
 }
 </script>
 
 <template>
-  <!-- Bottom drawer for sub-navigation (no horizontal overflow at 375px) -->
+  <!-- Backdrop dim when glass sub-menu is open -->
   <div
     v-if="activeDrawerGroup"
-    class="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs md:hidden"
+    class="fixed inset-0 z-40 bg-black/42 backdrop-blur-[3px] transition-opacity md:hidden"
     @click="activeDrawerGroupId = null"
   />
+
+  <!-- Unified Frosted Glass Sub-Menu Sheet (shares identical blur, 1px rim & 15% top specular highlight with dock) -->
   <div
     v-if="activeDrawerGroup"
-    class="fixed inset-x-3 bottom-[70px] z-50 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.95)] p-4 shadow-2xl backdrop-blur-2xl md:hidden"
+    class="glass-dock-sheet fixed inset-x-3 z-50 rounded-[24px] p-3.5 md:hidden"
+    style="bottom: calc(78px + env(safe-area-inset-bottom, 0px))"
   >
-    <div class="mb-3 flex items-center justify-between">
-      <div class="flex items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
-        <span class="mp-icon-badge h-7 w-7">
+    <div class="mb-2.5 flex items-center justify-between px-1">
+      <div class="flex items-center gap-2 text-[13px] font-semibold text-[hsl(var(--foreground))]">
+        <span class="flex h-7 w-7 items-center justify-center rounded-full bg-[hsl(var(--foreground)/0.08)] text-[hsl(var(--foreground))]">
           <component :is="activeDrawerGroup.icon" :size="15" />
         </span>
         <span>{{ activeDrawerGroup.label }}</span>
       </div>
-      <button
-        type="button"
-        class="rounded-xl p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]"
-        @click="activeDrawerGroupId = null"
-      >
-        <X :size="17" />
-      </button>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          class="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--mobile-glass-border)] bg-[hsl(var(--foreground)/0.06)] px-2.5 text-[11px] font-medium text-[hsl(var(--foreground)/0.85)] active:scale-95 transition cursor-pointer"
+          @click="openQuickJump"
+        >
+          <Command :size="12" />
+          <span>直达</span>
+        </button>
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--foreground)/0.08)] cursor-pointer"
+          aria-label="关闭菜单"
+          @click="activeDrawerGroupId = null"
+        >
+          <X :size="15" />
+        </button>
+      </div>
     </div>
-    <div class="grid grid-cols-2 gap-2">
+
+    <div class="flex flex-col gap-1">
       <button
-        v-for="(child, idx) in activeDrawerGroup.children"
+        v-for="child in activeDrawerGroup.children"
         :key="child.id"
         :data-tour="child.tour"
         type="button"
-        class="flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left text-xs font-medium transition-all"
-        :class="[
+        class="flex min-h-[44px] w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left text-[13.5px] font-medium transition-all active:scale-[0.985] cursor-pointer"
+        :class="
           isNavPathActive(route.path, child.path)
-            ? 'mp-gradient-btn border-transparent text-[hsl(var(--primary-foreground))] font-semibold'
-            : 'border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.75)] text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))]',
-          (activeDrawerGroup.children?.length || 0) % 2 === 1 && idx === (activeDrawerGroup.children?.length || 0) - 1
-            ? 'col-span-2'
-            : '',
-        ]"
+            ? 'glass-dock-pill-active font-semibold'
+            : 'text-[hsl(var(--foreground)/0.92)] hover:bg-[hsl(var(--foreground)/0.07)]'
+        "
         @click="navigateChild(child.path)"
       >
-        <component :is="child.icon" :size="16" class="flex-shrink-0" />
-        <span class="truncate">{{ child.label }}</span>
+        <component :is="child.icon" :size="17" class="shrink-0" />
+        <span class="flex-1 truncate">{{ child.label }}</span>
       </button>
     </div>
   </div>
 
-  <!-- Fixed 6-item floating glass bottom bar -->
+  <!-- Floating Frosted Glass Elastic Capsule Dock (Active tab expands smoothly with icon+label, inactive stay crisp icons) -->
   <nav
-    class="fixed inset-x-2 bottom-2 z-40 grid rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.88)] px-1 shadow-xl backdrop-blur-2xl md:hidden"
-    :style="{ height: '58px', gridTemplateColumns: `repeat(${Math.max(1, navItems.length)}, minmax(0, 1fr))` }"
+    class="glass-dock fixed inset-x-3 z-40 flex h-[60px] items-center justify-between gap-1 rounded-full px-2 md:hidden"
+    style="bottom: max(0.7rem, env(safe-area-inset-bottom, 0px))"
+    aria-label="移动端底部导航"
   >
     <button
       v-for="item in navItems"
       :key="item.id"
       :data-tour="item.tour"
       type="button"
-      class="flex min-w-0 flex-col items-center justify-center gap-0.5 py-1 transition-all"
+      :aria-label="item.label"
+      class="relative flex h-[44px] items-center justify-center rounded-full transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 cursor-pointer"
       :class="
-        activeDrawerGroupId === item.id || isNavGroupActive(route.path, item)
-          ? 'text-[hsl(var(--primary))]'
-          : 'text-[hsl(var(--muted-foreground))]'
+        isItemExpanded(item)
+          ? 'glass-dock-pill-active flex-1 max-w-[132px] gap-1.5 px-3.5 font-semibold'
+          : 'w-[44px] shrink-0 text-[hsl(var(--foreground)/0.72)] hover:bg-[hsl(var(--foreground)/0.07)] hover:text-[hsl(var(--foreground))]'
       "
       @click="handleTopClick(item)"
     >
+      <component :is="item.icon" :size="18" class="shrink-0 transition-transform duration-200" />
       <span
-        class="flex h-7 w-10 items-center justify-center rounded-xl transition-all"
-        :class="
-          activeDrawerGroupId === item.id || isNavGroupActive(route.path, item)
-            ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))]'
-            : ''
-        "
+        v-if="isItemExpanded(item)"
+        class="truncate text-[12.5px] leading-none tracking-[-0.01em]"
       >
-        <component :is="item.icon" :size="17" />
+        {{ item.mobileLabel }}
       </span>
-      <span class="truncate text-[10px] font-medium">{{ item.mobileLabel }}</span>
     </button>
   </nav>
 </template>

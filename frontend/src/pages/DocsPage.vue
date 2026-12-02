@@ -733,7 +733,7 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li>在顶栏「自动化 → Telegram 监控」配置 <code class="rounded bg-[hsl(var(--muted))] px-1">Bot Token</code>、管理员 User ID 与允许捕获的群组/频道 ID（填 <code class="rounded bg-[hsl(var(--muted))] px-1">*</code> 允许全部进群），支持自定义 API Host 反代与 SOCKS5/HTTP 代理。</li>
+            <li>在顶栏「追剧 → Telegram 监控」配置 <code class="rounded bg-[hsl(var(--muted))] px-1">Bot Token</code>、管理员 User ID 与允许捕获的群组/频道 ID（填 <code class="rounded bg-[hsl(var(--muted))] px-1">*</code> 允许全部进群），支持自定义 API Host 反代与 SOCKS5/HTTP 代理。</li>
             <li>私聊发送或群组转发含磁力/网盘分享链接（115/夸克/天翼/阿里/123/UC 等）的帖子时，自动按包含/排除关键词过滤，磁力推给 115 离线、网盘分享链立即创建转存，并可选在聊天内回复执行结果。</li>
           </ul>
         </section>
@@ -1023,7 +1023,7 @@ const cronExamples = [
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>可通过左侧导航 <strong>「AI 助手（/agent）」</strong> 或顶栏右上角悬浮抽屉随时唤起，默认复用「设置 → AI 识别配置」的 OpenAI 兼容模型（也支持独立配置 DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等预设）。</p>
+            <p>可通过顶栏右上角 <strong>🤖 AI 助手快捷按钮</strong> 随时唤起悬浮抽屉（全屏页 <code class="rounded bg-[hsl(var(--muted))] px-1">/agent</code> 仍可直接访问），默认复用「设置 → AI 识别配置」的 OpenAI 兼容模型（也支持独立配置 DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等预设）。</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">整理与刮削</strong>：查看监控源/整理任务、文件名识别测试、运行监控整理、库内重整预览/应用、综艺重编号、STRM NFO/海报刮削。</li>
               <li><strong class="text-[hsl(var(--foreground))]">STRM 与 302 播放</strong>：一键巡检 STRM/三方对账/Emby 漂移/<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 与 CAS 引擎状态、同步 STRM、刷网盘目录缓存、刷 Emby、跨盘搬运。</li>

@@ -315,7 +315,12 @@ def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -
                     post_fn=requests.post,
                 )
                 if data2 is not None:
-                    mode_note = "，已自动适配 /responses 接口" if meta2.get("api_mode") == "responses" else ""
+                    mode2 = meta2.get("api_mode")
+                    mode_note = (
+                        "，已自动适配 /responses 接口"
+                        if mode2 == "responses"
+                        else ("，已自动适配 Anthropic /messages 接口" if mode2 == "anthropic_messages" else "")
+                    )
                     return {
                         "ok": True,
                         "latency_ms": int((time.monotonic() - started) * 1000),
@@ -336,7 +341,12 @@ def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             reply = str(msg.get("content") or "").strip()[:120]
-        mode_note = "，已自动适配 /responses 接口" if meta.get("api_mode") == "responses" else ""
+        api_mode = meta.get("api_mode")
+        mode_note = (
+            "，已自动适配 /responses 接口"
+            if api_mode == "responses"
+            else ("，已自动适配 Anthropic /messages 接口" if api_mode == "anthropic_messages" else "")
+        )
         return {
             "ok": True,
             "latency_ms": elapsed_ms,

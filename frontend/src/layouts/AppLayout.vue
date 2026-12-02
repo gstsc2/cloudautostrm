@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterView } from 'vue-router'
 import MobileNav from '@/components/layout/MobileNav.vue'
 import Header from '@/components/layout/Header.vue'
+import CommandPalette from '@/components/layout/CommandPalette.vue'
 import OnboardingTour from '@/components/onboarding/OnboardingTour.vue'
 import AgentFloatingDrawer from '@/components/business/agent/AgentFloatingDrawer.vue'
 
@@ -49,7 +50,7 @@ onUnmounted(() => {
     <Header />
 
     <!-- Main full-width gallery canvas -->
-    <main class="flex-1 overflow-auto pb-[76px] md:pb-4">
+    <main class="flex-1 overflow-auto pb-[calc(86px+env(safe-area-inset-bottom,0px))] md:pb-4">
       <RouterView />
     </main>
 
@@ -58,6 +59,9 @@ onUnmounted(() => {
 
     <!-- Global AI Agent Floating Drawer -->
     <AgentFloatingDrawer />
+
+    <!-- Global Ctrl+K Command Palette -->
+    <CommandPalette />
 
     <!-- First-visit product tour (auto-shows once, replayable from top-right user menu) -->
     <OnboardingTour />

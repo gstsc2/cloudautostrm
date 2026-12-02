@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import not_found
 from app.models.drive_account import DriveAccount
 from app.models.system_config import SystemConfig
+from app.models.task import Task
 from app.services import operation_logs
 from app.services.offline_downloads import _extract_info_hash, submit_offline_task
 from app.services.tasks import create_task

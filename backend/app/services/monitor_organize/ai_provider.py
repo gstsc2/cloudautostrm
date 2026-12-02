@@ -637,12 +637,18 @@ def _messages_to_anthropic_payload(
             continue
         if role == "tool":
             call_id = str(msg.get("tool_call_id") or "").strip() or "tool_call"
-            out_msgs.append(
-                {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": call_id, "content": text or "{}"}],
-                }
-            )
+            result_block = {"type": "tool_result", "tool_use_id": call_id, "content": text or "{}"}
+            # Anthropic /messages 协议要求同一轮并行 tool_calls 的多个 tool_result 必须合并在同一条 user 消息内
+            if out_msgs and out_msgs[-1].get("role") == "user":
+                prev_content = out_msgs[-1].get("content")
+                if isinstance(prev_content, list):
+                    prev_content.append(result_block)
+                elif isinstance(prev_content, str) and prev_content.strip():
+                    out_msgs[-1]["content"] = [{"type": "text", "text": prev_content}, result_block]
+                else:
+                    out_msgs[-1]["content"] = [result_block]
+            else:
+                out_msgs.append({"role": "user", "content": [result_block]})
             continue
         if role == "assistant":
             blocks: list[dict[str, Any]] = []
@@ -675,9 +681,21 @@ def _messages_to_anthropic_payload(
                             "input": parsed_in if isinstance(parsed_in, dict) else {},
                         }
                     )
-            out_msgs.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+            # Anthropic 拒绝空 text 块；无有效文本且无 tool_use 时跳过该空 assistant 轮次
+            if blocks:
+                out_msgs.append({"role": "assistant", "content": blocks})
             continue
-        out_msgs.append({"role": "user", "content": text or "ping"})
+        user_text = text.strip() or "ping"
+        if out_msgs and out_msgs[-1].get("role") == "user":
+            prev_content = out_msgs[-1].get("content")
+            if isinstance(prev_content, list):
+                prev_content.append({"type": "text", "text": user_text})
+            elif isinstance(prev_content, str):
+                out_msgs[-1]["content"] = f"{prev_content}\n{user_text}" if prev_content else user_text
+            else:
+                out_msgs[-1]["content"] = user_text
+        else:
+            out_msgs.append({"role": "user", "content": user_text})
 
     payload: dict[str, Any] = {
         "model": model,
@@ -787,7 +805,7 @@ def post_openai_compatible(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    if _is_opencode_url(safe_base) or session_id:
+    if _is_opencode_url(safe_base):
         _apply_opencode_headers(headers, base_url=safe_base, model=model, session_id=session_id)
     http_post = post_fn or requests.post
 
@@ -905,7 +923,15 @@ def post_openai_compatible(
             meta["error_detail"] = detail
             err_low = (detail or r.text or "").lower()
             retried = False
-            if r.status_code == 400 and "temperature" in r_payload and "temperature" in err_low:
+            if (
+                r.status_code == 400
+                and ("x-opencode-session" in err_low or "missingsessionid" in err_low)
+                and "x-opencode-session" not in headers
+            ):
+                _apply_opencode_headers(headers, base_url=safe_base, model=model, session_id=session_id)
+                meta["adapted"].append("opencode_session_header")
+                retried = True
+            elif r.status_code == 400 and "temperature" in r_payload and "temperature" in err_low:
                 r_payload.pop("temperature", None)
                 meta["adapted"].append("drop_temperature")
                 retried = True
