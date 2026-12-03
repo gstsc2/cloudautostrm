@@ -224,6 +224,16 @@ def main() -> int:
         swallow_code, _new_items, _base_cnt = check_swallow.check_against_baseline(target_resolved, baseline_path)
         if swallow_code != 0:
             return swallow_code
+
+        arch_baseline = scripts_dir / "architecture_baseline.json"
+        if arch_baseline.exists():
+            import check_architecture_bounds
+
+            arch_code, _arch_errors, _arch_totals = check_architecture_bounds.check_against_baseline(
+                target_resolved, arch_baseline
+            )
+            if arch_code != 0:
+                return arch_code
     return 0
 
 

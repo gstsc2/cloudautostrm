@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 import logging
 import time
 from typing import TypeVar
@@ -107,6 +108,26 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+@contextmanager
+def session_from_db(
+    db: Session,
+    *,
+    auto_commit: bool = True,
+    writer_module: str | None = None,
+    writer_action: str = "write",
+    rid: str | None = None,
+) -> Iterator[Session]:
+    """基于调用方 Session 所属引擎另起独立短事务（保持多库/测试引擎隔离，严禁与主事务混做 DDL/inspect）。"""
+    with session_scope(
+        bind=db.get_bind(),
+        auto_commit=auto_commit,
+        writer_module=writer_module,
+        writer_action=writer_action,
+        rid=rid,
+    ) as isolated_db:
+        yield isolated_db
+
+
 def get_uow() -> Generator[UnitOfWork, None, None]:
     with unit_of_work() as uow:
         yield uow
@@ -122,6 +143,7 @@ __all__ = [
     "healthcheck_sql",
     "is_lock_error",
     "is_sqlite_locked_error",
+    "session_from_db",
     "session_scope",
     "unit_of_work",
     "with_db_retry",

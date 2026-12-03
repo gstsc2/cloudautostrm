@@ -1,14 +1,22 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.39.2 系统设置二级子分类精简（3 组 9 项 + 通知/缓存内部降噪）+ 手机端玻璃 UI 版（零新迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 413 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.39.5 后端架构重构 Batch A+B（统一短事务/网盘重试/惰性 gRPC/架构边界门禁/统一后台作业引擎）+ 前端工作流编排归位版（零新迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 413 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
-> 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline` 与 `pnpm build`）。  
+> 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
 
+- **v2.39.5 后端架构重构 Batch A+B 底座与统一后台作业引擎 + 审计二轮收口 + 前端工作流编排归位版（零新迁移，OpenAPI 413 路由，零新依赖）**：
+  - **Batch A 底座升级与第 5 道架构边界门禁**：`session_scope` / `session_from_db` 支持独立 `bind` 与写锁追踪并迁入 `drive_accounts`/`workflows/engine`（步骤提交位于 `heavy_write_slot` 保护内，静默 `except` 基线净降 `221 → 220`）；4 大网盘适配器（阿里/夸克/UC/迅雷）收拢到基类 `_request_with_retry`（仅重试瞬时网络故障、UC/迅雷非幂等写请求跳过 HTTP 500 重试）；全仓消除顶层 `import grpc`（保留 `DL302_GRPC_ADDR` 惰性兼容）；新增 `check_architecture_bounds.py` 棘轮门禁（`NO_EAGER_GRPC_IMPORT=0` 硬零上限 + 3 条棘轮规则 + 别名追踪）；
+  - **Batch B 统一 `BackgroundJobManager` 与双试点迁移**：全局有界线程池 + 按 namespace `deque` 待调度队列（排队不占全局线程防饥饿）、锁内原子复检防 `cancel/start` TOCTOU、原子 409 冲突保护、`task_heartbeat` 联动、取消态运行日志准确记为 `stopped`、lifespan 优雅停机及 `/api/system/overview` `queue.background_jobs` 观测暴露；完成 `selfcheck` 与 `monitor_organize/renumber` 双试点迁移并同步前端 `SelfcheckCard.vue` `'cancelled'` 终态停止轮询；
+  - **前端导航调整**：「工作流编排」从「系统」分组归位回「整理」分组（侧栏、手机端胶囊底栏及 `Ctrl+K` 快捷面板同步）。
+- **v2.39.4 手动重刮削内置 TMDB 快捷搜索版（零新迁移，OpenAPI 413 路由，零新依赖）**：
+  - 「媒体库与刮削 → 手动重匹配并刮削」弹窗新增 **快捷搜索 TMDB** 输入框，自动预填片名/剧名，支持多类型检索展示海报/评分/TMDB ID，点选一键回填媒体类型、TMDB ID、标题与年份。
+- **v2.39.3 手机端快捷搜索防 iOS 自动放大与紧凑化修复版（零新迁移，OpenAPI 413 路由，零新依赖）**：
+  - 移动端 `<768px` 全站输入框强制 `16px` + `viewport-fit=cover`，彻底消除 iOS Safari 聚焦搜索框后整页分辨率被强行放大的问题；`CommandPalette.vue` 移动端改用 `max-h-[46dvh]` 紧凑高度、取消打开即强弹键盘、新增显式 `✕` 关闭按钮并隐藏桌面快捷键底栏。
 - **v2.39.2 系统设置二级子分类精简（3 组 9 项 + 通知/缓存内部降噪）版（零新迁移，OpenAPI 413 路由，零新依赖）**：
   - **设置侧栏 4 组 11 项 → 3 组 9 项**：重组为「识别与规则 / 通知与搜索 / 网络与系统」，移除与运维中心重复的「安全与凭据」（旧 `?section=security` 自动跳转 `/logs?tab=backup`），合并「出站代理 + OpenList」为「网络与连接」（旧 `?section=openlist` 自动落位）；
   - **通知与缓存内部降噪**：「通知与企微应用」拆为 `推送渠道与企微 | 事件模板与浏览器推送` 2 子 Tab；「缓存与维护」4 Tab 收敛为 `缓存总览与清理（图片/分享/TMDB 同屏） | 数据库维护` 2 子 Tab；`CommandPalette.vue` 同步更新深链。

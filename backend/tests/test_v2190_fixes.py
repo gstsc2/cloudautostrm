@@ -408,7 +408,7 @@ def test_stage_e_static_split_template_warn_error_catalog_and_189_expired():
     # R2-118: static.f823 与 static.swallow message 不再互串
     f823_res = sc_checks.check_static_f823(remaining_s=30.0)
     assert f823_res["status"] == "pass"
-    assert "F823_STATIC_CHECK_OK" in f823_res["message"]
+    assert "F823_F821_STATIC_CHECK_OK" in f823_res["message"]
     assert "SWALLOW_BASELINE_OK" not in f823_res["message"]
 
     # F-093: 未知模板变量告警

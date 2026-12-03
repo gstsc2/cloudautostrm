@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from typing import Any, Tuple
 
@@ -40,6 +41,31 @@ def _lazy_grpc_modules() -> tuple[Any, Any, Any]:
     return grpc, dl302_pb2, dl302_pb2_grpc
 
 
+def is_grpc_error(exc: BaseException) -> bool:
+    """纯惰性判定异常是否为 grpc.RpcError：进程未加载 grpc 时直接返回 False（零导入开销）。"""
+    grpc_mod = sys.modules.get("grpc")
+    if grpc_mod is None:
+        return False
+    rpc_error = getattr(grpc_mod, "RpcError", None)
+    return bool(rpc_error is not None and isinstance(exc, rpc_error))
+
+
+def is_transient_grpc_error(exc: BaseException) -> bool:
+    """纯惰性判定是否为可重试 gRPC 瞬时异常（DEADLINE_EXCEEDED / UNAVAILABLE）。"""
+    if not is_grpc_error(exc):
+        return False
+    grpc_mod = sys.modules.get("grpc")
+    status_code = getattr(grpc_mod, "StatusCode", None)
+    if status_code is None:
+        return False
+    code_fn = getattr(exc, "code", None)
+    code = code_fn() if callable(code_fn) else None
+    return code in {
+        getattr(status_code, "DEADLINE_EXCEEDED", None),
+        getattr(status_code, "UNAVAILABLE", None),
+    }
+
+
 def _call_external_dl302_rpc(
     method_name: str,
     request_factory,
@@ -65,11 +91,7 @@ def _call_external_dl302_rpc(
             return resp
         except Exception as exc:
             last_exc = exc
-            is_retryable = isinstance(exc, grpc.RpcError) and getattr(exc, "code", lambda: None)() in {
-                grpc.StatusCode.DEADLINE_EXCEEDED,
-                grpc.StatusCode.UNAVAILABLE,
-            }
-            if attempt >= attempts or not is_retryable:
+            if attempt >= attempts or not is_transient_grpc_error(exc):
                 raise
             delay_seconds = min(0.8, 0.2 * (2 ** (attempt - 1)))
             logger.warning(

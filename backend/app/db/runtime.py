@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import re
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -56,13 +58,38 @@ SessionLocal = runtime.SessionLocal
 
 
 @contextmanager
-def session_scope() -> Session:
-    db = SessionLocal()
-    try:
-        yield db
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+def session_scope(
+    *,
+    bind: Any = None,
+    auto_commit: bool = True,
+    writer_module: str | None = None,
+    writer_action: str = "write",
+    rid: str | None = None,
+) -> Iterator[Session]:
+    """统一短会话上下文：
+    1. bind 不为空时基于 bind 构造独立会话（复用调用方引擎，杜绝测试/双库隔离击穿）；
+    2. writer_module 指定时自动包裹 task_heartbeat.track_db_writer(...)；
+    3. 正常退出且 auto_commit=True 时 commit，异常必 rollback，finally 必 close。
+    """
+    if bind is not None:
+        db = sessionmaker(bind=bind, autocommit=False, autoflush=False, future=True)()
+    else:
+        db = SessionLocal()
+
+    if writer_module:
+        from app.services import task_heartbeat
+
+        writer_ctx = task_heartbeat.track_db_writer(writer_module, writer_action, rid=rid)
+    else:
+        writer_ctx = nullcontext()
+
+    with writer_ctx:
+        try:
+            yield db
+            if auto_commit:
+                db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()

@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError, bad_request, conflict, not_found
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, session_scope
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.adapters.drive_auth import DriveAuthRequired
 from app.extensions.runtime.adapter_registry import AdapterRegistry
@@ -741,7 +741,7 @@ def write_drive_account_log(
 ) -> None:
     """独立短会话写入一条脱敏网盘账号日志，供缓存刷新/302 冷却等异步流程调用。"""
     try:
-        with SessionLocal() as ldb:
+        with session_scope(writer_module="drive_account", writer_action=action) as ldb:
             _write_drive_account_oplog(
                 ldb,
                 action=action,
@@ -756,7 +756,6 @@ def write_drive_account_log(
                 summary_override=summary_override,
                 extra=extra,
             )
-            ldb.commit()
     except Exception as exc:
         logger.debug("write_drive_account_log failed action=%s err=%s", action, exc)
 

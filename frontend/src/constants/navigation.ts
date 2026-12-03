@@ -69,6 +69,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     children: [
       { id: 'monitor-organize', path: '/tasks/monitor-organize', label: '监控整理', mobileLabel: '监控整理', icon: FolderCog, permission: TASK_READ, tour: 'nav-monitor-organize' },
       { id: 'media-targets', path: '/tools/media-targets', label: '媒体库与刮削', mobileLabel: '媒体库', icon: Database, permission: TASK_READ, tour: 'nav-media-targets' },
+      { id: 'workflows', path: '/workflows', label: '工作流编排', mobileLabel: '工作流', icon: Workflow, permission: TASK_READ, tour: 'nav-workflows' },
     ],
   },
   {
@@ -99,7 +100,6 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     permission: null,
     children: [
       { id: 'ops-logs', path: '/logs', label: '运维与日志', mobileLabel: '运维日志', icon: ScrollText, permission: TASK_READ, tour: 'nav-logs' },
-      { id: 'workflows', path: '/workflows', label: '工作流编排', mobileLabel: '工作流', icon: Workflow, permission: TASK_READ, tour: 'nav-workflows' },
       { id: 'users', path: '/users', label: '用户与权限', mobileLabel: '用户', icon: Users, permission: USER_READ, tour: 'nav-users' },
       { id: 'settings', path: '/settings', label: '系统设置', mobileLabel: '设置', icon: Settings, permission: null, tour: 'nav-settings' },
     ],

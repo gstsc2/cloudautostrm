@@ -5,6 +5,46 @@
 
 ---
 
+## [v2.39.5] - 2026-12-03（后端架构重构 Batch A+B 底座与统一后台作业引擎 + 审计二轮收口 + 前端工作流编排归位「整理」，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由，Schema 零破坏）。
+>
+> **Batch A — 后端底座升级与架构边界棘轮门禁**：
+> 1. **统一短事务封装（`session_scope` / `session_from_db`）**：[runtime.py](./backend/app/db/runtime.py) 与 [session.py](./backend/app/db/session.py) 支持自定义 `bind` 独立短会话与 `writer_module` 写锁追踪，完成 [drive_accounts.py](./backend/app/services/drive_accounts.py) 与 [workflows/engine.py](./backend/app/services/workflows/engine.py) 试点迁移（并确保步骤提交完整落于 `heavy_write_slot` 保护内，同时静默 `except` 基线由 `221` 净降至 `220`）。
+> 2. **统一网盘 HTTP 重试与限流入口**：[base_adapter.py](./backend/app/extensions/adapters/base_adapter.py) `_request_with_retry()` 增强 `throttle`/`jitter`/`should_retry_response` 并收窄重试异常集合为瞬时网络故障（`InvalidURL` 等确定性配置错误快速失败）；[aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py)、[quark_adapter.py](./backend/app/extensions/adapters/quark_adapter.py)、[uc_adapter.py](./backend/app/extensions/adapters/uc_adapter.py)、[xunlei_adapter.py](./backend/app/extensions/adapters/xunlei_adapter.py) 统一收拢到基类重试，其中 UC/迅雷非幂等写请求不再对 HTTP `500` 盲目重试。
+> 3. **惰性 gRPC 隔离**：[dl302_grpc_client.py](./backend/app/thirdparty/dl302_grpc_client.py) 新增零导入开销的 `is_grpc_error`/`is_transient_grpc_error`，消除 [sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 与 [sync_execution_recovery.py](./backend/app/services/sync_execution_recovery.py) 顶层 `import grpc`（保留 `DL302_GRPC_ADDR` 外部惰性兼容）。
+> 4. **新增第 5 道静态门禁**：新增 [check_architecture_bounds.py](./backend/scripts/check_architecture_bounds.py) 与基线 [architecture_baseline.json](./backend/scripts/architecture_baseline.json)（纳入 `check_static_f823.py` 与 `scripts/run_tests.sh`），锁死 `NO_EAGER_GRPC_IMPORT=0`（硬零上限）与 `NO_SERVICE_IMPORT_API`/`NO_ROUTE_RAW_THREAD`/`NO_ROUTE_RAW_SESSION` 棘轮基线并支持模块/符号别名追踪。
+>
+> **Batch B — 统一后台异步作业引擎与双试点迁移**：
+> 5. **统一 `BackgroundJobManager`**：新增 [background_jobs.py](./backend/app/services/background_jobs.py)，提供有界线程池（`max_workers=8`）+ 按 namespace `deque` 待调度队列（排队作业零占全局工作线程防饥饿）、锁内原子复检取消（消除 `cancel/start` TOCTOU）、原子 `on_duplicate="raise"` 冲突保护、`task_heartbeat` 联动、有界历史淘汰、取消态运行日志准确记为 `stopped` 及 [main.py](./backend/app/main.py) lifespan 优雅停机；并在 `/api/system/overview` 的 `queue.background_jobs` 暴露实时作业池统计。
+> 6. **双试点迁移与前端取消态对齐**：[selfcheck/runner.py](./backend/app/services/selfcheck/runner.py) 与 [monitor_organize/renumber.py](./backend/app/services/monitor_organize/renumber.py) 迁入 `BackgroundJobManager`（保留原接口字段、409 原子并发冲突保护与 404 错误码）；前端 [SelfcheckCard.vue](./frontend/src/components/business/ops/SelfcheckCard.vue) 与 [v218Ops.ts](./frontend/src/api/v218Ops.ts) 补齐 `'cancelled'` 终态停止轮询，`render_selfcheck_markdown` 明确区分取消未完成。
+>
+> **前端导航调整**：
+> 7. **「工作流编排」归位「整理」分组**：[navigation.ts](./frontend/src/constants/navigation.ts) 与 [CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue) 将「工作流编排」从「系统」调回「整理 / 整理与媒体库」分组，便于与监控整理、媒体库刮削同区高频使用。
+>
+> **验证基线**：新增 [test_arch_foundation.py](./backend/tests/test_arch_foundation.py) 与 [test_background_jobs.py](./backend/tests/test_background_jobs.py) 并同步修复 [test_v2190_fixes.py](./backend/tests/test_v2190_fixes.py) 历史断言，12 个回归套件 93/93 全绿、5 道静态门禁 0 报错、OpenAPI 413 路由 Schema SHA-256 逐字节零回归、`vue-tsc` + `pnpm build` 零报错。
+
+---
+
+## [v2.39.4] - 2026-12-03（「手动重匹配并刮削」弹窗新增快捷搜索 TMDB 并一键回填 ID / 标题 / 年份，零新迁移）
+
+> **数据库迁移**：**零新迁移**（OpenAPI 保持 413 路由）。
+>
+> **新增体验**：
+> - [StrmScrapeSection.vue](./frontend/src/components/business/scrape/StrmScrapeSection.vue)：「手动重匹配并刮削」弹窗内置 **快捷搜索 TMDB** 输入框（打开时自动按当前标题/文件名预填关键词，支持回车搜索多类型候选并展示海报缩略图、电影/剧集徽标、TMDB ID 与评分），点选候选后自动回填 `媒体类型 / TMDB ID / 标题 / 年份`，无需再去 TMDB 官网手动查 ID。
+
+---
+
+## [v2.39.3] - 2026-12-03（修复手机端 iOS Safari 快捷搜索框自动放大网页分辨率与弹窗过大问题，零新迁移）
+
+> **数据库迁移**：**零新迁移**（OpenAPI 保持 413 路由）。
+>
+> **修复内容**：
+> 1. **根治 iOS Safari 聚焦输入框自动放大网页**：[globals.css](./frontend/src/styles/globals.css) 为移动端（`<768px`）全部文本输入框/选择框强制最小 `font-size: 16px` 并启用 `-webkit-text-size-adjust: 100%`；[index.html](./frontend/index.html) 补齐 `viewport-fit=cover` 安全区适配；
+> 2. **手机端快捷搜索弹窗紧凑化**：[CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue) 移动端打开不再强制弹出键盘引发视口跳动，列表高度改用动态视口 `max-h-[46dvh]`，新增醒目移动端 `✕` 关闭按钮并隐藏桌面快捷键底栏。
+
+---
+
 ## [v2.39.2] - 2026-12-03（系统设置二级子分类重组：4 组 11 项 → 3 组 9 项 + 通知/缓存内部降噪，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由；全部旧 `?section=` 书签自动兼容跳转）。

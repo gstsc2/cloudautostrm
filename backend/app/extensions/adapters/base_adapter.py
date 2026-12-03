@@ -4,7 +4,7 @@
 定义所有网盘适配器必须实现的接口
 """
 from abc import ABC, abstractmethod
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import hashlib
 import logging
 import random
@@ -140,10 +140,13 @@ class BaseCloudDriveAdapter(ABC):
         attempts: int = 3,
         retry_on: tuple[int, ...] = (429, 500, 502, 503, 504),
         backoff: tuple[float, ...] = (0.6, 1.4),
+        jitter: tuple[float, float] | None = None,
+        throttle: bool = False,
+        should_retry_response: Optional[Callable[[Any], bool]] = None,
         raise_on_retry_exhausted: bool = True,
         **kw,
     ) -> Any:
-        """R2-148: 统一可重试 HTTP 请求入口（对 429/5xx 与网络超时/连接异常指数退避，不吞异常，日志不写查询串/凭据）。"""
+        """R2-148 / Batch A2: 统一可重试 HTTP 请求入口（支持节流、抖动指数退避、业务码重试，不吞异常，日志不写查询串/凭据）。"""
         import requests
 
         max_attempts = max(1, int(attempts))
@@ -151,14 +154,34 @@ class BaseCloudDriveAdapter(ABC):
         url_tail = str(url or "").split("?", 1)[0][-80:]
         caller = session.request if session is not None else requests.request
 
+        def _compute_delay(attempt_num: int) -> float:
+            if jitter is not None:
+                lo, hi = float(jitter[0]), float(jitter[1])
+                if hi < lo:
+                    lo, hi = hi, lo
+                return max(0.0, random.uniform(lo, hi) * (2 ** (attempt_num - 1)))
+            if backoff:
+                return max(0.0, float(backoff[min(attempt_num - 1, len(backoff) - 1)]))
+            return 0.6 * attempt_num
+
+        transient_errors = (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+            requests.exceptions.ProxyError,
+        )
+
         for attempt in range(1, max_attempts + 1):
+            if throttle:
+                self._throttle_request()
             try:
                 resp = caller(method, url, **kw)
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            except transient_errors as exc:
                 if attempt < max_attempts:
-                    delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.6 * attempt
+                    delay = _compute_delay(attempt)
                     logger.warning(
-                        "[%s] HTTP 网络异常重试 url_tail=%s status=%s attempt=%d/%d delay=%.1fs",
+                        "[%s] HTTP 网络异常重试 url_tail=%s status=%s attempt=%d/%d delay=%.2fs",
                         self.DRIVE_TYPE,
                         url_tail,
                         type(exc).__name__,
@@ -173,9 +196,9 @@ class BaseCloudDriveAdapter(ABC):
             status_code = getattr(resp, "status_code", None)
             if status_code in retry_codes:
                 if attempt < max_attempts:
-                    delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.6 * attempt
+                    delay = _compute_delay(attempt)
                     logger.warning(
-                        "[%s] HTTP 状态重试 url_tail=%s status=%s attempt=%d/%d delay=%.1fs",
+                        "[%s] HTTP 状态重试 url_tail=%s status=%s attempt=%d/%d delay=%.2fs",
                         self.DRIVE_TYPE,
                         url_tail,
                         status_code,
@@ -187,6 +210,24 @@ class BaseCloudDriveAdapter(ABC):
                     continue
                 if raise_on_retry_exhausted and hasattr(resp, "raise_for_status"):
                     resp.raise_for_status()
+                return resp
+
+            if should_retry_response is not None and should_retry_response(resp):
+                if attempt < max_attempts:
+                    delay = _compute_delay(attempt)
+                    logger.warning(
+                        "[%s] HTTP 业务限流重试 url_tail=%s status=%s attempt=%d/%d delay=%.2fs",
+                        self.DRIVE_TYPE,
+                        url_tail,
+                        status_code,
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                return resp
+
             return resp
         raise RuntimeError(f"HTTP 请求重试耗尽 url_tail={url_tail}")
 

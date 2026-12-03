@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-import grpc
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -28,6 +27,7 @@ from app.extensions.runtime.sync_plugin_registry import SyncPluginRegistry
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
+from app.thirdparty.dl302_grpc_client import is_grpc_error, is_transient_grpc_error
 from app.models.sync_task_lock import SyncTaskLock
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.notifications.sync_notify import send_sync_execution_notification
@@ -928,14 +928,10 @@ class Dl302SyncExecutor:
         persist_state()
 
     def _is_transient_rpc_error(self, exc: Exception) -> bool:
-        if not isinstance(exc, grpc.RpcError):
-            return False
-        code_fn = getattr(exc, "code", None)
-        code = code_fn() if callable(code_fn) else None
-        return code in {grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE}
+        return is_transient_grpc_error(exc)
 
     def _rpc_error_text(self, exc: Exception) -> str:
-        if not isinstance(exc, grpc.RpcError):
+        if not is_grpc_error(exc):
             return str(exc).strip() or type(exc).__name__
         code_fn = getattr(exc, "code", None)
         details_fn = getattr(exc, "details", None)

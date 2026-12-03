@@ -660,8 +660,7 @@ class UCAdapter(BaseCloudDriveAdapter):
         }
 
     def _send_request(self, method: str, url: str, **kwargs) -> requests.Response:
-        """发送 HTTP 请求"""
-        self._throttle_request()
+        """发送 HTTP 请求（走基类统一节流与指数退避重试）"""
         headers = {
             "cookie": self.cookie,
             "content-type": "application/json",
@@ -673,11 +672,25 @@ class UCAdapter(BaseCloudDriveAdapter):
             headers.update(kwargs["headers"])
             del kwargs["headers"]
 
+        timeout_val = kwargs.pop("timeout", 30)
+        is_idempotent = str(method or "").strip().upper() in {"GET", "HEAD"}
+        retry_codes = (429, 500, 502, 503, 504) if is_idempotent else (429, 502, 503, 504)
         try:
-            response = requests.request(method, url, headers=headers, timeout=30, **kwargs)
+            response = self._request_with_retry(
+                method,
+                url,
+                attempts=3,
+                retry_on=retry_codes,
+                backoff=(0.6, 1.4),
+                throttle=True,
+                raise_on_retry_exhausted=False,
+                headers=headers,
+                timeout=timeout_val,
+                **kwargs,
+            )
             return response
         except Exception as e:
-            logger.error(f"[UC] 请求失败: {e}")
+            logger.error("[UC] 请求失败: %s", e)
             fake_response = requests.Response()
             fake_response.status_code = 500
             fake_response._content = b'{"status": 500, "code": 1, "message": "request error"}'

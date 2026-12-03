@@ -31,6 +31,7 @@ from app.models.playback_record import PlaybackRecord
 from app.models.strm_sync_state import StrmSyncState
 from app.models.task import Task
 from app.models.workflow import Workflow, WorkflowRun
+from app.services.background_jobs import background_job_manager
 from app.services.dl302_strm import audit_strm_prefixes, get_dl302_strm_summary
 from app.services.drive_accounts import list_drive_accounts, serialize_drive_account
 from app.services.resource_search import get_last_health_snapshot
@@ -373,6 +374,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "active_tasks": hb_snap["tasks"],
             "longest_unbeaten_task": hb_snap["longest_unbeaten_task"],
             "writer_holder": hb_snap.get("writer_holder"),
+            "background_jobs": background_job_manager.stats(),
             "db": {
                 "writer_holder": hb_snap.get("writer_holder"),
             },

@@ -336,23 +336,31 @@ class XunleiAdapter(BaseCloudDriveAdapter):
     # ==================== 请求方法 ====================
 
     def _request(self, method: str, url: str, body: Dict = None, params: Dict = None) -> Dict:
-        """发送 HTTP 请求并返回 JSON"""
+        """发送 HTTP 请求并返回 JSON（走基类统一节流与指数退避重试）"""
         if not self._ensure_tokens_valid():
             return {"error": "TokenInvalid", "error_description": "Token 无效"}
-        self._throttle_request()
-        
+
+        req_method = method.upper()
+        req_kw: dict[str, Any] = {"params": params, "timeout": 30}
+        if req_method != "GET":
+            req_kw["json"] = body
+        retry_codes = (429, 500, 502, 503, 504) if req_method in {"GET", "HEAD"} else (429, 502, 503, 504)
+
         try:
-            if method.upper() == "GET":
-                resp = self._session.get(url, params=params, timeout=30)
-            elif method.upper() == "PATCH":
-                resp = self._session.patch(url, json=body, params=params, timeout=30)
-            else:
-                resp = self._session.post(url, json=body, params=params, timeout=30)
-
+            resp = self._request_with_retry(
+                req_method,
+                url,
+                session=self._session,
+                attempts=3,
+                retry_on=retry_codes,
+                backoff=(0.6, 1.4),
+                throttle=True,
+                raise_on_retry_exhausted=False,
+                **req_kw,
+            )
             return resp.json()
-
         except Exception as e:
-            logger.error(f"[Xunlei] HTTP 请求失败: {e}")
+            logger.error("[Xunlei] HTTP 请求失败: %s", e)
             return {"error": "RequestError", "error_description": str(e)}
 
     def _get_error_message(self, result: Dict) -> str:

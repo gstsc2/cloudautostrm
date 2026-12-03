@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import logging
 import os
 import re
@@ -27,17 +25,13 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from app.extensions.runtime.account_manager import DatabaseAccountManager
+from app.services.background_jobs import JobContext, background_job_manager
 from app.services.monitor_organize import applier, episode_seq, identify
 
 logger = logging.getLogger(__name__)
 
 RENUMBER_STRATEGIES = ("sequential", "slot")
-
-_RENUMBER_LOCK = threading.Lock()
-_RENUMBER_JOBS: dict[str, dict[str, Any]] = {}
-_RENUMBER_CANCEL_EVENTS: dict[str, threading.Event] = {}
-_RENUMBER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="variety-renumber")
-_MAX_RETAINED_RENUMBER_JOBS = 30
+_RENUMBER_NAMESPACE = "variety_renumber"
 
 # 已带 SxxExx 的文件才参与重编（支持 1–6 位集号，兼容 Emby 槽位如 S01E0301 / S01E112601）
 _SE_RE = re.compile(r"^(?P<prefix>.*?)[\s._-]*[Ss](?P<season>\d{1,2})[\s._-]*[Ee](?P<ep>\d{1,6})(?P<tail>.*?)(?P<ext>\.[A-Za-z0-9]{2,5})$")
@@ -691,74 +685,48 @@ def renumber_variety(
     }
 
 
-def _prune_renumber_jobs_locked() -> None:
-    if len(_RENUMBER_JOBS) <= _MAX_RETAINED_RENUMBER_JOBS:
-        return
-    finished_keys = [
-        (jid, float(job.get("updated_mono") or 0.0))
-        for jid, job in _RENUMBER_JOBS.items()
-        if job.get("finished")
-    ]
-    finished_keys.sort(key=lambda pair: pair[1])
-    overflow = len(_RENUMBER_JOBS) - _MAX_RETAINED_RENUMBER_JOBS
-    for jid, _ in finished_keys[:overflow]:
-        _RENUMBER_JOBS.pop(jid, None)
-        _RENUMBER_CANCEL_EVENTS.pop(jid, None)
-
-
-def _update_renumber_job(job_id: str, **fields: Any) -> None:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    now_mono = time.monotonic()
-    with _RENUMBER_LOCK:
-        job = _RENUMBER_JOBS.get(job_id)
-        if job is None:
-            return
-        job.update(fields)
-        job["updated_at"] = now_iso
-        job["updated_mono"] = now_mono
-        _prune_renumber_jobs_locked()
-
-
-def _serialize_renumber_job(job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
+def _serialize_renumber_job(bg: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
+    extra = bg.get("extra") or {}
+    raw_status = str(bg.get("status") or "running")
+    public_status = "running" if raw_status == "queued" else raw_status
     out: dict[str, Any] = {
-        "job_id": job["job_id"],
-        "action": job["action"],
-        "root": job["root"],
-        "account_name": job.get("account_name") or "",
-        "strategy": job.get("strategy") or "slot",
-        "dry_run": bool(job.get("dry_run")),
-        "status": job["status"],
-        "finished": bool(job.get("finished")),
-        "stage": str(job.get("stage") or ""),
-        "done": int(job.get("done") or 0),
-        "total": int(job.get("total") or 0),
-        "current_file": str(job.get("current_file") or ""),
-        "message": str(job.get("message") or ""),
-        "dirs_scanned": int(job.get("dirs_scanned") or 0),
-        "files_seen": int(job.get("files_seen") or 0),
-        "changed": int(job.get("changed") or 0),
-        "skipped": int(job.get("skipped") or 0),
-        "failed": int(job.get("failed") or 0),
-        "cancelled": bool(job.get("cancelled")),
-        "cancel_requested": bool(job.get("cancel_requested")),
-        "recent_items": list(job.get("recent_items") or []),
-        "error": job.get("error"),
-        "started_at": job.get("started_at"),
-        "updated_at": job.get("updated_at"),
-        "finished_at": job.get("finished_at"),
+        "job_id": bg["job_id"],
+        "action": str(extra.get("action") or "preview"),
+        "root": str(extra.get("root") or ""),
+        "account_name": str(extra.get("account_name") or ""),
+        "strategy": str(extra.get("strategy") or "slot"),
+        "extra_policy": str(extra.get("extra_policy") or "same_season"),
+        "dry_run": bool(extra.get("dry_run")),
+        "status": public_status,
+        "finished": bool(bg.get("finished")),
+        "stage": str(bg.get("stage") or extra.get("stage") or ""),
+        "done": int(bg.get("done") or extra.get("done") or 0),
+        "total": int(bg.get("total") or extra.get("total") or 0),
+        "current_file": str(extra.get("current_file") or ""),
+        "message": str(bg.get("message") or extra.get("message") or ""),
+        "dirs_scanned": int(extra.get("dirs_scanned") or 0),
+        "files_seen": int(extra.get("files_seen") or 0),
+        "changed": int(extra.get("changed") or 0),
+        "moved_to_specials": int(extra.get("moved_to_specials") or 0),
+        "excluded": int(extra.get("excluded") or 0),
+        "skipped": int(extra.get("skipped") or 0),
+        "failed": int(extra.get("failed") or 0),
+        "cancelled": bool(extra.get("cancelled") or public_status == "cancelled"),
+        "cancel_requested": bool(bg.get("cancel_requested") or extra.get("cancel_requested")),
+        "recent_items": list(extra.get("recent_items") or []),
+        "error": bg.get("error"),
+        "started_at": bg.get("started_at"),
+        "updated_at": bg.get("updated_at"),
+        "finished_at": bg.get("finished_at"),
     }
     if include_result:
-        out["result"] = job.get("result")
+        out["result"] = bg.get("result")
     return out
 
 
 def get_renumber_state() -> dict[str, Any]:
-    with _RENUMBER_LOCK:
-        active = [
-            _serialize_renumber_job(j, include_result=False)
-            for j in _RENUMBER_JOBS.values()
-            if not j.get("finished")
-        ]
+    jobs = background_job_manager.list_jobs(_RENUMBER_NAMESPACE, limit=50)
+    active = [_serialize_renumber_job(j, include_result=False) for j in jobs if not j.get("finished")]
     return {"running": bool(active), "active_jobs": active}
 
 
@@ -766,30 +734,24 @@ def get_renumber_job(job_id: str) -> dict[str, Any]:
     from app.core.errors import not_found
 
     clean_id = str(job_id or "").strip()
-    with _RENUMBER_LOCK:
-        job = _RENUMBER_JOBS.get(clean_id)
-        if job is None:
-            raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
-        return _serialize_renumber_job(job, include_result=True)
+    bg = background_job_manager.get(_RENUMBER_NAMESPACE, clean_id)
+    if bg is None:
+        raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
+    return _serialize_renumber_job(bg, include_result=True)
 
 
 def cancel_renumber_job(job_id: str) -> dict[str, Any]:
     from app.core.errors import not_found
 
     clean_id = str(job_id or "").strip()
-    with _RENUMBER_LOCK:
-        job = _RENUMBER_JOBS.get(clean_id)
-        if job is None:
-            raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
-        ev = _RENUMBER_CANCEL_EVENTS.get(clean_id)
-        if ev is not None:
-            ev.set()
-        if not job.get("finished"):
-            job["cancel_requested"] = True
-            job["message"] = "正在安全停止（当前文件改名完成后中止）..."
-            job["updated_at"] = datetime.now(timezone.utc).isoformat()
-            job["updated_mono"] = time.monotonic()
-        return _serialize_renumber_job(job, include_result=False)
+    bg = background_job_manager.cancel(
+        _RENUMBER_NAMESPACE,
+        clean_id,
+        message="正在安全停止（当前文件改名完成后中止）...",
+    )
+    if bg is None:
+        raise not_found("MONITOR_RENUMBER_JOB_NOT_FOUND", f"存量综艺重编号任务不存在或已过期：{clean_id}")
+    return _serialize_renumber_job(bg, include_result=False)
 
 
 def submit_renumber_job(
@@ -806,7 +768,7 @@ def submit_renumber_job(
 ) -> dict[str, Any]:
     """提交后台存量综艺重编号任务，立即返回 job_id 供前端实时轮询进度与安全停止。"""
     from app.core.errors import bad_request, conflict
-    from app.db.session import SessionLocal
+    from app.db.session import session_scope
 
     clean_root = str(root or "").strip()
     if not clean_root:
@@ -821,54 +783,42 @@ def submit_renumber_job(
     clean_acct = str(account_name or "").strip()
     action = "preview" if dry_run else "apply"
 
-    with _RENUMBER_LOCK:
-        for existing in _RENUMBER_JOBS.values():
-            if not existing.get("finished") and existing.get("root") == clean_root and existing.get("account_name") == clean_acct:
-                raise conflict(
-                    "MONITOR_RENUMBER_BUSY",
-                    f"目录 {clean_root} 已有存量综艺重编号任务正在运行（job #{existing.get('job_id')}）",
-                )
-        job_id = uuid.uuid4().hex[:12]
-        cancel_ev = threading.Event()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        _RENUMBER_CANCEL_EVENTS[job_id] = cancel_ev
-        _RENUMBER_JOBS[job_id] = {
-            "job_id": job_id,
-            "action": action,
-            "root": clean_root,
-            "account_name": clean_acct,
-            "strategy": strat,
-            "dry_run": bool(dry_run),
-            "status": "running",
-            "finished": False,
-            "stage": "init",
-            "done": 0,
-            "total": 0,
-            "current_file": "",
-            "message": "任务已提交，准备扫描目录...",
-            "dirs_scanned": 0,
-            "files_seen": 0,
-            "changed": 0,
-            "skipped": 0,
-            "failed": 0,
-            "cancelled": False,
-            "cancel_requested": False,
-            "recent_items": [],
-            "result": None,
-            "error": None,
-            "started_at": now_iso,
-            "updated_at": now_iso,
-            "updated_mono": time.monotonic(),
-            "finished_at": None,
-        }
-        _prune_renumber_jobs_locked()
+    initial_payload = {
+        "action": action,
+        "root": clean_root,
+        "account_name": clean_acct,
+        "strategy": strat,
+        "extra_policy": raw_ep,
+        "dry_run": bool(dry_run),
+        "stage": "init",
+        "done": 0,
+        "total": 0,
+        "current_file": "",
+        "message": "任务已提交，准备扫描目录...",
+        "dirs_scanned": 0,
+        "files_seen": 0,
+        "changed": 0,
+        "moved_to_specials": 0,
+        "excluded": 0,
+        "skipped": 0,
+        "failed": 0,
+        "cancelled": False,
+        "cancel_requested": False,
+        "recent_items": [],
+    }
 
-    def _on_progress(payload: dict[str, Any]) -> None:
-        _update_renumber_job(job_id, **payload)
+    def _worker(ctx: JobContext) -> None:
+        def _on_progress(payload: dict[str, Any]) -> None:
+            ctx.update(
+                stage=str(payload["stage"]) if "stage" in payload and payload["stage"] is not None else None,
+                done=int(payload["done"]) if "done" in payload and payload["done"] is not None else None,
+                total=int(payload["total"]) if "total" in payload and payload["total"] is not None else None,
+                message=str(payload["message"]) if "message" in payload and payload["message"] is not None else None,
+                extra=dict(payload),
+            )
 
-    def _worker() -> None:
-        with SessionLocal() as bg_db:
-            try:
+        try:
+            with session_scope(auto_commit=False) as bg_db:
                 res = renumber_variety(
                     bg_db,
                     root=clean_root,
@@ -881,35 +831,48 @@ def submit_renumber_job(
                     max_dirs=int(max_dirs),
                     stop_after=int(stop_after),
                     progress_cb=_on_progress,
-                    cancel_event=cancel_ev,
+                    cancel_event=ctx.cancel_event,
                 )
-                is_cancelled = bool(res.get("cancelled"))
-                _update_renumber_job(
-                    job_id,
-                    status="cancelled" if is_cancelled else "success",
-                    finished=True,
-                    stage="done",
-                    account_name=str(res.get("account_name") or clean_acct),
-                    dirs_scanned=int(res.get("dirs_scanned") or 0),
-                    files_seen=int(res.get("files_seen") or 0),
-                    changed=int(res.get("changed") or 0),
-                    skipped=int(res.get("skipped") or 0),
-                    failed=int(res.get("failed") or 0),
-                    cancelled=is_cancelled,
-                    result=res,
-                    finished_at=datetime.now(timezone.utc).isoformat(),
-                )
-            except Exception as exc:  # noqa: BLE001 后台任务异常收敛到 job.error 供前端展示
-                logger.warning("renumber async job failed job_id=%s err=%s", job_id, exc)
-                _update_renumber_job(
-                    job_id,
-                    status="failed",
-                    finished=True,
-                    stage="done",
-                    error=f"重编号失败：{exc}",
-                    message=f"重编号失败：{exc}",
-                    finished_at=datetime.now(timezone.utc).isoformat(),
-                )
+            is_cancelled = bool(res.get("cancelled"))
+            ctx.finish(
+                status="cancelled" if is_cancelled else "success",
+                stage="done",
+                result=res,
+                extra={
+                    "account_name": str(res.get("account_name") or clean_acct),
+                    "dirs_scanned": int(res.get("dirs_scanned") or 0),
+                    "files_seen": int(res.get("files_seen") or 0),
+                    "changed": int(res.get("changed") or 0),
+                    "moved_to_specials": int(res.get("moved_to_specials") or 0),
+                    "excluded": int(res.get("excluded") or 0),
+                    "skipped": int(res.get("skipped") or 0),
+                    "failed": int(res.get("failed") or 0),
+                    "cancelled": is_cancelled,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 后台任务异常收敛到 job.error 供前端展示
+            logger.warning("renumber async job failed job_id=%s err=%s", ctx.job_id, exc)
+            ctx.finish(
+                status="failed",
+                stage="done",
+                error=f"重编号失败：{exc}",
+                message=f"重编号失败：{exc}",
+            )
 
-    _RENUMBER_EXECUTOR.submit(_worker)
-    return {"ok": True, "async": True, **get_renumber_job(job_id)}
+    dedup_key = f"{clean_acct}:{clean_root}"
+    snap = background_job_manager.submit(
+        _RENUMBER_NAMESPACE,
+        _worker,
+        name=f"综艺重编号:{clean_root}",
+        dedup_key=dedup_key,
+        on_duplicate="raise",
+        duplicate_exc_factory=lambda existing: conflict(
+            "MONITOR_RENUMBER_BUSY",
+            f"目录 {clean_root} 已有存量综艺重编号任务正在运行（job #{existing.get('job_id')}）",
+        ),
+        max_concurrency=2,
+        initial_payload=initial_payload,
+        stoppable=True,
+        job_id=uuid.uuid4().hex[:12],
+    )
+    return {"ok": True, "async": True, **_serialize_renumber_job(snap, include_result=True)}

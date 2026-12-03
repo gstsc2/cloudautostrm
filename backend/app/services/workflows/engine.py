@@ -14,10 +14,10 @@ import uuid
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
-from app.db.session import SessionLocal, is_lock_error, with_db_retry
+from app.db.session import is_lock_error, session_from_db, session_scope, with_db_retry
 from app.services.write_gate import run_in_write_gate, write_gate
 from app.models.workflow import WORKFLOW_ON_FAILURE, WORKFLOW_TRIGGER_TYPES, Workflow, WorkflowRun, WorkflowRunStep
 from app.models.workflow_lock import WorkflowTaskLock
@@ -120,10 +120,14 @@ def recover_zombie_workflow_runs(
     return recovered
 
 
-def _open_bound_session(db: Session | None) -> Session:
-    if db is not None:
-        return sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)()
-    return SessionLocal()
+def _bound_session_scope(db: Session | None, *, auto_commit: bool = True, writer_module: str | None = None, writer_action: str = "write"):
+    bind = db.get_bind() if db is not None else None
+    return session_scope(
+        bind=bind,
+        auto_commit=auto_commit,
+        writer_module=writer_module,
+        writer_action=writer_action,
+    )
 
 
 def is_workflow_running(
@@ -135,7 +139,7 @@ def is_workflow_running(
     wid = int(workflow_id)
     # v2.38.2 P1-4: 绑定调用方 db 所在 engine 启独立短事务，既不隐式提交调用方会话又保持多库/测试引擎隔离
     try:
-        with _open_bound_session(db) as sess:
+        with _bound_session_scope(db, auto_commit=False) as sess:
             recovered = recover_zombie_workflow_runs(sess, workflow_id=wid, max_run_seconds=max_run_seconds)
             if recovered:
                 sess.commit()
@@ -148,15 +152,14 @@ def is_workflow_running(
         row = _db_get_active_lock(db, wid)
         if row is not None and (time.time() - float(row.locked_at_epoch or 0.0)) >= max(30.0, float(max_run_seconds or 600.0)):
             try:
-                with _open_bound_session(db) as sess:
+                with session_from_db(db, writer_module="workflow", writer_action="cleanup_stale_lock") as sess:
                     sess.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
-                    sess.commit()
             except Exception as exc:
                 logger.debug("workflow stale lock cleanup failed wid=%s: %s", wid, exc)
             return False
         return row is not None
     try:
-        with SessionLocal() as sess:
+        with session_scope(auto_commit=False) as sess:
             row = _db_get_active_lock(sess, wid)
             if row is not None and (time.time() - float(row.locked_at_epoch or 0.0)) >= max(30.0, float(max_run_seconds or 600.0)):
                 sess.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
@@ -222,11 +225,10 @@ def request_stop_workflow(workflow_id: int, *, db: Session | None = None) -> boo
                 db.flush()
                 hit = True
         else:
-            with SessionLocal() as sess:
+            with session_scope(writer_module="workflow", writer_action="request_stop") as sess:
                 row = _db_get_active_lock(sess, wid)
                 if row is not None:
                     row.stop_requested = True
-                    sess.commit()
                     hit = True
     except Exception:
         pass
@@ -257,47 +259,44 @@ def _acquire_workflow(
     exp = now + max(30.0, float(ttl_seconds))
     owner = _lock_owner()
     try:
-        sess = db
-        owns_sess = False
-        if sess is None:
-            sess = SessionLocal()
-            owns_sess = True
-        try:
+        def _acquire_in_session(sess: Session) -> bool:
             row = sess.get(WorkflowTaskLock, wid)
             if row is not None:
                 if float(row.expires_at_epoch or 0.0) > now:
-                    with _LOCK:
-                        _ACTIVE_WORKFLOWS.pop(wid, None)
-                    return None
+                    return False
                 row.run_id = int(run_id or 0)
                 row.owner = owner
                 row.stop_requested = False
                 row.locked_at_epoch = now
                 row.expires_at_epoch = exp
                 sess.flush()
-            else:
-                try:
-                    with sess.begin_nested():
-                        sess.add(
-                            WorkflowTaskLock(
-                                workflow_id=wid,
-                                run_id=int(run_id or 0),
-                                owner=owner,
-                                stop_requested=False,
-                                locked_at_epoch=now,
-                                expires_at_epoch=exp,
-                            )
+                return True
+            try:
+                with sess.begin_nested():
+                    sess.add(
+                        WorkflowTaskLock(
+                            workflow_id=wid,
+                            run_id=int(run_id or 0),
+                            owner=owner,
+                            stop_requested=False,
+                            locked_at_epoch=now,
+                            expires_at_epoch=exp,
                         )
-                        sess.flush()
-                except IntegrityError:
-                    with _LOCK:
-                        _ACTIVE_WORKFLOWS.pop(wid, None)
-                    return None
-            if owns_sess:
-                sess.commit()
-        finally:
-            if owns_sess:
-                sess.close()
+                    )
+                    sess.flush()
+                return True
+            except IntegrityError:
+                return False
+
+        if db is not None:
+            acquired = _acquire_in_session(db)
+        else:
+            with session_scope(writer_module="workflow", writer_action="acquire_lock") as sess:
+                acquired = _acquire_in_session(sess)
+        if not acquired:
+            with _LOCK:
+                _ACTIVE_WORKFLOWS.pop(wid, None)
+            return None
     except Exception as exc:
         logger.debug("工作流数据库锁写入降级为进程锁 workflow_id=%s err=%s", wid, exc)
     return ev
@@ -312,9 +311,8 @@ def _release_workflow(workflow_id: int, *, db: Session | None = None) -> None:
             db.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
             db.flush()
         else:
-            with SessionLocal() as sess:
+            with session_scope(writer_module="workflow", writer_action="release_lock") as sess:
                 sess.execute(delete(WorkflowTaskLock).where(WorkflowTaskLock.workflow_id == wid))
-                sess.commit()
     except Exception:
         pass
 
@@ -762,30 +760,15 @@ def run_workflow(
             worker_result: dict[str, Any] = {}
             worker_error: list[BaseException] = []
             bind_engine = db.get_bind()
-            StepSession = sessionmaker(bind=bind_engine, autoflush=False, future=True)
 
             def _run_step_worker() -> None:
-                step_db = StepSession()
                 try:
                     with task_heartbeat.heavy_write_slot("workflow", f"step:{mod}", name=workflow.name):
-                        out = handler(step_db, step_cfg, ctx)
-                        try:
-                            step_db.commit()
-                        except Exception:
-                            step_db.rollback()
-                            raise
-                    worker_result["outcome"] = out if isinstance(out, dict) else {"ok": True}
+                        with session_scope(bind=bind_engine, auto_commit=True) as step_db:
+                            out = handler(step_db, step_cfg, ctx)
+                        worker_result["outcome"] = out if isinstance(out, dict) else {"ok": True}
                 except BaseException as exc:  # noqa: BLE001
-                    try:
-                        step_db.rollback()
-                    except Exception:
-                        pass
                     worker_error.append(exc)
-                finally:
-                    try:
-                        step_db.close()
-                    except Exception:
-                        pass
 
             st_start = time.monotonic()
             step_row_id = int(step_row.id)
@@ -895,7 +878,7 @@ def run_workflow(
                 logger.warning("工作流步骤异常 workflow_id=%s step=%s err=%s", workflow.id, mod, err_text)
                 # R2-69: 使用独立短会话 + 重试回写步骤失败状态，避免被原会话毒化影响
                 try:
-                    with StepSession() as err_db:
+                    with session_from_db(db, auto_commit=False) as err_db:
                         def _persist_step_fail() -> None:
                             s_row = err_db.get(WorkflowRunStep, step_row_id)
                             if s_row is not None:
@@ -934,9 +917,8 @@ def run_workflow(
         wf_name_val = str(workflow.name or "")
 
         # R2-69: 使用全新独立 Session + 写锁重试持久化终态与 workflows.last_run_at/last_status，杜绝 run 永久卡 running
-        FinalSession = sessionmaker(bind=db.get_bind(), autoflush=False, future=True)
         try:
-            with FinalSession() as fdb:
+            with session_from_db(db, auto_commit=False) as fdb:
                 def _persist_finalize() -> None:
                     r_row = fdb.get(WorkflowRun, run_id_val)
                     if r_row is not None:
@@ -1018,10 +1000,8 @@ def run_workflow(
             chain.pop()
         # R2-69: 使用独立 Session 释放锁，防止外部会话处于回滚态导致锁释放失败
         try:
-            RelSession = sessionmaker(bind=db.get_bind(), autoflush=False, future=True)
-            with RelSession() as rdb:
+            with session_from_db(db, writer_module="workflow", writer_action="release_lock") as rdb:
                 _release_workflow(workflow.id, db=rdb)
-                rdb.commit()
         except Exception:
             _release_workflow(workflow.id, db=None)
 
@@ -1071,7 +1051,7 @@ def trigger_drama_hook_workflows(
 
 
 def _run_scheduled_workflow(workflow_id: int) -> None:
-    with SessionLocal() as db:
+    with session_scope(auto_commit=False) as db:
         if quota_scheduler.is_scheduler_paused(db):
             logger.info("定时工作流跳过（全局调度已暂停） workflow_id=%s", workflow_id)
             return
@@ -1097,7 +1077,7 @@ def apply_workflow_cron_jobs(scheduler: Any) -> int:
     desired_ids: set[str] = set()
     loaded = 0
 
-    with SessionLocal() as db:
+    with session_scope(auto_commit=False) as db:
         rows = list(
             db.scalars(
                 select(Workflow).where(Workflow.enabled.is_(True), Workflow.trigger_type == "cron")

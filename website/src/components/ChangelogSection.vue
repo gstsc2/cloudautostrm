@@ -6,6 +6,33 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.5',
+    tag: '架构重构底座 · 统一作业引擎 · 工作流归位整理',
+    title: '后端架构重构 Batch A+B（统一短事务/网盘重试/惰性 gRPC/架构棘轮门禁/统一后台作业引擎）+ 「工作流编排」归位「整理」（零新迁移）',
+    highlights: [
+      'Batch A 底座与第 5 道静态门禁：session_scope / session_from_db 接入 drive_accounts 与 workflows（静默 except 净降至 220）；阿里/夸克/UC/迅雷收拢至基类 _request_with_retry；全仓消除顶层 import grpc；新增 check_architecture_bounds.py 锁定边界棘轮门禁',
+      'Batch B 统一 BackgroundJobManager：全局有界线程池 + 按 namespace 待调度队列（零饥饿）、原子冲突保护与取消态精确停轮询，迁入系统自检与存量综艺重编号双试点并在 /api/system/overview 暴露作业池统计',
+      '前端导航调整 & 验证基线：「工作流编排」由「系统」调回「整理」高频组；12 组回归 93/93、5 道静态门禁、OpenAPI 413 路由 Schema 零回归与 pnpm build 全绿',
+    ],
+  },
+  {
+    version: 'v2.39.4',
+    tag: '手动重刮削内置快捷搜 TMDB',
+    title: '「手动重匹配并刮削」弹窗内置快捷搜索 TMDB 并一键回填 ID / 标题 / 年份（零新迁移）',
+    highlights: [
+      'StrmScrapeSection.vue 弹窗内置快捷搜 TMDB 输入框，打开自动预填当前标题，支持海报/评分/类型徽标多候选直选并一键回填，免去切去 TMDB 官网手动查 ID',
+    ],
+  },
+  {
+    version: 'v2.39.3',
+    tag: 'iOS 聚焦不放大 · 手机搜索弹窗精修',
+    title: '修复 iOS Safari 聚焦搜索框强制放大网页与手机端快捷搜索弹窗过高（零新迁移）',
+    highlights: [
+      '移动端 <768px 全站输入框最小 font-size: 16px + viewport-fit=cover 根治 iOS Safari 自动放大',
+      'CommandPalette.vue 移动端取消开窗即强弹键盘、收紧至 max-h-[46dvh] 并加显式 ✕ 关闭按钮',
+    ],
+  },
+  {
     version: 'v2.39.2',
     tag: '系统设置 3 组 9 项精简 · 通知/缓存降噪',
     title: '系统设置二级子分类重组（4 组 11 项 → 3 组 9 项）+ 合并网络与连接 + 通知/缓存内部双页签降噪（零新迁移）',
@@ -310,7 +337,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.39.2）
+                更新记录（最新 v2.39.5）
               </h2>
             </div>
             <button

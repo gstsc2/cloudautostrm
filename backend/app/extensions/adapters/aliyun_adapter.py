@@ -352,45 +352,40 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         if ignore_auth and "Authorization" in req_headers:
             del req_headers["Authorization"]
 
-        last_resp: requests.Response | None = None
-        for attempt in range(4):
-            self._throttle_request()
+        def _is_rate_limited_resp(resp_obj: requests.Response) -> bool:
             try:
-                if method.upper() == "GET":
-                    resp = self._session.get(url, headers=req_headers, params=body, timeout=30, **kwargs)
-                else:
-                    resp = self._session.post(url, headers=req_headers, json=body, timeout=30, **kwargs)
-                last_resp = resp
-            except Exception as e:
-                last_resp = None
-                if attempt >= 3:
-                    logger.error(f"[Aliyun] HTTP 请求失败: {e}")
-                    raise
-                time.sleep(random.uniform(0.4, 0.9) * (2**attempt))
-                continue
-
-            if resp.status_code in (429, 503):
-                if attempt >= 3:
-                    return resp
-                time.sleep(random.uniform(0.6, 1.4) * (2**attempt))
-                continue
-
-            try:
-                data = resp.json()
-            except Exception:
-                return resp
+                data = resp_obj.json()
+            except Exception as parse_exc:
+                logger.debug("[Aliyun] 限流检查跳过非 JSON 响应: %s", parse_exc)
+                return False
             code = str((data or {}).get("code") or "").strip()
-            if code in ("TooManyRequests", "BlockException", "ParamFlowException"):
-                if attempt >= 3:
-                    return resp
-                time.sleep(random.uniform(0.6, 1.4) * (2**attempt))
-                continue
+            return code in ("TooManyRequests", "BlockException", "ParamFlowException")
 
-            return resp
+        req_method = method.upper()
+        req_kw: dict[str, Any] = dict(kwargs)
+        if req_method == "GET":
+            req_kw["params"] = body
+        else:
+            req_kw["json"] = body
 
-        if last_resp is None:
-            raise Exception("Aliyun 请求失败")
-        return last_resp
+        try:
+            return self._request_with_retry(
+                req_method,
+                url,
+                session=self._session,
+                attempts=4,
+                retry_on=(429, 503),
+                jitter=(0.6, 1.4),
+                throttle=True,
+                should_retry_response=_is_rate_limited_resp,
+                raise_on_retry_exhausted=False,
+                headers=req_headers,
+                timeout=30,
+                **req_kw,
+            )
+        except Exception as e:
+            logger.error("[Aliyun] HTTP 请求失败: %s", e)
+            raise
 
     def _check_response(self, resp: requests.Response) -> Dict:
         """检查响应并返回数据"""

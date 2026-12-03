@@ -33,7 +33,11 @@ const selfcheckJob = useLongJob<SelfcheckJobState>({
   pollJob: async (jobId) => {
     const job = await fetchSelfcheckJob(jobId)
     latestJob.value = job
-    const finished = job.status === 'completed' || job.status === 'failed' || job.status === 'timeout'
+    const finished =
+      job.status === 'completed' ||
+      job.status === 'failed' ||
+      job.status === 'timeout' ||
+      job.status === 'cancelled'
     return {
       finished,
       status: job.status,

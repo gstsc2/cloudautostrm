@@ -78,7 +78,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'media-scrape', group: '整理与媒体库', label: '媒体库 · NFO 刮削', desc: '扫描本地 STRM 补全或覆盖 NFO 与海报/背景图', to: '/tools/media-targets?tab=scrape', keywords: ['刮削', 'nfo', '海报', 'strm刮削', 'scrape'], icon: FileSearch, permission: TASK_READ },
   { id: 'media-health', group: '整理与媒体库', label: '媒体库 · 库健康周报', desc: '巡检缺 NFO/缺海报/缺 MediaInfo 与 Emby 对账', to: '/tools/media-targets?tab=health', keywords: ['健康', '周报', 'mediainfo', '对账', 'health'], icon: Activity, permission: TASK_READ },
   { id: 'media-targets', group: '整理与媒体库', label: '媒体库 · Emby / Plex / 飞牛目标', desc: '配置外部媒体库连接与自动刷库', to: '/tools/media-targets?tab=targets', keywords: ['emby', 'plex', '飞牛', '媒体库', '刷库', 'targets'], icon: Database, permission: TASK_READ },
-  { id: 'workflows', group: '运维与日志', label: '工作流编排（系统扩展）', desc: '可视化串联追剧、整理、STRM、刮削、刷库与通知', to: '/workflows', keywords: ['工作流', '编排', '自动化', 'workflow'], icon: Workflow, permission: TASK_READ },
+  { id: 'workflows', group: '整理与媒体库', label: '工作流编排', desc: '可视化串联追剧、整理、STRM、刮削、刷库与通知', to: '/workflows', keywords: ['工作流', '编排', '自动化', 'workflow'], icon: Workflow, permission: TASK_READ },
 
   // 播放与 302
   { id: 'dl302-strm', group: '播放与 302', label: 'STRM 生成与同步运维', desc: '全量/增量/80T 异步断点同步 STRM 与目录差异预览', to: '/dl302?tab=strm', keywords: ['strm', '生成', '同步', '预览', '80t', '断点'], icon: FileCode2, permission: null },
@@ -162,7 +162,10 @@ function openPalette() {
   open.value = true
   query.value = ''
   activeIndex.value = 0
-  nextTick(() => inputRef.value?.focus())
+  // Desktop auto-focuses for instant keyboard navigation; mobile avoids forced keyboard/zoom jump
+  if (typeof window !== 'undefined' && window.innerWidth >= 640) {
+    nextTick(() => inputRef.value?.focus())
+  }
 }
 
 function closePalette() {
@@ -232,30 +235,41 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[90] flex items-start justify-center bg-black/55 px-4 pt-[10vh] backdrop-blur-xs"
+      class="fixed inset-0 z-[90] flex items-start justify-center bg-black/55 px-3 pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-xs sm:px-4 sm:pt-[10vh]"
       @click.self="closePalette"
     >
       <div
-        class="glass-dock-sheet w-full max-w-xl overflow-hidden rounded-[22px]"
+        class="glass-dock-sheet w-full max-w-[92vw] overflow-hidden rounded-[20px] sm:max-w-xl sm:rounded-[22px]"
         @keydown="handlePaletteKeydown"
       >
         <!-- Search bar -->
-        <div class="flex items-center gap-2.5 border-b border-[hsl(var(--border))] px-4 py-3">
+        <div class="flex items-center gap-2 border-b border-[hsl(var(--border))] px-3.5 py-2.5 sm:gap-2.5 sm:px-4 sm:py-3">
           <Search class="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
           <input
             ref="inputRef"
             v-model="query"
             type="text"
-            placeholder="快速直达任意功能或设置（如：刮削、夸克、企微、综艺、反代、缓存、日志）..."
-            class="w-full bg-transparent text-sm text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none"
+            inputmode="search"
+            enterkeyhint="go"
+            placeholder="搜功能、设置或影视（如：刮削、夸克、企微）"
+            class="min-w-0 flex-1 bg-transparent text-[16px] leading-snug text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none sm:text-sm"
           />
           <button
             v-if="query"
             type="button"
-            class="rounded-md p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            aria-label="清空搜索"
             @click="query = ''"
           >
             <X class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[hsl(var(--foreground)/0.08)] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] sm:hidden"
+            aria-label="关闭快捷搜索"
+            @click="closePalette"
+          >
+            <X class="h-4 w-4" />
           </button>
           <kbd class="hidden rounded border border-[hsl(var(--border))] bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--muted-foreground))] sm:inline">
             ESC
@@ -263,17 +277,17 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Results -->
-        <div class="max-h-[58vh] overflow-y-auto p-2 space-y-2.5">
+        <div class="max-h-[46dvh] overflow-y-auto overscroll-contain p-1.5 space-y-2 sm:max-h-[58vh] sm:p-2 sm:space-y-2.5">
           <template v-if="groupedCommands.length">
             <div v-for="grp in groupedCommands" :key="grp.name" class="space-y-0.5">
-              <div class="px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
+              <div class="px-2.5 py-0.5 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))] sm:py-1">
                 {{ grp.name }}
               </div>
               <button
                 v-for="{ item, flatIndex } in grp.items"
                 :key="item.id"
                 type="button"
-                class="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors cursor-pointer"
+                class="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors cursor-pointer sm:gap-3 sm:px-3 sm:py-2"
                 :class="
                   flatIndex === activeIndex
                     ? 'bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--foreground))]'
@@ -283,14 +297,14 @@ onBeforeUnmount(() => {
                 @click="selectCommand(item)"
               >
                 <span
-                  class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border"
+                  class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border sm:h-8 sm:w-8"
                   :class="
                     flatIndex === activeIndex
                       ? 'border-[hsl(var(--primary)/0.4)] bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]'
                       : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] text-[hsl(var(--muted-foreground))]'
                   "
                 >
-                  <component :is="item.icon" class="h-4 w-4" />
+                  <component :is="item.icon" class="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                 </span>
                 <div class="min-w-0 flex-1">
                   <div class="truncate text-xs font-medium">{{ item.label }}</div>
@@ -298,13 +312,13 @@ onBeforeUnmount(() => {
                 </div>
                 <CornerDownLeft
                   v-if="flatIndex === activeIndex"
-                  class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]"
+                  class="hidden h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))] sm:inline"
                 />
               </button>
             </div>
           </template>
 
-          <div v-else class="px-4 py-8 text-center space-y-3">
+          <div v-else class="px-4 py-6 text-center space-y-3 sm:py-8">
             <div class="text-xs text-[hsl(var(--muted-foreground))]">
               未找到匹配「{{ query }}」的功能入口
             </div>
@@ -319,8 +333,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Footer hint -->
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+        <!-- Footer hint (desktop keyboard hints; mobile stays compact) -->
+        <div class="hidden flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2 text-[11px] text-[hsl(var(--muted-foreground))] sm:flex">
           <div class="flex items-center gap-3">
             <span><kbd class="font-mono">↑↓</kbd> 切换</span>
             <span><kbd class="font-mono">Enter</kbd> 直达</span>

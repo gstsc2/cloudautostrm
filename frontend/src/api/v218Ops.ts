@@ -40,7 +40,7 @@ export interface SelfcheckRecommendation {
 
 export interface SelfcheckJobState {
   job_id: string
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'timeout'
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'timeout' | 'cancelled'
   started_at: string
   finished_at: string | null
   duration_ms: number

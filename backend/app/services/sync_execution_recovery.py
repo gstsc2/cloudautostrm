@@ -5,25 +5,25 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import grpc
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.extensions.runtime.sync_executor_dl302 import Dl302SyncExecutor
 from app.models.sync_execution import SyncExecution
 from app.models.sync_task_lock import SyncTaskLock
-from app.thirdparty.dl302_grpc_client import cancel_copy_task, get_copy_task, list_copy_task_items
+from app.thirdparty.dl302_grpc_client import (
+    cancel_copy_task,
+    get_copy_task,
+    is_transient_grpc_error,
+    list_copy_task_items,
+)
 
 
 logger = logging.getLogger(__name__)
 
 
 def _is_transient_rpc_error(exc: Exception) -> bool:
-    if not isinstance(exc, grpc.RpcError):
-        return False
-    code_fn = getattr(exc, "code", None)
-    code = code_fn() if callable(code_fn) else None
-    return code in {grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE}
+    return is_transient_grpc_error(exc)
 
 
 def _load_execution_stats(execution: SyncExecution) -> dict[str, Any]:

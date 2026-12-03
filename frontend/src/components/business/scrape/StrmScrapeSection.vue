@@ -14,6 +14,7 @@ import {
   Unlock,
 } from 'lucide-vue-next'
 
+import { searchTMDB } from '@/api/media'
 import {
   cleanScrapeOrphans,
   fetchScrapeDirs,
@@ -34,6 +35,7 @@ import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime, mediaTypeText } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
+import type { TMDBBrief } from '@/types/media'
 import type { ScrapeMode, StrmScrapeDirItem, StrmScrapeItem, StrmScrapeOrphan, StrmScrapeSummary } from '@/types/strmScrape'
 
 const auth = useAuthStore()
@@ -65,6 +67,11 @@ const rematchModal = reactive({
   open: false,
   saving: false,
   item: null as StrmScrapeItem | null,
+  tmdbQuery: '',
+  tmdbSearching: false,
+  tmdbSearched: false,
+  tmdbError: '',
+  tmdbResults: [] as TMDBBrief[],
   form: {
     media_type: 'movie' as 'movie' | 'tv',
     tmdb_id: '' as string | number,
@@ -152,8 +159,19 @@ async function handleToggleLock(row: StrmScrapeItem) {
   }
 }
 
+function guessSearchQuery(row: StrmScrapeItem): string {
+  if (row.title?.trim()) return row.title.trim()
+  const base = (row.file_name || '').replace(/\.[^.]+$/, '')
+  return base.replace(/[._]+/g, ' ').replace(/\b(19|20)\d{2}\b.*$/, '').trim() || base
+}
+
 function openRematch(row: StrmScrapeItem) {
   rematchModal.item = row
+  rematchModal.tmdbQuery = guessSearchQuery(row)
+  rematchModal.tmdbSearching = false
+  rematchModal.tmdbSearched = false
+  rematchModal.tmdbError = ''
+  rematchModal.tmdbResults = []
   rematchModal.form.media_type = row.media_type === 'tv' ? 'tv' : 'movie'
   rematchModal.form.tmdb_id = row.tmdb_id ?? ''
   rematchModal.form.title = row.title || ''
@@ -163,6 +181,61 @@ function openRematch(row: StrmScrapeItem) {
   rematchModal.form.lock = true
   rematchModal.form.download_images = filter.download_images
   rematchModal.open = true
+}
+
+function tmdbResultTitle(item: TMDBBrief): string {
+  return String(item.title || item.name || item.original_title || item.original_name || '').trim()
+}
+
+function tmdbResultYear(item: TMDBBrief): string {
+  const raw = String(item.release_date || item.first_air_date || '').trim()
+  return raw.length >= 4 ? raw.slice(0, 4) : ''
+}
+
+function tmdbThumbUrl(path?: string | null): string {
+  if (!path) return ''
+  return `https://image.tmdb.org/t/p/w92${path}`
+}
+
+async function handleSearchRematchTmdb() {
+  const q = rematchModal.tmdbQuery.trim()
+  if (!q) {
+    toast.error('请输入剧名或片名再搜索 TMDB')
+    return
+  }
+  rematchModal.tmdbSearching = true
+  rematchModal.tmdbError = ''
+  try {
+    const res = await searchTMDB({ q, type: 'multi', page: 1 })
+    rematchModal.tmdbSearched = true
+    if (!res.configured) {
+      rematchModal.tmdbResults = []
+      rematchModal.tmdbError = '尚未配置 TMDB API Key，请前往「系统设置 → TMDB 设置」填写'
+      return
+    }
+    rematchModal.tmdbResults = (res.items || []).filter(
+      (it) => (it.media_type === 'movie' || it.media_type === 'tv') && Number(it.id) > 0,
+    ).slice(0, 12)
+  } catch (error) {
+    rematchModal.tmdbSearched = true
+    rematchModal.tmdbResults = []
+    rematchModal.tmdbError = extractErrorMessage(error, '搜索 TMDB 失败')
+  } finally {
+    rematchModal.tmdbSearching = false
+  }
+}
+
+function applyRematchTmdbCandidate(item: TMDBBrief) {
+  const mt = item.media_type === 'tv' ? 'tv' : 'movie'
+  const title = tmdbResultTitle(item)
+  const year = tmdbResultYear(item)
+  rematchModal.form.media_type = mt
+  rematchModal.form.tmdb_id = Number(item.id) || ''
+  if (title) rematchModal.form.title = title
+  if (year) rematchModal.form.year = Number(year)
+  rematchModal.tmdbResults = []
+  rematchModal.tmdbSearched = false
+  toast.success(`已填入 ${title || `TMDB #${item.id}`}${year ? ` (${year})` : ''}`)
 }
 
 async function submitRematch() {
@@ -380,6 +453,86 @@ onMounted(loadAll)
     <!-- 手动重匹配弹窗 -->
     <MonitorModal :open="rematchModal.open" title="手动重匹配并刮削" :subtitle="rematchModal.item?.rel_path || ''" @close="rematchModal.open = false">
       <div class="space-y-3">
+        <!-- 快捷搜索 TMDB（点选自动填入类型 / TMDB ID / 标题 / 年份） -->
+        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.28)] p-2.5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">快捷搜索 TMDB（点选自动回填 ID / 标题 / 年份）</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <Input
+              v-model="rematchModal.tmdbQuery"
+              placeholder="输入片名或剧名搜索 TMDB..."
+              class="h-9 flex-1 text-xs"
+              @keyup.enter="handleSearchRematchTmdb"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-9 shrink-0 px-3"
+              :disabled="rematchModal.tmdbSearching"
+              @click="handleSearchRematchTmdb"
+            >
+              <Loader2 v-if="rematchModal.tmdbSearching" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Search v-else class="mr-1 h-3.5 w-3.5" />
+              搜索
+            </Button>
+          </div>
+
+          <div v-if="rematchModal.tmdbError" class="text-[11px] text-rose-500">
+            {{ rematchModal.tmdbError }}
+          </div>
+          <div
+            v-else-if="rematchModal.tmdbResults.length"
+            class="max-h-48 overflow-y-auto divide-y divide-[hsl(var(--border)/0.6)] rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))]"
+          >
+            <button
+              v-for="cand in rematchModal.tmdbResults"
+              :key="`${cand.media_type}-${cand.id}`"
+              type="button"
+              class="flex w-full items-center gap-2.5 px-2.5 py-2 text-left transition-colors hover:bg-[hsl(var(--accent))] cursor-pointer"
+              @click="applyRematchTmdbCandidate(cand)"
+            >
+              <img
+                v-if="tmdbThumbUrl(cand.poster_path)"
+                :src="tmdbThumbUrl(cand.poster_path)"
+                :alt="tmdbResultTitle(cand)"
+                class="h-11 w-8 shrink-0 rounded object-cover bg-[hsl(var(--muted))]"
+                loading="lazy"
+              />
+              <div v-else class="flex h-11 w-8 shrink-0 items-center justify-center rounded bg-[hsl(var(--muted))] text-[10px] text-[hsl(var(--muted-foreground))]">
+                无图
+              </div>
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold"
+                    :class="cand.media_type === 'tv' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'"
+                  >
+                    {{ cand.media_type === 'tv' ? '剧集' : '电影' }}
+                  </span>
+                  <span class="truncate text-xs font-medium text-[hsl(var(--foreground))]">{{ tmdbResultTitle(cand) }}</span>
+                  <span v-if="tmdbResultYear(cand)" class="shrink-0 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    ({{ tmdbResultYear(cand) }})
+                  </span>
+                </div>
+                <div class="mt-0.5 flex items-center gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <span class="font-mono">TMDB #{{ cand.id }}</span>
+                  <span v-if="cand.vote_average">★ {{ Number(cand.vote_average).toFixed(1) }}</span>
+                  <span v-if="cand.original_title || cand.original_name" class="truncate opacity-80">
+                    {{ cand.original_title || cand.original_name }}
+                  </span>
+                </div>
+              </div>
+            </button>
+          </div>
+          <div
+            v-else-if="rematchModal.tmdbSearched && !rematchModal.tmdbSearching"
+            class="text-[11px] text-[hsl(var(--muted-foreground))]"
+          >
+            未找到匹配结果，可尝试精简关键词或直接手动填写 TMDB ID。
+          </div>
+        </div>
+
         <div class="grid gap-3 sm:grid-cols-2">
           <label class="block">
             <span class="field-label">媒体类型</span>

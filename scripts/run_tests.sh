@@ -20,10 +20,11 @@ echo "==> [0/4] Bootstrap isolated test DB (APP_DATA_DIR=$APP_DATA_DIR)"
 echo "==> [1/4] Backend pytest"
 (cd "$ROOT_DIR/backend" && "$PY_BIN" -m pytest -q)
 
-echo "==> [2/4] Static check (F823 + datetime + error_catalog + cross_module_calls)"
+echo "==> [2/4] Static check (F823/F821 + datetime + error_catalog + cross_module_calls + architecture_bounds)"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_static_f823.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_error_catalog.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_cross_module_calls.py" "$ROOT_DIR/backend/app"
+"$PY_BIN" "$ROOT_DIR/backend/scripts/check_architecture_bounds.py" "$ROOT_DIR/backend/app"
 
 echo "==> [3/4] Silent except baseline check"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_swallow.py" --baseline

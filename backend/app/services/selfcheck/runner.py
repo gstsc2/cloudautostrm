@@ -2,64 +2,60 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import logging
-import os
-import threading
 import time
 from typing import Any
-import uuid
 
 from app.core.deadline import remaining_seconds, run_with_deadline
-from app.core.settings import settings
 from app.core.version import APP_VERSION
 from app.db.session import SessionLocal
-from app.services import operation_logs, task_heartbeat
+from app.services import operation_logs
+from app.services.background_jobs import JobContext, background_job_manager
 from app.services.selfcheck import checks as sc_checks
 
 logger = logging.getLogger(__name__)
 
-_JOBS_LOCK = threading.Lock()
-_JOBS: OrderedDict[str, dict[str, Any]] = OrderedDict()
-_MAX_JOBS = 20
+_SELFCHECK_NAMESPACE = "selfcheck"
 _DEFAULT_TIMEOUT_SECONDS = 180.0
 
 
-def _store_job(job: dict[str, Any]) -> None:
-    with _JOBS_LOCK:
-        _JOBS[job["job_id"]] = job
-        while len(_JOBS) > _MAX_JOBS:
-            _JOBS.popitem(last=False)
-
-
-def _snapshot_job(job: dict[str, Any]) -> dict[str, Any]:
+def _snapshot_from_bg_job(bg: dict[str, Any]) -> dict[str, Any]:
+    extra = bg.get("extra") or {}
+    raw_progress = extra.get("progress")
+    if isinstance(raw_progress, dict):
+        progress = dict(raw_progress)
+    else:
+        progress = {
+            "stage": str(bg.get("stage") or ""),
+            "done": int(bg.get("done") or 0),
+            "total": int(bg.get("total") or 0),
+            "message": str(bg.get("message") or ""),
+        }
     return {
-        "job_id": job["job_id"],
-        "status": job["status"],
-        "started_at": job["started_at"],
-        "finished_at": job["finished_at"],
-        "duration_ms": job["duration_ms"],
-        "include_drive_scan": job["include_drive_scan"],
-        "progress": dict(job["progress"]),
-        "summary": dict(job["summary"]),
-        "checks": list(job["checks"]),
-        "recommendations": list(job["recommendations"]),
-        "error": job.get("error"),
+        "job_id": bg["job_id"],
+        "status": bg["status"],
+        "started_at": bg.get("started_at"),
+        "finished_at": bg.get("finished_at"),
+        "duration_ms": int(bg.get("duration_ms") or 0),
+        "include_drive_scan": bool(extra.get("include_drive_scan", False)),
+        "progress": progress,
+        "summary": dict(extra.get("summary") or {"pass": 0, "warn": 0, "fail": 0, "skip": 0, "total": 0}),
+        "checks": list(extra.get("checks") or []),
+        "recommendations": list(extra.get("recommendations") or []),
+        "error": bg.get("error"),
     }
 
 
 def get_selfcheck_job(job_id: str) -> dict[str, Any] | None:
-    with _JOBS_LOCK:
-        job = _JOBS.get(str(job_id or "").strip())
-        if job is None:
-            return None
-        return _snapshot_job(job)
+    bg = background_job_manager.get(_SELFCHECK_NAMESPACE, job_id)
+    if bg is None:
+        return None
+    return _snapshot_from_bg_job(bg)
 
 
 def list_selfcheck_jobs(limit: int = 10) -> list[dict[str, Any]]:
-    with _JOBS_LOCK:
-        items = list(_JOBS.values())[::-1][: max(1, min(50, int(limit or 10)))]
-        return [_snapshot_job(j) for j in items]
+    cap = max(1, min(50, int(limit or 10)))
+    return [_snapshot_from_bg_job(bg) for bg in background_job_manager.list_jobs(_SELFCHECK_NAMESPACE, limit=cap)]
 
 
 def _compute_summary(results: list[dict[str, Any]]) -> dict[str, int]:
@@ -121,7 +117,7 @@ def render_selfcheck_markdown(job: dict[str, Any]) -> str:
     # R2-115: 结论与状态严格自洽，status != completed 绝不输出「全部健康」
     if status_val == "completed" and int(summary.get("fail") or 0) == 0:
         lines.append("> **结论**：全部通过，当前所有检查项健康。")
-    elif stage_val == "aborted" or status_val == "timeout" or job.get("error"):
+    elif stage_val == "aborted" or status_val in {"timeout", "cancelled"} or job.get("error"):
         lines.append(f"> **结论**：**自检未完成**（执行中断：{err_reason or status_val}），以下结果不完整。")
     else:
         lines.append(
@@ -159,13 +155,14 @@ def render_selfcheck_markdown(job: dict[str, Any]) -> str:
 
 
 def _execute_selfcheck(
-    job_id: str,
+    ctx: JobContext,
     *,
     include_drive_scan: bool = False,
     include_api_smoke: bool = True,
     include_static: bool = True,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> None:
+    job_id = ctx.job_id
     t0 = time.monotonic()
     deadline_mono = t0 + max(10.0, float(timeout_seconds or _DEFAULT_TIMEOUT_SECONDS))
 
@@ -196,107 +193,119 @@ def _execute_selfcheck(
     results: list[dict[str, Any]] = []
     timed_out = False
 
-    def _update_job(**patch: Any) -> None:
-        with _JOBS_LOCK:
-            job = _JOBS.get(job_id)
-            if job is not None:
-                job.update(patch)
-
-    _update_job(
-        status="running",
-        progress={"stage": "init", "done": 0, "total": total, "message": f"启动全量体检（共 {total} 项）"},
+    ctx.update(
+        stage="init",
+        done=0,
+        total=total,
+        message=f"启动全量体检（共 {total} 项）",
+        extra={
+            "progress": {"stage": "init", "done": 0, "total": total, "message": f"启动全量体检（共 {total} 项）"},
+        },
     )
 
     try:
-        with task_heartbeat.start_task(
-            f"selfcheck:{job_id}",
-            kind="selfcheck",
-            module="selfcheck",
-            action="run",
-            name="系统一键全量体检",
-            stage="init",
-            progress="启动全量体检",
-            timeout_seconds=max(60.0, float(timeout_seconds)),
-        ) as hb:
-            for idx, (step_name, step_title, runner_fn) in enumerate(steps, start=1):
-                rem = remaining_seconds(deadline_mono, minimum=0.0)
-                if rem <= 0.0:
-                    timed_out = True
-                    results.append(
-                        {
-                            "group": step_name.split(".", 1)[0],
-                            "name": step_name,
-                            "title": step_title,
-                            "status": "skip",
-                            "duration_ms": 0,
-                            "message": f"总耗时超过 {timeout_seconds:g}s 自动中断",
-                            "evidence": {"timeout_seconds": timeout_seconds},
-                            "recommendation": "缩小自检范围（如关闭网盘实时扫描）后重试",
-                            "priority": 2,
-                        }
-                    )
-                    continue
-
-                msg = f"[{idx}/{total}] 正在检查：{step_title}"
-                hb.beat(step_name, progress=msg, done=idx - 1, total=total)
-                _update_job(
-                    progress={"stage": step_name, "done": idx - 1, "total": total, "message": msg},
-                    checks=list(results),
-                    summary=_compute_summary(results),
+        for idx, (step_name, step_title, runner_fn) in enumerate(steps, start=1):
+            if ctx.cancelled:
+                break
+            rem = remaining_seconds(deadline_mono, minimum=0.0)
+            if rem <= 0.0:
+                timed_out = True
+                results.append(
+                    {
+                        "group": step_name.split(".", 1)[0],
+                        "name": step_name,
+                        "title": step_title,
+                        "status": "skip",
+                        "duration_ms": 0,
+                        "message": f"总耗时超过 {timeout_seconds:g}s 自动中断",
+                        "evidence": {"timeout_seconds": timeout_seconds},
+                        "recommendation": "缩小自检范围（如关闭网盘实时扫描）后重试",
+                        "priority": 2,
+                    }
                 )
+                continue
 
-                def _invoke(fn=runner_fn, r=rem):
-                    with SessionLocal() as s:
-                        return fn(s, r)
+            msg = f"[{idx}/{total}] 正在检查：{step_title}"
+            ctx.update(
+                stage=step_name,
+                done=idx - 1,
+                total=total,
+                message=msg,
+                extra={
+                    "progress": {"stage": step_name, "done": idx - 1, "total": total, "message": msg},
+                    "checks": list(results),
+                    "summary": _compute_summary(results),
+                },
+            )
 
-                res, err_tag = run_with_deadline(_invoke, deadline_mono=deadline_mono)
-                if err_tag == "deadline_exceeded" or res is None:
-                    timed_out = True
-                    results.append(
-                        {
-                            "group": step_name.split(".", 1)[0],
-                            "name": step_name,
-                            "title": step_title,
-                            "status": "fail",
-                            "duration_ms": int(rem * 1000),
-                            "message": f"检查项超时（总预算 {timeout_seconds:g}s 已耗尽）",
-                            "evidence": {"timeout_seconds": timeout_seconds},
-                            "recommendation": f"排查 {step_title} 阻塞原因或单独运行该项诊断",
-                            "priority": 1,
-                        }
-                    )
-                else:
-                    results.append(res)
+            def _invoke(fn=runner_fn, r=rem):
+                with SessionLocal() as s:
+                    return fn(s, r)
 
-                done_msg = f"[{idx}/{total}] 完成：{step_title}（{results[-1]['status']}）"
-                hb.beat(step_name, progress=done_msg, done=idx, total=total)
-                _update_job(
-                    progress={"stage": step_name, "done": idx, "total": total, "message": done_msg},
-                    checks=list(results),
-                    summary=_compute_summary(results),
-                    recommendations=_extract_recommendations(results),
+            res, err_tag = run_with_deadline(_invoke, deadline_mono=deadline_mono)
+            if err_tag == "deadline_exceeded" or res is None:
+                timed_out = True
+                results.append(
+                    {
+                        "group": step_name.split(".", 1)[0],
+                        "name": step_name,
+                        "title": step_title,
+                        "status": "fail",
+                        "duration_ms": int(rem * 1000),
+                        "message": f"检查项超时（总预算 {timeout_seconds:g}s 已耗尽）",
+                        "evidence": {"timeout_seconds": timeout_seconds},
+                        "recommendation": f"排查 {step_title} 阻塞原因或单独运行该项诊断",
+                        "priority": 1,
+                    }
                 )
+            else:
+                results.append(res)
+
+            done_msg = f"[{idx}/{total}] 完成：{step_title}（{results[-1]['status']}）"
+            ctx.update(
+                stage=step_name,
+                done=idx,
+                total=total,
+                message=done_msg,
+                extra={
+                    "progress": {"stage": step_name, "done": idx, "total": total, "message": done_msg},
+                    "checks": list(results),
+                    "summary": _compute_summary(results),
+                    "recommendations": _extract_recommendations(results),
+                },
+            )
 
         summary = _compute_summary(results)
         recs = _extract_recommendations(results)
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
-        final_status = "timeout" if timed_out else ("failed" if summary["fail"] > 0 else "completed")
-        final_msg = f"体检完成：PASS {summary['pass']} / WARN {summary['warn']} / FAIL {summary['fail']} / SKIP {summary['skip']}"
-        _update_job(
+        if ctx.cancelled:
+            final_status = "cancelled"
+            final_stage = "aborted"
+            final_msg = "体检任务已手动停止"
+        else:
+            final_status = "timeout" if timed_out else ("failed" if summary["fail"] > 0 else "completed")
+            final_stage = "done"
+            final_msg = f"体检完成：PASS {summary['pass']} / WARN {summary['warn']} / FAIL {summary['fail']} / SKIP {summary['skip']}"
+        ctx.finish(
             status=final_status,
-            finished_at=sc_checks.utc_now_iso(),
+            stage=final_stage,
+            done=len(results),
+            total=total,
+            message=final_msg,
             duration_ms=dur_ms,
-            progress={"stage": "done", "done": total, "total": total, "message": final_msg},
-            summary=summary,
-            checks=list(results),
-            recommendations=recs,
+            extra={
+                "progress": {"stage": final_stage, "done": len(results), "total": total, "message": final_msg},
+                "summary": summary,
+                "checks": list(results),
+                "recommendations": recs,
+            },
         )
         try:
             operation_logs.write_operation_log(
                 None,
                 module="selfcheck",
                 action="run",
-                status="failed" if final_status in {"failed", "timeout"} else "success",
+                status="failed" if final_status in {"failed", "timeout"} else ("stopped" if final_status == "cancelled" else "success"),
                 trigger="manual",
                 target_type="selfcheck",
                 target_id=job_id,
@@ -329,15 +338,20 @@ def _execute_selfcheck(
         summary = _compute_summary(results)
         recs = _extract_recommendations(results)
         abort_msg = f"自检未完成（执行中断：{err_str[:120]}）"
-        _update_job(
+        ctx.finish(
             status="failed",
-            finished_at=sc_checks.utc_now_iso(),
-            duration_ms=dur_ms,
+            stage="aborted",
+            done=completed_before_abort,
+            total=total,
+            message=abort_msg,
             error=err_str,
-            progress={"stage": "aborted", "done": completed_before_abort, "total": total, "message": abort_msg},
-            summary=summary,
-            checks=list(results),
-            recommendations=recs,
+            duration_ms=dur_ms,
+            extra={
+                "progress": {"stage": "aborted", "done": completed_before_abort, "total": total, "message": abort_msg},
+                "summary": summary,
+                "checks": list(results),
+                "recommendations": recs,
+            },
         )
         try:
             operation_logs.write_operation_log(
@@ -366,45 +380,34 @@ def start_selfcheck_job(
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     sync_for_test: bool = False,
 ) -> dict[str, Any]:
-    job_id = uuid.uuid4().hex[:16]
-    job = {
-        "job_id": job_id,
-        "status": "queued",
-        "started_at": sc_checks.utc_now_iso(),
-        "finished_at": None,
-        "duration_ms": 0,
+    initial_payload = {
         "include_drive_scan": bool(include_drive_scan),
         "progress": {"stage": "queued", "done": 0, "total": 9, "message": "已进入体检队列"},
         "summary": {"pass": 0, "warn": 0, "fail": 0, "skip": 0, "total": 0},
         "checks": [],
         "recommendations": [],
-        "error": None,
     }
-    _store_job(job)
-    if sync_for_test:
-        _execute_selfcheck(
-            job_id,
+    snap = background_job_manager.submit(
+        _SELFCHECK_NAMESPACE,
+        lambda ctx: _execute_selfcheck(
+            ctx,
             include_drive_scan=include_drive_scan,
             include_api_smoke=include_api_smoke,
             include_static=include_static,
             timeout_seconds=timeout_seconds,
-        )
-    else:
-        threading.Thread(
-            target=_execute_selfcheck,
-            kwargs={
-                "job_id": job_id,
-                "include_drive_scan": include_drive_scan,
-                "include_api_smoke": include_api_smoke,
-                "include_static": include_static,
-                "timeout_seconds": timeout_seconds,
-            },
-            daemon=True,
-            name=f"selfcheck-{job_id[:8]}",
-        ).start()
+        ),
+        name="系统一键全量体检",
+        max_concurrency=1,
+        timeout_seconds=max(60.0, float(timeout_seconds or _DEFAULT_TIMEOUT_SECONDS)),
+        initial_payload=initial_payload,
+        stoppable=True,
+        sync=bool(sync_for_test),
+    )
+    job_id = snap["job_id"]
+    latest = get_selfcheck_job(job_id)
     return {
         "ok": True,
         "job_id": job_id,
-        "status": get_selfcheck_job(job_id)["status"] if get_selfcheck_job(job_id) else "queued",
+        "status": latest["status"] if latest else snap["status"],
         "message": "已启动系统全量自检，请轮询任务状态或查看运行日志进度",
     }

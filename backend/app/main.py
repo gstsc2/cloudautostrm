@@ -153,6 +153,12 @@ def create_app() -> FastAPI:
         telegram_bot_manager.shutdown()
         if bool(getattr(settings, "scheduler_enabled", True)):
             task_scheduler_manager.shutdown()
+        try:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.shutdown(wait_seconds=10.0)
+        except Exception as e:
+            logger.debug("后台异步作业管理器关闭异常: %s", e)
 
     from app.core.deps import require_permissions
     from app.core.json_utc import UTCJSONResponse

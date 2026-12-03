@@ -903,10 +903,19 @@ class QuarkAdapter(BaseCloudDriveAdapter):
 
         max_retries = len(self.RETRY_BACKOFF_SECONDS)
         tv_refreshed = False
-        attempt = 0
+
+        def _should_retry_business_code(resp_obj: Any) -> bool:
+            try:
+                maybe_json = resp_obj.json()
+            except Exception as parse_exc:
+                logger.debug("[quark] 业务风控码检查跳过非 JSON 响应: %s", parse_exc)
+                return False
+            if not isinstance(maybe_json, dict):
+                return False
+            code_int = self._parse_int_code(maybe_json.get("code"))
+            return bool(code_int in self.RETRYABLE_BUSINESS_CODES)
 
         while True:
-            self._throttle_request()
             cur_headers = dict(base_headers)
             cur_kwargs = dict(req_kwargs)
             if "params" in cur_kwargs and isinstance(cur_kwargs["params"], dict):
@@ -916,26 +925,22 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             if self.access_token and "Authorization" in cur_headers:
                 cur_headers["Authorization"] = f"Bearer {self.access_token}"
 
-            logger.info("[quark] %s %s timeout=%s attempt=%d", method.upper(), req_path, timeout_str, attempt + 1)
+            logger.info("[quark] %s %s timeout=%s", method.upper(), req_path, timeout_str)
             try:
-                response = requests.request(method, req_url, headers=cur_headers, timeout=timeout_val, **cur_kwargs)
+                response = self._request_with_retry(
+                    method,
+                    req_url,
+                    attempts=max_retries + 1,
+                    retry_on=(429, 500, 502, 503, 504),
+                    backoff=tuple(self.RETRY_BACKOFF_SECONDS),
+                    throttle=True,
+                    should_retry_response=_should_retry_business_code,
+                    raise_on_retry_exhausted=False,
+                    headers=cur_headers,
+                    timeout=timeout_val,
+                    **cur_kwargs,
+                )
             except requests.exceptions.RequestException as exc:
-                if attempt < max_retries:
-                    backoff = self.RETRY_BACKOFF_SECONDS[attempt]
-                    logger.warning(
-                        "[quark] 请求异常准备退避重试 method=%s path=%s attempt=%d/%d timeout=%s backoff=%ss err=%s: %s",
-                        method.upper(),
-                        req_path,
-                        attempt + 1,
-                        max_retries + 1,
-                        timeout_str,
-                        backoff,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    time.sleep(backoff)
-                    attempt += 1
-                    continue
                 logger.error(
                     "[quark] 请求在 %d 次退避后仍失败 method=%s path=%s timeout=%s err=%s: %s",
                     max_retries,
@@ -965,40 +970,9 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 self.last_init_error = "TV 令牌已失效，请重新扫码"
                 raise RuntimeError(self.last_init_error)
 
-            # Q1: 429 / 5xx 指数退避重试
-            if getattr(response, "status_code", None) in (429, 500, 502, 503, 504) and attempt < max_retries:
-                backoff = self.RETRY_BACKOFF_SECONDS[attempt]
-                logger.warning(
-                    "[quark] HTTP %s 准备退避重试 method=%s path=%s attempt=%d/%d timeout=%s backoff=%ss",
-                    response.status_code,
-                    method.upper(),
-                    req_path,
-                    attempt + 1,
-                    max_retries + 1,
-                    timeout_str,
-                    backoff,
-                )
-                time.sleep(backoff)
-                attempt += 1
-                continue
-
-            # Q1 + Q2: 风控码 410013 退避重试；其余非 0 业务码按码表翻译并保留原 code
+            # Q2: 非 0 业务码按码表翻译并保留原 code
             if parsed_json is not None:
                 code_int = self._parse_int_code(parsed_json.get("code"))
-                if code_int in self.RETRYABLE_BUSINESS_CODES and attempt < max_retries:
-                    backoff = self.RETRY_BACKOFF_SECONDS[attempt]
-                    logger.warning(
-                        "[quark] 业务风控码 quark_code=%s 准备退避重试 path=%s attempt=%d/%d timeout=%s backoff=%ss",
-                        code_int,
-                        req_path,
-                        attempt + 1,
-                        max_retries + 1,
-                        timeout_str,
-                        backoff,
-                    )
-                    time.sleep(backoff)
-                    attempt += 1
-                    continue
                 if code_int is not None and code_int != 0:
                     before_msg = str(parsed_json.get("message") or "")
                     self._translate_response_dict(parsed_json)
