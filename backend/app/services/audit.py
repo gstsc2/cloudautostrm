@@ -140,6 +140,7 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "openlist.config.update": ("openlist", "更新 OpenList 配置"),
     "system_settings.save_rules.update": ("system_settings", "更新保存规则"),
     "monitor_organize.ai_config.update": ("system_settings", "更新 AI 兜底识别配置"),
+    "monitor_organize.identify_words.update": ("system_settings", "更新全局自定义识别词"),
     "tmdb.config.update": ("tmdb", "更新 TMDB 配置"),
     "tmdb.cache.refresh": ("tmdb", "刷新 TMDB 缓存"),
     "tmdb.cache.refresh_linked_tasks": ("tmdb", "刷新关联任务缓存"),

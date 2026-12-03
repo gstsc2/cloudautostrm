@@ -590,6 +590,27 @@ class IdentifyCachePurgeOut(BaseModel):
     older_than_days: int = 90
 
 
+class GlobalIdentifyWordItem(BaseModel):
+    id: str = ""
+    enabled: bool = True
+    rule_type: Literal["ignore", "replace", "regex_replace", "tmdb_bind", "ep_offset"] = "replace"
+    pattern: str = Field(..., min_length=1, max_length=256)
+    replacement: str = Field(default="", max_length=256)
+    tmdb_id: int | None = Field(default=None, ge=1)
+    media_type: Literal["auto", "tv", "movie"] = "auto"
+    season: int | None = Field(default=None, ge=0, le=99)
+    episode_offset: int = Field(default=0, ge=-5000, le=5000)
+    note: str = Field(default="", max_length=120)
+
+
+class GlobalIdentifyWordsUpdateIn(BaseModel):
+    rules: list[GlobalIdentifyWordItem] = Field(default_factory=list, max_length=300)
+
+
+class GlobalIdentifyWordsOut(BaseModel):
+    rules: list[GlobalIdentifyWordItem] = Field(default_factory=list)
+
+
 __all__ = [
     "AIConfigOut",
     "AIConfigTestIn",
@@ -605,6 +626,9 @@ __all__ = [
     "CategoryRuleItem",
     "CategoryRulesIn",
     "CategoryRulesOut",
+    "GlobalIdentifyWordItem",
+    "GlobalIdentifyWordsOut",
+    "GlobalIdentifyWordsUpdateIn",
     "IdentifyCacheMetaOut",
     "IdentifyCachePurgeIn",
     "IdentifyCachePurgeOut",

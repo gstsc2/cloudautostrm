@@ -542,6 +542,24 @@ def parse_media_name(
             markers.append((match.start(), match.end(), "episode", (ep_val,)))
             break
 
+    # v2.39.10: 行首短集号（如 `26—老猫.iso`、`02-老猫.mkv`、`08_无水印.mp4`、`12 高清.mkv`）
+    # 要求：行首 1–3 位数字后紧跟中文破折号/短横/下划线/空格/点号，且后缀非分辨率单位或纯数字
+    if not any(m[2] in ("se", "episode", "variety") for m in markers) and not result.is_extra:
+        m_lead = re.match(r"^\s*0*(\d{1,3})\s*(?:—+|–+|-+|_+|\s+|\.)\s*(.+)$", work)
+        if m_lead:
+            ep_val = int(m_lead.group(1))
+            tail = m_lead.group(2).strip()
+            is_unit_tail = bool(re.match(r"^(?:p|k|fps|bit|hz|mb|gb|tb|月|日|年)(?:\b|[\s._\-]|$)", tail, re.I))
+            is_year_tail = bool(re.match(r"^(?:19|20)\d{2}(?:\b|[\s._\-]|$)", tail))
+            if (
+                1 <= ep_val <= 999
+                and ep_val not in (480, 576, 720)
+                and not is_unit_tail
+                and not is_year_tail
+                and not re.match(r"^\d", tail)
+            ):
+                markers.append((m_lead.start(), m_lead.end(), "episode", (ep_val,)))
+
     # BUG-R2-05：无显式集/期号但文件名包含完整 YYYY-MM-DD 日期（如 `披荆斩棘 2024-08-15 1080p.mp4`），
     # 视作日期命名综艺（period_no=YYYYMMDD, is_variety=True）
     if (
@@ -603,13 +621,21 @@ def parse_media_name(
     tokens = _clean_tokens(_tokenize(head))
     title, alt_title = _split_languages(tokens)
 
-    # 6. 年份：整串里找（去掉综艺期数那种 8 位数字）
+    # 6. 年份：整串里找（去掉综艺期数那种 8 位数字）；缺省时从多级父目录（如 `/宝珠 (2026)/Season 1`）继承年份与季号
     year_source = _RE_VARIETY_PERIOD_DATE.sub(" ", work)
     year_match = None
     for candidate in _RE_YEAR.finditer(year_source):
         year_match = candidate
     if year_match:
         result.year = int(year_match.group(1))
+
+    from app.services.monitor_organize.identify_words import extract_parent_season_year
+
+    parent_season, parent_year = extract_parent_season_year(parent_dir, directory_title)
+    if result.year is None and parent_year is not None:
+        result.year = parent_year
+    if result.season is None and parent_season is not None and not result.is_extra:
+        result.season = parent_season
 
     # 7. 类型判定（R2-99 分片词保留后判电影；R2-101 无年份用画质/片源词兜底判 movie）
     has_quality_hint = bool(result.screen_size or _RE_MOVIE_QUALITY_HINT.search(base))
@@ -618,7 +644,7 @@ def parse_media_name(
         result.season = None
         result.has_explicit_episode = False
         result.media_type = None
-    elif result.episode is not None or result.is_pack or result.is_variety:
+    elif result.episode is not None or result.is_pack or result.is_variety or parent_season is not None:
         result.media_type = "tv"
     elif result.year is not None:
         result.media_type = "movie"
@@ -1175,7 +1201,64 @@ def _apply_tmdb_stage(
         )
 
 
-def _apply_ai_stage(db: Session, result: IdentifyResult, parse: ParseResult, *, file_name: str, parent_dir: str) -> None:
+def _apply_locked_tmdb_id(
+    db: Session | None,
+    result: IdentifyResult,
+    *,
+    tmdb_id: int,
+    media_type_hint: str | None = None,
+    forced_season: int | None = None,
+    reason_label: str = "",
+) -> bool:
+    """防线 1 / 2：命中显式 `{tmdb-ID}` 或自定义识别词直绑时，直接拉取 TMDB 详情强锁定，跳过模糊搜索与 AI。"""
+    if tmdb_id <= 0:
+        return False
+    prefer_mt = (
+        media_type_hint
+        if media_type_hint in ("tv", "movie")
+        else (result.media_type if result.media_type in ("tv", "movie") else ("tv" if (result.season is not None or result.episode is not None or result.is_variety or forced_season is not None) else "movie"))
+    )
+    order = [prefer_mt, "movie" if prefer_mt == "tv" else "tv"]
+    details: dict[str, Any] | None = None
+    chosen_mt = prefer_mt
+    if db is not None:
+        for mt in order:
+            fetched = _fetch_details(db, media_type=mt, tmdb_id=int(tmdb_id))
+            if isinstance(fetched, dict) and fetched:
+                details = fetched
+                chosen_mt = mt
+                break
+
+    result.tmdb_id = str(int(tmdb_id))
+    result.media_type = chosen_mt
+    if details:
+        detail_title = str(details.get("name") or details.get("title") or "").strip()
+        if detail_title:
+            result.title = detail_title
+        date_str = str(details.get("first_air_date") or details.get("release_date") or "").strip()
+        if len(date_str) >= 4 and date_str[:4].isdigit():
+            result.year = int(date_str[:4])
+        result.details = _details_to_classify(details)
+    if chosen_mt == "tv" and forced_season is not None:
+        result.season = int(forced_season)
+    elif chosen_mt == "tv" and result.season is None and result.episode is not None:
+        result.season = 1
+    result.stage = "tmdb"
+    result.confidence = 0.99
+    if reason_label:
+        result.reason = "；".join(filter(None, (result.reason, reason_label)))
+    return True
+
+
+def _apply_ai_stage(
+    db: Session,
+    result: IdentifyResult,
+    parse: ParseResult,
+    *,
+    file_name: str,
+    parent_dir: str,
+    sibling_names: list[str] | None = None,
+) -> None:
     config = ai_provider.load_ai_config(db)
     if not config.available:
         tip = "AI 未配置完成（缺少接口地址/模型/API Key）" if config.enabled else "AI 未启用"
@@ -1187,6 +1270,7 @@ def _apply_ai_stage(db: Session, result: IdentifyResult, parse: ParseResult, *, 
         parent_dir=parent_dir,
         candidates=result.candidates,
         config=config,
+        sibling_names=sibling_names,
     )
     if not ai_result:
         result.reason = (result.reason + "；" if result.reason else "") + "AI 未给出可信结果"
@@ -1233,20 +1317,58 @@ def identify_file(
     use_tmdb: bool = True,
     ai_enabled: bool = True,
     period_tag: bool = True,
+    global_words: list[dict[str, Any]] | None = None,
+    sibling_names: list[str] | None = None,
 ) -> IdentifyResult:
-    """三阶识别入口：规则阶 → TMDB 阶 → AI 阶。
+    """三阶识别入口（增强 5 层防线）：`{tmdb-ID}` 强锁 → 全局自定义识别词 → 规则阶 → TMDB 阶 → AI 兜底。
 
     `period_tag=False` 时丢弃「第N期」信息（与任务级开关 period_tag 同义；命名阶段也看任务字段）。
 
     `directory_title` 是作品目录名（runner 用 `work_title_from_parent` 算出来），
     有它就优先当作品名，文件名只做集/季/版本信息——这是现网失败模式的根因修复。
     """
-    parse = parse_media_name(
-        file_name,
-        parent_dir=parent_dir,
-        fallback_title=fallback_title,
-        directory_title=directory_title,
+    from app.services.monitor_organize.identify_words import (
+        apply_global_identify_words,
+        extract_explicit_tmdb_tag,
+        get_global_identify_words,
     )
+
+    # 防线 1：先从原始文件名/父目录提取显式 {tmdb-12345} 强锁定标记（免受后续剥离影响）
+    explicit_tmdb_id, explicit_mtype, explicit_tag = extract_explicit_tmdb_tag(
+        file_name=file_name,
+        parent_dir=parent_dir or directory_title,
+    )
+
+    # 防线 2：应用全局可视化自定义识别词（同时清洗父目录与文件名，并支持直绑 TMDB + 季号与集号偏移）
+    eff_words = global_words if global_words is not None else get_global_identify_words(db)
+    words_outcome = apply_global_identify_words(
+        file_name=file_name,
+        parent_dir=parent_dir,
+        rules=eff_words,
+    )
+    eff_file_name = words_outcome.file_name or file_name
+    eff_parent_dir = words_outcome.parent_dir if parent_dir else ""
+    eff_dir_title = directory_title
+    if directory_title and eff_words:
+        dir_outcome = apply_global_identify_words(file_name=directory_title, parent_dir="", rules=eff_words)
+        eff_dir_title = dir_outcome.file_name or directory_title
+
+    parse = parse_media_name(
+        eff_file_name,
+        parent_dir=eff_parent_dir,
+        fallback_title=fallback_title,
+        directory_title=eff_dir_title,
+    )
+    if words_outcome.episode_offset and parse.episode is not None and not parse.is_extra:
+        parse.episode = max(1, int(parse.episode) + int(words_outcome.episode_offset))
+    if words_outcome.bound_season is not None and not parse.is_extra:
+        parse.season = int(words_outcome.bound_season)
+        if parse.media_type is None:
+            parse.media_type = "tv"
+
+    init_reason_parts = [parse.reason] if parse.reason else []
+    if words_outcome.matched_rules:
+        init_reason_parts.append("命中识别词：" + "、".join(words_outcome.matched_rules))
 
     result = IdentifyResult(
         media_type=parse.media_type,
@@ -1259,7 +1381,7 @@ def identify_file(
         stage="rule" if parse.media_type else "none",
         confidence=0.0,
         needs_confirm=False,
-        reason=parse.reason,
+        reason="；".join(init_reason_parts),
         is_pack=parse.is_pack,
         is_variety=parse.is_variety,
         is_extra=parse.is_extra,
@@ -1336,25 +1458,47 @@ def identify_file(
     if must_confirm or parse.media_type is None or not parse.title or numeric_title_unverified:
         result.needs_confirm = True
 
-    # TMDB 阶：类型不明、分数不够、或还没拿到 tmdb_id 时都值得查一次
-    if use_tmdb and result.title:
-        _apply_tmdb_stage(db, result, parse, media_type_hint=media_type_hint)
-        if result.stage == "tmdb":
-            # 若 TMDB 自身已因无年份多候选标了 needs_confirm，保持 True；否则仅当存在硬性待确认项时为 True
-            if must_confirm or not result.title:
-                result.needs_confirm = True
-            elif "需人工确认" not in (result.reason or ""):
-                result.needs_confirm = False
+    # 防线 1 / 2 强锁定 TMDB（显式 `{tmdb-ID}` 优先于识别词 `tmdb_bind`），直接跳过模糊搜索与 AI
+    locked_tmdb_id = explicit_tmdb_id or words_outcome.bound_tmdb_id
+    locked_mt = explicit_mtype or words_outcome.bound_media_type or (media_type_hint if media_type_hint in ("movie", "tv") else None)
+    if locked_tmdb_id:
+        lock_label = f"显式标记强锁 {explicit_tag}" if explicit_tmdb_id else f"全局识别词强锁 TMDB:{locked_tmdb_id}"
+        _apply_locked_tmdb_id(
+            db if use_tmdb else None,
+            result,
+            tmdb_id=int(locked_tmdb_id),
+            media_type_hint=locked_mt,
+            forced_season=words_outcome.bound_season,
+            reason_label=lock_label,
+        )
+        result.needs_confirm = bool(must_confirm and not result.episode)
+    else:
+        # TMDB 阶：类型不明、分数不够、或还没拿到 tmdb_id 时都值得查一次
+        if use_tmdb and result.title:
+            _apply_tmdb_stage(db, result, parse, media_type_hint=media_type_hint)
+            if result.stage == "tmdb":
+                # 若 TMDB 自身已因无年份多候选标了 needs_confirm，保持 True；否则仅当存在硬性待确认项时为 True
+                if must_confirm or not result.title:
+                    result.needs_confirm = True
+                elif "需人工确认" not in (result.reason or ""):
+                    result.needs_confirm = False
 
-    # AI 阶：只在「类型不明 / 置信度低 / 整季包 / 没命中 TMDB」时兜底
-    if ai_enabled and (result.needs_confirm or result.stage != "tmdb"):
-        _apply_ai_stage(db, result, parse, file_name=file_name, parent_dir=parent_dir)
+        # AI 阶：只在「类型不明 / 置信度低 / 整季包 / 没命中 TMDB」时兜底（传入同目录兄弟文件名作参考）
+        if ai_enabled and (result.needs_confirm or result.stage != "tmdb"):
+            _apply_ai_stage(
+                db,
+                result,
+                parse,
+                file_name=eff_file_name,
+                parent_dir=eff_parent_dir,
+                sibling_names=sibling_names,
+            )
 
     if result.tmdb_id:
         try:
             result.tmdb_id = str(int(float(result.tmdb_id)))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("规范化 tmdb_id 失败 %r: %s", result.tmdb_id, exc)
 
     # v2.38.3: 综艺精确对应 TMDB 播出日期/期数（优先用已缓存的 TMDB seasons_full 反查真实 SxxEyy）
     # 注意：若文件名已带显式 SxxExx（如已槽位编号的 `S01E0340.第3期.加更版.strm`），严禁被第3期倒灌覆盖回 3！

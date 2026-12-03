@@ -36,8 +36,11 @@ export async function patchDL302Config(payload: {
   dl2_prefer_cached_account?: boolean | null
   quark_download_api?: 'auto' | 'tv' | 'web' | null
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy' | null
+  quark_play_mode?: 'all_streaming' | 'wan_streaming' | 'download' | null
   quark_wan_streaming_enabled?: boolean | null
+  quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
+  quark_streaming_fallback?: 'fallback_raw' | 'strict' | null
   dl2_url_token?: string | null
   proxy_targets?: Omit<ProxyTarget, 'id'> & { id?: string | null }[] | null
 }) {

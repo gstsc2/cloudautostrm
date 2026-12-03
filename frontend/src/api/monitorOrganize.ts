@@ -10,6 +10,8 @@ import type {
   CategoryRules,
   CategoryRulesPayload,
   EpisodeModeUpdatePayload,
+  GlobalIdentifyWordRule,
+  GlobalIdentifyWordsOut,
   IdentifyCachePurgeResult,
   IdentifyCacheStats,
   IdentifyOverridePayload,
@@ -267,6 +269,22 @@ export async function purgeIdentifyCache(olderThanDays = 90) {
   const { data } = await http.post<IdentifyCachePurgeResult>(
     '/monitor-organize/identify/cache/purge',
     { older_than_days: olderThanDays },
+    SILENT,
+  )
+  return data
+}
+
+// ---------------------------------------------------------------- 全局自定义识别词（v2.39.10）
+
+export async function fetchGlobalIdentifyWords() {
+  const { data } = await http.get<GlobalIdentifyWordsOut>('/monitor-organize/identify-words')
+  return data
+}
+
+export async function updateGlobalIdentifyWords(rules: GlobalIdentifyWordRule[]) {
+  const { data } = await http.put<GlobalIdentifyWordsOut>(
+    '/monitor-organize/identify-words',
+    { rules },
     SILENT,
   )
   return data

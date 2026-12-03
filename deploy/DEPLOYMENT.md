@@ -1,14 +1,18 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.39.9 追剧自动搜源策略闭环与冷却间隔 + 库健康目录净化 + 整理看板更名「计划校对」与全站功能定位/用户手册完善版（零新迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 413 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.39.10 夸克全场景转码 302 + 综艺/短集号识别增强与自定义识别词 + 分享预览勾选转存 + 追剧列表视图 + AI 聊天定位与拖拽快跳 + 监控源与整理任务一体化合并版（零新迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 414 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
 
+- **v2.39.10 夸克全场景转码 302 + 综艺/短集号识别增强与自定义识别词 + 分享预览勾选转存 + 追剧列表视图 + AI 聊天定位与拖拽快跳 + 监控源与整理任务一体化合并版（零新迁移，OpenAPI 414 路由，零新依赖）**：
+  - **夸克全场景转码 302**：新增 `quark_play_mode`（`all_streaming`/`wan_streaming`/`download`）、内外网独立默认画质（`4k`/`super`）与无转码降级策略（`fallback_raw` / `strict` 返 `503 DL2_QUARK_STREAMING_UNAVAILABLE`），确保 TV 4K MP4 直链始终走真 307 不被拉回下载反代；
+  - **综艺与不规范文件名 3 层增强 + 全局自定义识别词**：支持 `{tmdb-ID}` 目录/文件强锁定、`GET/PUT /api/monitor-organize/identify-words` 5 类可视化全局识别词（屏蔽/替换/正则/直绑 TMDB+季号/集号偏移）、行首短集号（如 `26—老猫.iso`）与父目录 `(年份)/Season N` 继承、同目录多数投票继承及 AI 兄弟文件名参考；
+  - **高频效率与一体化交互**：分享预览支持文件多选「仅转存选中 (N)」与「从第 X 集起追」；追剧页新增 `卡片 | 列表` 双视图；AI 聊天修复切回重置顶部 Bug、持久化会话与滚动位置并新增右侧可上下拖动快速定位轨道（带实时消息预览气泡与提问节点快跳）；监控源与整理任务界面合二为一（一站式新建/编辑与行内扫码扫描，高级「监控源管理」收于「规则与工具」）；静默 `except` 净降至 `206`（基线 `218`，新增 `0`）。
 - **v2.39.9 追剧自动搜源策略闭环与冷却间隔 + 库健康目录净化 + 全站功能定位与用户手册完善版（零新迁移，OpenAPI 413 路由，零新依赖）**：
   - **追剧搜源语义闭环与冷却间隔**：`drama_share_autoupdate.py` 真正落地 `when_outdated`（对比快照/媒体库缓存进度与 TMDB 最新已播集，已追平且链接正常跳过搜源）与任务级巡检冷却 `min_interval_minutes`（默认 3 小时，缺源/封禁豁免冷却立即补救）；`library_health.py` `available_roots` 仅保留 `/` 与真正含子文件的顶层目录（过滤根下宣传单文件与空目录）；
   - **易懂化交互去重与站内用户手册同步**：追剧「同步快照」改名「刷新进度快照」并加提示，编辑抽屉新增巡检间隔与动态策略说明；移除「整理任务」顶部重复「存量综艺重编」按钮；「整理看板」更名为「计划校对」（兼容 `?tab=board` 与旧关键词）；为「计划校对 / 任务模板 / 冗余区 / 识别测试 / 整理任务 / 库内重整 / NFO 刮削 / 死链巡检 vs 三方对账」全量补齐清晰使用说明与定位边界；站内手册 `DocsPage.vue` 同步至 `v2.39.9`。
@@ -689,6 +693,29 @@ docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
 
 # 如需回滚，在 .env 中将 CLOUDAUTOSTRM_IMAGE 改回旧 tag 并重新 up -d
 ```
+
+#### 旧镜像归档至 GitHub（GHCR）并清理 NAS 本地旧镜像
+
+NAS 长期迭代会累积大量旧版 `cloudautostrm` 镜像。使用仓库同目录脚本 `deploy/sync-images-to-ghcr.sh`（宿主机路径 `/opt/cloudautostrm/scripts/sync-images-to-ghcr.sh`）可将全部旧镜像先推送到 `ghcr.io/hufangchao123/cloudautostrm:<tag>`，**单标签推送确认成功后才自动删除该本地旧标签**，最终 NAS 仅保留最新 1 版（`cloudautostrm:<最新tag>` 与 `cloudautostrm:latest`）：
+
+```bash
+# 1. 登录 GHCR（需 GitHub Classic PAT，勾选 write:packages + read:packages）
+echo '<你的_GITHUB_PAT>' | sudo docker login ghcr.io -u hufangchao123 --password-stdin
+
+# 2. （可选）先只读演练核对保留标签与待清理清单
+sudo /opt/cloudautostrm/scripts/sync-images-to-ghcr.sh --dry-run
+
+# 3. 正式全量归档并清理 NAS 旧镜像与悬空层（推荐放后台执行，断 SSH 不中断）
+sudo -v
+sudo sh -c 'nohup /opt/cloudautostrm/scripts/sync-images-to-ghcr.sh --prune-dangling > /opt/cloudautostrm/ghcr-sync.log 2>&1 &'
+sleep 1 && sudo tail -f /opt/cloudautostrm/ghcr-sync.log
+
+# 4. 完成后确认剩余镜像并退出 GHCR 登录（清除 /root/.docker/config.json 中的明文 Token）
+sudo docker images cloudautostrm
+sudo docker logout ghcr.io
+```
+
+> 约定：每次在 NAS 完成新版构建部署并验收后，应主动询问用户是否需要执行 `sync-images-to-ghcr.sh --prune-dangling` 将旧镜像归档至 GHCR 并清理 NAS 旧版本。
 
 ### 6.4 排障常用命令
 

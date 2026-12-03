@@ -5,6 +5,34 @@
 
 ---
 
+## [v2.39.10] - 2026-12-04（夸克全场景转码 302 + 综艺与短集号 3 层识别增强 & 全局可视化自定义识别词 + 分享预览勾选按选转存 + 追剧卡片/列表双视图 + AI 聊天位置记忆与拖拽快跳 + 监控源与整理任务一体化合并，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，新增 1 个 OpenAPI 路径 `/api/monitor-organize/identify-words` 共 `414` 路由，零新依赖；全局自定义识别词与夸克新配置均复用既有配置表零迁移落库）。
+>
+> **一、夸克全场景转码 302（避开下载流量额度限速）**：
+> 1. **3 档夸克播放策略与内外网独立画质**：[dl302_settings.py](./backend/app/services/dl302_settings.py)、[schemas/dl302_settings.py](./backend/app/schemas/dl302_settings.py) 与 [dl2.py](./backend/app/api/routes/dl2.py) 新增 `quark_play_mode`（`all_streaming` 全场景转码 302 / `wan_streaming` 仅外网转码 / `download` 原画下载，自动兼容旧 `QuarkWanStreamingEnabled`）、`quark_lan_default_quality`（默认 `4k`）、`quark_wan_default_quality`（默认 `super`）及 `quark_streaming_fallback`（`fallback_raw` 温和降级原画 / `strict` 严格仅转码返回 `503 DL2_QUARK_STREAMING_UNAVAILABLE`）；
+> 2. **TV 4K MP4 直链绝不拉回下载反代**：[quark_adapter.py](./backend/app/extensions/adapters/quark_adapter.py)、[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 与 [dl2.py](./backend/app/api/routes/dl2.py) 显式识别 `api_source == "tv_streaming"` 始终走真 307 直连，彻底绕过下载额度限速；前端 [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 升级为三模式面板并移除重复的简易 Token 输入框。
+>
+> **二、综艺与不规范文件名 3 层识别增强 + 全局可视化自定义识别词（AI 兜底完整保留且更省 Token）**：
+> 3. **完整 5 层识别流水线**：新增 [identify_words.py](./backend/app/services/monitor_organize/identify_words.py)，并增强 [identify.py](./backend/app/services/monitor_organize/identify.py)、[guessit_fallback.py](./backend/app/extensions/runtime/guessit_fallback.py)、[planner.py](./backend/app/services/monitor_organize/planner.py) 与 [ai_provider.py](./backend/app/services/monitor_organize/ai_provider.py)：
+>    - **第 1 层**：目录/文件名含 `{tmdb-12345}` / `{tmdb-tv-12345}` / `[tmdb=12345]` 直接强锁作品，跳过模糊搜索与 AI；
+>    - **第 2 层**：新增 `GET/PUT /api/monitor-organize/identify-words`（零迁移落库 `SystemConfig` `global_identify_words`），支持 `ignore`（屏蔽词）/ `replace`（文本替换）/ `regex_replace`（安全正则替换）/ `tmdb_bind`（直绑 TMDB + 季号）/ `ep_offset`（集号偏移）5 类规则，同时作用于父目录与文件名；
+>    - **第 3 层**：`parse_media_name` 与 `guessit_episode_numbers` 支持行首短集号（如 `/宝珠 (2026)/Season 1/26—老猫.iso` → `宝珠 (2026) S01E26`，排除年份/分辨率误伤）与多级父目录 `(YYYY)`/`Season N` 继承；
+>    - **第 4 层**：`planner.normalize_prepared_groups` 支持同目录多数投票上下文继承（无片名加更/纯享自动归入同目录综艺）；
+>    - **第 5 层（AI 兜底）**：保留在最后防线并自动注入同目录兄弟文件名样例辅助判断；前端新增 [IdentifyWordsSection.vue](./frontend/src/components/business/settings/system/IdentifyWordsSection.vue) 挂于「设置 → 重命名正则规则」双子页签及「监控整理」快捷入口。
+>
+> **三、分享预览文件多选转存 & 追剧任务卡片/列表双视图**：
+> 4. **分享预览逐项勾选与按选转存**：[SharePreviewDialog.vue](./frontend/src/components/business/drama/SharePreviewDialog.vue) 新增文件勾选列与全选，勾选后底部提供 **「仅转存选中 (N)」**（一次性透传 `extra.selected_fids`，[drama_executor.py](./backend/app/extensions/runtime/drama_executor.py) 精确按选中 `fid` 转存并豁免 `only_after_episode` 且不写入持久化任务配置）与 **「从第 X 集起追」**（一键回填 `only_after_episode`）。
+> 5. **追剧任务卡片 / 紧凑列表双视图**：新增 [TaskListRow.vue](./frontend/src/components/business/drama/TaskListRow.vue)，[TasksPage.vue](./frontend/src/pages/TasksPage.vue) 工具栏新增 `卡片 | 列表` 切换（持久化 `cloudautostrm_tasks_view_mode`），高密度单行呈现任务名、状态、账号/保存路径、TMDB 进度条、最近执行与全套快捷操作。
+>
+> **四、AI 聊天位置记忆 + 拖拽快速定位轨道 & 监控源与整理任务一体化合并**：
+> 6. **AI 聊天退出重进精准恢复位置 + 右侧可拖动快速定位条**：修复 [AgentWorkspace.vue](./frontend/src/components/business/agent/AgentWorkspace.vue) `selectSession()` 在 `loadingDetail=true` 时提前滚底导致切回页面总跳回顶部的 Bug；持久化上次会话 ID（[useAgentDrawer.ts](./frontend/src/composables/useAgentDrawer.ts)）与各会话滚动位置；新增右侧 **一键回顶 / 按住上下拖动实时定位轨道（含消息内容预览气泡与每轮提问节点快跳） / 一键回底**（同时支持鼠标与触屏）。
+> 7. **监控源与整理任务界面一体化合并（底层双表零破坏兼容）**：[OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue) 新建/编辑弹窗支持直接一站式配置监控源（含网盘账号下拉、目录、轮询、停稳扫描，仍可切换「复用已有监控源」），列表直接展示源类型/账号/目录/轮询并内嵌一键「扫描」预览弹窗；[MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue) 一级顶栏精简为 `监控与整理 / 库内重整 / 计划校对`（高级「监控源管理」收纳进「规则与工具」并保持 `?tab=sources` 兼容）。
+>
+> **验证基线**：新增 [test_v23910_features.py](./backend/tests/test_v23910_features.py)，关联 pytest 套件 `38/38` 全绿；5 道静态门禁 0 报错（`SWALLOW_BASELINE_OK baseline=218 current=206 new=0` 静默异常净降 12 处、`CROSS_MODULE_CALLS_OK 0 issues`、`ERROR_CATALOG_OK missing=0`、`ARCHITECTURE_BOUNDS_OK`）；OpenAPI `414` 路由；`corepack pnpm build` 0 报错。
+
+---
+
 ## [v2.39.9] - 2026-12-03（追剧自动搜源策略闭环与冷却间隔 + 库健康顶层目录过滤 + 整理看板更名「计划校对」与全站功能定位/使用说明补全 + 站内用户手册同步，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删，零新依赖）。

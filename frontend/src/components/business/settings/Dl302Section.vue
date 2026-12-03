@@ -370,8 +370,11 @@ const form = reactive({
   dl2_prefer_cached_account: true,
   quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
   quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
+  quark_play_mode: 'download' as 'all_streaming' | 'wan_streaming' | 'download',
   quark_wan_streaming_enabled: false,
+  quark_lan_default_quality: '4k' as '4k' | 'super' | 'high' | 'low',
   quark_wan_default_quality: 'super' as '4k' | 'super' | 'high' | 'low',
+  quark_streaming_fallback: 'fallback_raw' as 'fallback_raw' | 'strict',
   dl2_url_token: '',
   strm_enabled: false,
   strm_mode: 'auto' as 'auto' | 'independent',
@@ -560,12 +563,25 @@ function applyConfig(data: DL302Config) {
       ? data.quark_intranet_transport
       : 'auto'
   form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
+  form.quark_play_mode =
+    data.quark_play_mode === 'all_streaming' || data.quark_play_mode === 'wan_streaming' || data.quark_play_mode === 'download'
+      ? data.quark_play_mode
+      : form.quark_wan_streaming_enabled
+        ? 'wan_streaming'
+        : 'download'
+  form.quark_lan_default_quality =
+    data.quark_lan_default_quality === 'super'
+    || data.quark_lan_default_quality === 'high'
+    || data.quark_lan_default_quality === 'low'
+      ? data.quark_lan_default_quality
+      : '4k'
   form.quark_wan_default_quality =
     data.quark_wan_default_quality === '4k'
     || data.quark_wan_default_quality === 'high'
     || data.quark_wan_default_quality === 'low'
       ? data.quark_wan_default_quality
       : 'super'
+  form.quark_streaming_fallback = data.quark_streaming_fallback === 'strict' ? 'strict' : 'fallback_raw'
   form.dl2_url_token = String(data.dl2_url_token || '')
   form.strm_enabled = Boolean(data.strm_enabled)
   form.strm_mode = data.strm_mode === 'independent' ? 'independent' : 'auto'
@@ -871,8 +887,11 @@ async function saveDl302() {
       dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
       quark_download_api: form.quark_download_api,
       quark_intranet_transport: form.quark_intranet_transport,
-      quark_wan_streaming_enabled: Boolean(form.quark_wan_streaming_enabled),
+      quark_play_mode: form.quark_play_mode,
+      quark_wan_streaming_enabled: form.quark_play_mode !== 'download',
+      quark_lan_default_quality: form.quark_lan_default_quality,
       quark_wan_default_quality: form.quark_wan_default_quality,
+      quark_streaming_fallback: form.quark_streaming_fallback,
       dl2_url_token: form.dl2_url_token.trim(),
     })
     applyConfig(data)
@@ -1784,63 +1803,114 @@ onBeforeUnmount(() => {
               <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
             </div>
 
-            <!-- 夸克 TV API 提速 + 外网多码率 + /dl/ 鉴权 Token -->
-            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-3">
-              <div class="text-sm font-medium text-[hsl(var(--foreground))]">夸克播放加速（TV API 真 302 / 外网多码率）与直链鉴权</div>
+            <!-- 夸克全场景转码 302 + TV API 提速策略 -->
+            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-3.5">
+              <div class="text-sm font-medium text-[hsl(var(--foreground))]">夸克播放策略（全场景转码 302 防限速 / TV API）</div>
+
+              <!-- 夸克播放模式三档 -->
+              <div class="space-y-1.5">
+                <label class="block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放模式（推荐「全场景转码 302」绕开下载额度限速）</label>
+                <div class="mp-tabs flex w-full">
+                  <button
+                    type="button"
+                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                    :class="form.quark_play_mode === 'all_streaming' ? 'mp-tab--active' : ''"
+                    :disabled="!canWrite"
+                    @click="form.quark_play_mode = 'all_streaming'; form.quark_wan_streaming_enabled = true"
+                  >
+                    全场景转码 302（推荐）
+                  </button>
+                  <button
+                    type="button"
+                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                    :class="form.quark_play_mode === 'wan_streaming' ? 'mp-tab--active' : ''"
+                    :disabled="!canWrite"
+                    @click="form.quark_play_mode = 'wan_streaming'; form.quark_wan_streaming_enabled = true"
+                  >
+                    仅外网转码 302
+                  </button>
+                  <button
+                    type="button"
+                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                    :class="form.quark_play_mode === 'download' ? 'mp-tab--active' : ''"
+                    :disabled="!canWrite"
+                    @click="form.quark_play_mode = 'download'; form.quark_wan_streaming_enabled = false"
+                  >
+                    原画下载（传统）
+                  </button>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  夸克下载通道存在流量额度限制（超额后严重限速）；切换<strong>全场景转码 302</strong> 后，内网与外网统一走夸克 TV <code>method=streaming</code> 真 307/302 直连（含 4K MP4 亦不再回落反代），不占 NAS 带宽且不消耗下载额度；单次播放仍可用 <code>?q=4k|super|high|low|raw</code> 临时覆写。
+                </p>
+              </div>
+
+              <!-- 转码画质与无转码流兜底策略 -->
+              <div
+                v-if="form.quark_play_mode !== 'download'"
+                class="grid grid-cols-1 gap-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3 sm:grid-cols-3"
+              >
+                <div v-if="form.quark_play_mode === 'all_streaming'">
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">内网默认清晰度</label>
+                  <select
+                    v-model="form.quark_lan_default_quality"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="4k">4K 优先（无则降超清）</option>
+                    <option value="super">超清 HLS (super)</option>
+                    <option value="high">高清 HLS (high)</option>
+                    <option value="low">流畅 HLS (low)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">外网默认清晰度</label>
+                  <select
+                    v-model="form.quark_wan_default_quality"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="4k">4K 优先 MP4</option>
+                    <option value="super">超清 HLS (super · 推荐)</option>
+                    <option value="high">高清 HLS (high)</option>
+                    <option value="low">流畅 HLS (low)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">无转码流兜底策略</label>
+                  <select
+                    v-model="form.quark_streaming_fallback"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="fallback_raw">自动降级原画（兼容 .iso/新片）</option>
+                    <option value="strict">严格仅转码（零下载额度消耗）</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- 传统下载/降级原画时的底层接口与传输策略 -->
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放取链接口</label>
+                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">原画下载/降级取链接口</label>
                   <div class="mp-tabs flex w-full">
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'auto'">自动（TV 优先）</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'tv' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'tv'">仅 TV API</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
                   </div>
                   <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    账号具备 TV <code>refresh_token + device_id</code> 时优先用 TV 链接，无凭据或失败时自动回退网页反代。
+                    仅在原画模式或无转码流降级时使用；账号有 TV 凭据时优先 TV 链接，否则回退网页反代。
                   </p>
                 </div>
                 <div>
-                  <span class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放传输策略（防无界 Range 100KB/s 限速）</span>
+                  <span class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">原画下载传输策略</span>
                   <div class="mp-tabs flex w-full">
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'auto'">自动（推荐）</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'proxy' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'proxy'">强制窗口反代</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'redirect' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'redirect'">强制 307 直链</button>
                   </div>
                   <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    自动模式：小有界 Range（≤64MB）走 307 直连，播放器默认无界 <code>bytes=N-</code> 强制走 8MiB 窗口反代，彻底消除播放几秒卡停。
+                    仅作用于原画下载流（<code>tv_streaming</code> 转码直链一律真 307/302 直连，绝不回落反代）。
                   </p>
-                </div>
-                <div>
-                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">播放直链鉴权 Token（可选，防公网裸露）</label>
-                  <Input
-                    v-model="form.dl2_url_token"
-                    placeholder="留空不鉴权；设置 4–128 位字母/数字后将强制校验 ?token="
-                    :disabled="!canWrite"
-                  />
-                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    保存后将自动写入新生成的 .strm 播放地址（<code>?token=...</code>），访问 <code>/dl/</code> 与 <code>/dl2/</code> 须携带一致 Token。
-                  </p>
-                </div>
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-                <div class="min-w-0 flex-1">
-                  <div class="text-xs font-medium text-[hsl(var(--foreground))]">夸克外网自动切换 TV 转码多码率（method=streaming）</div>
-                  <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    客户端 IP 位于「反代设置 → 内网网段」之外时，自动 302 到夸克 CDN 转码流（不占家里上传）；也可在任意链接后手动附加 <code>?q=4k|super|high|low|original</code> 临时指定画质。
-                  </p>
-                </div>
-                <div class="flex items-center gap-2">
-                  <select
-                    v-model="form.quark_wan_default_quality"
-                    :disabled="!canWrite || !form.quark_wan_streaming_enabled"
-                    class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] disabled:opacity-50"
-                  >
-                    <option value="4k">4K 原画 MP4</option>
-                    <option value="super">超清 HLS (super)</option>
-                    <option value="high">高清 HLS (high)</option>
-                    <option value="low">流畅 HLS (low)</option>
-                  </select>
-                  <ToggleSwitch v-model="form.quark_wan_streaming_enabled" :disabled="!canWrite" />
                 </div>
               </div>
             </div>

@@ -313,6 +313,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请先为该夸克账号补充 TV 扫码登录（含 refresh_token 与 device_id），或切换为自动/网页模式。",
         retryable=False,
     ),
+    "DL2_QUARK_STREAMING_UNAVAILABLE": _entry(
+        "夸克转码直链暂不可用（已开启严格仅转码模式）",
+        "当前文件在夸克无可用云端转码流（如 .iso 伪装文件或刚转存尚未转码完成），已按配置拒绝降级下载以保护下载额度；可改为「自动降级原画」或在播放链接附加 ?q=raw。",
+        retryable=True,
+    ),
     "DL2_CAS_LEGACY_UNCONVERTED": _entry(
         "检测到旧版 CASX 哈希侧车（尚未转换为多源播放清单）",
         "该 .cas 仅包含 sha256/size 哈希信息且缺少 sources 播放源，请先在「CAS 管理」执行旧版 CASX 迁移转换。",

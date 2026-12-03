@@ -9,7 +9,7 @@ import {
 import { previewShare, previewShareBatch, browseDrive, fetchTasks } from '@/api/tasks'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
 import ResourceSearchDialog, { type ResourceSearchAction } from '@/components/business/drama/ResourceSearchDialog.vue'
-import SharePreviewDialog from '@/components/business/drama/SharePreviewDialog.vue'
+import SharePreviewDialog, { type SharePreviewTransferSelectedPayload } from '@/components/business/drama/SharePreviewDialog.vue'
 import { searchTMDB, fetchTMDBDetail } from '@/api/media'
 import { useToast } from '@/composables/useToast'
 import { useCreateTaskMutation, useUpdateTaskMutation, useCheckTaskShareUrlsMutation, useActivateTaskShareUrlMutation } from '@/hooks/mutations/tasks'
@@ -1526,6 +1526,51 @@ function handleRunOnce() {
   emit('run-once', payload)
 }
 
+/** 预览弹窗「仅转存选中 (N)」：一次性按勾选 fid 执行转存，不写入任务持久化配置 */
+function onPreviewTransferSelected(sel: SharePreviewTransferSelectedPayload, closeTarget: 'main' | 'backup') {
+  if (!sel.fids.length) return
+  if (!state.savepath.trim()) {
+    toast.error('请先填写保存路径后再转存选中文件')
+    return
+  }
+  const baseUrl = String(sel.shareurl || state.shareurl || '').trim()
+  if (!baseUrl) {
+    toast.error('缺少有效的分享链接')
+    return
+  }
+  const targetShareurl = sel.root
+    ? stripShareurlSubdir(baseUrl)
+    : (String(sel.pdir_fid || '').trim()
+        ? getShareurl(baseUrl, { fid: String(sel.pdir_fid), name: sel.dir_name })
+        : baseUrl)
+
+  const payload: Record<string, any> = buildPayload()
+  payload.shareurl = targetShareurl
+  payload.shareurls = [targetShareurl]
+  payload.extra = {
+    ...(payload.extra || {}),
+    allow_once: true,
+    runweek: [],
+    selected_fids: [...sel.fids],
+  }
+  const editingUid = String(props.editTask?.task_uid || '').trim()
+  if (editingUid) payload.task_uid = editingUid
+
+  if (closeTarget === 'backup') {
+    backupPreviewVisible.value = false
+  } else {
+    showPreviewModal.value = false
+  }
+  toast.info(`正在仅转存已勾选的 ${sel.fids.length} 个文件…`)
+  emit('run-once', payload)
+}
+
+/** 预览弹窗「从第 X 集起追」：自动填充 only_after_episode = X - 1 */
+function onPreviewSetOnlyAfter(payload: { only_after_episode: number; start_episode: number }) {
+  state.only_after_episode = payload.only_after_episode
+  toast.success(`已设为「仅转存第 ${payload.only_after_episode} 集之后」（即从第 ${payload.start_episode} 集起追），保存任务后生效`)
+}
+
 const lastSubModalClosedAt = ref(0)
 watch(showResourceSearch, (val, prev) => {
   if (prev && !val) lastSubModalClosedAt.value = Date.now()
@@ -1688,14 +1733,17 @@ function getTmdbPoster(item: TMDBBrief): string {
 </script>
 
 <template>
-  <!-- ===== 主链接预览（可选目录）：复用通用预览组件 ===== -->
+  <!-- ===== 主链接预览（可选目录 + 可勾选文件按选转存）：复用通用预览组件 ===== -->
   <SharePreviewDialog
     v-model:visible="showPreviewModal"
     :shareurl="state.shareurl"
     :readonly="false"
+    :selectable-files="true"
     :preview-context="sharePreviewContext"
     @loaded="onMainPreviewLoaded"
     @pick-folder="onPickShareFolder"
+    @transfer-selected="onPreviewTransferSelected($event, 'main')"
+    @set-only-after="onPreviewSetOnlyAfter"
   />
 
   <!-- ===== StartFID Picker Modal ===== -->
@@ -2555,14 +2603,17 @@ function getTmdbPoster(item: TMDBBrief): string {
       @action="onResourceAction"
     />
 
-    <!-- 备用链接预览：与主链接预览一致（可刷新/导航/选目录），选目录写回该条备用链接 -->
+    <!-- 备用链接预览：与主链接预览一致（可刷新/导航/选目录/勾选文件按选转存），选目录写回该条备用链接 -->
     <SharePreviewDialog
       v-model:visible="backupPreviewVisible"
       :shareurl="backupPreviewUrl"
       :readonly="false"
+      :selectable-files="true"
       :preview-context="sharePreviewContext"
       :z-index="110"
       @pick-folder="onPickBackupFolder"
+      @transfer-selected="onPreviewTransferSelected($event, 'backup')"
+      @set-only-after="onPreviewSetOnlyAfter"
     />
   </Teleport>
 </template>

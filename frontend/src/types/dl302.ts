@@ -104,8 +104,11 @@ export type DL302Config = {
   dl2_prefer_cached_account?: boolean
   quark_download_api?: 'auto' | 'tv' | 'web'
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
+  quark_play_mode?: 'all_streaming' | 'wan_streaming' | 'download'
   quark_wan_streaming_enabled?: boolean
+  quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low'
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low'
+  quark_streaming_fallback?: 'fallback_raw' | 'strict'
   dl2_url_token?: string
   proxy_targets: ProxyTarget[]
   strm_summary: {

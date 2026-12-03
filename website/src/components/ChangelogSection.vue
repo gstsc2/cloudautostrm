@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.10',
+    tag: '夸克全场景转码 302 · 5 层识别 & 识别词 · 分享勾选转存 · 监控源一体化',
+    title: '夸克全场景转码 302 + 综艺与短集号 3 层识别增强 & 全局可视化自定义识别词 + 分享预览勾选按选转存 + 追剧双视图 + AI 聊天位置记忆与拖拽快跳 + 监控源与整理任务一体化合并（零新迁移）',
+    highlights: [
+      '夸克全场景转码 302 & 5 层识别增强：dl302_settings 新增 quark_play_mode（all_streaming/wan_streaming/download）、内外网画质（4k/super）及降级策略，tv_streaming 4K 直链稳走 307 避限速；新增 {tmdb-ID} 强锁、GET/PUT /api/monitor-organize/identify-words 5 类全局识别词、行首短集号与多级父目录继承、同目录多数投票与 AI 兄弟样例参考',
+      '分享多选转存 & 追剧双视图 & AI 快跳：SharePreviewDialog 支持逐条勾选「仅转存选中 (N)」与「从第 X 集起追」；TasksPage 新增卡片/列表切换；AgentWorkspace 持久化会话与滚动位置并配右侧可拖动实时预览快跳轨道',
+      '监控整理一体化 & 验证基线：OrganizeTasksSection 一站式配源与内嵌扫描预览，MonitorOrganizePage 顶栏精简为 3 主 Tab；38/38 pytest、5 道门禁（swallow 净降至 206/218）、OpenAPI 414 路由与 pnpm build 全绿',
+    ],
+  },
+  {
     version: 'v2.39.9',
     tag: '追剧搜源冷却闭环 · 库健康目录净化 · 计划校对与全站说明完善',
     title: '追剧自动搜源策略语义闭环与巡检冷却间隔 + 库健康顶层目录过滤 + 整理看板更名「计划校对」与全站功能定位/使用说明补全 + 站内用户手册同步（零新迁移）',
@@ -377,7 +387,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.39.9）
+                更新记录（最新 v2.39.10）
               </h2>
             </div>
             <button

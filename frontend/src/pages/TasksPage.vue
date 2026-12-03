@@ -19,9 +19,10 @@ import {
 } from '@/components/ui/alert-dialog'
 import {
   Plus, Search, Film, Play, Wrench, Square, Camera,
-  HardDrive, User, HelpCircle, X, CalendarCheck, Save, Magnet,
+  HardDrive, User, HelpCircle, X, CalendarCheck, Save, Magnet, LayoutGrid, List,
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
+import TaskListRow from '@/components/business/drama/TaskListRow.vue'
 import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection.vue'
 import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
@@ -85,6 +86,24 @@ const selectedDriveType = ref('')
 const selectedAccountName = ref('')
 const showProgressBoard = ref(false)
 const dramaProgress = ref<DramaProgressSummaryResult | null>(null)
+
+const TASKS_VIEW_MODE_KEY = 'cloudautostrm_tasks_view_mode'
+function readInitialViewMode(): 'card' | 'list' {
+  try {
+    return localStorage.getItem(TASKS_VIEW_MODE_KEY) === 'list' ? 'list' : 'card'
+  } catch {
+    return 'card'
+  }
+}
+const viewMode = ref<'card' | 'list'>(readInitialViewMode())
+function setViewMode(mode: 'card' | 'list') {
+  viewMode.value = mode
+  try {
+    localStorage.setItem(TASKS_VIEW_MODE_KEY, mode)
+  } catch {
+    // 忽略隐私模式存储限制
+  }
+}
 
 async function loadDramaProgress() {
   try {
@@ -593,6 +612,32 @@ async function handleSaveTemplate(task: TaskItem) {
           <Button v-if="hasActiveFilters" size="sm" variant="ghost" class="rounded-full" @click="clearFilters">
             清空筛选
           </Button>
+          <div
+            class="inline-flex items-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-0.5 text-xs"
+            role="group"
+            aria-label="切换任务视图"
+          >
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
+              :class="viewMode === 'card' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              title="卡片视图"
+              @click="setViewMode('card')"
+            >
+              <LayoutGrid class="h-3.5 w-3.5" />
+              <span class="hidden sm:inline">卡片</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
+              :class="viewMode === 'list' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              title="紧凑列表视图（适合任务较多时快速浏览）"
+              @click="setViewMode('list')"
+            >
+              <List class="h-3.5 w-3.5" />
+              <span class="hidden sm:inline">列表</span>
+            </button>
+          </div>
           <Button variant="outline" size="sm" class="rounded-full" @click="showProgressBoard = !showProgressBoard; if (showProgressBoard) loadDramaProgress()">
             <CalendarCheck class="mr-1 h-4 w-4" />
             {{ showProgressBoard ? '隐藏追剧进度' : '追剧进度视图' }}
@@ -815,7 +860,7 @@ async function handleSaveTemplate(task: TaskItem) {
             <h2 class="group-head__label">{{ group.label }}</h2>
             <span class="filter-pill__count">{{ group.tasks.length }}</span>
           </div>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div v-if="viewMode === 'card'" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <TaskCard
               v-for="task in group.tasks"
               :key="task.id"
@@ -828,6 +873,29 @@ async function handleSaveTemplate(task: TaskItem) {
               @delete="handleDeleteConfirm"
               @toggle-status="handleToggleStatus"
             />
+          </div>
+          <div v-else class="glass-panel overflow-hidden">
+            <div class="hidden md:grid md:grid-cols-[minmax(190px,1.5fr)_minmax(160px,1.2fr)_minmax(150px,1fr)_minmax(125px,0.85fr)_auto] items-center gap-3 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-4 py-2 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+              <span>任务名称 / 状态</span>
+              <span>账号 / 保存目录</span>
+              <span>更新进度</span>
+              <span>最近执行</span>
+              <span class="text-right">操作</span>
+            </div>
+            <div class="divide-y divide-[hsl(var(--border)/0.65)]">
+              <TaskListRow
+                v-for="task in group.tasks"
+                :key="task.id"
+                :task="task"
+                :account="getTaskAccount(task)"
+                @run-once="handleRunOnceTask"
+                @edit="handleEdit"
+                @clone="handleCloneTask"
+                @save-template="handleSaveTemplate"
+                @delete="handleDeleteConfirm"
+                @toggle-status="handleToggleStatus"
+              />
+            </div>
           </div>
         </div>
       </div>

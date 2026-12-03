@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import ipaddress
 import json
+import logging
 import re
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
@@ -15,6 +16,8 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
 from app.services.drive_accounts import serialize_drive_account
+
+logger = logging.getLogger(__name__)
 
 
 DL302_PROXY_URL_KEY = "ProxyURL"
@@ -36,12 +39,17 @@ DL302_DL2_ROUTE_STRATEGY_KEY = "Dl2RouteStrategy"
 DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
 DL302_QUARK_DOWNLOAD_API_KEY = "QuarkDownloadAPI"
 DL302_QUARK_INTRANET_TRANSPORT_KEY = "QuarkIntranetTransport"
+DL302_QUARK_PLAY_MODE_KEY = "QuarkPlayMode"
 DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
+DL302_QUARK_LAN_QUALITY_KEY = "QuarkLanDefaultQuality"
 DL302_QUARK_WAN_QUALITY_KEY = "QuarkWanDefaultQuality"
+DL302_QUARK_STREAMING_FALLBACK_KEY = "QuarkStreamingFallback"
 DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
 DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
+QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
+QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
 QUARK_STREAMING_QUALITIES = ("4k", "super", "high", "low")
 _DL2_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{4,128}$")
 DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
@@ -113,8 +121,11 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_DL2_PREFER_CACHED_ACCOUNT_KEY,
         DL302_QUARK_DOWNLOAD_API_KEY,
         DL302_QUARK_INTRANET_TRANSPORT_KEY,
+        DL302_QUARK_PLAY_MODE_KEY,
         DL302_QUARK_WAN_STREAMING_KEY,
+        DL302_QUARK_LAN_QUALITY_KEY,
         DL302_QUARK_WAN_QUALITY_KEY,
+        DL302_QUARK_STREAMING_FALLBACK_KEY,
         DL302_DL2_URL_TOKEN_KEY,
     ):
         value = payload.get(key)
@@ -177,9 +188,22 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         quark_intranet_transport = "auto"
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
+    quark_play_mode = str(payload.get(DL302_QUARK_PLAY_MODE_KEY, "") or "").strip().lower()
+    if quark_play_mode not in QUARK_PLAY_MODES:
+        quark_play_mode = "wan_streaming" if quark_wan_streaming_enabled else "download"
+    if quark_play_mode in {"all_streaming", "wan_streaming"}:
+        quark_wan_streaming_enabled = True
+    quark_lan_default_quality = str(payload.get(DL302_QUARK_LAN_QUALITY_KEY, "") or "").strip().lower() or "4k"
+    if quark_lan_default_quality not in QUARK_STREAMING_QUALITIES:
+        quark_lan_default_quality = "4k"
     quark_wan_default_quality = str(payload.get(DL302_QUARK_WAN_QUALITY_KEY, "") or "").strip().lower() or "super"
     if quark_wan_default_quality not in QUARK_STREAMING_QUALITIES:
         quark_wan_default_quality = "super"
+    quark_streaming_fallback = (
+        str(payload.get(DL302_QUARK_STREAMING_FALLBACK_KEY, "") or "").strip().lower() or "fallback_raw"
+    )
+    if quark_streaming_fallback not in QUARK_STREAMING_FALLBACKS:
+        quark_streaming_fallback = "fallback_raw"
     dl2_url_token = str(payload.get(DL302_DL2_URL_TOKEN_KEY, "") or "").strip()
     return {
         "proxy_url": proxy_url,
@@ -201,8 +225,11 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "dl2_prefer_cached_account": dl2_prefer_cached_account,
         "quark_download_api": quark_download_api,
         "quark_intranet_transport": quark_intranet_transport,
+        "quark_play_mode": quark_play_mode,
         "quark_wan_streaming_enabled": quark_wan_streaming_enabled,
+        "quark_lan_default_quality": quark_lan_default_quality,
         "quark_wan_default_quality": quark_wan_default_quality,
+        "quark_streaming_fallback": quark_streaming_fallback,
         "dl2_url_token": dl2_url_token,
         "proxy_targets": parse_proxy_targets_json(getattr(item, "proxy_targets_json", None)),
     }
@@ -253,7 +280,8 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
         return []
     try:
         items = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError) as exc:
+        logger.debug("dl302_settings: 解析 JSON 列表失败: %s", exc)
         return []
     if not isinstance(items, list):
         return []
@@ -343,7 +371,8 @@ def parse_intranet_cidrs(value: object) -> list[str]:
             continue
         try:
             net = ipaddress.ip_network(part, strict=False)
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("dl302_settings: 忽略非法 CIDR %r: %s", part, exc)
             continue
         cidr = str(net)
         if cidr in seen:
@@ -423,7 +452,8 @@ def normalize_cas_root_dir(value: object) -> str | None:
         text = "/" + text.lstrip("/")
     try:
         path = str(PurePosixPath(text))
-    except Exception:
+    except Exception as exc:
+        logger.debug("dl302_settings: 路径规范化失败 %r: %s", text, exc)
         return None
     return path.rstrip("/") or "/"
 
@@ -451,7 +481,8 @@ def _normalize_account_posix_path(value: object) -> str | None:
         return None
     try:
         path = str(PurePosixPath(text))
-    except Exception:
+    except Exception as exc:
+        logger.debug("dl302_settings: 路径规范化失败 %r: %s", text, exc)
         return None
     if not path.startswith("/"):
         path = "/" + path.lstrip("/")
@@ -516,7 +547,8 @@ def _load_drive_account_config(account: DriveAccount) -> dict[str, object]:
         return {}
     try:
         data = json.loads(payload)
-    except Exception:
+    except Exception as exc:
+        logger.debug("dl302_settings: 解析配置 JSON 失败: %s", exc)
         return {}
     if not isinstance(data, dict):
         return {}
@@ -785,6 +817,32 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             current.pop(DL302_QUARK_WAN_STREAMING_KEY, None)
         else:
             current[DL302_QUARK_WAN_STREAMING_KEY] = "true" if bool(value) else "false"
+            if "quark_play_mode" not in payload:
+                current[DL302_QUARK_PLAY_MODE_KEY] = "wan_streaming" if bool(value) else "download"
+
+    if "quark_play_mode" in payload:
+        value = payload.get("quark_play_mode")
+        if value is None:
+            current.pop(DL302_QUARK_PLAY_MODE_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in QUARK_PLAY_MODES:
+                raise bad_request(
+                    "VALIDATION_ERROR",
+                    f"不支持的夸克播放策略：{value}（仅支持 all_streaming/wan_streaming/download）",
+                )
+            current[DL302_QUARK_PLAY_MODE_KEY] = norm
+            current[DL302_QUARK_WAN_STREAMING_KEY] = "true" if norm in {"all_streaming", "wan_streaming"} else "false"
+
+    if "quark_lan_default_quality" in payload:
+        value = payload.get("quark_lan_default_quality")
+        if value is None:
+            current.pop(DL302_QUARK_LAN_QUALITY_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in QUARK_STREAMING_QUALITIES:
+                raise bad_request("VALIDATION_ERROR", f"不支持的夸克内网默认画质：{value}（仅支持 4k/super/high/low）")
+            current[DL302_QUARK_LAN_QUALITY_KEY] = norm
 
     if "quark_wan_default_quality" in payload:
         value = payload.get("quark_wan_default_quality")
@@ -795,6 +853,19 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             if norm not in QUARK_STREAMING_QUALITIES:
                 raise bad_request("VALIDATION_ERROR", f"不支持的夸克外网默认画质：{value}（仅支持 4k/super/high/low）")
             current[DL302_QUARK_WAN_QUALITY_KEY] = norm
+
+    if "quark_streaming_fallback" in payload:
+        value = payload.get("quark_streaming_fallback")
+        if value is None:
+            current.pop(DL302_QUARK_STREAMING_FALLBACK_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in QUARK_STREAMING_FALLBACKS:
+                raise bad_request(
+                    "VALIDATION_ERROR",
+                    f"不支持的夸克无转码兜底策略：{value}（仅支持 fallback_raw/strict）",
+                )
+            current[DL302_QUARK_STREAMING_FALLBACK_KEY] = norm
 
     if "dl2_url_token" in payload:
         value = payload.get("dl2_url_token")

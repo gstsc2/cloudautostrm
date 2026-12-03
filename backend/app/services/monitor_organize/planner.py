@@ -148,11 +148,79 @@ class PlanStageResult:
 
 
 def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] | None = None) -> None:
-    """R2-27 + R2-29: 同作品/同目录组级标题、年份与 TMDB ID 归一。
+    """R2-27 + R2-29 + v2.39.10: 同作品/同目录组级标题、年份与 TMDB ID 归一及同目录多数继承。
 
     防止 AI 兜底逐文件独立返回不同标题导致同一部剧的同一季被拆成多个目录；
-    同时把组内已命中的 TMDB ID/分类回填给同组未命中成员。
+    同时当同一非结构目录下 ≥50%（且至少 2 个）文件高置信度命中同一个剧集/综艺 TMDB ID 时，
+    同目录下因无片名而未命中或类型为 None 的衍生文件（如 `加更版.mp4`、`纯享_03.mkv`）自动继承该作品。
     """
+    # v2.39.10 防线 3：同目录多数投票继承（先补全同目录缺失 media_type / title / tmdb_id 的衍生文件）
+    dir_buckets: dict[str, list[dict[str, Any]]] = {}
+    for entry in prepared:
+        ov = entry.get("override")
+        if ov is not None and (getattr(ov, "skip", False) or getattr(ov, "title", None)):
+            continue
+        record = entry.get("record")
+        parent_rel = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/")
+        if not parent_rel:
+            continue
+        parent_leaf = parent_rel.rsplit("/", 1)[-1]
+        if not parent_leaf or identify.is_structural_or_library_dir(parent_leaf):
+            continue
+        dir_buckets.setdefault(parent_rel.lower(), []).append(entry)
+
+    for _dkey, d_members in dir_buckets.items():
+        if len(d_members) < 2:
+            continue
+        votes: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for e in d_members:
+            st = e.get("state") or {}
+            tid = str(st.get("tmdb_id") or "").strip()
+            mt = str(e.get("media_type") or st.get("media_type") or "").strip().lower()
+            if tid and mt == "tv" and not st.get("needs_confirm"):
+                votes.setdefault((mt, tid), []).append(e)
+        if not votes:
+            continue
+        (win_mt, win_tid), win_entries = max(votes.items(), key=lambda kv: len(kv[1]))
+        if len(win_entries) < 2 or (len(win_entries) * 2 < len(d_members)):
+            continue
+        donor = win_entries[0]
+        d_state = donor.get("state") or {}
+        d_title = str(d_state.get("title") or "").strip()
+        if not d_title or identify._is_residue_title(d_title):
+            continue
+        d_year = d_state.get("year")
+        d_cat = donor.get("category")
+        d_cat_dir = donor.get("category_dir")
+        d_details = donor.get("details")
+        inherited_cnt = 0
+        for m in d_members:
+            m_st = m.get("state") or {}
+            if m_st.get("is_extra"):
+                continue
+            if str(m_st.get("tmdb_id") or "").strip():
+                continue
+            m_st["title"] = d_title
+            m_st["tmdb_id"] = win_tid
+            m_st["media_type"] = win_mt
+            m["media_type"] = win_mt
+            if d_year and not m_st.get("year"):
+                m_st["year"] = d_year
+            if d_details and not m.get("details"):
+                m["details"] = d_details
+            if d_cat and d_cat != "未分类" and (not m.get("category") or m.get("category") == "未分类"):
+                m["category"] = d_cat
+                m["category_dir"] = d_cat_dir or d_cat
+            if m_st.get("season") is None and d_state.get("season") is not None:
+                m_st["season"] = d_state.get("season")
+            if m_st.get("needs_confirm") and (m_st.get("episode") is not None or m_st.get("period_no") is not None):
+                m_st["needs_confirm"] = False
+            m_st["reason"] = "；".join(filter(None, (m_st.get("reason"), f"同目录上下文继承→{d_title}(TMDB:{win_tid})")))
+            m["work_key"] = f"{win_mt}|{d_title}"
+            inherited_cnt += 1
+        if inherited_cnt and log is not None:
+            log.append(f"同目录上下文继承：为 {inherited_cnt} 个同目录衍生文件继承「{d_title}」(TMDB:{win_tid})")
+
     clusters: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for entry in prepared:
         ov = entry.get("override")
@@ -681,6 +749,7 @@ def _prepare_single_record(
     locked_ov: Any,
     identify_fn: Callable[..., Any],
     fetch_override_details: Callable[..., Any] | None,
+    sibling_names: list[str] | None = None,
 ) -> dict[str, Any]:
     rec_fid = str(getattr(record, "fid", "") or "")
     rec_name = str(getattr(record, "name", "") or "")
@@ -709,16 +778,29 @@ def _prepare_single_record(
     )
     effective_fallback = config.root_title or config.fallback_title
     ov_media_type = getattr(locked_ov, "media_type", None) if locked_ov is not None else None
-    payload = identify_fn(
-        file_name=rec_name,
-        parent_dir=parent_rel,
-        fallback_title=effective_fallback,
-        directory_title=parent_work_title,
-        path_hint=config.source_dir_path,
-        media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
-        use_tmdb=bool(config.use_tmdb),
-        ai_enabled=bool(config.ai_enabled),
-    )
+    try:
+        payload = identify_fn(
+            file_name=rec_name,
+            parent_dir=parent_rel,
+            fallback_title=effective_fallback,
+            directory_title=parent_work_title,
+            path_hint=config.source_dir_path,
+            media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+            use_tmdb=bool(config.use_tmdb),
+            ai_enabled=bool(config.ai_enabled),
+            sibling_names=sibling_names,
+        )
+    except TypeError:
+        payload = identify_fn(
+            file_name=rec_name,
+            parent_dir=parent_rel,
+            fallback_title=effective_fallback,
+            directory_title=parent_work_title,
+            path_hint=config.source_dir_path,
+            media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+            use_tmdb=bool(config.use_tmdb),
+            ai_enabled=bool(config.ai_enabled),
+        )
     state = payload.to_payload()
     media_type = decide_media_type(state, config.task_media_type)
     details = payload.details
@@ -806,12 +888,23 @@ def scan_and_plan(
     prepared: list[dict[str, Any]] = []
     stopped = False
 
+    # 预先按父目录收集兄弟文件名样例（供 AI 兜底作为同目录上下文参考）
+    siblings_by_dir: dict[str, list[str]] = {}
+    for rec in todo:
+        pr = str(getattr(rec, "parent_rel", "") or "").strip().replace("\\", "/")
+        rn = str(getattr(rec, "name", "") or "").strip()
+        if rn:
+            bucket = siblings_by_dir.setdefault(pr.lower(), [])
+            if len(bucket) < 5 and rn not in bucket:
+                bucket.append(rn)
+
     for record in todo:
         if should_stop is not None and should_stop():
             stopped = True
             stage_logs.append("收到停止请求，已中止识别阶段")
             break
         locked_ov = overrides_by_fid.get(str(getattr(record, "fid", "") or ""))
+        pr_key = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/").lower()
         prepared.append(
             _prepare_single_record(
                 record,
@@ -819,6 +912,7 @@ def scan_and_plan(
                 locked_ov=locked_ov,
                 identify_fn=identify_fn,
                 fetch_override_details=fetch_override_details,
+                sibling_names=siblings_by_dir.get(pr_key),
             )
         )
 

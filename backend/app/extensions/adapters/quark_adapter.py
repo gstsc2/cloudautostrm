@@ -21,6 +21,10 @@ from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
 logger = logging.getLogger(__name__)
 
 
+class QuarkStreamingUnavailableError(RuntimeError):
+    """夸克转码直链不可用且配置禁止降级原画下载时抛出。"""
+
+
 class QuarkAdapter(BaseCloudDriveAdapter):
     """夸克网盘适配器"""
 
@@ -1822,6 +1826,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         *,
         download_api: str = "",
         quality: str = "",
+        allow_raw_fallback: bool = True,
     ) -> Dict[str, Any]:
         """获取夸克下载直链：支持 TV API (`method=download` 高速真 302 / `method=streaming` 多码率) 与网页 PC API 回退。"""
         fid = str(file_id or "").strip()
@@ -1835,6 +1840,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 try:
                     return self.tv_get_streaming_info(fid, quality=norm_q)
                 except Exception as stream_exc:
+                    if not allow_raw_fallback:
+                        raise QuarkStreamingUnavailableError(
+                            f"夸克转码流不可用（q={norm_q} fid={fid}），已按严格仅转码策略拒绝降级下载: {stream_exc}"
+                        ) from stream_exc
                     if not str(self.cookie or "").strip() and not self._can_use_tv_download():
                         raise
                     logger.warning(
@@ -1845,6 +1854,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     )
                     fallback_from_streaming = True
             else:
+                if not allow_raw_fallback:
+                    raise QuarkStreamingUnavailableError(
+                        f"夸克账号未配置 TV 凭据（q={norm_q} fid={fid}），已按严格仅转码策略拒绝降级下载"
+                    )
                 logger.warning(
                     "[quark] 账号未配置 TV 凭据（q=%s fid=%s），外网多码率自动降级回原画",
                     norm_q,
@@ -1910,6 +1923,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         *,
         download_api: str = "",
         quality: str = "",
+        allow_raw_fallback: bool = True,
     ) -> Dict[str, Any]:
         """v2.31.0: 按路径定位夸克文件并返回下载直链与会话头。"""
         normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
@@ -1942,6 +1956,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             user_agent=user_agent,
             download_api=download_api,
             quality=quality,
+            allow_raw_fallback=allow_raw_fallback,
         )
 
     def export_runtime_config(self) -> dict[str, Any]:

@@ -605,3 +605,24 @@ export type AIModelsFetchResult = {
   error?: string | null
   message: string
 }
+
+// ---------------------------------------------------------------- 全局自定义识别词（v2.39.10）
+
+export type GlobalIdentifyWordRuleType = 'ignore' | 'replace' | 'regex_replace' | 'tmdb_bind' | 'ep_offset'
+
+export type GlobalIdentifyWordRule = {
+  id: string
+  enabled: boolean
+  rule_type: GlobalIdentifyWordRuleType
+  pattern: string
+  replacement: string
+  tmdb_id: number | null
+  media_type: 'auto' | 'tv' | 'movie'
+  season: number | null
+  episode_offset: number
+  note: string
+}
+
+export type GlobalIdentifyWordsOut = {
+  rules: GlobalIdentifyWordRule[]
+}

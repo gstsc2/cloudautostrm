@@ -2,7 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { X, Folder, FileText, ArrowUp, RefreshCw, ChevronLeft, ChevronRight, Loader2, CheckSquare, Square } from 'lucide-vue-next'
+import { X, Folder, FileText, ArrowUp, RefreshCw, ChevronLeft, ChevronRight, Loader2, CheckSquare, Square, MinusSquare, Download } from 'lucide-vue-next'
 import { previewShare } from '@/api/tasks'
 import type { SharePreviewItem } from '@/types/tasks'
 
@@ -41,6 +41,8 @@ interface Props {
   /** 可选：在详情底部展示多选勾选切换按钮 */
   showSelectToggle?: boolean
   selected?: boolean
+  /** 可选：允许勾选当前目录中的具体文件执行「仅转存选中」或「从最小选中集起追」 */
+  selectableFiles?: boolean
   zIndex?: number
 }
 
@@ -51,8 +53,18 @@ const props = withDefaults(defineProps<Props>(), {
   shareActions: null,
   showSelectToggle: false,
   selected: false,
+  selectableFiles: false,
   zIndex: 100,
 })
+
+export interface SharePreviewTransferSelectedPayload {
+  fids: string[]
+  items: SharePreviewItem[]
+  shareurl: string
+  root: boolean
+  pdir_fid?: string
+  dir_name?: string
+}
 
 const emit = defineEmits<{
   'update:visible': [val: boolean]
@@ -64,6 +76,10 @@ const emit = defineEmits<{
   'share-action': [payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }]
   /** 切换当前链接勾选态 */
   'toggle-select': []
+  /** 一次性仅转存勾选的文件 */
+  'transfer-selected': [payload: SharePreviewTransferSelectedPayload]
+  /** 按勾选文件中的最小集号回填「仅转存此集之后」(only_after_episode = minEp - 1) */
+  'set-only-after': [payload: { only_after_episode: number; start_episode: number }]
 }>()
 
 const PAGE_SIZE = 20
@@ -76,6 +92,102 @@ const page = ref(1)
 const dirStack = ref<{ pdir_fid: string; name: string }[]>([])
 const forcedRoot = ref(false)
 const passcodeInput = ref('')
+const selectedFids = ref<Set<string>>(new Set())
+
+const selectableFileItems = computed(() =>
+  items.value.filter((it) => !it.is_dir && Boolean(String(it.fid || '').trim())),
+)
+const selectedFileItems = computed(() =>
+  selectableFileItems.value.filter((it) => selectedFids.value.has(String(it.fid))),
+)
+const selectedCount = computed(() => selectedFileItems.value.length)
+const allFilesSelected = computed(
+  () => selectableFileItems.value.length > 0 && selectedCount.value === selectableFileItems.value.length,
+)
+const someFilesSelected = computed(
+  () => selectedCount.value > 0 && selectedCount.value < selectableFileItems.value.length,
+)
+
+function extractEpisodeNum(item: SharePreviewItem): number | null {
+  const candidates = [String(item.file_name_re || ''), String(item.name || '')]
+  for (const raw of candidates) {
+    if (!raw) continue
+    const se = raw.match(/[Ss]\d{1,2}[\s._-]*[Ee](\d{1,4})\b/)
+    if (se) return Number(se[1])
+    const ep = raw.match(/(?<![A-Za-z0-9])(?:EP|E)(\d{1,4})(?![A-Za-z0-9])/i)
+    if (ep) return Number(ep[1])
+    const cn = raw.match(/第\s*(\d{1,4})\s*[集话話期]/)
+    if (cn) return Number(cn[1])
+    const lead = raw.match(/^\s*(\d{1,3})\s*[—–\-_.\s]/)
+    if (lead) {
+      const n = Number(lead[1])
+      if (n > 0 && n < 1900) return n
+    }
+  }
+  return null
+}
+
+const minSelectedEpisode = computed<number | null>(() => {
+  let minVal: number | null = null
+  for (const item of selectedFileItems.value) {
+    const ep = extractEpisodeNum(item)
+    if (ep !== null && ep > 0 && (minVal === null || ep < minVal)) {
+      minVal = ep
+    }
+  }
+  return minVal
+})
+
+function isItemSelected(item: SharePreviewItem): boolean {
+  return !item.is_dir && Boolean(item.fid) && selectedFids.value.has(String(item.fid))
+}
+
+function toggleItemSelect(item: SharePreviewItem) {
+  if (!props.selectableFiles || item.is_dir || !item.fid) return
+  const fid = String(item.fid)
+  const next = new Set(selectedFids.value)
+  if (next.has(fid)) {
+    next.delete(fid)
+  } else {
+    next.add(fid)
+  }
+  selectedFids.value = next
+}
+
+function toggleSelectAllFiles() {
+  if (!props.selectableFiles || !selectableFileItems.value.length) return
+  if (allFilesSelected.value) {
+    selectedFids.value = new Set()
+  } else {
+    selectedFids.value = new Set(selectableFileItems.value.map((it) => String(it.fid)))
+  }
+}
+
+function clearFileSelection() {
+  selectedFids.value = new Set()
+}
+
+function triggerTransferSelected() {
+  if (!selectedFileItems.value.length) return
+  const current = dirStack.value.at(-1)
+  emit('transfer-selected', {
+    fids: selectedFileItems.value.map((it) => String(it.fid)),
+    items: [...selectedFileItems.value],
+    shareurl: String(props.shareurl || '').trim(),
+    root: forcedRoot.value && dirStack.value.length === 0,
+    pdir_fid: current?.pdir_fid,
+    dir_name: current?.name,
+  })
+}
+
+function triggerSetOnlyAfter() {
+  const minEp = minSelectedEpisode.value
+  if (minEp === null || minEp <= 1) return
+  emit('set-only-after', {
+    only_after_episode: minEp - 1,
+    start_episode: minEp,
+  })
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(items.value.length / PAGE_SIZE)))
 const pageItems = computed(() => {
@@ -137,6 +249,7 @@ async function loadDir(pdirFid?: string, opts: { emitLoaded?: boolean } = {}) {
   if (!url) return
   previewing.value = true
   error.value = ''
+  selectedFids.value = new Set()
   try {
     const pdirParam = pdirFid || (forcedRoot.value ? '' : null)
     const res = await previewShare(buildParams({ pdir_fid: pdirParam }))
@@ -263,7 +376,22 @@ watch(
           </Button>
         </div>
         <!-- Table Header -->
-        <div class="grid grid-cols-[1fr_80px_1fr_120px] gap-2 px-3 py-2 border-b-2 border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]">
+        <div
+          class="grid gap-2 items-center px-3 py-2 border-b-2 border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]"
+          :class="selectableFiles ? 'grid-cols-[28px_1fr_80px_1fr_120px]' : 'grid-cols-[1fr_80px_1fr_120px]'"
+        >
+          <button
+            v-if="selectableFiles"
+            type="button"
+            class="flex items-center justify-center text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] disabled:opacity-40"
+            :disabled="!selectableFileItems.length"
+            :title="allFilesSelected ? '取消全选当前目录文件' : '全选当前目录文件'"
+            @click="toggleSelectAllFiles"
+          >
+            <CheckSquare v-if="allFilesSelected" class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <MinusSquare v-else-if="someFilesSelected" class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <Square v-else class="h-4 w-4" />
+          </button>
           <span>名称</span><span>大小</span><span>重命名预览</span><span>时间</span>
         </div>
         <!-- Table Body -->
@@ -275,12 +403,29 @@ watch(
           <div v-else-if="!items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">无文件</div>
           <div
             v-for="(item, idx) in pageItems"
-            :key="idx"
-            class="grid grid-cols-[1fr_80px_1fr_120px] gap-2 items-center px-3 py-2 border-b border-[hsl(var(--border))] hover:bg-[hsl(var(--accent)/.5)] text-sm"
+            :key="item.fid || idx"
+            class="grid gap-2 items-center px-3 py-2 border-b border-[hsl(var(--border))] hover:bg-[hsl(var(--accent)/.5)] text-sm transition-colors"
+            :class="[
+              selectableFiles ? 'grid-cols-[28px_1fr_80px_1fr_120px]' : 'grid-cols-[1fr_80px_1fr_120px]',
+              isItemSelected(item) ? 'bg-[hsl(var(--primary)/0.08)]' : '',
+              selectableFiles && !item.is_dir ? 'cursor-pointer' : '',
+            ]"
+            @click="selectableFiles && !item.is_dir && toggleItemSelect(item)"
           >
+            <div v-if="selectableFiles" class="flex items-center justify-center">
+              <button
+                v-if="!item.is_dir && item.fid"
+                type="button"
+                class="flex items-center justify-center text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+                @click.stop="toggleItemSelect(item)"
+              >
+                <CheckSquare v-if="isItemSelected(item)" class="h-4 w-4 text-[hsl(var(--primary))]" />
+                <Square v-else class="h-4 w-4" />
+              </button>
+            </div>
             <div class="flex items-center gap-2 min-w-0">
               <component :is="item.is_dir ? Folder : FileText" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
-              <span class="truncate" :class="item.is_dir ? 'cursor-pointer text-[hsl(var(--primary))] hover:underline' : ''" @click="item.is_dir && enterDir(item)">{{ item.name }}</span>
+              <span class="truncate" :class="item.is_dir ? 'cursor-pointer text-[hsl(var(--primary))] hover:underline' : ''" @click.stop="item.is_dir ? enterDir(item) : (selectableFiles && toggleItemSelect(item))">{{ item.name }}</span>
             </div>
             <div class="text-[hsl(var(--muted-foreground))] text-xs">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</div>
             <div class="truncate text-xs">
@@ -290,6 +435,43 @@ watch(
               <span v-else class="text-[hsl(var(--muted-foreground))]">-</span>
             </div>
             <div class="text-[hsl(var(--muted-foreground))] text-xs">{{ formatTime(item.updated_at) }}</div>
+          </div>
+        </div>
+        <!-- 勾选文件底部动作条：支持一次性仅转存选中文件或自动设置起追集号 -->
+        <div
+          v-if="selectableFiles && selectedCount > 0"
+          class="modal-bar flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--primary)/0.06)] px-5 py-2.5"
+        >
+          <div class="flex items-center gap-2 text-xs text-[hsl(var(--foreground))]">
+            <span>已选 <strong>{{ selectedCount }}</strong> / {{ selectableFileItems.length }} 个文件</span>
+            <button
+              type="button"
+              class="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] underline underline-offset-2"
+              @click="clearFileSelection"
+            >
+              清空
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              v-if="!readonly && minSelectedEpisode !== null && minSelectedEpisode > 1"
+              size="sm"
+              variant="outline"
+              class="h-8 text-xs"
+              title="设置任务「仅转存此集之后」，不影响本次一次性转存"
+              @click="triggerSetOnlyAfter"
+            >
+              从第 {{ minSelectedEpisode }} 集起追
+            </Button>
+            <Button
+              size="sm"
+              variant="default"
+              class="h-8 gap-1 text-xs"
+              @click="triggerTransferSelected"
+            >
+              <Download class="h-3.5 w-3.5" />
+              仅转存选中 ({{ selectedCount }})
+            </Button>
           </div>
         </div>
         <!-- Pagination -->

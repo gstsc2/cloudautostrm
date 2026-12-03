@@ -338,7 +338,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖正则/TMDB/HDR多版本重命名、追剧与 115 离线、Telegram 监控、监控整理/计划校对/任务模板与健康巡检、自研 302/CAS/STRM、网盘回收站、AI 助手与自定义插件（同步至 v2.39.9），点击标题旁 🔗 可复制直达链接
+          覆盖夸克全场景转码 302、正则/TMDB/HDR 多版本重命名与全局自定义识别词、追剧多选转存与列表视图、监控与整理一体化、AI 助手拖拽定位与自定义插件（同步至 v2.39.10），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -729,6 +729,7 @@ const cronExamples = [
             <li><strong class="text-[hsl(var(--foreground))]">自动搜源触发策略与巡检冷却（v2.39.9）</strong>：支持 4 种触发策略——<strong>「仅缺源或封禁时触发」</strong>（已有正常链接时跳过定时搜源，最省搜源额度）、<strong>「落后新集时触发」</strong>（巡检先比对快照/媒体库进度与 TMDB 最新已播集，已追平自动跳过）、<strong>「定时 + 缺源/封禁时均触发」</strong>与<strong>「按周期定时巡检新集」</strong>；并支持单任务配置<strong>巡检冷却间隔</strong>（默认 3 小时，可选 15 分钟～24 小时；缺源或链接封禁时豁免冷却立即补救）。实际转存周期仍由任务内「更新日模式（自动按 TMDB 播出日 / 手动星期）+ 顶部全局定时调度」控制。</li>
             <li><strong class="text-[hsl(var(--foreground))]">进度快照与「刷新进度快照」</strong>：每次追剧任务正常执行完成后会自动刷新该任务的保存目录快照与已存集数（目录被监控整理移走时自动回退读取媒体库缓存）；顶栏「刷新进度快照」按钮仅在手动改了网盘文件或批量新建任务尚未跑过时按需点击即可。</li>
             <li><strong class="text-[hsl(var(--foreground))]">综艺命名与重命名规则全站同源</strong>：追剧任务直接同步监控整理的综艺命名策略（Emby 4 位槽位 <code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> / 每文件 / 每期）与加更/衍生版策略（同季 / <code class="rounded bg-[hsl(var(--muted))] px-1">Season 00</code> / 排除），并共用「设置 → 重命名正则规则」与内置 <code class="rounded bg-[hsl(var(--muted))] px-1">$AUTO_MEDIA_TAGS</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">$VARIETY_SLOT</code>。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">分享预览逐项勾选与卡片/列表双视图（v2.39.10）</strong>：打开分享链接预览弹窗可直接勾选任意文件，点击底部<strong>「仅转存选中 (N)」</strong>执行一次性精准转存（不影响任务持久化配置）或点<strong>「从第 X 集起追」</strong>一键填充 <code class="rounded bg-[hsl(var(--muted))] px-1">only_after_episode</code>；追剧页顶栏支持切换<strong>「卡片 | 列表」</strong>双视图，任务较多时列表模式可高密度单行速览。</li>
             <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务（保留网盘文件与 STRM）。</li>
           </ul>
         </section>
@@ -897,6 +898,7 @@ const cronExamples = [
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">5 盘真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 307 触发 S3 403。</li>
               <li><strong class="text-[hsl(var(--foreground))]">3 盘流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）、光鸭（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302（v2.39.10）</strong>：在「播放与 302 → 302 设置」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 307 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
               <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「播放与 302 → 302 设置」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
               <li><strong class="text-[hsl(var(--foreground))]">死链巡检 vs 三方对账</strong>：「STRM 运维 → 死链巡检」仅校验本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 空文件/坏链并一键自愈（快，适合日常）；「三方对账」跨网盘、本地 STRM 与 Emby 核对漏缺差集（全，只报告不自动删，适合深度排查）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名与内部账号 ID）。</li>

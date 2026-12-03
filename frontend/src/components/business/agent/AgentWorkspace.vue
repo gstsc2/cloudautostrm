@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Bot,
@@ -7,6 +7,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDown,
+  ChevronsUp,
+  GripHorizontal,
   Loader2,
   Maximize2,
   MessageSquarePlus,
@@ -72,6 +75,227 @@ const inputText = ref('')
 const sidePanel = ref<'none' | 'settings' | 'tools'>('none')
 const expandedTools = ref<Record<number, boolean>>({})
 const chatScrollRef = ref<HTMLElement | null>(null)
+const scrubTrackRef = ref<HTMLElement | null>(null)
+
+// ===== 聊天滚动位置持久化（按 sessionId 记忆，退出重进 / 切面板均精准恢复） =====
+const SCROLL_POS_STORAGE_KEY = 'cloudautostrm_agent_scroll_positions'
+interface SavedScrollPos {
+  top: number
+  atBottom: boolean
+  updatedAt: number
+}
+
+function readAllScrollPositions(): Record<string, SavedScrollPos> {
+  try {
+    const raw = localStorage.getItem(SCROLL_POS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function getSavedScrollPosition(sessionId: number | null): SavedScrollPos | null {
+  if (!sessionId) return null
+  const all = readAllScrollPositions()
+  return all[String(sessionId)] || null
+}
+
+function saveScrollPosition(sessionId: number | null, el?: HTMLElement | null) {
+  if (!sessionId) return
+  const target = el ?? chatScrollRef.value
+  if (!target) return
+  const maxScroll = Math.max(0, target.scrollHeight - target.clientHeight)
+  const top = Math.max(0, Math.round(target.scrollTop))
+  const atBottom = maxScroll <= 24 || (maxScroll - top) <= 36
+  try {
+    const all = readAllScrollPositions()
+    all[String(sessionId)] = { top, atBottom, updatedAt: Date.now() }
+    const keys = Object.keys(all)
+    if (keys.length > 40) {
+      keys
+        .sort((a, b) => (all[a]?.updatedAt || 0) - (all[b]?.updatedAt || 0))
+        .slice(0, keys.length - 40)
+        .forEach((k) => { delete all[k] })
+    }
+    localStorage.setItem(SCROLL_POS_STORAGE_KEY, JSON.stringify(all))
+  } catch {
+    // 忽略存储配额限制
+  }
+}
+
+// ===== 右侧可上下拖动快速定位导航条 =====
+const scrollRatio = ref(1) // 0..1
+const canScroll = ref(false)
+const isScrubbing = ref(false)
+const isHoveringScrub = ref(false)
+const hoverRatio = ref<number | null>(null)
+const scrubPreview = ref<{ index: number; total: number; role: string; snippet: string; percent: number } | null>(null)
+const turnMarkers = ref<Array<{ id: number; ratio: number; label: string; turnIndex: number }>>([])
+let scrollRafId: number | null = null
+
+function messageSnippet(msg: AgentMessageItem): string {
+  const roleLabel = msg.role === 'user' ? '我' : msg.role === 'tool' ? `工具(${msg.tool_name || 'tool'})` : 'AI'
+  const raw = String(msg.content || '').replace(/\s+/g, ' ').trim()
+  const preview = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : (msg.tool_calls?.length ? `调用 ${msg.tool_calls.map(t => t.function.name).join(', ')}` : '空消息')
+  return `${roleLabel}：${preview}`
+}
+
+function refreshScrubMetrics() {
+  const el = chatScrollRef.value
+  if (!el) {
+    canScroll.value = false
+    turnMarkers.value = []
+    return
+  }
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+  canScroll.value = maxScroll > 40
+  scrollRatio.value = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 1
+
+  // 计算每条用户提问在滚动高度中的相对比例，用于在轨道上标出定位点
+  const nodes = el.querySelectorAll<HTMLElement>('[data-agent-msg-role="user"]')
+  const markers: Array<{ id: number; ratio: number; label: string; turnIndex: number }> = []
+  const denom = Math.max(1, el.scrollHeight - el.clientHeight)
+  nodes.forEach((node, idx) => {
+    const id = Number(node.dataset.agentMsgId || 0)
+    const ratio = Math.min(1, Math.max(0, (node.offsetTop - 16) / denom))
+    const msg = messages.value.find((m) => m.id === id)
+    const raw = String(msg?.content || '').replace(/\s+/g, ' ').trim()
+    markers.push({
+      id,
+      ratio,
+      turnIndex: idx + 1,
+      label: raw ? (raw.length > 26 ? `${raw.slice(0, 26)}…` : raw) : `第 ${idx + 1} 轮提问`,
+    })
+  })
+  turnMarkers.value = markers
+}
+
+function updateScrubPreviewForRatio(ratio: number) {
+  const el = chatScrollRef.value
+  const total = messages.value.length
+  if (!el || total === 0) {
+    scrubPreview.value = null
+    return
+  }
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+  const targetY = ratio * maxScroll + el.clientHeight * 0.25
+  const nodes = el.querySelectorAll<HTMLElement>('[data-agent-msg-index]')
+  let matchedIdx = Math.min(total - 1, Math.max(0, Math.round(ratio * (total - 1))))
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]
+    if (node.offsetTop + node.offsetHeight >= targetY) {
+      matchedIdx = Number(node.dataset.agentMsgIndex ?? i)
+      break
+    }
+  }
+  const msg = messages.value[matchedIdx]
+  if (!msg) return
+  scrubPreview.value = {
+    index: matchedIdx + 1,
+    total,
+    role: msg.role,
+    snippet: messageSnippet(msg),
+    percent: Math.round(ratio * 100),
+  }
+}
+
+function handleChatScroll() {
+  if (scrollRafId !== null) return
+  scrollRafId = window.requestAnimationFrame(() => {
+    scrollRafId = null
+    refreshScrubMetrics()
+    if (!loadingDetail.value && sidePanel.value === 'none') {
+      saveScrollPosition(currentSessionId.value)
+    }
+  })
+}
+
+function ratioFromPointerEvent(e: PointerEvent | MouseEvent): number {
+  const track = scrubTrackRef.value
+  if (!track) return scrollRatio.value
+  const rect = track.getBoundingClientRect()
+  if (rect.height <= 0) return scrollRatio.value
+  return Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height))
+}
+
+function scrubToRatio(ratio: number) {
+  const el = chatScrollRef.value
+  if (!el) return
+  const clamped = Math.min(1, Math.max(0, ratio))
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+  el.scrollTop = clamped * maxScroll
+  scrollRatio.value = clamped
+  updateScrubPreviewForRatio(clamped)
+  saveScrollPosition(currentSessionId.value, el)
+}
+
+function onScrubPointerDown(e: PointerEvent) {
+  const track = scrubTrackRef.value
+  if (!track || !canScroll.value) return
+  e.preventDefault()
+  isScrubbing.value = true
+  try {
+    track.setPointerCapture(e.pointerId)
+  } catch {
+    // 某些环境不支持 pointer capture
+  }
+  const r = ratioFromPointerEvent(e)
+  scrubToRatio(r)
+}
+
+function onScrubPointerMove(e: PointerEvent) {
+  const r = ratioFromPointerEvent(e)
+  if (isScrubbing.value) {
+    e.preventDefault()
+    scrubToRatio(r)
+  } else if (isHoveringScrub.value && canScroll.value) {
+    hoverRatio.value = r
+    updateScrubPreviewForRatio(r)
+  }
+}
+
+function onScrubPointerUp(e: PointerEvent) {
+  if (!isScrubbing.value) return
+  isScrubbing.value = false
+  try {
+    scrubTrackRef.value?.releasePointerCapture(e.pointerId)
+  } catch {
+    // 忽略
+  }
+  if (!isHoveringScrub.value) {
+    scrubPreview.value = null
+  }
+}
+
+function onScrubMouseLeave() {
+  isHoveringScrub.value = false
+  hoverRatio.value = null
+  if (!isScrubbing.value) {
+    scrubPreview.value = null
+  }
+}
+
+function jumpToMessageId(msgId: number) {
+  const el = chatScrollRef.value
+  if (!el) return
+  const node = el.querySelector<HTMLElement>(`[data-agent-msg-id="${msgId}"]`)
+  if (!node) return
+  el.scrollTo({ top: Math.max(0, node.offsetTop - 12), behavior: 'smooth' })
+}
+
+function jumpToTop() {
+  const el = chatScrollRef.value
+  if (!el) return
+  el.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function jumpToBottomSmooth() {
+  const el = chatScrollRef.value
+  if (!el) return
+  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
 
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   { label: '全站健康与 STRM 巡检', prompt: '帮我全面检查一下当前系统状态、网盘账号、STRM 巡检、三方对账和 Emby 漂移情况，有问题请列出处理建议。' },
@@ -125,7 +349,28 @@ async function scrollToBottom() {
   await nextTick()
   if (chatScrollRef.value) {
     chatScrollRef.value.scrollTop = chatScrollRef.value.scrollHeight
+    refreshScrubMetrics()
+    saveScrollPosition(currentSessionId.value)
   }
+}
+
+async function restoreSessionScroll(sessionId: number | null) {
+  await nextTick()
+  const apply = () => {
+    const el = chatScrollRef.value
+    if (!el) return
+    const saved = getSavedScrollPosition(sessionId)
+    if (saved && !saved.atBottom) {
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop = Math.min(saved.top, maxScroll)
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+    refreshScrubMetrics()
+  }
+  apply()
+  // 二次 RAF 校正确保长代码块/折叠卡片完成排版后依然精准停在原位
+  window.requestAnimationFrame(() => apply())
 }
 
 async function loadBootstrap() {
@@ -162,7 +407,10 @@ async function loadBootstrap() {
   }
 }
 
-async function selectSession(id: number) {
+async function selectSession(id: number, opts: { forceBottom?: boolean } = {}) {
+  if (currentSessionId.value && currentSessionId.value !== id) {
+    saveScrollPosition(currentSessionId.value)
+  }
   currentSessionId.value = id
   activeSessionId.value = id
   loadingDetail.value = true
@@ -170,11 +418,15 @@ async function selectSession(id: number) {
     const detail = await fetchAgentSessionDetail(id)
     messages.value = detail.messages || []
     approvals.value = detail.approvals || []
-    await scrollToBottom()
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载会话详情失败'))
   } finally {
     loadingDetail.value = false
+  }
+  if (opts.forceBottom) {
+    await scrollToBottom()
+  } else {
+    await restoreSessionScroll(id)
   }
 }
 
@@ -324,7 +576,31 @@ watch(
   },
 )
 
+watch(sidePanel, (nextVal, prevVal) => {
+  if (prevVal === 'none' && nextVal !== 'none') {
+    saveScrollPosition(currentSessionId.value)
+  } else if (prevVal !== 'none' && nextVal === 'none') {
+    void restoreSessionScroll(currentSessionId.value)
+  }
+})
+
+watch(
+  () => [messages.value.length, expandedTools.value],
+  () => {
+    void nextTick(() => refreshScrubMetrics())
+  },
+  { deep: false },
+)
+
 onMounted(() => void loadBootstrap())
+
+onBeforeUnmount(() => {
+  if (scrollRafId !== null) {
+    window.cancelAnimationFrame(scrollRafId)
+    scrollRafId = null
+  }
+  saveScrollPosition(currentSessionId.value)
+})
 </script>
 
 <template>
@@ -515,9 +791,15 @@ onMounted(() => void loadBootstrap())
         </div>
       </div>
 
-      <!-- 对话内容流 -->
+      <!-- 对话内容流 + 右侧可上下拖动快速定位导航条 -->
       <template v-else>
-        <div ref="chatScrollRef" class="flex-1 space-y-3 overflow-y-auto px-4 py-4">
+        <div class="relative flex min-h-0 flex-1 overflow-hidden">
+          <div
+            ref="chatScrollRef"
+            class="flex-1 space-y-3 overflow-y-auto px-4 py-4"
+            :class="canScroll && messages.length > 0 ? 'pr-11' : ''"
+            @scroll="handleChatScroll"
+          >
           <!-- 未配置引导横幅 -->
           <div
             v-if="settings && !settings.available"
@@ -558,7 +840,13 @@ onMounted(() => void loadBootstrap())
 
           <!-- 消息气泡流 -->
           <template v-else>
-            <div v-for="msg in messages" :key="msg.id">
+            <div
+              v-for="(msg, idx) in messages"
+              :key="msg.id"
+              :data-agent-msg-id="msg.id"
+              :data-agent-msg-index="idx"
+              :data-agent-msg-role="msg.role"
+            >
               <!-- 用户消息 -->
               <div v-if="msg.role === 'user'" class="flex justify-end">
                 <div class="max-w-[85%] rounded-2xl rounded-tr-sm bg-[hsl(var(--primary))] px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--primary-foreground))] shadow-sm whitespace-pre-wrap break-words">
@@ -645,6 +933,88 @@ onMounted(() => void loadBootstrap())
               <span>智能体正在思考并调度项目工具...</span>
             </div>
           </template>
+          </div>
+
+          <!-- 右侧快速定位轨道：一键回顶 / 上下按住拖动精准定位 / 用户提问节点快跳 / 一键回底 -->
+          <div
+            v-if="canScroll && messages.length > 0"
+            class="absolute inset-y-3 right-1.5 z-20 flex w-7 flex-col items-center justify-between gap-1 select-none"
+          >
+            <button
+              type="button"
+              class="flex h-6 w-6 items-center justify-center rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.9)] text-[hsl(var(--muted-foreground))] shadow-xs backdrop-blur-md transition hover:border-[var(--apple-gold)] hover:text-[var(--apple-gold)] cursor-pointer"
+              title="一键回到顶部"
+              @click="jumpToTop"
+            >
+              <ChevronsUp :size="13" />
+            </button>
+
+            <div
+              ref="scrubTrackRef"
+              class="relative flex w-6 flex-1 cursor-ns-resize touch-none items-center justify-center py-1"
+              title="按住上下拖动，快速定位到指定对话内容"
+              @pointerdown="onScrubPointerDown"
+              @pointermove="onScrubPointerMove"
+              @pointerup="onScrubPointerUp"
+              @pointercancel="onScrubPointerUp"
+              @mouseenter="isHoveringScrub = true"
+              @mouseleave="onScrubMouseLeave"
+            >
+              <!-- 轨道底线 -->
+              <div class="h-full w-1.5 rounded-full bg-[hsl(var(--muted)/0.85)] ring-1 ring-[hsl(var(--border)/0.6)]" />
+
+              <!-- 每轮用户提问节点刻度 -->
+              <button
+                v-for="mk in turnMarkers"
+                :key="mk.id"
+                type="button"
+                class="absolute left-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[hsl(var(--card))] bg-[hsl(var(--primary)/0.75)] transition-transform hover:scale-150 hover:bg-[var(--apple-gold)] cursor-pointer"
+                :style="{ top: `${Math.min(96, Math.max(4, mk.ratio * 100))}%` }"
+                :title="`第 ${mk.turnIndex} 轮：${mk.label}`"
+                @pointerdown.stop
+                @click.stop="jumpToMessageId(mk.id)"
+              />
+
+              <!-- 当前拖动滑块 -->
+              <div
+                class="pointer-events-none absolute left-1/2 flex h-7 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border shadow-sm transition-colors"
+                :class="
+                  isScrubbing
+                    ? 'scale-110 border-[var(--apple-gold)] bg-[var(--apple-gold)] text-white shadow-md'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--card)/0.95)] text-[hsl(var(--foreground))] hover:border-[var(--apple-gold)]'
+                "
+                :style="{ top: `${Math.min(94, Math.max(6, scrollRatio * 100))}%` }"
+              >
+                <GripHorizontal :size="11" />
+              </div>
+
+              <!-- 拖动 / 悬停时的实时内容预览气泡 -->
+              <div
+                v-if="(isScrubbing || isHoveringScrub) && scrubPreview"
+                class="pointer-events-none absolute right-8 z-30 w-60 -translate-y-1/2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--popover)/0.96)] px-3 py-2 text-left shadow-lg backdrop-blur-md"
+                :style="{
+                  top: `${Math.min(90, Math.max(10, ((isScrubbing ? scrollRatio : (hoverRatio ?? scrollRatio)) * 100)))}%`,
+                }"
+              >
+                <div class="flex items-center justify-between gap-2 text-[10px] text-[hsl(var(--muted-foreground))]">
+                  <span>第 {{ scrubPreview.index }} / {{ scrubPreview.total }} 条</span>
+                  <span class="font-mono font-semibold text-[var(--apple-gold)]">{{ scrubPreview.percent }}%</span>
+                </div>
+                <div class="mt-0.5 line-clamp-2 text-[11px] leading-snug text-[hsl(var(--foreground))]">
+                  {{ scrubPreview.snippet }}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class="flex h-6 w-6 items-center justify-center rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.9)] text-[hsl(var(--muted-foreground))] shadow-xs backdrop-blur-md transition hover:border-[var(--apple-gold)] hover:text-[var(--apple-gold)] cursor-pointer"
+              title="一键回到底部"
+              @click="jumpToBottomSmooth"
+            >
+              <ChevronsDown :size="13" />
+            </button>
+          </div>
         </div>
 
         <!-- 待确认操作卡片（置底醒目固定） -->

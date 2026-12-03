@@ -845,6 +845,15 @@ class DramaTaskExecutor:
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
         return bool(extra.get("auto_unzip") or extra.get("include_archives"))
 
+    def _selected_fid_set(self) -> set[str] | None:
+        """一次性「按勾选文件转存」白名单（来自预览弹窗 extra.selected_fids，不持久化到任务配置）。"""
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        raw = extra.get("selected_fids")
+        if not isinstance(raw, (list, tuple, set)):
+            return None
+        fids = {str(x).strip() for x in raw if str(x or "").strip()}
+        return fids or None
+
     def _sync_share_dir(
         self,
         *,
@@ -1033,7 +1042,8 @@ class DramaTaskExecutor:
         def _to_ts(v):
             try:
                 return float(v)
-            except Exception:
+            except Exception as exc:
+                logger.debug("解析文件时间戳失败 %r: %s", v, exc)
                 return None
 
         start_ts = None
@@ -1061,6 +1071,12 @@ class DramaTaskExecutor:
             if name:
                 dest_filename_list.append(name)
 
+        selected_fids = self._selected_fid_set()
+        if selected_fids is not None:
+            matched_files = [raw for raw in share_files if str(_get_fid(raw)).strip() in selected_fids]
+            self._line(f"按勾选文件筛选：已勾选 {len(selected_fids)} 项，当前目录命中 {len(matched_files)} 项")
+            share_files = matched_files
+
         candidates: list[dict[str, Any]] = []
         for raw in share_files:
             fid = _get_fid(raw)
@@ -1069,25 +1085,25 @@ class DramaTaskExecutor:
             updated_at = _get_updated_at(raw)
             if not fid or not origin_name:
                 continue
-            if startfid:
+            if selected_fids is None and startfid:
                 if start_ts is not None:
                     if (_to_ts(updated_at) or 0) <= start_ts:
                         continue
                 elif fid_keep is not None and fid not in fid_keep:
                     continue
             search_re = compiled_subdir if (compiled_subdir and _is_dir(raw)) else compiled_search
-            if search_re and not search_re.search(origin_name):
+            if selected_fids is None and search_re and not search_re.search(origin_name):
                 continue
             file_name_re = origin_name
             if not _is_dir(raw):
                 from app.services.library_episode_dedup import is_transfer_junk
 
-                if is_transfer_junk(origin_name, allow_archives=self._allow_archives_for_task()):
+                if selected_fids is None and is_transfer_junk(origin_name, allow_archives=self._allow_archives_for_task()):
                     self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
                     continue
                 v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
                 v_extra_kws = self.task_data.get("variety_extra_keywords")
-                if v_extra_pol == "exclude" and not pattern.strip():
+                if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
                     from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
 
                     ex_hit, ex_kw = check_variety_extra_excluded(
@@ -1101,7 +1117,7 @@ class DramaTaskExecutor:
                 if filter_only_mode:
                     file_name_re = origin_name
                 elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
-                    if not _is_video_name(origin_name):
+                    if selected_fids is None and not _is_video_name(origin_name):
                         self._line(f"跳过: guessit 兜底仅处理视频文件 {origin_name}")
                         continue
                     try:
@@ -1126,14 +1142,17 @@ class DramaTaskExecutor:
                         file_name_re = mr.sub(pattern, replace, origin_name)
                 else:
                     file_name_re = mr.sub(pattern, replace, origin_name)
-            if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
-                self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
-                continue
-            skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
-            if skip_ep:
-                self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
-                continue
+            if selected_fids is None:
+                if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
+                    self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
+                    continue
+                skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
+                if skip_ep:
+                    self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
+                    continue
             if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
+                if selected_fids is not None:
+                    self._line(f"跳过: 目标目录已存在同名文件 {file_name_re}")
                 continue
             candidates.append(
                 {
@@ -1150,7 +1169,8 @@ class DramaTaskExecutor:
         def _to_size(v):
             try:
                 return int(v)
-            except Exception:
+            except Exception as exc:
+                logger.debug("解析文件大小失败 %r: %s", v, exc)
                 return None
 
         best: dict[str, tuple[tuple[float, float], int]] = {}
@@ -1362,8 +1382,8 @@ class DramaTaskExecutor:
                 self.adapter.savepath_fid[normalized_savepath] = str(dest_root_fid)
                 if str(savepath).strip() and savepath != normalized_savepath:
                     self.adapter.savepath_fid[str(savepath)] = str(dest_root_fid)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("写回 savepath_fid 缓存失败: %s", exc)
         else:
             self._line("目标目录尚不存在，将在实际有文件转存时按需创建")
         ignore_extension = bool(self.task_data.get("ignore_extension"))
@@ -1411,11 +1431,15 @@ class DramaTaskExecutor:
             os.path.splitext(_get_name(raw))[1].lower() in _MEDIA_EXTS
             for raw in root_files
         )
-        if compiled_subdir is None and root_dirs and not has_root_media:
+        selected_fids = self._selected_fid_set()
+        if selected_fids is None and compiled_subdir is None and root_dirs and not has_root_media:
             compiled_subdir = re.compile(r".*")
             self._line(
                 f"提示: 分享根目录无媒体文件且包含 {len(root_dirs)} 个子目录（未配置 update_subdir），自动递归转存子目录"
             )
+        if selected_fids is not None:
+            # 一次性按选转存仅处理当前目录已勾选文件，不递归无关子目录
+            compiled_subdir = None
         self._set_stage("plan_transfer")
         self._section("生成转存计划")
         plan = self._plan_transfer(share_files=self._iter_files(root_files), dest_file_list=dest_file_list)
@@ -1431,8 +1455,8 @@ class DramaTaskExecutor:
                     self.adapter.savepath_fid[normalized_savepath] = str(dest_root_fid)
                     if str(savepath).strip() and savepath != normalized_savepath:
                         self.adapter.savepath_fid[str(savepath)] = str(dest_root_fid)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("写回新建 savepath_fid 缓存失败: %s", exc)
             self._line_file_details([(item.origin_name, item.target_name) for item in plan])
             self._mark_changed_dir("")
             self._set_stage("save_file")

@@ -147,8 +147,11 @@ class DL302ConfigOut(BaseModel):
     dl2_prefer_cached_account: bool = True
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
+    quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] = "download"
     quark_wan_streaming_enabled: bool = False
+    quark_lan_default_quality: Literal["4k", "super", "high", "low"] = "4k"
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] = "super"
+    quark_streaming_fallback: Literal["fallback_raw", "strict"] = "fallback_raw"
     dl2_url_token: str = ""
     strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
     proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
@@ -174,8 +177,11 @@ class DL302ConfigUpdateIn(BaseModel):
     dl2_prefer_cached_account: bool | None = Field(default=None)
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
+    quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] | None = Field(default=None)
     quark_wan_streaming_enabled: bool | None = Field(default=None)
+    quark_lan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
+    quark_streaming_fallback: Literal["fallback_raw", "strict"] | None = Field(default=None)
     dl2_url_token: str | None = Field(default=None, max_length=128)
     proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
 

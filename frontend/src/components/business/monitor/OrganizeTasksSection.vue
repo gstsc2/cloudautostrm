@@ -1,19 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
 
 import { createItemTemplate } from '@/api/opsCenter'
 
 import {
   applyOrganizeTask,
   cloneOrganizeTask,
+  createMonitorSource,
   createOrganizeTask,
+  deleteMonitorSource,
   deleteOrganizeTask,
   fetchEpisodeMode,
   fetchMonitorSources,
   fetchOrganizeTasks,
   planOrganizeTask,
+  scanMonitorSource,
   updateEpisodeMode,
+  updateMonitorSource,
   updateOrganizeTask,
 } from '@/api/monitorOrganize'
 import { Button } from '@/components/ui/button'
@@ -22,8 +26,10 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
+import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useMagicRegexRulesQuery } from '@/hooks/queries/settings'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import {
   POST_ACTION_OPTIONS,
@@ -33,6 +39,7 @@ import {
   modeText,
   normalizeDirLayout,
   normalizePostActions,
+  pollText,
 } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 import type {
@@ -40,8 +47,11 @@ import type {
   MonitorDedupePolicy,
   MonitorPostAction,
   MonitorSourceItem,
+  MonitorSourcePayload,
+  MonitorSourceType,
   OrganizeTaskItem,
   OrganizeTaskPayload,
+  ScanPreviewResult,
   VarietyEpisodeMode,
   VarietyExtraPolicy,
 } from '@/types/monitorOrganize'
@@ -54,7 +64,17 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const { toast } = useToast()
+const { data: driveAccounts } = useDriveAccountsQuery()
 const { data: magicRegexData } = useMagicRegexRulesQuery()
+const availableDriveAccounts = computed(() =>
+  (driveAccounts.value || []).filter((acc) => acc.enabled !== false),
+)
+const SOURCE_TYPE_OPTIONS: { value: MonitorSourceType; label: string }[] = [
+  { value: 'account', label: '网盘账号' },
+  { value: 'offline', label: '离线磁力目录' },
+  { value: 'local', label: '本地目录' },
+]
+const OFFLINE_DEFAULT_EXCLUDES = '.td,.!qb,.!ut,.part,.downloading,.tmp,.bt.td,.xltd,.aria2,.cfg,.torrent,.bc!,.___'
 const availableMagicRules = computed(() =>
   (magicRegexData.value?.rules || []).filter((r) => r.built_in || r.enabled),
 )
@@ -176,6 +196,17 @@ const taskDialog = reactive({
   submitting: false,
   isEdit: false,
   id: 0,
+  /** inline: 一体化直接配置/同步编辑监控源目录；existing: 复用已有监控源 */
+  sourceMode: 'inline' as 'inline' | 'existing',
+  sourceForm: {
+    source_type: 'account' as MonitorSourceType,
+    account_name: '',
+    dir_path: '',
+    recursive: true,
+    poll_seconds: 600,
+    settle_scans: 0,
+    exclude_keywords: '',
+  },
   form: {
     name: '',
     source_id: null as number | null,
@@ -211,6 +242,72 @@ const taskDialog = reactive({
     enabled: true,
   },
 })
+
+const isLocalSourceForm = computed(() => taskDialog.sourceForm.source_type === 'local')
+const isOfflineSourceForm = computed(() => taskDialog.sourceForm.source_type === 'offline')
+const boundSourceSharedCount = computed(() => {
+  if (!taskDialog.isEdit || !taskDialog.form.source_id) return 0
+  return tasks.value.filter((t) => t.source_id === taskDialog.form.source_id).length
+})
+
+function selectInlineSourceType(nextType: MonitorSourceType) {
+  taskDialog.sourceForm.source_type = nextType
+  if (nextType === 'offline') {
+    if (!taskDialog.sourceForm.poll_seconds || taskDialog.sourceForm.poll_seconds === 600) {
+      taskDialog.sourceForm.poll_seconds = 300
+    }
+    if (!taskDialog.sourceForm.settle_scans || taskDialog.sourceForm.settle_scans <= 0) {
+      taskDialog.sourceForm.settle_scans = 2
+    }
+    if (!taskDialog.sourceForm.exclude_keywords.trim()) {
+      taskDialog.sourceForm.exclude_keywords = OFFLINE_DEFAULT_EXCLUDES
+    }
+  }
+}
+
+const scanDialog = reactive({
+  visible: false,
+  loading: false,
+  sourceName: '',
+  tab: 'new' as 'new' | 'changed',
+  result: null as ScanPreviewResult | null,
+})
+
+function sourceById(sourceId: number): MonitorSourceItem | undefined {
+  return sources.value.find((item) => item.id === sourceId)
+}
+
+function sourceTypeLabel(src?: MonitorSourceItem): string {
+  if (!src) return ''
+  if (src.source_type === 'local') return '本地'
+  if (src.source_type === 'offline') return '离线'
+  return '网盘'
+}
+
+async function handleScanTaskSource(row: OrganizeTaskItem) {
+  const src = sourceById(row.source_id)
+  scanDialog.visible = true
+  scanDialog.loading = true
+  scanDialog.tab = 'new'
+  scanDialog.sourceName = src ? `${row.name}（${src.dir_path}）` : row.name
+  scanDialog.result = null
+  try {
+    const result = await scanMonitorSource(row.source_id)
+    scanDialog.result = result
+    if (result.truncated) {
+      toast.info(
+        `扫描触及目录上限（${result.max_walk_dirs ?? 2000}），目录 ${result.dirs_scanned} 个 / 文件 ${result.scanned_files} 个`,
+      )
+    } else {
+      toast.success(`扫描完成：文件 ${result.scanned_files} 个 / 新增 ${result.new_files.length} 个`)
+    }
+    await loadSources()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '扫描监控目录失败'))
+  } finally {
+    scanDialog.loading = false
+  }
+}
 
 /** 原地重命名不改目录：目标库 / 目录布局 / 目录模板 / 清理空目录 全部置灰 */
 const isRename = computed(() => taskDialog.form.action_type === 'rename')
@@ -259,6 +356,22 @@ async function loadTasks() {
 function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.isEdit = Boolean(row)
   taskDialog.id = row?.id || 0
+  const boundSource = row ? sourceById(row.source_id) : undefined
+  taskDialog.sourceMode = 'inline'
+  taskDialog.sourceForm.source_type =
+    boundSource?.source_type === 'local'
+      ? 'local'
+      : boundSource?.source_type === 'offline'
+        ? 'offline'
+        : 'account'
+  taskDialog.sourceForm.account_name =
+    boundSource?.account_name || (row ? '' : String(availableDriveAccounts.value[0]?.name || ''))
+  taskDialog.sourceForm.dir_path = boundSource?.dir_path || ''
+  taskDialog.sourceForm.recursive = boundSource ? Boolean(boundSource.recursive) : true
+  taskDialog.sourceForm.poll_seconds = boundSource ? Number(boundSource.poll_seconds) : 600
+  taskDialog.sourceForm.settle_scans = boundSource ? Number(boundSource.settle_scans ?? 0) : 0
+  taskDialog.sourceForm.exclude_keywords = boundSource?.exclude_keywords || ''
+
   taskDialog.form.name = row?.name || ''
   taskDialog.form.source_id = row?.source_id ?? (sources.value[0]?.id ?? null)
   taskDialog.form.target_root = row?.target_root || ''
@@ -299,70 +412,118 @@ function openTaskDialog(row?: OrganizeTaskItem) {
 
 async function submitTask() {
   const form = taskDialog.form
+  const sform = taskDialog.sourceForm
   if (!form.name.trim()) {
     toast.error('请填写任务名称')
     return
   }
-  if (!form.source_id) {
-    toast.error('请选择监控源（先去「监控源」页新建一个）')
-    return
-  }
 
-  // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
-  const payload: OrganizeTaskPayload = {
-    name: form.name.trim(),
-    source_id: Number(form.source_id),
-    target_root: form.target_root.trim(),
-    mode: form.mode,
-    conflict_policy: form.conflict_policy,
-    redundant_config:
-      form.conflict_policy === 'redundant'
-        ? {
-            root: form.redundant_root.trim() || '/冗余',
-            layout: form.redundant_layout,
-            keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
-            dedupe_by: ['target_name', 'size'],
-            redundant_on_dedupe: Boolean(form.redundant_on_dedupe),
-          }
-        : null,
-    action_type: form.action_type,
-    media_type: form.media_type,
-    dir_layout: form.dir_layout,
-    clean_empty_dirs: Boolean(form.clean_empty_dirs),
-    dedupe_policy: form.dedupe_policy,
-    move_sidecars: Boolean(form.move_sidecars),
-    sidecar_exts: form.sidecar_exts.trim() || null,
-    post_actions: [...form.post_actions],
-    no_new_dirs: Boolean(form.no_new_dirs),
-    use_tmdb: Boolean(form.use_tmdb),
-    max_works_per_run: Number(form.max_works_per_run) || 0,
-    movie_dir_template: form.movie_dir_template.trim() || null,
-    tv_dir_template: form.tv_dir_template.trim() || null,
-    season_folder_template: form.season_folder_template.trim() || null,
-    movie_rename_template: form.movie_rename_template.trim() || null,
-    tv_rename_template: form.tv_rename_template.trim() || null,
-    ai_enabled: Boolean(form.ai_enabled),
-    period_tag: Boolean(form.period_tag),
-    variety_episode_mode: form.variety_episode_mode || null,
-    variety_extra_policy: form.variety_extra_policy || null,
-    variety_extra_keywords: parseExtraKeywords(form.variety_extra_keywords_text),
-    words_replace: form.words_replace.trim() || null,
-    enabled: Boolean(form.enabled),
+  let resolvedSourceId = form.source_id ? Number(form.source_id) : 0
+  let createdInlineSourceId = 0
+
+  if (taskDialog.sourceMode === 'inline') {
+    if (!isLocalSourceForm.value && !sform.account_name.trim()) {
+      toast.error('请选择或填写监控来源的网盘账号')
+      return
+    }
+    if (!sform.dir_path.trim()) {
+      toast.error(isLocalSourceForm.value ? '请填写本地监控绝对路径' : '请填写要监控的源目录')
+      return
+    }
+    if (isLocalSourceForm.value && !sform.dir_path.trim().startsWith('/')) {
+      toast.error('本地监控目录必须是容器内绝对路径（以 / 开头）')
+      return
+    }
+  } else if (!resolvedSourceId) {
+    toast.error('请选择一个已有监控源，或切到「直接配置监控目录」')
+    return
   }
 
   taskDialog.submitting = true
   try {
+    if (taskDialog.sourceMode === 'inline') {
+      const sourcePayload: MonitorSourcePayload = {
+        name: (taskDialog.isEdit && resolvedSourceId && sourceById(resolvedSourceId)?.name)
+          ? String(sourceById(resolvedSourceId)?.name)
+          : `${form.name.trim()}（监控源）`,
+        source_type: sform.source_type,
+        dir_path: sform.dir_path.trim(),
+        recursive: Boolean(sform.recursive),
+        poll_seconds: Number(sform.poll_seconds) || 0,
+        settle_scans: Math.max(0, Number(sform.settle_scans) || 0),
+        video_exts: null,
+        exclude_keywords: sform.exclude_keywords.trim() || null,
+        enabled: Boolean(form.enabled),
+      }
+      if (!isLocalSourceForm.value) {
+        sourcePayload.account_name = sform.account_name.trim()
+      }
+      if (taskDialog.isEdit && resolvedSourceId > 0) {
+        await updateMonitorSource(resolvedSourceId, sourcePayload)
+      } else {
+        const createdSource = await createMonitorSource(sourcePayload)
+        resolvedSourceId = createdSource.id
+        createdInlineSourceId = createdSource.id
+      }
+    }
+
+    // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
+    const payload: OrganizeTaskPayload = {
+      name: form.name.trim(),
+      source_id: resolvedSourceId,
+      target_root: form.target_root.trim(),
+      mode: form.mode,
+      conflict_policy: form.conflict_policy,
+      redundant_config:
+        form.conflict_policy === 'redundant'
+          ? {
+              root: form.redundant_root.trim() || '/冗余',
+              layout: form.redundant_layout,
+              keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
+              dedupe_by: ['target_name', 'size'],
+              redundant_on_dedupe: Boolean(form.redundant_on_dedupe),
+            }
+          : null,
+      action_type: form.action_type,
+      media_type: form.media_type,
+      dir_layout: form.dir_layout,
+      clean_empty_dirs: Boolean(form.clean_empty_dirs),
+      dedupe_policy: form.dedupe_policy,
+      move_sidecars: Boolean(form.move_sidecars),
+      sidecar_exts: form.sidecar_exts.trim() || null,
+      post_actions: [...form.post_actions],
+      no_new_dirs: Boolean(form.no_new_dirs),
+      use_tmdb: Boolean(form.use_tmdb),
+      max_works_per_run: Number(form.max_works_per_run) || 0,
+      movie_dir_template: form.movie_dir_template.trim() || null,
+      tv_dir_template: form.tv_dir_template.trim() || null,
+      season_folder_template: form.season_folder_template.trim() || null,
+      movie_rename_template: form.movie_rename_template.trim() || null,
+      tv_rename_template: form.tv_rename_template.trim() || null,
+      ai_enabled: Boolean(form.ai_enabled),
+      period_tag: Boolean(form.period_tag),
+      variety_episode_mode: form.variety_episode_mode || null,
+      variety_extra_policy: form.variety_extra_policy || null,
+      variety_extra_keywords: parseExtraKeywords(form.variety_extra_keywords_text),
+      words_replace: form.words_replace.trim() || null,
+      enabled: Boolean(form.enabled),
+    }
+
     if (taskDialog.isEdit) {
       await updateOrganizeTask(taskDialog.id, payload)
-      toast.success('整理任务已更新')
+      toast.success('监控与整理任务已更新')
     } else {
       await createOrganizeTask(payload)
-      toast.success('整理任务已创建')
+      toast.success('监控与整理任务已创建')
     }
     taskDialog.visible = false
-    await loadTasks()
+    await Promise.all([loadSources(), loadTasks()])
   } catch (error) {
-    toast.error(extractErrorMessage(error, '保存整理任务失败'))
+    if (createdInlineSourceId > 0) {
+      // 回滚刚新建但任务创建失败的监控源，避免留下孤立源
+      await deleteMonitorSource(createdInlineSourceId).catch(() => {})
+    }
+    toast.error(extractErrorMessage(error, '保存监控与整理任务失败'))
   } finally {
     taskDialog.submitting = false
   }
@@ -522,7 +683,7 @@ onMounted(async () => {
   <div class="space-y-4">
     <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
       <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
-      「整理任务」负责<strong>增量新文件</strong>（持续监控源目录，自动识别重命名并移入媒体库）；已入库旧目录修复/存量综艺重编号请切到<strong>「库内重整」</strong>，全库补刮 .nfo 与海报请前往<strong>「媒体库与刮削」</strong>。
+      「监控与整理」已将<strong>监控源与整理任务合二为一</strong>，新建任务即可直接填写监控目录、轮询周期与目标整理规则（仍支持复用已有监控源；高级批量源管理收于右上角「规则与工具 → 监控源管理」）。已入库旧目录修复/存量综艺重编请切到<strong>「库内重整」</strong>。
     </div>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
@@ -621,8 +782,30 @@ onMounted(async () => {
             >
               <td class="px-3 py-2.5 text-[hsl(var(--muted-foreground))]">{{ row.id }}</td>
               <td class="max-w-[200px] truncate px-3 py-2.5 font-medium" :title="row.name">{{ row.name }}</td>
-              <td class="max-w-[160px] truncate px-3 py-2.5" :title="sourceName(row.source_id)">
-                {{ sourceName(row.source_id) }}
+              <td class="max-w-[240px] px-3 py-2.5">
+                <template v-if="sourceById(row.source_id)">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span
+                      class="pill shrink-0 text-[10px]"
+                      :class="sourceById(row.source_id)?.source_type === 'local' ? 'pill--teal' : 'pill--muted'"
+                    >
+                      {{ sourceTypeLabel(sourceById(row.source_id)) }}
+                    </span>
+                    <span class="truncate text-xs font-medium" :title="sourceById(row.source_id)?.account_name || sourceName(row.source_id)">
+                      {{ sourceById(row.source_id)?.source_type === 'local' ? '容器本地' : (sourceById(row.source_id)?.account_name || sourceName(row.source_id)) }}
+                    </span>
+                    <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">
+                      · {{ pollText(sourceById(row.source_id)?.poll_seconds || 0) }}
+                    </span>
+                  </div>
+                  <div
+                    class="mt-0.5 truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
+                    :title="sourceById(row.source_id)?.dir_path"
+                  >
+                    {{ sourceById(row.source_id)?.dir_path }}
+                  </div>
+                </template>
+                <span v-else class="truncate text-xs">{{ sourceName(row.source_id) }}</span>
               </td>
               <td class="max-w-[260px] truncate px-3 py-2.5 font-mono text-xs" :title="row.target_root">
                 <span v-if="row.action_type === 'rename'" class="font-sans text-[hsl(var(--muted-foreground))]">
@@ -661,6 +844,10 @@ onMounted(async () => {
                   <Button variant="ghost" size="sm" :disabled="!canWrite" @click="openTaskDialog(row)">
                     <Pencil class="mr-1 h-3.5 w-3.5" />
                     编辑
+                  </Button>
+                  <Button variant="ghost" size="sm" :disabled="!canRun" title="立即扫描该任务的监控源目录" @click="handleScanTaskSource(row)">
+                    <Radar class="mr-1 h-3.5 w-3.5" />
+                    扫描
                   </Button>
                   <Button variant="ghost" size="sm" :disabled="!canRun" @click="handlePlan(row)">
                     <Play class="mr-1 h-3.5 w-3.5" />
@@ -712,30 +899,168 @@ onMounted(async () => {
       <div>「执行」要求任务模式为「直接执行」，且该任务已有一次成功的计划记录（后端安全阀）。</div>
     </div>
 
-    <!-- 新建 / 编辑整理任务 -->
+    <!-- 新建 / 编辑监控与整理任务（一体化配置监控目录与整理规则） -->
     <MonitorModal
       :open="taskDialog.visible"
-      :title="taskDialog.isEdit ? '编辑整理任务' : '新建整理任务'"
+      :title="taskDialog.isEdit ? '编辑监控与整理任务' : '新建监控与整理任务'"
       width="max-w-4xl"
       @close="taskDialog.visible = false"
     >
       <div class="space-y-4">
         <div class="grid gap-4 sm:grid-cols-3">
-          <label class="block">
+          <label class="block sm:col-span-2">
             <span class="field-label">任务名称</span>
-            <Input v-model="taskDialog.form.name" placeholder="例如：115 待整理 → 媒体库" />
-          </label>
-          <label class="block">
-            <span class="field-label">监控源</span>
-            <select v-model="taskDialog.form.source_id" :class="selectClass">
-              <option :value="null" disabled>选择监控源</option>
-              <option v-for="item in sources" :key="item.id" :value="item.id">{{ item.name }}</option>
-            </select>
+            <Input v-model="taskDialog.form.name" placeholder="例如：夸克 待整理 → 媒体库" />
           </label>
           <div>
             <span class="field-label">启用</span>
             <ToggleSwitch v-model="taskDialog.form.enabled" />
           </div>
+        </div>
+
+        <!-- 一体化监控来源配置区：默认直接填账号/源目录/轮询，也可切到「复用已有监控源」 -->
+        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--foreground))]">
+              <Radar class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+              <span>监控来源目录</span>
+            </div>
+            <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer"
+                :class="taskDialog.sourceMode === 'inline' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                @click="taskDialog.sourceMode = 'inline'"
+              >
+                {{ taskDialog.isEdit ? '直接编辑关联监控源' : '直接配置监控目录' }}
+              </button>
+              <button
+                v-if="sources.length > 0"
+                type="button"
+                class="rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer"
+                :class="taskDialog.sourceMode === 'existing' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                @click="taskDialog.sourceMode = 'existing'"
+              >
+                复用已有监控源 ({{ sources.length }})
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="taskDialog.sourceMode === 'inline' && boundSourceSharedCount > 1"
+            class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          >
+            提示：当前监控源同时被 {{ boundSourceSharedCount }} 个整理任务共用，修改来源目录或轮询间隔会同步生效于关联任务。
+          </div>
+
+          <template v-if="taskDialog.sourceMode === 'inline'">
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="inline-flex flex-wrap gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-1">
+                <button
+                  v-for="option in SOURCE_TYPE_OPTIONS"
+                  :key="option.value"
+                  type="button"
+                  class="rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+                  :class="
+                    taskDialog.sourceForm.source_type === option.value
+                      ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs'
+                      : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                  "
+                  @click="selectInlineSourceType(option.value)"
+                >
+                  {{ option.label }}
+                </button>
+              </div>
+              <span v-if="isOfflineSourceForm" class="text-[11px] text-[hsl(var(--primary))]">
+                自动过滤下载临时文件并等待文件大小停稳后再整理
+              </span>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-12">
+              <label v-if="!isLocalSourceForm" class="block sm:col-span-4">
+                <span class="field-label">网盘账号</span>
+                <select
+                  v-if="availableDriveAccounts.length && (availableDriveAccounts.some(a => a.name === taskDialog.sourceForm.account_name) || !taskDialog.sourceForm.account_name)"
+                  v-model="taskDialog.sourceForm.account_name"
+                  :class="selectClass"
+                >
+                  <option value="" disabled>选择网盘账号</option>
+                  <option v-for="acc in availableDriveAccounts" :key="acc.id" :value="acc.name">
+                    {{ acc.name }}（{{ acc.drive_type }}）
+                  </option>
+                </select>
+                <Input
+                  v-else
+                  v-model="taskDialog.sourceForm.account_name"
+                  placeholder="例如：夸克 / 115_main"
+                />
+              </label>
+
+              <label class="block" :class="isLocalSourceForm ? 'sm:col-span-12' : 'sm:col-span-8'">
+                <span class="field-label">{{ isLocalSourceForm ? '本地绝对路径（容器内）' : isOfflineSourceForm ? '离线下载目录（网盘内）' : '监控源目录（网盘内）' }}</span>
+                <Input
+                  v-model="taskDialog.sourceForm.dir_path"
+                  :placeholder="isLocalSourceForm ? '/media/待整理' : isOfflineSourceForm ? '/离线下载' : '例如：/媒体库/待整理'"
+                />
+                <div v-if="isOfflineSourceForm" class="mt-1 flex flex-wrap gap-1.5 text-[11px]">
+                  <button
+                    v-for="preset in ['/离线下载', '/离线磁力', '/云下载', '/来自：分享']"
+                    :key="preset"
+                    type="button"
+                    class="rounded-md border border-[hsl(var(--border))] px-2 py-0.5 text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary))] hover:text-[hsl(var(--primary))] cursor-pointer"
+                    @click="taskDialog.sourceForm.dir_path = preset"
+                  >
+                    {{ preset }}
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-12">
+              <div class="sm:col-span-2">
+                <span class="field-label">递归子目录</span>
+                <ToggleSwitch v-model="taskDialog.sourceForm.recursive" />
+              </div>
+              <label class="block sm:col-span-3">
+                <span class="field-label">轮询间隔（秒，0=仅手动）</span>
+                <input
+                  v-model.number="taskDialog.sourceForm.poll_seconds"
+                  type="number"
+                  min="0"
+                  max="86400"
+                  step="60"
+                  class="field-input"
+                />
+              </label>
+              <label class="block sm:col-span-2">
+                <span class="field-label">停稳扫描次数</span>
+                <input
+                  v-model.number="taskDialog.sourceForm.settle_scans"
+                  type="number"
+                  min="0"
+                  max="20"
+                  class="field-input"
+                />
+              </label>
+              <label class="block sm:col-span-5">
+                <span class="field-label">排除关键词（可选，逗号分隔）</span>
+                <Input
+                  v-model="taskDialog.sourceForm.exclude_keywords"
+                  placeholder="留空用默认（自动排除预告/花絮）"
+                />
+              </label>
+            </div>
+          </template>
+
+          <label v-else class="block">
+            <span class="field-label">选择已有监控源</span>
+            <select v-model="taskDialog.form.source_id" :class="selectClass">
+              <option :value="null" disabled>选择监控源</option>
+              <option v-for="item in sources" :key="item.id" :value="item.id">
+                {{ item.name }}（{{ item.source_type === 'local' ? '本地' : item.account_name }} · {{ item.dir_path }}）
+              </option>
+            </select>
+          </label>
         </div>
 
         <div>
@@ -1050,11 +1375,19 @@ onMounted(async () => {
         </div>
 
         <label class="block">
-          <span class="field-label">自定义识别词（words_replace，JSON 数组，留空 = 不用）</span>
+          <div class="flex items-center justify-between gap-2">
+            <span class="field-label !mb-0">任务级识别词覆盖（words_replace，JSON 数组，留空 = 继承全局）</span>
+            <router-link
+              to="/settings?section=magic_regex&sub=identify_words"
+              class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+            >
+              管理全局自定义识别词 →
+            </router-link>
+          </div>
           <textarea
             v-model="taskDialog.form.words_replace"
             rows="3"
-            class="field-input h-auto py-2 font-mono text-xs"
+            class="field-input mt-1.5 h-auto py-2 font-mono text-xs"
             placeholder='例如：[{"rule_type":"replace","source":"WEB-DL","target":""}]'
           />
         </label>
@@ -1065,6 +1398,65 @@ onMounted(async () => {
           <Loader2 v-if="taskDialog.submitting" class="mr-1 h-4 w-4 animate-spin" />
           保存
         </Button>
+      </template>
+    </MonitorModal>
+
+    <!-- 内嵌立即扫描结果预览弹窗 -->
+    <MonitorModal
+      :open="scanDialog.visible"
+      :title="`扫描结果：${scanDialog.sourceName}`"
+      width="max-w-3xl"
+      @close="scanDialog.visible = false"
+    >
+      <div v-if="scanDialog.loading" class="flex items-center justify-center py-12 text-xs text-[hsl(var(--muted-foreground))]">
+        <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+        正在扫描监控目录，请稍候...
+      </div>
+      <div v-else-if="scanDialog.result" class="space-y-3 text-xs">
+        <div class="flex flex-wrap items-center gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5">
+          <span>目录 <strong>{{ scanDialog.result.dirs_scanned }}</strong></span>
+          <span>文件 <strong>{{ scanDialog.result.scanned_files }}</strong></span>
+          <span class="text-emerald-600 dark:text-emerald-400">新增 <strong>{{ scanDialog.result.new_files.length }}</strong></span>
+          <span class="text-amber-600 dark:text-amber-400">变更 <strong>{{ scanDialog.result.changed_files.length }}</strong></span>
+          <span v-if="scanDialog.result.truncated" class="text-rose-500">已达目录上限（部分截断）</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium cursor-pointer"
+            :class="scanDialog.tab === 'new' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+            @click="scanDialog.tab = 'new'"
+          >
+            新增文件 ({{ scanDialog.result.new_files.length }})
+          </button>
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium cursor-pointer"
+            :class="scanDialog.tab === 'changed' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+            @click="scanDialog.tab = 'changed'"
+          >
+            变更文件 ({{ scanDialog.result.changed_files.length }})
+          </button>
+        </div>
+        <div class="max-h-72 overflow-y-auto rounded-xl border border-[hsl(var(--border))] divide-y divide-[hsl(var(--border)/0.6)]">
+          <div
+            v-if="!(scanDialog.tab === 'new' ? scanDialog.result.new_files : scanDialog.result.changed_files).length"
+            class="py-8 text-center text-[hsl(var(--muted-foreground))]"
+          >
+            暂无记录
+          </div>
+          <div
+            v-for="(item, idx) in (scanDialog.tab === 'new' ? scanDialog.result.new_files : scanDialog.result.changed_files)"
+            :key="idx"
+            class="flex items-center justify-between gap-2 px-3 py-2"
+          >
+            <span class="truncate font-mono text-[11px]" :title="item.rel_path || item.name">{{ item.rel_path || item.name }}</span>
+            <span class="shrink-0 text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatBytes(item.size || 0) }}</span>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <Button size="sm" variant="outline" @click="scanDialog.visible = false">关闭</Button>
       </template>
     </MonitorModal>
 

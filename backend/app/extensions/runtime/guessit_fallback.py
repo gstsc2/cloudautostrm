@@ -1100,6 +1100,23 @@ def guessit_episode_numbers(
         if sn > 0 and ep > 0:
             return sn, ep
 
+    # v2.39.10: 行首短集号（如 `26—老猫.iso` / `02-老猫.mkv` / `08_无水印.mp4`）
+    if not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
+        m_lead = re.match(r"^\s*0*(\d{1,3})\s*(?:—+|–+|-+|_+|\s+|\.)\s*(.+)$", base)
+        if m_lead:
+            ep_val = int(m_lead.group(1))
+            tail = m_lead.group(2).strip()
+            is_unit_tail = bool(re.match(r"^(?:p|k|fps|bit|hz|mb|gb|tb|月|日|年)(?:\b|[\s._\-]|$)", tail, re.I))
+            is_year_tail = bool(re.match(r"^(?:19|20)\d{2}(?:\b|[\s._\-]|$)", tail))
+            if (
+                1 <= ep_val <= 999
+                and ep_val not in (480, 576, 720)
+                and not is_unit_tail
+                and not is_year_tail
+                and not re.match(r"^\d", tail)
+            ):
+                return 1, ep_val
+
     sanitized = sanitize_for_guessit(base)
     _trace(trace_tag, f"file sanitize origin={origin!r} -> sanitized={sanitized!r}")
     if not sanitized:

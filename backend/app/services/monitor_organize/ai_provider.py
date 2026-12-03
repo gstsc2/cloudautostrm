@@ -1297,6 +1297,7 @@ def build_identify_messages(
     parent_dir: str = "",
     candidates: list[dict[str, Any]] | None = None,
     extra_prompt: str = "",
+    sibling_names: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """构造识别用的对话。
 
@@ -1314,10 +1315,14 @@ def build_identify_messages(
         if isinstance(item, dict)
     ]
     base = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    parts = [f"文件名：{base}"]
     if parent_dir:
-        user = f"文件名：{base}\n目录：{parent_dir}\nTMDB 候选：{json.dumps(brief, ensure_ascii=False)}"
-    else:
-        user = f"文件名：{base}\nTMDB 候选：{json.dumps(brief, ensure_ascii=False)}"
+        parts.append(f"目录：{parent_dir}")
+    siblings = [str(s).strip() for s in (sibling_names or []) if str(s or "").strip() and str(s).strip() != base][:4]
+    if siblings:
+        parts.append(f"同目录其他文件样例：{json.dumps(siblings, ensure_ascii=False)}")
+    parts.append(f"TMDB 候选：{json.dumps(brief, ensure_ascii=False)}")
+    user = "\n".join(parts)
     system = SYSTEM_PROMPT
     if extra_prompt and extra_prompt.strip():
         system = f"{SYSTEM_PROMPT}\n\n补充规则：\n{extra_prompt.strip()}"
@@ -1333,6 +1338,7 @@ def identify_with_ai(
     parent_dir: str = "",
     candidates: list[dict[str, Any]] | None = None,
     config: AIConfig | None = None,
+    sibling_names: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """跑一次 AI 识别；返回 None 表示 AI 不可用或结果不可信（调用方保持原结果）。
 
@@ -1350,6 +1356,7 @@ def identify_with_ai(
             parent_dir=parent_dir,
             candidates=trimmed,
             extra_prompt=cfg.extra_prompt,
+            sibling_names=sibling_names,
         ),
         config=cfg,
     )
@@ -1375,7 +1382,8 @@ def identify_with_ai(
             return None
         try:
             return int(float(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("AI 识别整数解析跳过 %r: %s", value, exc)
             return None
 
     def _str_or_none(key: str) -> str | None:

@@ -50,6 +50,9 @@ from app.schemas.monitor_organize import (
     CategoryRuleItem,
     CategoryRulesIn,
     CategoryRulesOut,
+    GlobalIdentifyWordItem,
+    GlobalIdentifyWordsOut,
+    GlobalIdentifyWordsUpdateIn,
     IdentifyCacheMetaOut,
     IdentifyCachePurgeIn,
     IdentifyCachePurgeOut,
@@ -75,7 +78,7 @@ from app.schemas.monitor_organize import (
     TaskRuntimeStatusOut,
 )
 from app.services import audit, operation_logs, system_settings
-from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, redundant as redundant_service, runner, scanner
+from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, redundant as redundant_service, runner, scanner
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -137,7 +140,8 @@ def _decode_redundant_config(raw: str | None) -> dict[str, Any] | None:
     try:
         parsed = json.loads(text)
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except Exception as exc:
+        logger.debug("monitor_organize: 忽略非法 JSON 字段: %s", exc)
         return None
 
 
@@ -1627,3 +1631,58 @@ def renumber_library(
     )
     db.commit()
     return result
+
+
+@router.get(
+    "/identify-words",
+    response_model=GlobalIdentifyWordsOut,
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_global_identify_words_api(
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+) -> GlobalIdentifyWordsOut:
+    """获取全站共享的自定义识别词（屏蔽 / 替换 / 直绑 TMDB+季号 / 集号偏移）。"""
+    _ = current
+    rules = identify_words.get_global_identify_words(db)
+    return GlobalIdentifyWordsOut(rules=[GlobalIdentifyWordItem(**r) for r in rules])
+
+
+@router.put(
+    "/identify-words",
+    response_model=GlobalIdentifyWordsOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def update_global_identify_words_api(
+    payload: GlobalIdentifyWordsUpdateIn,
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GlobalIdentifyWordsOut:
+    """保存全站共享的自定义识别词（校验安全正则防 ReDoS）。"""
+    raw_rules: list[dict[str, Any]] = []
+    for idx, item in enumerate(payload.rules, start=1):
+        data = item.model_dump()
+        if data["rule_type"] in ("ignore", "regex_replace", "tmdb_bind", "ep_offset"):
+            try:
+                validate_safe_regex(data["pattern"])
+            except ValueError as exc:
+                raise bad_request("INVALID_REGEX", f"第 {idx} 条识别词正则不安全或无效：{exc}") from exc
+        if data["rule_type"] == "tmdb_bind" and not data.get("tmdb_id"):
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 条「直绑 TMDB」规则必须填写有效的 TMDB ID")
+        if data["rule_type"] == "ep_offset" and int(data.get("episode_offset") or 0) == 0:
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 条「集号偏移」规则偏移量不能为 0")
+        raw_rules.append(data)
+
+    saved = identify_words.save_global_identify_words(db, raw_rules)
+    _audit(
+        db,
+        current,
+        request,
+        action="monitor_organize.identify_words.update",
+        target_type="monitor_organize",
+        target_id="global_identify_words",
+        detail=f"count={len(saved)}",
+    )
+    db.commit()
+    return GlobalIdentifyWordsOut(rules=[GlobalIdentifyWordItem(**r) for r in saved])

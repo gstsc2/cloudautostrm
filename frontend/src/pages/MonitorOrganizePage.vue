@@ -30,13 +30,13 @@ import { Button } from '@/components/ui/button'
 type TabKey = 'tasks' | 'sources' | 'repair' | 'board' | 'rules' | 'templates' | 'redundant' | 'identify'
 
 const PRIMARY_TABS: { key: TabKey; label: string; icon: typeof Radar }[] = [
-  { key: 'tasks', label: '整理任务', icon: ListChecks },
-  { key: 'sources', label: '监控源', icon: Radar },
+  { key: 'tasks', label: '监控与整理', icon: ListChecks },
   { key: 'repair', label: '库内重整', icon: FolderSync },
   { key: 'board', label: '计划校对', icon: LayoutGrid },
 ]
 
 const TOOL_TABS: { key: TabKey; label: string; desc: string; icon: typeof Radar }[] = [
+  { key: 'sources', label: '监控源管理', desc: '高级视图：批量查看、扫描或清理独立监控源', icon: Radar },
   { key: 'rules', label: '分类规则', desc: '电影 / 剧集二级目录归类规则', icon: FolderTree },
   { key: 'templates', label: '任务模板', desc: '可复用的监控与整理套装模板', icon: BookmarkPlus },
   { key: 'redundant', label: '冗余区', desc: '重复或洗版移入的冗余文件清理', icon: Archive },
@@ -140,7 +140,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
   <div class="flex h-full flex-col">
     <PageHeader
       title="监控整理"
-      subtitle="管理自动整理任务、监控源与库内重整（重命名 / 移动 / 重刮削 / 综艺槽位重编）；规则与调试工具收于「规则与工具」"
+      subtitle="一站式配置监控目录与自动整理任务，支持库内重整与计划校对；监控源高级视图与规则工具收于「规则与工具」"
       :icon="FolderCog"
     >
       <template #actions>
@@ -228,6 +228,13 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
         >
           <span class="text-[hsl(var(--muted-foreground))]">关联识别与命名规则：</span>
           <div class="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+              @click="router.push('/settings?section=magic_regex&sub=identify_words')"
+            >
+              全局自定义识别词 →
+            </button>
             <button
               type="button"
               class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"

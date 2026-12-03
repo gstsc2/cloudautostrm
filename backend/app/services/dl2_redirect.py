@@ -219,6 +219,18 @@ class Dl2UpstreamError(Dl2Error):
         super().__init__("DL2_UPSTREAM_FAILED", "上游换链失败", http_status=502, detail=safe_detail)
 
 
+class Dl2QuarkStreamingUnavailableError(Dl2Error):
+    def __init__(self, raw_message: str = "夸克转码直链暂不可用") -> None:
+        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", str(raw_message or "夸克转码直链暂不可用").strip())
+        safe_detail = scrubbed[:240] if scrubbed else "夸克转码直链暂不可用"
+        super().__init__(
+            "DL2_QUARK_STREAMING_UNAVAILABLE",
+            "夸克转码直链暂不可用（已开启严格仅转码模式）",
+            http_status=503,
+            detail=safe_detail,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class DirectLink:
     url: str
@@ -866,8 +878,11 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quark_download_api": "auto",
         "quark_intranet_transport": "auto",
+        "quark_play_mode": "download",
         "quark_wan_streaming_enabled": False,
+        "quark_lan_default_quality": "4k",
         "quark_wan_default_quality": "super",
+        "quark_streaming_fallback": "fallback_raw",
         "dl2_url_token": "",
         "token_state": "empty",
         "intranet_cidrs": [],
@@ -880,8 +895,11 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
             cfg = load_dl302_config(get_or_create_dl302_setting(db))
             opts["quark_download_api"] = str(cfg.get("quark_download_api") or "auto").strip().lower()
             opts["quark_intranet_transport"] = str(cfg.get("quark_intranet_transport") or "auto").strip().lower()
+            opts["quark_play_mode"] = str(cfg.get("quark_play_mode") or "download").strip().lower()
             opts["quark_wan_streaming_enabled"] = bool(cfg.get("quark_wan_streaming_enabled", False))
+            opts["quark_lan_default_quality"] = str(cfg.get("quark_lan_default_quality") or "4k").strip().lower()
             opts["quark_wan_default_quality"] = str(cfg.get("quark_wan_default_quality") or "super").strip().lower()
+            opts["quark_streaming_fallback"] = str(cfg.get("quark_streaming_fallback") or "fallback_raw").strip().lower()
             opts["dl2_url_token"] = str(cfg.get("dl2_url_token") or "").strip()
             opts["token_state"] = "configured" if opts["dl2_url_token"] else "empty"
             opts["intranet_cidrs"] = list(cfg.get("intranet_cidrs") or [])
@@ -1631,6 +1649,7 @@ def _resolve_drive_link(
     _retry_after_evict: bool = True,
     quality: str = "",
     quark_download_api: str = "",
+    quark_allow_raw_fallback: bool = True,
 ) -> DirectLink:
     spec = DL2_DRIVE_SPECS.get(drive_key)
     if spec is None:
@@ -1719,6 +1738,7 @@ def _resolve_drive_link(
                             user_agent=user_agent,
                             download_api=quark_download_api,
                             quality=quality,
+                            allow_raw_fallback=quark_allow_raw_fallback,
                         )
                     except TypeError:
                         info = adapter.get_download_info_by_fid(cached_fid, user_agent=user_agent)
@@ -1772,8 +1792,11 @@ def _resolve_drive_link(
                     _retry_after_evict=False,
                     quality=quality,
                     quark_download_api=quark_download_api,
+                    quark_allow_raw_fallback=quark_allow_raw_fallback,
                 )
         except Exception as exc:
+            if type(exc).__name__ == "QuarkStreamingUnavailableError":
+                raise Dl2QuarkStreamingUnavailableError(str(exc)) from exc
             if _should_evict_adapter_on_error(exc):
                 dl2_adapter_cache.pop(account_id)
             logger.debug("dl2/%s 缓存 fid=%s 直取失败，降级路径遍历: %s", drive_key, cached_fid, _format_exc(exc))
@@ -1789,6 +1812,7 @@ def _resolve_drive_link(
                         user_agent=user_agent,
                         download_api=quark_download_api,
                         quality=quality,
+                        allow_raw_fallback=quark_allow_raw_fallback,
                     )
                 except TypeError:
                     result = adapter.resolve_download_by_path(cand, user_agent=user_agent)
@@ -1833,9 +1857,14 @@ def _resolve_drive_link(
                     _retry_after_evict=False,
                     quality=quality,
                     quark_download_api=quark_download_api,
+                    quark_allow_raw_fallback=quark_allow_raw_fallback,
                 )
             upstream_errors.append(f"RuntimeError: {drive_key} 未返回有效直链 (path={cand})")
+        except Dl2Error:
+            raise
         except Exception as exc:
+            if type(exc).__name__ == "QuarkStreamingUnavailableError":
+                raise Dl2QuarkStreamingUnavailableError(str(exc)) from exc
             if _should_evict_adapter_on_error(exc):
                 dl2_adapter_cache.pop(account_id)
             msg = str(exc)
@@ -2141,6 +2170,8 @@ def resolve_for_redirect(
         eff_quality = ""
     playback_opts = get_dl2_playback_options(db)
     quark_download_api = str(playback_opts.get("quark_download_api") or "auto").strip().lower()
+    quark_streaming_fallback = str(playback_opts.get("quark_streaming_fallback") or "fallback_raw").strip().lower()
+    quark_allow_raw_fallback = quark_streaming_fallback != "strict"
 
     def _make_cache_key(aid: int, size_val: int) -> tuple[Any, ...]:
         base = (
@@ -2149,7 +2180,7 @@ def resolve_for_redirect(
             else (int(aid), clean_path, int(size_val or 0))
         )
         if drive_key == "quark":
-            return base + (f"api:{quark_download_api}", f"q:{eff_quality or 'raw'}")
+            return base + (f"api:{quark_download_api}", f"q:{eff_quality or 'raw'}", f"fb:{quark_streaming_fallback}")
         return base
 
     route_strategy, prefer_cached = get_dl2_routing_policy(db)
@@ -2228,6 +2259,7 @@ def resolve_for_redirect(
             candidates=acc_cands,
             quality=eff_quality,
             quark_download_api=quark_download_api,
+            quark_allow_raw_fallback=quark_allow_raw_fallback,
         )
 
     def _do_resolve() -> DirectLink:
