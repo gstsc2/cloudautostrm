@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { BookOpen, CheckCircle2, ChevronDown, AlertTriangle, Sparkles, Clock, Terminal } from 'lucide-vue-next'
 import {
   ONBOARDING_STEPS,
+  SINGLE_DRIVE_QUICKSTART,
   SCENARIO_PLAYBOOKS,
   REGEX_MAGIC_RULES,
   PITFALLS_FAQ,
@@ -61,6 +62,39 @@ function toggleFaq(id: string) {
                 <span>{{ c }}</span>
               </li>
             </ul>
+          </div>
+        </div>
+
+        <!-- Single-Drive Minimal Quickstart Card -->
+        <div class="glass-card mt-6 rounded-3xl border border-emerald-500/25 p-5 sm:p-6">
+          <div class="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <div>
+              <span class="t-badge-accent inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider">
+                {{ SINGLE_DRIVE_QUICKSTART.badge }}
+              </span>
+              <h3 class="t-ink mt-2 text-base font-bold sm:text-lg">{{ SINGLE_DRIVE_QUICKSTART.title }}</h3>
+            </div>
+          </div>
+          <p class="t-muted mt-2 text-xs leading-relaxed sm:text-[13px]">
+            {{ SINGLE_DRIVE_QUICKSTART.summary }}
+          </p>
+          <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div
+              v-for="item in SINGLE_DRIVE_QUICKSTART.steps"
+              :key="item.step"
+              class="t-subbox t-border rounded-2xl border p-3.5"
+            >
+              <div class="flex items-center gap-2">
+                <span class="cinema-gold-btn flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold">
+                  {{ item.step }}
+                </span>
+                <span class="t-ink text-xs font-bold">{{ item.title }}</span>
+              </div>
+              <p class="t-muted mt-2 text-[11px] leading-relaxed">{{ item.detail }}</p>
+            </div>
+          </div>
+          <div class="t-subbox-alt t-border t-body mt-4 rounded-xl border px-3.5 py-2.5 text-[11px] leading-relaxed">
+            <strong class="t-ink">💡 单盘可先跳过：</strong>{{ SINGLE_DRIVE_QUICKSTART.skipNote }}
           </div>
         </div>
       </div>
