@@ -29,6 +29,8 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tasks'
+import { useSaveRuleConfigQuery } from '@/hooks/queries/settings'
+import { patchSaveRuleConfig } from '@/api/systemSettings'
 import {
   useDeleteTaskMutation,
   useSetTaskStatusMutation,
@@ -101,7 +103,34 @@ const taskToDelete = ref<TaskItem | null>(null)
 // Queries
 const { data: tasks, isLoading } = useTasksQuery()
 const { data: schedulerData } = useTaskSchedulerSettingQuery()
+const { data: saveRuleData } = useSaveRuleConfigQuery()
 const { data: driveAccounts } = useDriveAccountsQuery()
+const skipTransferred = ref(false)
+const savingSkipTransferred = ref(false)
+watch(
+  () => saveRuleData.value,
+  (val) => {
+    if (val) skipTransferred.value = Boolean(val.enable_skip_transferred_history)
+  },
+  { immediate: true },
+)
+
+async function handleToggleSkipTransferred(nextVal: boolean) {
+  if (!canWriteTask.value || savingSkipTransferred.value) return
+  const prev = skipTransferred.value
+  skipTransferred.value = nextVal
+  savingSkipTransferred.value = true
+  try {
+    await patchSaveRuleConfig({ enable_skip_transferred_history: nextVal })
+    queryClient.invalidateQueries({ queryKey: ['system-settings', 'save-rules'] })
+    toast.success(nextVal ? '已开启「跳过已转存历史」' : '已关闭「跳过已转存历史」')
+  } catch (e: any) {
+    skipTransferred.value = prev
+    toast.error(e?.response?.data?.message || e?.message || '更新转存策略失败')
+  } finally {
+    savingSkipTransferred.value = false
+  }
+}
 
 // Mutations
 const deleteMutation = useDeleteTaskMutation()
@@ -477,11 +506,11 @@ async function handleSaveTemplate(task: TaskItem) {
         </div>
       </div>
 
-      <!-- Global Scheduler Config -->
+      <!-- Global Scheduler & Transfer Strategy Config -->
       <div class="glass-panel mb-4 px-4 py-3.5">
         <div class="panel-title mb-3">
           <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-          全局调度配置
+          全局调度与转存策略
         </div>
         <div v-if="!schedulerData" class="flex flex-wrap gap-3">
           <Skeleton class="h-9 w-40 rounded-full" />
@@ -515,6 +544,18 @@ async function handleSaveTemplate(task: TaskItem) {
             <Save class="mr-1 h-4 w-4" />
             {{ schedulerMutation.isPending.value ? '保存中...' : '保存' }}
           </Button>
+          <span class="hidden h-5 w-px bg-[hsl(var(--border))] sm:block" />
+          <label
+            class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]"
+            title="开启后转存时自动跳过历史记录中已成功转存过的文件，避免重复转存"
+          >
+            <ToggleSwitch
+              :model-value="skipTransferred"
+              :disabled="!canWriteTask || savingSkipTransferred"
+              @update:model-value="handleToggleSkipTransferred"
+            />
+            <span>跳过已转存历史</span>
+          </label>
         </div>
       </div>
 

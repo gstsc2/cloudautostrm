@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.routes.tasks import post_share_preview
+from app.services.task_share_preview import preview_share_link as post_share_preview
 from app.core.errors import ApiError, bad_request, not_found
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.adapters.aliyun_adapter import AliyunAdapter

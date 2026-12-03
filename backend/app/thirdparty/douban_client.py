@@ -1,10 +1,11 @@
 from __future__ import annotations
-
+from datetime import datetime
+import json
+import logging
 from typing import Any
-
 import requests
 
-
+logger = logging.getLogger(__name__)
 class DoubanClient:
     def __init__(self):
         self.base_url = "https://m.douban.com/rexxar/api/v2"
@@ -69,14 +70,12 @@ class DoubanClient:
 
     def _process_item(self, item: dict[str, Any]) -> dict[str, Any] | None:
         try:
-            pic_data = item.get("pic", {}) or {}
-            pic_url = pic_data.get("normal", "") or pic_data.get("large", "") or ""
-
+            pic_data = item.get("pic") if isinstance(item.get("pic"), dict) else {}
+            cover_raw = item.get("cover")
+            cover_url = cover_raw.get("url", "") if isinstance(cover_raw, dict) else (cover_raw if isinstance(cover_raw, str) else "")
+            pic_url = str(pic_data.get("normal") or pic_data.get("large") or cover_url or "").strip()
             rating_data = item.get("rating", {}) or {}
-            rating = None
-            if rating_data.get("value"):
-                rating = {"value": rating_data.get("value")}
-
+            rating = {"value": rating_data.get("value")} if rating_data.get("value") else None
             original_url = item.get("url", "") or item.get("uri", "") or ""
             processed_url = ""
             if original_url:
@@ -96,16 +95,21 @@ class DoubanClient:
             if not title:
                 return None
 
+            card_subtitle = str(item.get("card_subtitle", "") or "")
+            year_val = str(item.get("year", "") or "").strip()
+            if not year_val and len(card_subtitle) >= 4 and card_subtitle[:4].isdigit():
+                year_val = card_subtitle[:4]
             return {
                 "id": str(item.get("id", "") or ""),
                 "title": title,
-                "year": str(item.get("year", "") or ""),
+                "year": year_val,
                 "url": processed_url,
                 "pic": {"normal": pic_url},
                 "rating": rating,
-                "card_subtitle": str(item.get("card_subtitle", "") or ""),
+                "card_subtitle": card_subtitle,
             }
-        except Exception:
+        except Exception as exc:
+            logger.debug("douban _process_item skipped: %s", exc)
             return None
 
     def _get_movie_ranking(self, main_category: str, sub_category: str, *, start: int = 0, limit: int = 20) -> dict[str, Any]:
@@ -125,30 +129,97 @@ class DoubanClient:
 
         url = f"{self.base_url}/subject/recent_hot/movie"
         try:
-            res = self.session.get(url, params=params, timeout=30)
+            res = self.session.get(url, params=params, timeout=15)
             res.raise_for_status()
-            if not res.text.strip():
-                raise ValueError("API返回空响应")
-            data = res.json()
-            items = data.get("items", []) or data.get("subjects", []) or []
+            if res.text.strip():
+                data = res.json()
+                items = data.get("items", []) or data.get("subjects", []) or []
+                processed: list[dict[str, Any]] = []
+                for item in items[:limit]:
+                    row = self._process_item(item)
+                    if row:
+                        processed.append(row)
+                if processed:
+                    return {"success": True, "message": "获取成功", "data": {"items": processed, "total": data.get("total", len(processed))}}
+        except Exception as exc:
+            logger.debug("douban recent_hot/movie failed (%s), switching to recommend fallback", exc)
+
+        # 豆瓣近期对 recent_hot/movie 返回空列表时，自动切至官方 movie/recommend & subject_collection 接口
+        fallback = self._get_movie_recommend_fallback(main_category, sub_category, start=start, limit=limit)
+        if fallback is not None:
+            return fallback
+
+        return {
+            "success": True,
+            "message": "获取成功（模拟数据）",
+            "data": {"items": self._get_mock_movie_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API返回空数据"},
+        }
+
+    def _get_movie_recommend_fallback(
+        self,
+        main_category: str,
+        sub_category: str,
+        *,
+        start: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any] | None:
+        sub = str(sub_category or "").strip()
+        has_region = bool(sub and sub != "全部")
+        req_headers = {
+            "Referer": "https://movie.douban.com/explore",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        }
+        try:
+            if main_category == "movie_latest" and not has_region:
+                url = f"{self.base_url}/subject_collection/movie_showing/items"
+                params: dict[str, Any] = {"start": start, "count": limit}
+            elif main_category == "movie_top" and not has_region:
+                url = f"{self.base_url}/subject_collection/movie_top250/items"
+                params = {"start": start, "count": limit}
+            else:
+                url = f"{self.base_url}/movie/recommend"
+                selected: dict[str, str] = {}
+                tags_parts: list[str] = []
+                sort_key = "U"
+                if main_category == "movie_latest":
+                    cur_year = str(datetime.now().year)
+                    selected["年代"] = cur_year
+                    tags_parts.append(cur_year)
+                elif main_category == "movie_top":
+                    sort_key = "S"
+                elif main_category == "movie_underrated":
+                    tags_parts.append("冷门佳片")
+                if has_region:
+                    selected["地区"] = sub
+                    tags_parts.append(sub)
+                params = {
+                    "start": start,
+                    "count": limit,
+                    "sort": sort_key,
+                    "tags": ",".join(tags_parts),
+                    "selected_categories": json.dumps(selected, ensure_ascii=False),
+                }
+            res = self.session.get(url, params=params, headers=req_headers, timeout=15)
+            res.raise_for_status()
+            data = res.json() if res.text.strip() else {}
+            raw_items = data.get("items") or data.get("subject_collection_items") or []
             processed: list[dict[str, Any]] = []
-            for item in items[:limit]:
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "ad" or item.get("card") == "ad":
+                    continue
                 row = self._process_item(item)
                 if row:
                     processed.append(row)
-            if not processed:
-                return {
-                    "success": True,
-                    "message": "获取成功（模拟数据）",
-                    "data": {"items": self._get_mock_movie_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API返回空数据"},
-                }
-            return {"success": True, "message": "获取成功", "data": {"items": processed, "total": data.get("total", len(processed))}}
-        except Exception:
-            return {
-                "success": True,
-                "message": "获取成功（模拟数据）",
-                "data": {"items": self._get_mock_movie_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API调用失败"},
-            }
+                if len(processed) >= limit:
+                    break
+            if processed:
+                total = int(data.get("total") or len(processed))
+                return {"success": True, "message": "获取成功", "data": {"items": processed, "total": total}}
+        except Exception as exc:
+            logger.warning("douban movie recommend fallback failed cat=%s sub=%s err=%s", main_category, sub_category, exc)
+        return None
 
     def _get_tv_ranking(self, main_category: str, sub_category: str, *, start: int = 0, limit: int = 20) -> dict[str, Any]:
         category_mapping = {

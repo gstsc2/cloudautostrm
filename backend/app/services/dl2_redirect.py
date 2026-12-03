@@ -673,6 +673,7 @@ class _Dl2StatsCollector:
 
         first_play_total = prewarm_hits + misses
         warm_hit_ratio = round(prewarm_hits / first_play_total, 4) if first_play_total > 0 else 0.0
+        proxy_cache_snap = _get_proxy_cache_snapshot()
 
         return {
             "enabled": is_dl2_enabled(),
@@ -692,7 +693,9 @@ class _Dl2StatsCollector:
                 }
                 for spec in DL2_DRIVE_SPECS.values()
             ],
-            "proxy_cache": _get_proxy_cache_snapshot(),
+            "proxy_cache": proxy_cache_snap,
+            "parallel_windows": int(proxy_cache_snap.get("parallel_windows") or 0),
+            "prefetch_bytes": int(proxy_cache_snap.get("prefetch_bytes") or 0),
             "non_redirectable": sorted(DL2_NON_REDIRECTABLE.keys()),
             "hits": hits,
             "misses": misses,

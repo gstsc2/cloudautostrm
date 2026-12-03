@@ -102,16 +102,24 @@ def health_probes(
         cas_stats = native_cas.get_native_cas_engine_stats()
         rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
         cas_ok = bool(cas_stats.get("native_enabled"))
-        rp_note = (
-            f"可选反代监听 {len(rp_status.get('listeners') or [])} 端口"
-            if rp_status.get("enabled")
-            else "可选反代关闭"
-        )
-        dl_ok = bool(dl2_on and cas_ok)
+        rp_enabled = bool(rp_status.get("enabled"))
+        rp_listeners = rp_status.get("listeners") or []
+        rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
+        rp_err = str(rp_status.get("last_error") or "").strip()
+        rp_ok = (not rp_enabled) or (not rp_err)
+        if rp_enabled:
+            rp_note = (
+                f"可选反代异常（监听 {rp_listening_cnt}/{len(rp_listeners)} 端口：{rp_err[:80]}）"
+                if rp_err
+                else f"可选反代监听 {rp_listening_cnt}/{len(rp_listeners)} 端口"
+            )
+        else:
+            rp_note = "可选反代关闭"
+        dl_ok = bool(dl2_on and cas_ok and rp_ok)
         dl_msg = (
             f"纯 Python /dl2/ 已就绪（{drive_cnt} 盘）· 自研 CAS 正常 · {rp_note}"
             if dl_ok
-            else f"/dl2/={'开启' if dl2_on else '已关闭(DL2_ENABLED=0)'} · 自研 CAS={'开启' if cas_ok else '关闭'}"
+            else f"/dl2/={'开启' if dl2_on else '已关闭(DL2_ENABLED=0)'} · 自研 CAS={'开启' if cas_ok else '关闭'} · {rp_note}"
         )
     except Exception as exc:
         dl_ok = False

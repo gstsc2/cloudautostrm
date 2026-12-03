@@ -1,0 +1,823 @@
+"""Batch C3 Stage 2：监控整理纯规划模块（零 DB 写锁，可脱离数据库直接单测）。
+
+职责：
+1. 根据已装配的不可变 `OrganizePlanConfig` 对扫描出的待整理文件执行识别、分类与组级归一；
+2. 统一计算普通剧集/电影及综艺 `slot` / `per_file` / `per_period` 集号与
+   `variety_extra_policy`（`same_season` / `season00` / `exclude`）；
+3. 产出确定性的 `list[PlannedFileDecision]`（包含源/目标路径、季集、槽位、NFO 元数据、
+   skip/needs_confirm 原因与 `identified_json`），不执行任何数据库写操作或网盘写操作。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import logging
+import os
+import re
+from typing import Any, Callable, Sequence
+
+from app.services.monitor_organize import applier, classify, episode_seq, identify, naming
+
+logger = logging.getLogger(__name__)
+
+# 分辨率优先级：洗版择优按 2160p > 1080p > 720p > 其它
+_RESOLUTION_RANKS = {"2160p": 4, "1080p": 3, "720p": 2}
+_RESOLUTION_ALIASES = {"4k": "2160p", "uhd": "2160p", "8k": "4320p"}
+_RE_RESOLUTION = re.compile(r"(?<![A-Za-z0-9])(2160p|1080p|720p|480p|4k|uhd|8k)(?![A-Za-z0-9])", re.I)
+
+
+def json_dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def to_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError) as exc:
+        logger.debug("coerce int failed for %r: %s", value, exc)
+        return None
+
+
+def ext_of(name: str) -> str:
+    return os.path.splitext(str(name or ""))[1].lower()
+
+
+def resolution_rank(value: Any) -> int:
+    """把屏幕尺寸（`state["screen_size"]` 或文件名）折算成优先级数值。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return 0
+    tokens = _RE_RESOLUTION.findall(text) or [text]
+    for token in tokens:
+        normalized = _RESOLUTION_ALIASES.get(token.lower(), token.lower())
+        if normalized in _RESOLUTION_RANKS:
+            return _RESOLUTION_RANKS[normalized]
+    return 0
+
+
+def decide_media_type(state: dict[str, Any], hint: str) -> str | None:
+    media_type = state.get("media_type") or (hint if hint in ("movie", "tv") else None)
+    return media_type if media_type in ("movie", "tv") else None
+
+
+def need_confirm(state: dict[str, Any], media_type: str | None) -> tuple[bool, str]:
+    """判断是否必须人工确认。"""
+    if not state.get("title"):
+        return True, "识别不出标题"
+    if not media_type:
+        return True, "识别不出媒体类型"
+    if state.get("is_pack"):
+        return True, "整季合集，需人工确认"
+    if media_type == "tv" and state.get("season") is None:
+        return True, "缺少季信息"
+    if media_type == "tv" and state.get("episode") is None:
+        return True, "缺少集信息"
+    return False, ""
+
+
+@dataclass(frozen=True)
+class OrganizePlanConfig:
+    """Stage 1 加载出的只读规划配置快照（无任何 DB Session 引用）。"""
+
+    source_dir_path: str
+    root_leaf: str
+    root_title: str
+    fallback_title: str
+    apply_root: str
+    action_type: str
+    layout: str
+    period_tag: bool
+    task_media_type: str
+    use_tmdb: bool
+    ai_enabled: bool
+    variety_episode_mode: str
+    variety_extra_policy: str
+    variety_extra_keywords: tuple[str, ...]
+    rules_by_type: dict[str, list[Any]]
+    templates: Any
+    identify_rules: Any
+
+
+@dataclass
+class PlannedFileDecision:
+    """单个文件的确定性规划输出（纯数据，不绑定 ORM 会话）。"""
+
+    record: Any
+    file_record_id: int | None
+    fid: str
+    origin_name: str
+    origin_path: str
+    parent_rel: str
+    size: int
+    updated_at_raw: str
+    action: str
+    status: str
+    media_type: str
+    title: str
+    year: int | None
+    season: int | None
+    episode: int | None
+    tmdb_id: int | None
+    category: str
+    category_dir: str
+    target_dir: str | None
+    target_name: str | None
+    identify_stage: str
+    is_override: bool
+    reason: str
+    group_key: tuple[str, str]
+    resolution_rank: int
+    needs_confirm: bool
+    is_manual_skip: bool = False
+    is_variety_extra_excluded: bool = False
+    identified_json: str | None = None
+    plan_json_dict: dict[str, Any] | None = None
+    dest_path: str | None = None
+    state: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PlanStageResult:
+    decisions: list[PlannedFileDecision]
+    stopped: bool = False
+    logs: list[str] = field(default_factory=list)
+
+
+def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] | None = None) -> None:
+    """R2-27 + R2-29: 同作品/同目录组级标题、年份与 TMDB ID 归一。
+
+    防止 AI 兜底逐文件独立返回不同标题导致同一部剧的同一季被拆成多个目录；
+    同时把组内已命中的 TMDB ID/分类回填给同组未命中成员。
+    """
+    clusters: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for entry in prepared:
+        ov = entry.get("override")
+        if ov is not None and (getattr(ov, "skip", False) or getattr(ov, "title", None)):
+            continue
+        state = entry.get("state") or {}
+        media_type = str(entry.get("media_type") or state.get("media_type") or "").strip().lower()
+        if media_type not in ("tv", "movie"):
+            continue
+        record = entry.get("record")
+        parent_rel = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/")
+        parent_leaf = parent_rel.rsplit("/", 1)[-1] if parent_rel else ""
+        parent_is_structural = (not parent_leaf) or identify.is_structural_or_library_dir(parent_leaf)
+        parent_work = str(entry.get("parent_work_title") or "").strip()
+        if parent_work:
+            ckey = f"work:{identify._normalize_for_compare(parent_work)}"
+        elif parent_rel and not parent_is_structural and media_type == "tv":
+            ckey = f"dir:{parent_rel.lower()}"
+        elif state.get("tmdb_id"):
+            ckey = f"tmdb:{state.get('tmdb_id')}"
+        else:
+            norm_t = identify._normalize_for_compare(str(state.get("title") or ""))
+            if not norm_t:
+                continue
+            ckey = f"title:{norm_t}"
+        clusters.setdefault((media_type, ckey), []).append(entry)
+
+    for (_mt, _ckey), members in clusters.items():
+        if len(members) < 2:
+            continue
+
+        def _anchor_rank(e: dict[str, Any]) -> tuple[Any, ...]:
+            st = e.get("state") or {}
+            title = str(st.get("title") or "").strip()
+            valid_title = bool(title) and not identify._is_residue_title(title)
+            has_tmdb = 1 if st.get("tmdb_id") else 0
+            stage = str(st.get("stage") or "")
+            stage_score = 3 if stage == "tmdb" else (2 if stage == "ai" else (1 if stage == "rule" else 0))
+            conf = float(st.get("confidence") or 0.0)
+            has_cjk = 1 if any("\u4e00" <= ch <= "\u9fff" for ch in title) else 0
+            has_year = 1 if st.get("year") else 0
+            return (1 if valid_title else 0, has_tmdb, stage_score, round(conf, 3), has_cjk, has_year, len(title))
+
+        anchor = max(members, key=_anchor_rank)
+        a_state = anchor.get("state") or {}
+        a_title = str(a_state.get("title") or "").strip()
+        if not a_title or identify._is_residue_title(a_title):
+            continue
+        a_year = a_state.get("year")
+        a_tmdb_id = a_state.get("tmdb_id")
+        a_cat = anchor.get("category")
+        a_cat_dir = anchor.get("category_dir")
+        unified_count = 0
+
+        for member in members:
+            m_state = member.get("state") or {}
+            m_title = str(m_state.get("title") or "").strip()
+            changed = False
+            if m_title != a_title:
+                m_state["title"] = a_title
+                changed = True
+            if a_year and not m_state.get("year"):
+                m_state["year"] = a_year
+                changed = True
+            if a_tmdb_id and not m_state.get("tmdb_id"):
+                m_state["tmdb_id"] = a_tmdb_id
+                changed = True
+            if a_cat and a_cat != "未分类" and (not member.get("category") or member.get("category") == "未分类"):
+                member["category"] = a_cat
+                member["category_dir"] = a_cat_dir or a_cat
+                changed = True
+            if changed and m_state.get("needs_confirm") and not a_state.get("needs_confirm"):
+                if member.get("media_type") == "tv" and m_state.get("has_explicit_episode"):
+                    m_state["needs_confirm"] = False
+            if changed:
+                unified_count += 1
+                m_state["reason"] = (
+                    (str(m_state.get("reason") or "") + "；" if m_state.get("reason") else "")
+                    + f"组级归一→{a_title}"
+                )
+            member["work_key"] = f"{member.get('media_type') or 'unknown'}|{a_title}"
+
+        if unified_count and log is not None:
+            log.append(f"组级归一：将 {unified_count}/{len(members)} 个同组文件标题统一为「{a_title}」")
+
+
+def resolve_variety_extra_decision(
+    *,
+    file_name: str,
+    media_type: str | None,
+    state: dict[str, Any],
+    category: str,
+    category_dir: str,
+    locked_ov: Any,
+    variety_extra_policy: str,
+    variety_extra_keywords: Sequence[str],
+    season_value: int | None,
+) -> tuple[int | None, str]:
+    """v2.38.4 (Issue #4): 判定综艺加更/衍生版策略（same_season / season00 / exclude）。
+
+    返回 `(new_season_value, excluded_reason)`。
+    """
+    if media_type != "tv" or state.get("is_pack") or locked_ov is not None:
+        return season_value, ""
+    if variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
+        return season_value, ""
+
+    version_tag_value = str(state.get("version_tag") or "").strip()
+    is_variety_candidate = (
+        episode_seq.has_variety_slot_signal(state)
+        or "综艺" in str(category or "")
+        or "综艺" in str(category_dir or "")
+    )
+    if not is_variety_candidate:
+        return season_value, ""
+
+    is_extra_hit, matched_extra_kw = episode_seq.is_variety_extra_file(
+        file_name,
+        version_tag=version_tag_value,
+        extra_keywords=list(variety_extra_keywords) if variety_extra_keywords else None,
+    )
+    if not is_extra_hit:
+        return season_value, ""
+
+    if variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
+        return season_value, f"综艺加更/衍生版按策略排除不入库（命中：{matched_extra_kw}）"
+    if variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SEASON00:
+        state["original_season"] = season_value if (season_value is not None and season_value > 0) else 1
+        state["variety_extra_special"] = True
+        state["season"] = 0
+        return 0, ""
+    return season_value, ""
+
+
+def resolve_tv_episode_number(
+    *,
+    entry: dict[str, Any],
+    state: dict[str, Any],
+    locked_ov: Any,
+    variety_episode_mode: str,
+    season_value: int | None,
+    episode_value: int | None,
+    ep_seq: int | None,
+    used_slots: dict[tuple[str, int], set[int]],
+) -> tuple[int | None, int | None, int | None, bool]:
+    """按集号口径计算剧集/综艺最终 `(season_value, episode_value, ep_seq, is_slot_episode)`。"""
+    period_no = to_int(state.get("period_no"))
+    date_period = to_int(state.get("date_period"))
+    part_value = str(state.get("part") or "").strip()
+    version_tag_value = str(state.get("version_tag") or "").strip()
+    has_explicit_episode = bool(state.get("has_explicit_episode"))
+    is_slot_episode = False
+
+    if locked_ov is None or getattr(locked_ov, "episode", None) is None:
+        has_variety_sig = episode_seq.has_variety_slot_signal(state)
+        if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT and has_variety_sig:
+            slot_sn = season_value if season_value is not None else 1
+            slot_bucket = used_slots.setdefault((str(entry.get("work_key") or ""), slot_sn), set())
+            persisted_slot = (
+                to_int(entry.get("seq"))
+                if (entry.get("key") and entry.get("key") == entry.get("episode_key"))
+                else None
+            )
+            if persisted_slot is not None:
+                slot_val = persisted_slot
+            else:
+                slot_val = episode_seq.compute_variety_slot_episode(
+                    period_no=period_no,
+                    date_period=date_period,
+                    part=part_value,
+                    version_tag=version_tag_value,
+                )
+                if slot_val is not None:
+                    while slot_val in slot_bucket:
+                        slot_val += 1
+            if slot_val is not None:
+                slot_bucket.add(slot_val)
+                episode_value = slot_val
+                ep_seq = slot_val
+                is_slot_episode = True
+                state["episode"] = slot_val
+        elif variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_PER_FILE and has_variety_sig and ep_seq is not None:
+            episode_value = ep_seq
+            state["episode"] = ep_seq
+        elif has_explicit_episode:
+            if period_no:
+                episode_value = period_no
+            elif episode_value is None and date_period:
+                episode_value = date_period
+        else:
+            if period_no:
+                episode_value = period_no
+            elif ep_seq is not None:
+                episode_value = ep_seq
+
+    if episode_value is not None and season_value is None:
+        season_value = 1
+        state["season"] = 1
+
+    return season_value, episode_value, ep_seq, is_slot_episode
+
+
+def _build_manual_skip_decision(
+    *,
+    record: Any,
+    locked_ov: Any,
+    origin_path: str,
+    media_type: str | None,
+    category: str,
+    category_dir: str,
+    state: dict[str, Any],
+) -> PlannedFileDecision:
+    rec_name = str(getattr(record, "name", "") or "")
+    note = getattr(locked_ov, "note", None)
+    return PlannedFileDecision(
+        record=record,
+        file_record_id=getattr(record, "id", None),
+        fid=str(getattr(record, "fid", "") or ""),
+        origin_name=rec_name,
+        origin_path=origin_path,
+        parent_rel=str(getattr(record, "parent_rel", "") or ""),
+        size=int(getattr(record, "size", 0) or 0),
+        updated_at_raw=str(getattr(record, "updated_at_raw", "") or ""),
+        action="skip",
+        status="skipped",
+        media_type=getattr(locked_ov, "media_type", None) or "",
+        title=str(getattr(locked_ov, "title", None) or rec_name)[:500],
+        year=getattr(locked_ov, "year", None),
+        season=getattr(locked_ov, "season", None),
+        episode=getattr(locked_ov, "episode", None),
+        tmdb_id=getattr(locked_ov, "tmdb_id", None),
+        category=category,
+        category_dir=category_dir,
+        target_dir=None,
+        target_name=None,
+        identify_stage="manual",
+        is_override=True,
+        reason=f"人工已跳过（{note}）" if note else "人工已跳过/移出计划",
+        group_key=(media_type or "unknown", f"#{rec_name}"),
+        resolution_rank=0,
+        needs_confirm=False,
+        is_manual_skip=True,
+        state=state,
+    )
+
+
+def _resolve_target_action(
+    *,
+    plan: Any,
+    config: OrganizePlanConfig,
+    parent_rel: str,
+    category: str,
+    category_dir: str,
+    needs_confirm_flag: bool,
+    reason: str,
+    variety_extra_excluded_reason: str,
+) -> tuple[str, str, str | None, str | None, str, str]:
+    """根据命名计划与加更排除原因，推导 (action, status, target_dir, target_name, final_reason, final_category)。"""
+    if variety_extra_excluded_reason:
+        return "none", "skipped", None, None, variety_extra_excluded_reason, category
+    if plan is not None:
+        if config.action_type == "rename":
+            rel_dir = parent_rel.strip("/")
+        else:
+            rel_dir = "/".join(
+                naming.derive_dir_parts(
+                    layout=config.layout,
+                    category=category_dir,
+                    folder_name=plan.folder_name,
+                    season_folder=plan.season_folder,
+                    source_parent_rel=parent_rel,
+                )
+            )
+        return (
+            "none" if needs_confirm_flag else config.action_type,
+            "needs_confirm" if needs_confirm_flag else "planned",
+            rel_dir,
+            plan.file_name,
+            reason,
+            category,
+        )
+    return "none", "needs_confirm", None, None, reason or "未识别", ""
+
+
+def _build_name_plan_for_entry(
+    *,
+    state: dict[str, Any],
+    media_type: str | None,
+    payload: Any,
+    rec_name: str,
+    category_dir: str,
+    season_value: int | None,
+    episode_value: int | None,
+    period_no: int | None,
+    part_value: str,
+    version_tag_value: str,
+    is_slot_episode: bool,
+    config: OrganizePlanConfig,
+) -> Any:
+    if not (state.get("title") and media_type):
+        return None
+    tags: list[str] = []
+    if config.period_tag and period_no is not None and period_no > 0:
+        tags.append(f"第{period_no}期")
+    if payload is not None:
+        tags.extend(identify.suffix_tags(payload))
+    return naming.build_name_plan(
+        media_type=media_type,
+        title=str(state["title"]),
+        year=to_int(state.get("year")),
+        season=season_value,
+        episode=episode_value,
+        ext=ext_of(rec_name),
+        category=category_dir,
+        tmdb_id=state.get("tmdb_id"),
+        templates=config.templates,
+        identify_rules=config.identify_rules,
+        suffix_tags=tags,
+        period_no=period_no,
+        part=part_value,
+        variant=version_tag_value,
+        slot_episode=is_slot_episode,
+    )
+
+
+def _build_single_decision(
+    entry: dict[str, Any],
+    *,
+    config: OrganizePlanConfig,
+    seq_map: dict[Any, tuple[int | None, str]],
+    used_slots: dict[tuple[str, int], set[int]],
+) -> PlannedFileDecision:
+    record = entry["record"]
+    payload = entry["payload"]
+    state = entry["state"]
+    media_type = entry["media_type"]
+    rule_reason = entry["rule_reason"]
+    category = entry["category"]
+    category_dir = entry["category_dir"]
+    locked_ov = entry.get("override")
+
+    origin_path = applier.norm_join(config.source_dir_path, getattr(record, "rel_path", "") or "")
+    rec_id = getattr(record, "id", None)
+    rec_fid = str(getattr(record, "fid", "") or "")
+    rec_name = str(getattr(record, "name", "") or "")
+    parent_rel = str(getattr(record, "parent_rel", "") or "")
+
+    if locked_ov is not None and getattr(locked_ov, "skip", False):
+        return _build_manual_skip_decision(
+            record=record,
+            locked_ov=locked_ov,
+            origin_path=origin_path,
+            media_type=media_type,
+            category=category,
+            category_dir=category_dir,
+            state=state,
+        )
+
+    ep_seq, ep_key = seq_map.get(rec_id, (None, entry["episode_key"]))
+    season_value = to_int(state.get("season"))
+    episode_value = to_int(state.get("episode"))
+    period_no = to_int(state.get("period_no"))
+    part_value = str(state.get("part") or "").strip()
+    version_tag_value = str(state.get("version_tag") or "").strip()
+
+    season_value, variety_extra_excluded_reason = resolve_variety_extra_decision(
+        file_name=rec_name,
+        media_type=media_type,
+        state=state,
+        category=category,
+        category_dir=category_dir,
+        locked_ov=locked_ov,
+        variety_extra_policy=config.variety_extra_policy,
+        variety_extra_keywords=config.variety_extra_keywords,
+        season_value=season_value,
+    )
+
+    is_slot_episode = False
+    if media_type == "tv" and not state.get("is_pack"):
+        season_value, episode_value, ep_seq, is_slot_episode = resolve_tv_episode_number(
+            entry=entry,
+            state=state,
+            locked_ov=locked_ov,
+            variety_episode_mode=config.variety_episode_mode,
+            season_value=season_value,
+            episode_value=episode_value,
+            ep_seq=ep_seq,
+            used_slots=used_slots,
+        )
+
+    plan = _build_name_plan_for_entry(
+        state=state,
+        media_type=media_type,
+        payload=payload,
+        rec_name=rec_name,
+        category_dir=category_dir,
+        season_value=season_value,
+        episode_value=episode_value,
+        period_no=period_no,
+        part_value=part_value,
+        version_tag_value=version_tag_value,
+        is_slot_episode=is_slot_episode,
+        config=config,
+    )
+
+    if locked_ov is not None:
+        needs_confirm_flag = (
+            not state.get("title")
+            or media_type not in ("movie", "tv")
+            or (media_type == "tv" and (season_value is None or episode_value is None))
+        )
+        confirm_reason = "人工覆盖信息不完整" if needs_confirm_flag else ""
+    else:
+        needs_confirm_flag, confirm_reason = need_confirm(state, media_type)
+    if plan is None:
+        needs_confirm_flag = True
+        confirm_reason = confirm_reason or "无法生成目标路径"
+
+    reason = "；".join(text for text in (state.get("reason") or "", rule_reason, confirm_reason) if text)
+    action, status, target_dir, target_name, final_reason, final_category = _resolve_target_action(
+        plan=plan,
+        config=config,
+        parent_rel=parent_rel,
+        category=category,
+        category_dir=category_dir,
+        needs_confirm_flag=needs_confirm_flag,
+        reason=reason,
+        variety_extra_excluded_reason=variety_extra_excluded_reason,
+    )
+
+    identified_json = json_dumps(state)
+    if ep_seq is not None:
+        identified_json = episode_seq.merge_persisted(identified_json, seq=ep_seq, key=ep_key)
+
+    group_label = parent_rel.strip() if entry.get("parent_work_title") else f"#{state.get('title') or rec_name}"
+    plan_json_dict = {
+        "category": category,
+        "target_dir": target_dir,
+        "target_name": target_name,
+        "action": action,
+        "needs_confirm": needs_confirm_flag,
+    }
+    dest_path = applier.norm_join(config.apply_root, target_dir or "", target_name or "") if (plan and target_name) else None
+
+    return PlannedFileDecision(
+        record=record,
+        file_record_id=rec_id,
+        fid=rec_fid,
+        origin_name=rec_name,
+        origin_path=origin_path,
+        parent_rel=parent_rel,
+        size=int(getattr(record, "size", 0) or 0),
+        updated_at_raw=str(getattr(record, "updated_at_raw", "") or ""),
+        action=action,
+        status=status,
+        media_type=media_type or "",
+        title=str(state.get("title") or "")[:500],
+        year=to_int(state.get("year")),
+        season=season_value,
+        episode=episode_value,
+        tmdb_id=to_int(state.get("tmdb_id")),
+        category=final_category,
+        category_dir=category_dir,
+        target_dir=target_dir,
+        target_name=target_name,
+        identify_stage=str(state.get("stage") or "")[:16],
+        is_override=locked_ov is not None,
+        reason=final_reason,
+        group_key=(media_type or "unknown", group_label),
+        resolution_rank=resolution_rank(state.get("screen_size") or rec_name),
+        needs_confirm=needs_confirm_flag,
+        is_manual_skip=False,
+        is_variety_extra_excluded=bool(variety_extra_excluded_reason),
+        identified_json=identified_json,
+        plan_json_dict=plan_json_dict,
+        dest_path=dest_path,
+        state=state,
+    )
+
+
+def plan_prepared_entries(
+    prepared: list[dict[str, Any]],
+    *,
+    config: OrganizePlanConfig,
+    log: list[str] | None = None,
+) -> list[PlannedFileDecision]:
+    """纯内存规划核心（零 DB、零网络 I/O）：组级归一 → 集号/槽位分配 → 加更策略 → 目标命名。"""
+    normalize_prepared_groups(prepared, log=log)
+
+    seq_map = episode_seq.assign_sequences(
+        [
+            {
+                "file_record_id": getattr(entry["record"], "id", None),
+                "work_key": entry["work_key"],
+                "episode_key": entry["episode_key"],
+                "sort": entry["sort"],
+                "seq": entry["seq"],
+                "key": entry["key"],
+            }
+            for entry in prepared
+        ]
+    )
+
+    used_slots: dict[tuple[str, int], set[int]] = {}
+    if config.variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT:
+        for e0 in prepared:
+            if e0.get("media_type") != "tv":
+                continue
+            persisted_s = to_int(e0.get("seq"))
+            if persisted_s is not None and e0.get("key") and e0.get("key") == e0.get("episode_key"):
+                sn0 = to_int((e0.get("state") or {}).get("season")) or 1
+                used_slots.setdefault((str(e0.get("work_key") or ""), sn0), set()).add(persisted_s)
+
+    return [
+        _build_single_decision(entry, config=config, seq_map=seq_map, used_slots=used_slots)
+        for entry in prepared
+    ]
+
+
+def _prepare_single_record(
+    record: Any,
+    *,
+    config: OrganizePlanConfig,
+    locked_ov: Any,
+    identify_fn: Callable[..., Any],
+    fetch_override_details: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    rec_fid = str(getattr(record, "fid", "") or "")
+    rec_name = str(getattr(record, "name", "") or "")
+    parent_rel = str(getattr(record, "parent_rel", "") or "")
+
+    if locked_ov is not None and getattr(locked_ov, "skip", False):
+        return {
+            "record": record,
+            "payload": None,
+            "state": {"stage": "manual", "title": getattr(locked_ov, "title", None) or rec_name, "reason": "人工跳过"},
+            "media_type": getattr(locked_ov, "media_type", None),
+            "rule_reason": "人工覆盖",
+            "category": getattr(locked_ov, "category", None) or "未分类",
+            "category_dir": getattr(locked_ov, "category", None) or "未分类",
+            "work_key": f"skip|{rec_fid}",
+            "episode_key": "",
+            "sort": (0, 0, rec_name),
+            "seq": None,
+            "key": None,
+            "override": locked_ov,
+        }
+
+    parent_work_title = identify.work_title_from_parent(
+        parent_rel,
+        extra_skip=(config.root_leaf,) if config.root_leaf else (),
+    )
+    effective_fallback = config.root_title or config.fallback_title
+    ov_media_type = getattr(locked_ov, "media_type", None) if locked_ov is not None else None
+    payload = identify_fn(
+        file_name=rec_name,
+        parent_dir=parent_rel,
+        fallback_title=effective_fallback,
+        directory_title=parent_work_title,
+        path_hint=config.source_dir_path,
+        media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+        use_tmdb=bool(config.use_tmdb),
+        ai_enabled=bool(config.ai_enabled),
+    )
+    state = payload.to_payload()
+    media_type = decide_media_type(state, config.task_media_type)
+    details = payload.details
+
+    if locked_ov is not None:
+        if ov_media_type in ("movie", "tv"):
+            media_type = ov_media_type
+            state["media_type"] = media_type
+        if getattr(locked_ov, "title", None):
+            state["title"] = locked_ov.title
+        if getattr(locked_ov, "year", None) is not None:
+            state["year"] = locked_ov.year
+        if getattr(locked_ov, "season", None) is not None:
+            state["season"] = locked_ov.season
+        if getattr(locked_ov, "episode", None) is not None:
+            state["episode"] = locked_ov.episode
+        if getattr(locked_ov, "tmdb_id", None) is not None:
+            state["tmdb_id"] = locked_ov.tmdb_id
+            if fetch_override_details is not None:
+                ov_details = fetch_override_details(media_type=media_type, tmdb_id=locked_ov.tmdb_id)
+                if ov_details:
+                    details = ov_details
+        state["stage"] = "manual"
+        state["is_pack"] = False
+        ov_note = getattr(locked_ov, "note", None)
+        state["reason"] = f"人工校对锁定（{ov_note}）" if ov_note else "人工校对锁定"
+
+    if locked_ov is None or not ov_media_type:
+        path_type = identify.media_type_from_path(config.source_dir_path, parent_rel)
+        if path_type and media_type != path_type:
+            media_type = path_type
+
+    rules = config.rules_by_type.get(media_type or "", [])
+    rule = None
+    rule_reason = ""
+    ov_category = getattr(locked_ov, "category", None) if locked_ov is not None else None
+    if ov_category:
+        rule = classify.find_rule_by_name(rules, ov_category)
+        rule_reason = "人工分类"
+    if rule is None:
+        segments = classify.path_segments(config.source_dir_path, parent_rel)
+        rule = classify.match_rule_by_path(rules, segments)
+        rule_reason = "路径先验" if rule is not None else ""
+    if rule is None:
+        rule, rule_reason = classify.match_rule(rules, details)
+    if locked_ov is None and getattr(payload, "is_variety", False) and (rule is None or not (rule.match_json or "").strip("{} ")):
+        variety_rule = classify.find_rule_by_name(rules, "综艺")
+        if variety_rule is not None:
+            rule, rule_reason = variety_rule, "综艺期数兜底"
+
+    category = ov_category if (ov_category and rule is None) else (rule.name if rule else "未分类")
+    category_dir = (rule.target or "").strip("/") if rule else category
+
+    existing_seq, existing_key = episode_seq.read_persisted(getattr(record, "identified_json", None))
+    work_key = f"{media_type or 'unknown'}|{str(state.get('title') or parent_work_title or config.root_title or '')}"
+    return {
+        "record": record,
+        "payload": payload,
+        "state": state,
+        "media_type": media_type,
+        "rule_reason": rule_reason,
+        "category": category,
+        "category_dir": category_dir,
+        "parent_work_title": parent_work_title,
+        "work_key": work_key,
+        "episode_key": episode_seq.build_episode_key(state, mode=config.variety_episode_mode),
+        "sort": episode_seq.build_sort_key(state, file_name=rec_name),
+        "seq": existing_seq,
+        "key": existing_key,
+        "override": locked_ov,
+    }
+
+
+def scan_and_plan(
+    todo: Sequence[Any],
+    *,
+    config: OrganizePlanConfig,
+    overrides_by_fid: dict[str, Any],
+    identify_fn: Callable[..., Any],
+    fetch_override_details: Callable[..., Any] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> PlanStageResult:
+    """Stage 2 入口：逐文件识别 + 分类 + 组级归一 + 集号/槽位/加更策略规划（零 DB 写锁）。"""
+    stage_logs: list[str] = []
+    prepared: list[dict[str, Any]] = []
+    stopped = False
+
+    for record in todo:
+        if should_stop is not None and should_stop():
+            stopped = True
+            stage_logs.append("收到停止请求，已中止识别阶段")
+            break
+        locked_ov = overrides_by_fid.get(str(getattr(record, "fid", "") or ""))
+        prepared.append(
+            _prepare_single_record(
+                record,
+                config=config,
+                locked_ov=locked_ov,
+                identify_fn=identify_fn,
+                fetch_override_details=fetch_override_details,
+            )
+        )
+
+    decisions = plan_prepared_entries(prepared, config=config, log=stage_logs)
+    return PlanStageResult(decisions=decisions, stopped=stopped, logs=stage_logs)

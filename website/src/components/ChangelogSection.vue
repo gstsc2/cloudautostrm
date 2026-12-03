@@ -6,6 +6,26 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.7',
+    tag: '并行预取与反代 4+4 审计 · 豆瓣映画海报恢复 · 手机设置分级',
+    title: '增量审计 4 Major + 4 Minor 收口（并行预取零泄漏/防刷链惊群/短读续拉 + 旧 CAS 迁移直达缓存 + 反代 Content-Length/并发锁与探针）+ 豆瓣电影榜海报恢复 + 手机端设置二级分组（零新迁移）',
+    highlights: [
+      '流式代理与旧 CAS 4 项 Major 加固：dl2_stream_proxy.py _open_segment() 纳入 BaseException 确保取消零泄漏、refresh_attempt_epoch 防惊群误扣冷却；_fetch_window() 补窗内 3 次短读续拉与 Content-Range 校验；native_cas 迁移直传已知缓存区分 not_found 与 download_failed',
+      '反代/探针 4 项 Minor 收口：dl2_reverse_proxy 仅在压缩/分块时剥离 Content-Length、RLock + server_obj 状态锁；拦截保留端口 5115/8000；/api/health/probes dl302 按真实监听端口统计；明确 DL2_PROXY_PARALLEL 默认 1（>1 对全反代驱动生效）',
+      '影视发现豆瓣恢复 & 手机设置二级分组：douban_client.py 自动回退官方 movie/recommend 与 subject_collection 恢复 20 条高清海报墙（静默 except 净降至 219）；SettingsPage 手机端升级 3 大分组 + 子项横向胶囊；77/77 回归与 5 道门禁全绿',
+    ],
+  },
+  {
+    version: 'v2.39.6',
+    tag: 'Batch C3+C1 核心拆薄 · 反代 8097/139 CAS 秒传 · 方案 A 归位',
+    title: '监控整理 4 阶段拆解 & 追剧路由拆薄 + 反代 gzip/并行预取/移动 139 秒传协议修复 + 系统设置精简与电影卡降噪（零新迁移）',
+    highlights: [
+      'Batch C3+C1 核心瘦身：runner.py run_task() 拆为 4 阶段（1008→127 行）并抽纯逻辑 planner.py；api/routes/tasks.py 瘦身至 506 行下沉三服务，消除 telegram_bot 反向依赖并向下锁死架构棘轮基线',
+      '播放/139 秒传 3 项提速修复：可选反代 8097 剥离 content-encoding 修解压错并加固连续重载端口释放；dl2_stream_proxy 新增可选 DL2_PROXY_PARALLEL 有界滑窗并行预取（含 stats 计数）；cas_rapid_upload 对齐 OpenList 修正 contentType 与分片字段',
+      '方案 A 归位 & 电影卡降噪：系统设置精简「重命名正则规则」（清理孤儿 TransferSection.vue），跳过已转存归入追剧策略、CAS 下载模式归入 302 设置；电影订阅隐藏「未关联剧集」占位条',
+    ],
+  },
+  {
     version: 'v2.39.5',
     tag: '架构重构底座 · 统一作业引擎 · 工作流归位整理',
     title: '后端架构重构 Batch A+B（统一短事务/网盘重试/惰性 gRPC/架构棘轮门禁/统一后台作业引擎）+ 「工作流编排」归位「整理」（零新迁移）',
@@ -337,7 +357,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.39.5）
+                更新记录（最新 v2.39.7）
               </h2>
             </div>
             <button

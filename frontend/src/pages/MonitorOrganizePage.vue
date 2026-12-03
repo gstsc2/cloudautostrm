@@ -240,16 +240,9 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
             <button
               type="button"
               class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=transfer&sub=regex')"
+              @click="router.push('/settings?section=magic_regex')"
             >
               设置 · 重命名正则规则 →
-            </button>
-            <button
-              type="button"
-              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=transfer')"
-            >
-              设置 · 转存策略 →
             </button>
             <button
               type="button"
@@ -257,6 +250,13 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
               @click="router.push('/settings?section=tmdb')"
             >
               设置 · TMDB 命名模板 →
+            </button>
+            <button
+              type="button"
+              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+              @click="router.push('/tasks')"
+            >
+              追剧任务 · 调度与转存策略 →
             </button>
           </div>
         </div>

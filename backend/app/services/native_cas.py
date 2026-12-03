@@ -1888,18 +1888,83 @@ def has_playable_local_cas_manifest(rel_path: str, *, cas_root_dir: str = "") ->
     return isinstance(sources, list) and any(isinstance(s, dict) for s in sources)
 
 
+def _fetch_cloud_cas_sidecar_bytes(
+    db,
+    acc: DriveAccount,
+    dkey: str,
+    *,
+    norm: str,
+    fid: str,
+    candidates: list[str],
+    matched_cloud_path: str,
+    error_out: list[str] | None = None,
+) -> tuple[bytes | None, str]:
+    """从已定位的云端账号与 fid 下载微小 `.cas` 侧车（限 128 KB），失败时记录真实原因绝不伪报未命中。"""
+    acc_label = f"{getattr(acc, 'name', '') or acc.id}({dkey})"
+    try:
+        link = dl2_redirect._resolve_drive_link(
+            db,
+            acc,
+            dkey,
+            norm,
+            cached_fid=fid,
+            candidates=candidates,
+        )
+        req_headers = dict(link.upstream_headers or ())
+        req_headers.setdefault("Range", f"bytes=0-{_CAS_SIDECAR_MAX_BYTES - 1}")
+        with requests.get(link.url, headers=req_headers, stream=True, timeout=15) as resp:
+            if resp.status_code not in (200, 206):
+                msg = f"{acc_label}: HTTP {resp.status_code}"
+                logger.warning("download cloud .cas sidecar non-2xx acc=%s path=%s status=%s", acc.id, norm, resp.status_code)
+                if error_out is not None:
+                    error_out.append(msg)
+                return None, ""
+            chunks: list[bytes] = []
+            got = 0
+            for chunk in resp.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                need = _CAS_SIDECAR_MAX_BYTES - got
+                if need <= 0:
+                    break
+                chunks.append(chunk[:need])
+                got += min(len(chunk), need)
+                if got >= _CAS_SIDECAR_MAX_BYTES:
+                    break
+            raw = b"".join(chunks)
+            if raw:
+                return raw, matched_cloud_path or (candidates[0] if candidates else f"/{norm}")
+            msg = f"{acc_label}: 响应体为空"
+            logger.warning("download cloud .cas sidecar empty acc=%s path=%s", acc.id, norm)
+            if error_out is not None:
+                error_out.append(msg)
+            return None, ""
+    except Exception as exc:
+        msg = f"{acc_label}: {type(exc).__name__}: {str(exc)[:120]}"
+        logger.warning("download cloud .cas sidecar failed acc=%s path=%s err=%s", acc.id, norm, exc)
+        if error_out is not None:
+            error_out.append(msg)
+        return None, ""
+
+
 def _download_small_cloud_cas_bytes(
     db,
     *,
     clean_path: str,
     preferred_drive: str = "",
+    cas_root_dir: str = "",
+    known_account_id: int | None = None,
+    known_fid: str = "",
+    known_full_path: str = "",
+    error_out: list[str] | None = None,
 ) -> tuple[bytes | None, DriveAccount | None, str]:
-    """按 lsdir 缓存定位并下载云端微小 `.cas` 侧车文件（限 128 KB）。"""
+    """按 lsdir 缓存定位并下载云端微小 `.cas` 侧车文件（限 128 KB），支持直传已知缓存项与 cas_root_dir 兜底。"""
     norm = str(clean_path or "").strip().strip("/")
     if not norm:
         return None, None, ""
     if not norm.lower().endswith(".cas"):
         norm = f"{norm}.cas"
+    eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
 
     accounts = (
         db.execute(
@@ -1910,6 +1975,30 @@ def _download_small_cloud_cas_bytes(
         .scalars()
         .all()
     )
+    acc_by_id = {int(a.id): a for a in accounts}
+    tried_direct: tuple[int, str] | None = None
+
+    # 1) 优先直达调用方已知的 (account_id, fid, full_path)，避免 migrate-legacy 剥离 cas/ 前缀后二次查缓存失配
+    if known_account_id and str(known_fid or "").strip():
+        direct_acc = acc_by_id.get(int(known_account_id))
+        if direct_acc is not None:
+            direct_dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(direct_acc.drive_type or "").strip())
+            if direct_dkey:
+                direct_path = "/" + str(known_full_path or norm).strip().lstrip("/")
+                tried_direct = (int(direct_acc.id), str(known_fid).strip())
+                raw, cloud_p = _fetch_cloud_cas_sidecar_bytes(
+                    db,
+                    direct_acc,
+                    direct_dkey,
+                    norm=norm,
+                    fid=str(known_fid).strip(),
+                    candidates=[direct_path],
+                    matched_cloud_path=direct_path,
+                    error_out=error_out,
+                )
+                if raw:
+                    return raw, direct_acc, cloud_p
+
     ordered_accounts = sorted(
         accounts,
         key=lambda a: (
@@ -1923,9 +2012,19 @@ def _download_small_cloud_cas_bytes(
         dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(acc.drive_type or "").strip())
         if not dkey:
             continue
-        cands = dl2_redirect._candidate_drive_paths(acc, norm)
+        cands = list(dl2_redirect._candidate_drive_paths(acc, norm))
+        # Major-4 兜底：当账号 media_base_path 未含 /{cas_root_dir} 时补拼 /{cas_root_dir}/{norm}
+        cas_prefixed = f"/{eff_cas_root}/{norm}"
+        if not norm.lower().startswith(f"{eff_cas_root.lower()}/") and cas_prefixed not in cands:
+            cands.append(cas_prefixed)
+        if known_full_path:
+            kfp = "/" + str(known_full_path).strip().lstrip("/")
+            if kfp not in cands:
+                cands.insert(0, kfp)
         fid, is_dir, _size = dl2_redirect._lookup_cached_meta(db, int(acc.id), cands)
         if not fid or is_dir:
+            continue
+        if tried_direct == (int(acc.id), str(fid)):
             continue
         matched_cloud_path = ""
         try:
@@ -1944,39 +2043,22 @@ def _download_small_cloud_cas_bytes(
                 matched_cloud_path = str(hit_row)
         except Exception as exc:
             logger.debug("lookup matched cloud cas path failed acc=%s fid=%s err=%s", acc.id, fid, exc)
-        try:
-            link = dl2_redirect._resolve_drive_link(
-                db,
-                acc,
-                dkey,
-                norm,
-                cached_fid=fid,
-                candidates=cands,
-            )
-            req_headers = dict(link.upstream_headers or ())
-            req_headers.setdefault("Range", f"bytes=0-{_CAS_SIDECAR_MAX_BYTES - 1}")
-            with requests.get(link.url, headers=req_headers, stream=True, timeout=15) as resp:
-                if resp.status_code not in (200, 206):
-                    continue
-                chunks: list[bytes] = []
-                got = 0
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if not chunk:
-                        continue
-                    need = _CAS_SIDECAR_MAX_BYTES - got
-                    if need <= 0:
-                        break
-                    chunks.append(chunk[:need])
-                    got += min(len(chunk), need)
-                    if got >= _CAS_SIDECAR_MAX_BYTES:
-                        break
-                raw = b"".join(chunks)
-                if raw:
-                    return raw, acc, matched_cloud_path or (cands[0] if cands else f"/{norm}")
-        except Exception as exc:
-            logger.debug("download cloud .cas sidecar skipped acc=%s path=%s err=%s", acc.id, norm, exc)
-            continue
+        raw, cloud_p = _fetch_cloud_cas_sidecar_bytes(
+            db,
+            acc,
+            dkey,
+            norm=norm,
+            fid=str(fid),
+            candidates=cands,
+            matched_cloud_path=matched_cloud_path,
+            error_out=error_out,
+        )
+        if raw:
+            return raw, acc, cloud_p
     return None, None, ""
+
+
+_DEFAULT_DOWNLOAD_SMALL_CLOUD_CAS_BYTES = _download_small_cloud_cas_bytes
 
 
 def _strip_account_media_prefix(acc: DriveAccount | None, path_val: str) -> str:
@@ -2010,6 +2092,9 @@ def resolve_or_convert_legacy_cas_from_cloud(
     preferred_drive: str = "",
     allow_rapid_materialize: bool = True,
     adapter_cache: dict[int, Any] | None = None,
+    known_account_id: int | None = None,
+    known_fid: str = "",
+    known_full_path: str = "",
 ) -> dict[str, Any]:
     """当本地 cas_store 缺失时，拉取云端 `.cas` 并兼容解析标准清单或旧版 CASX 哈希侧车（支持同盘/跨盘秒传生成可播放 sources）。"""
     eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
@@ -2027,12 +2112,31 @@ def resolve_or_convert_legacy_cas_from_cloud(
                 "sources_count": len(existing_manifest.get("sources") or []),
             }
 
-        raw, owner_acc, cloud_path = _download_small_cloud_cas_bytes(
-            db,
-            clean_path=clean_path,
-            preferred_drive=preferred_drive,
-        )
+        download_errors: list[str] = []
+        if _download_small_cloud_cas_bytes is _DEFAULT_DOWNLOAD_SMALL_CLOUD_CAS_BYTES:
+            raw, owner_acc, cloud_path = _download_small_cloud_cas_bytes(
+                db,
+                clean_path=clean_path,
+                preferred_drive=preferred_drive,
+                cas_root_dir=eff_cas_root,
+                known_account_id=known_account_id,
+                known_fid=known_fid,
+                known_full_path=known_full_path,
+                error_out=download_errors,
+            )
+        else:
+            raw, owner_acc, cloud_path = _download_small_cloud_cas_bytes(
+                db,
+                clean_path=clean_path,
+                preferred_drive=preferred_drive,
+            )
         if not raw:
+            if download_errors:
+                return {
+                    "ok": False,
+                    "format": "download_failed",
+                    "reason": f"已定位云端 .cas 文件，但下载侧车失败：{'；'.join(download_errors[:3])}",
+                }
             return {"ok": False, "format": "not_found", "reason": "云端目录缓存中也未找到该 .cas 文件"}
 
         parsed = parse_cas_sidecar_bytes(raw)
@@ -2242,7 +2346,7 @@ def migrate_legacy_casx_files(
 
     seen_paths: set[str] = set()
     already_managed = 0
-    unmanaged_entries: list[tuple[str, str]] = []
+    unmanaged_entries: list[tuple[str, str, int, str, str]] = []
     for row in rows:
         fp = str(row.full_path or "").strip().lstrip("/")
         if not fp:
@@ -2263,7 +2367,7 @@ def migrate_legacy_casx_files(
                 if owner_acc is not None
                 else ""
             )
-            unmanaged_entries.append((rel_key, pref_drive))
+            unmanaged_entries.append((rel_key, pref_drive, int(row.account_id), str(row.fid or ""), "/" + fp))
 
     if dry_run:
         return {
@@ -2276,7 +2380,7 @@ def migrate_legacy_casx_files(
             "failed": 0,
             "has_more": len(unmanaged_entries) > eff_limit,
             "remaining_count": len(unmanaged_entries),
-            "sample_paths": [p for p, _ in unmanaged_entries[:30]],
+            "sample_paths": [entry[0] for entry in unmanaged_entries[:30]],
             "message": (
                 f"[预览] 目录缓存中共发现 {len(seen_paths)} 个 .cas 文件："
                 f"已纳管 {already_managed} 个，未转换/旧版 {len(unmanaged_entries)} 个"
@@ -2288,7 +2392,7 @@ def migrate_legacy_casx_files(
     items: list[dict[str, Any]] = []
     batch_adapter_cache: dict[int, Any] = {}
     batch_slice = unmanaged_entries[:eff_limit]
-    for rel, pref_drive in batch_slice:
+    for rel, pref_drive, acc_id, fid, full_path in batch_slice:
         res = resolve_or_convert_legacy_cas_from_cloud(
             db,
             rel,
@@ -2296,6 +2400,9 @@ def migrate_legacy_casx_files(
             preferred_drive=pref_drive,
             allow_rapid_materialize=True,
             adapter_cache=batch_adapter_cache,
+            known_account_id=acc_id,
+            known_fid=fid,
+            known_full_path=full_path,
         )
         if res.get("ok"):
             converted += 1

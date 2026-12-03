@@ -973,8 +973,8 @@ def test_cas_cloud139_rapid_upload_partinfos_and_error_surface():
     assert len(parts_53g) == 100
     assert parts_53g[0]["partNumber"] == 1
     assert parts_53g[0]["partSize"] == 512 * 1024 * 1024
-    assert parts_53g[0]["start"] == 0
-    assert parts_53g[0]["end"] == 512 * 1024 * 1024
+    assert "start" not in parts_53g[0]
+    assert "end" not in parts_53g[0]
     assert parts_53g[0]["parallelHashCtx"]["partOffset"] == 0
     assert parts_53g[1]["partNumber"] == 2
     assert parts_53g[1]["parallelHashCtx"]["partOffset"] == 512 * 1024 * 1024

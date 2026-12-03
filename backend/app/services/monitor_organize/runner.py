@@ -7,12 +7,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
 import os
 import random
-import re
 import threading
 import time
 from typing import Any
@@ -31,8 +31,9 @@ from app.models.monitor_organize_override import MonitorOrganizeOverride
 from app.models.monitor_organize_run import MonitorOrganizePlanItem, MonitorOrganizeRun
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
-from app.services import system_settings
-from app.services.monitor_organize import applier, classify, episode_seq, identify, local_adapter, naming, scanner
+from app.services import operation_logs, system_settings, task_heartbeat
+from app.services.monitor_organize import applier, classify, episode_seq, identify, local_adapter, naming, planner, scanner
+from app.services.notifications.sender import send_runtime as _send_runtime_notify
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
 # 后处理流水线（STRM/NFO/刷库/通知）由另一条并行改动提供；
@@ -301,12 +302,6 @@ def release_all_monitor_organize_locks_on_startup(db: Session) -> int:
     db.flush()
     return int(getattr(res, "rowcount", 0) or 0)
 
-# 分辨率优先级：洗版择优按 2160p > 1080p > 720p > 其它
-_RESOLUTION_RANKS = {"2160p": 4, "1080p": 3, "720p": 2}
-_RESOLUTION_ALIASES = {"4k": "2160p", "uhd": "2160p", "8k": "4320p"}
-_RE_RESOLUTION = re.compile(r"(?<![A-Za-z0-9])(2160p|1080p|720p|480p|4k|uhd|8k)(?![A-Za-z0-9])", re.I)
-
-
 class MonitorOrganizeError(Exception):
     """运行期可预期的错误（会写进 run.message，由 API 转成 400）。"""
 
@@ -315,35 +310,14 @@ class MonitorOrganizeError(Exception):
         self.code = code
 
 
-def _json_dumps(payload: Any) -> str:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
-
-
-def _to_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(float(value))
-    except (TypeError, ValueError) as exc:
-        logger.debug("coerce int failed for %r: %s", value, exc)
-        return None
-
-
-def _ext_of(name: str) -> str:
-    return os.path.splitext(str(name or ""))[1].lower()
-
-
-def _resolution_rank(value: Any) -> int:
-    """把屏幕尺寸（`state["screen_size"]` 或文件名）折算成优先级数值。"""
-    text = str(value or "").strip().lower()
-    if not text:
-        return 0
-    tokens = _RE_RESOLUTION.findall(text) or [text]
-    for token in tokens:
-        normalized = _RESOLUTION_ALIASES.get(token.lower(), token.lower())
-        if normalized in _RESOLUTION_RANKS:
-            return _RESOLUTION_RANKS[normalized]
-    return 0
+# 兼容薄导出：保持历史调用方与单测引用零断链
+_json_dumps = planner.json_dumps
+_to_int = planner.to_int
+_ext_of = planner.ext_of
+_resolution_rank = planner.resolution_rank
+_decide_media_type = planner.decide_media_type
+_need_confirm = planner.need_confirm
+_normalize_prepared_groups = planner.normalize_prepared_groups
 
 
 def get_source_adapter(db: Session, source: MonitorSource) -> Any:
@@ -494,27 +468,6 @@ def _run_refresh_hook(db: Session, task: MonitorOrganizeTask, log: list[str]) ->
     except Exception as exc:
         logger.warning("刷库异常 task=%s plugin=%s: %s", task.id, plugin_key, exc)
         log.append(f"刷库失败：{exc}")
-
-
-def _decide_media_type(state: dict[str, Any], hint: str) -> str | None:
-    media_type = state.get("media_type") or (hint if hint in ("movie", "tv") else None)
-    return media_type if media_type in ("movie", "tv") else None
-
-
-def _need_confirm(state: dict[str, Any], media_type: str | None) -> tuple[bool, str]:
-    """判断是否必须人工确认。"""
-    if not state.get("title"):
-        return True, "识别不出标题"
-    if not media_type:
-        return True, "识别不出媒体类型"
-    if state.get("is_pack"):
-        return True, "整季合集，需人工确认"
-    if media_type == "tv" and state.get("season") is None:
-        return True, "缺少季信息"
-    if media_type == "tv" and state.get("episode") is None:
-        # 综艺期数与整季包都可能没有规范集号，兜底要求确认
-        return True, "缺少集信息"
-    return False, ""
 
 
 def _apply_dedupe_policy(
@@ -968,150 +921,24 @@ def build_run_board(run: MonitorOrganizeRun) -> dict[str, Any]:
     }
 
 
-def _normalize_prepared_groups(prepared: list[dict], *, log: list[str] | None = None) -> None:
-    """R2-27 + R2-29: 同作品/同目录组级标题、年份与 TMDB ID 归一。
+@dataclass
+class OrganizeRunContext:
+    """Stage 1 装配的运行期上下文（集中承接只读 DB 配置、适配器与规划快照）。"""
 
-    防止 AI 兜底逐文件独立返回不同标题（如「夜曲 (Nocturne)」vs「Nocturne」vs「5 1」）
-    导致同一部剧的同一季被拆成多个目录；同时把组内已命中的 TMDB ID/分类回填给同组未命中成员。
-    """
-    clusters: dict[tuple[str, str], list[dict]] = {}
-    for entry in prepared:
-        ov = entry.get("override")
-        if ov is not None and (ov.skip or ov.title):
-            continue
-        state = entry.get("state") or {}
-        media_type = str(entry.get("media_type") or state.get("media_type") or "").strip().lower()
-        if media_type not in ("tv", "movie"):
-            continue
-        record = entry.get("record")
-        parent_rel = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/")
-        parent_leaf = parent_rel.rsplit("/", 1)[-1] if parent_rel else ""
-        parent_is_structural = (not parent_leaf) or identify.is_structural_or_library_dir(parent_leaf)
-        parent_work = str(entry.get("parent_work_title") or "").strip()
-        if parent_work:
-            ckey = f"work:{identify._normalize_for_compare(parent_work)}"
-        elif parent_rel and not parent_is_structural and media_type == "tv":
-            ckey = f"dir:{parent_rel.lower()}"
-        elif state.get("tmdb_id"):
-            ckey = f"tmdb:{state.get('tmdb_id')}"
-        else:
-            norm_t = identify._normalize_for_compare(str(state.get("title") or ""))
-            if not norm_t:
-                continue
-            ckey = f"title:{norm_t}"
-        clusters.setdefault((media_type, ckey), []).append(entry)
-
-    # 补充合并：同为根目录散落文件时，若一个标题完整包含另一个标题（如「夜曲 (Nocturne)」包含「Nocturne」），归为一组
-    for (_mt, _ckey), members in clusters.items():
-        if len(members) < 2:
-            continue
-
-        def _anchor_rank(e: dict) -> tuple:
-            st = e.get("state") or {}
-            title = str(st.get("title") or "").strip()
-            valid_title = bool(title) and not identify._is_residue_title(title)
-            has_tmdb = 1 if st.get("tmdb_id") else 0
-            stage = str(st.get("stage") or "")
-            stage_score = 3 if stage == "tmdb" else (2 if stage == "ai" else (1 if stage == "rule" else 0))
-            conf = float(st.get("confidence") or 0.0)
-            has_cjk = 1 if any("\u4e00" <= ch <= "\u9fff" for ch in title) else 0
-            has_year = 1 if st.get("year") else 0
-            return (1 if valid_title else 0, has_tmdb, stage_score, round(conf, 3), has_cjk, has_year, len(title))
-
-        anchor = max(members, key=_anchor_rank)
-        a_state = anchor.get("state") or {}
-        a_title = str(a_state.get("title") or "").strip()
-        if not a_title or identify._is_residue_title(a_title):
-            continue
-        a_year = a_state.get("year")
-        a_tmdb_id = a_state.get("tmdb_id")
-        a_cat = anchor.get("category")
-        a_cat_dir = anchor.get("category_dir")
-        unified_count = 0
-
-        for member in members:
-            m_state = member.get("state") or {}
-            m_title = str(m_state.get("title") or "").strip()
-            changed = False
-            if m_title != a_title:
-                m_state["title"] = a_title
-                changed = True
-            if a_year and not m_state.get("year"):
-                m_state["year"] = a_year
-                changed = True
-            if a_tmdb_id and not m_state.get("tmdb_id"):
-                m_state["tmdb_id"] = a_tmdb_id
-                changed = True
-            if a_cat and a_cat != "未分类" and (not member.get("category") or member.get("category") == "未分类"):
-                member["category"] = a_cat
-                member["category_dir"] = a_cat_dir or a_cat
-                changed = True
-            # 若成员仅因标题残渣或单条 AI 偶发失败被标待确认，且同组锚点高置信命中且本条有显式集号，清除误报
-            if changed and m_state.get("needs_confirm") and not a_state.get("needs_confirm"):
-                if member.get("media_type") == "tv" and m_state.get("has_explicit_episode"):
-                    m_state["needs_confirm"] = False
-            if changed:
-                unified_count += 1
-                m_state["reason"] = (
-                    (str(m_state.get("reason") or "") + "；" if m_state.get("reason") else "")
-                    + f"组级归一→{a_title}"
-                )
-            member["work_key"] = f"{member.get('media_type') or 'unknown'}|{a_title}"
-
-        if unified_count and log is not None:
-            log.append(f"组级归一：将 {unified_count}/{len(members)} 个同组文件标题统一为「{a_title}」")
+    task: MonitorOrganizeTask
+    source: MonitorSource
+    run_mode: str
+    dry_run: bool
+    is_local: bool
+    adapter: Any
+    root_fid: str
+    plan_config: planner.OrganizePlanConfig
+    overrides_by_fid: dict[str, MonitorOrganizeOverride]
+    dir_cache: dict[str, str]
 
 
-def run_task(
-    db: Session,
-    task: MonitorOrganizeTask,
-    *,
-    mode: str | None = None,
-    trigger: str = "manual",
-    adapter: Any = None,
-    log_limit: int = 4000,
-    run: MonitorOrganizeRun | None = None,
-    lock_held: bool = False,
-    skip_post_actions: bool = False,
-) -> MonitorOrganizeRun:
-    """执行一次整理：扫描 → 识别 → 分类 → 命名 →（dry-run 则只出计划）。
-
-    传 `run` 时复用它（API 先建一条 running 记录、再由后台线程执行，见 start_run_async）。
-    """
-    source = db.get(MonitorSource, task.source_id) if task.source_id else None
-    if source is None:
-        raise MonitorOrganizeError("整理任务没有关联有效的监控源")
-
-    run_mode = (mode or (run.mode if run is not None else None) or task.mode or "dry_run").strip()
-    if run_mode not in ("dry_run", "apply"):
-        raise MonitorOrganizeError(f"不支持的模式：{run_mode}")
-    dry_run = run_mode != "apply"
-
-    if run is None:
-        run = MonitorOrganizeRun(
-            task_id=task.id,
-            source_id=source.id,
-            mode=run_mode,
-            status="running",
-            trigger=trigger,
-            stats_json="{}",
-            log_text="",
-            started_at=datetime.now(timezone.utc).replace(tzinfo=None),
-        )
-        db.add(run)
-        db.flush()
-    else:
-        # 复用 API 预建的 run：进入执行态
-        run.mode = run_mode
-        run.status = "running"
-        run.started_at = run.started_at or datetime.now(timezone.utc).replace(tzinfo=None)
-        run.finished_at = None
-        run.stats_json = "{}"
-        run.log_text = ""
-        run.message = None
-
-    log: list[str] = []
-    stats: dict[str, Any] = {
+def _init_run_stats() -> dict[str, Any]:
+    return {
         "scanned_files": 0,
         "new_files": 0,
         "changed_files": 0,
@@ -1132,888 +959,803 @@ def run_task(
         "unmatched_label": "TMDB 未匹配",
         "ambiguous": 0,
         "mismatch": 0,
+        "waiting_settle": 0,
+        "redundant_moved": 0,
+        "redundant_failed": 0,
         "errors": [],
     }
 
+
+def load_context(
+    db: Session,
+    task: MonitorOrganizeTask,
+    *,
+    source: MonitorSource,
+    run_mode: str,
+    adapter: Any,
+    log: list[str],
+) -> OrganizeRunContext:
+    """Stage 1：读取任务/规则/覆盖配置与适配器，装配不可变规划快照。"""
+    log.append(f"验证 TMDB 连通性：{'已开启' if task.use_tmdb else '已关闭'}")
+    ai_config = identify.ai_provider.load_ai_config(db)
+    log.append(f"AI 识别：{'可用' if (task.ai_enabled and ai_config.available) else '不可用（自动降级为规则+TMDB）'}")
+
+    if adapter is None:
+        try:
+            adapter = get_source_adapter(db, source)
+        except Exception as exc:  # 账号配置异常转成可读的运行期错误
+            raise MonitorOrganizeError(f"取网盘适配器失败：{exc}")
+    if adapter is None:
+        if scanner.is_local_source(source):
+            raise MonitorOrganizeError(f"本地目录源初始化失败：{source.dir_path}")
+        raise MonitorOrganizeError(f"取不到网盘账号适配器：{source.account_name}（适配器登录失败，稍后重试）")
+
+    is_local = scanner.is_local_source(source)
+    if is_local:
+        if not os.path.isdir(str(source.dir_path or "").strip()):
+            raise MonitorOrganizeError(f"本地监控目录不存在或不可访问：{source.dir_path}")
+        root_fid = str(source.dir_path or "").strip()
+    else:
+        root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
+        if not root_fid:
+            raise MonitorOrganizeError(f"监控目录不存在或无权访问：{source.dir_path}")
+
+    classify.upgrade_legacy_defaults(db)
+    rules_by_type = classify.load_rules(db)
+    templates = naming.resolve_templates(
+        db,
+        movie_dir_template=task.movie_dir_template,
+        tv_dir_template=task.tv_dir_template,
+        season_folder_template=task.season_folder_template,
+        movie_file_template=task.movie_rename_template,
+        tv_file_template=task.tv_rename_template,
+    )
+    identify_rules = naming.normalize_identify_rules(task.words_replace)
+    fallback_title = (task.name or source.name or "").strip()
+    target_root = (task.target_root or "").strip() or source.dir_path
+
+    action_type = str(getattr(task, "action_type", "move") or "move").strip().lower()
+    if action_type not in ("move", "rename"):
+        action_type = "move"
+    layout = naming.normalize_dir_layout(getattr(task, "dir_layout", "auto"))
+    apply_root = str(source.dir_path or "").strip() if action_type == "rename" else target_root
+    period_tag = True if getattr(task, "period_tag", True) is None else bool(task.period_tag)
+    root_leaf = os.path.basename(str(source.dir_path or "").rstrip("/\\"))
+    root_title = identify.work_title_from_parent(root_leaf)
+
+    overrides_by_fid = _load_locked_overrides(db, task.id)
+    variety_episode_mode = system_settings.get_variety_episode_mode(db)
+    task_mode = str(getattr(task, "variety_episode_mode", "") or "").strip()
+    mode_log: str | None = None
+    if task_mode:
+        if task_mode in episode_seq.VARIETY_EPISODE_MODES:
+            variety_episode_mode = task_mode
+            mode_log = f"综艺集号策略：{task_mode}（任务级覆盖）"
+        else:
+            mode_log = f"综艺集号策略：任务配置 {task_mode!r} 非法，已回落全局 {variety_episode_mode}"
+
+    variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
+    plan_config = planner.OrganizePlanConfig(
+        source_dir_path=str(source.dir_path or ""),
+        root_leaf=root_leaf,
+        root_title=root_title,
+        fallback_title=fallback_title,
+        apply_root=apply_root,
+        action_type=action_type,
+        layout=layout,
+        period_tag=period_tag,
+        task_media_type=str(task.media_type or ""),
+        use_tmdb=bool(task.use_tmdb),
+        ai_enabled=bool(task.ai_enabled),
+        variety_episode_mode=variety_episode_mode,
+        variety_extra_policy=variety_extra_policy,
+        variety_extra_keywords=tuple(variety_extra_keywords or ()),
+        rules_by_type=rules_by_type,
+        templates=templates,
+        identify_rules=identify_rules,
+    )
+    if mode_log:
+        log.append(mode_log)
+    if variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
+        kw_note = f"（自定义词：{','.join(variety_extra_keywords)}）" if variety_extra_keywords else ""
+        log.append(f"综艺加更/衍生版策略：{variety_extra_policy}{kw_note}")
+
+    return OrganizeRunContext(
+        task=task,
+        source=source,
+        run_mode=run_mode,
+        dry_run=run_mode != "apply",
+        is_local=is_local,
+        adapter=adapter,
+        root_fid=root_fid,
+        plan_config=plan_config,
+        overrides_by_fid=overrides_by_fid,
+        dir_cache={},
+    )
+
+
+def _collect_settled_todo(
+    db: Session,
+    ctx: OrganizeRunContext,
+    outcome: Any,
+    *,
+    stats: dict[str, Any],
+    log: list[str],
+) -> list[MonitorFileRecord]:
+    """合并增量与未落盘存量记录，并按 settle_scans 与 max_works_per_run 过滤。"""
+    todo = list(outcome.todo)
+    todo_ids = {id(record) for record in todo}
+    for record in outcome.seen:
+        if id(record) in todo_ids or (record.status or "") == "applied":
+            continue
+        todo.append(record)
+    todo.sort(key=lambda record: record.rel_path or "")
+
+    source = ctx.source
+    source_type_norm = str(getattr(source, "source_type", "account") or "account").strip().lower()
+    required_settle = int(getattr(source, "settle_scans", 0) or 0)
+    if source_type_norm == "offline" and required_settle <= 0:
+        required_settle = 2
+    if required_settle > 0 and todo:
+        settled_todo: list[MonitorFileRecord] = []
+        waiting_cnt = 0
+        for rec in todo:
+            if int(getattr(rec, "stable_scans", 0) or 0) >= required_settle:
+                settled_todo.append(rec)
+            else:
+                waiting_cnt += 1
+        stats["waiting_settle"] = waiting_cnt
+        if waiting_cnt > 0:
+            log.append(f"等待停稳：{waiting_cnt} 个文件尚未连续稳定 {required_settle} 次（已跳过本轮计划）")
+            if source_type_norm == "offline":
+                try:
+                    operation_logs.write_operation_log(
+                        db,
+                        module="offline",
+                        action="wait_settle",
+                        status="skipped",
+                        trigger="scan",
+                        target_type="monitor_source",
+                        target_id=str(source.id),
+                        target_name=source.name,
+                        summary=f"离线目录停稳等待：{waiting_cnt} 个文件未达 {required_settle} 次稳定阈值",
+                        detail={"waiting_settle": waiting_cnt, "required_settle": required_settle},
+                    )
+                except Exception as exc:
+                    logger.debug("commit settled organize record failed: %s", exc)
+        todo = settled_todo
+    if ctx.task.max_works_per_run and len(todo) > ctx.task.max_works_per_run:
+        log.append(f"单次上限 {ctx.task.max_works_per_run} 个文件，本次处理前 {ctx.task.max_works_per_run} 个")
+        todo = todo[: ctx.task.max_works_per_run]
+    return todo
+
+
+def _dedupe_same_target_paths(
+    db: Session,
+    items: list[MonitorOrganizePlanItem],
+    *,
+    meta: dict[int, tuple[int, str]],
+    stats: dict[str, Any],
+) -> None:
+    """同名不同 fid 算出相同目标路径时，按体积大 → 更新时间新择优保留，其余标跳过。"""
+    best_by_target: dict[str, MonitorOrganizePlanItem] = {}
+    for item in items:
+        if item.status != "planned":
+            continue
+        target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
+        current = best_by_target.get(target_key)
+        if current is None:
+            best_by_target[target_key] = item
+            continue
+        if meta.get(id(item), (0, "")) > meta.get(id(current), (0, "")):
+            loser, winner = current, item
+            best_by_target[target_key] = item
+        else:
+            loser, winner = item, current
+        winner_size = meta.get(id(winner), (0, ""))[0]
+        loser.status = "skipped"
+        loser.action = "none"
+        loser.reason = ((loser.reason + "；") if loser.reason else "") + (
+            f"目标同名，按 fid 去重保留体积更大的 fid={winner.fid}（{winner_size} 字节）"
+        )
+        loser_record = db.get(MonitorFileRecord, loser.file_record_id) if loser.file_record_id else None
+        if loser_record is not None:
+            loser_record.status = "skipped"
+        stats["skipped"] += 1
+        stats["planned"] -= 1
+
+
+def _materialize_decisions(
+    db: Session,
+    *,
+    run: MonitorOrganizeRun,
+    decisions: list[planner.PlannedFileDecision],
+    stats: dict[str, Any],
+) -> tuple[list[MonitorOrganizePlanItem], dict[tuple[str, str], list[MonitorOrganizePlanItem]], dict[int, tuple[int, str]], dict[int, int]]:
+    """将纯内存 `PlannedFileDecision` 批量物化为 ORM 计划项并回写文件状态。"""
+    items: list[MonitorOrganizePlanItem] = []
+    groups: dict[tuple[str, str], list[MonitorOrganizePlanItem]] = {}
+    meta: dict[int, tuple[int, str]] = {}
+    resolution_ranks: dict[int, int] = {}
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    for dec in decisions:
+        record = dec.record
+        if dec.is_manual_skip:
+            item = MonitorOrganizePlanItem(
+                run_id=run.id,
+                file_record_id=dec.file_record_id,
+                fid=dec.fid,
+                origin_name=dec.origin_name,
+                origin_path=dec.origin_path,
+                action="skip",
+                status="skipped",
+                media_type=dec.media_type,
+                title=dec.title,
+                year=dec.year,
+                season=dec.season,
+                episode=dec.episode,
+                tmdb_id=dec.tmdb_id,
+                category=dec.category,
+                identify_stage=dec.identify_stage,
+                is_override=True,
+                reason=dec.reason,
+            )
+            db.add(item)
+            items.append(item)
+            stats["skipped"] += 1
+            stats["overrides"] += 1
+            if record is not None:
+                record.status = "skipped"
+                record.processed_at = now_naive
+            continue
+
+        item = MonitorOrganizePlanItem(
+            run_id=run.id,
+            file_record_id=dec.file_record_id,
+            fid=dec.fid,
+            origin_name=dec.origin_name,
+            origin_path=dec.origin_path,
+            action=dec.action,
+            status=dec.status,
+            media_type=dec.media_type,
+            title=dec.title,
+            year=dec.year,
+            season=dec.season,
+            episode=dec.episode,
+            tmdb_id=dec.tmdb_id,
+            category=dec.category or None,
+            target_dir=dec.target_dir,
+            target_name=dec.target_name,
+            identify_stage=dec.identify_stage,
+            is_override=dec.is_override,
+            reason=dec.reason,
+        )
+        db.add(item)
+        items.append(item)
+        meta[id(item)] = (dec.size, dec.updated_at_raw)
+        resolution_ranks[id(item)] = dec.resolution_rank
+        groups.setdefault(dec.group_key, []).append(item)
+
+        if dec.is_override:
+            stats["overrides"] += 1
+        if dec.is_variety_extra_excluded:
+            stats["skipped"] += 1
+        elif dec.needs_confirm:
+            stats["needs_confirm"] += 1
+        else:
+            stats["planned"] += 1
+
+        if record is not None:
+            if dec.is_variety_extra_excluded:
+                record.status = "skipped"
+            elif dec.needs_confirm:
+                record.status = "needs_confirm"
+            else:
+                record.status = "planned"
+            record.identified_json = dec.identified_json
+            record.plan_json = _json_dumps(dec.plan_json_dict)
+            record.dest_path = dec.dest_path
+            record.processed_at = now_naive
+
+    return items, groups, meta, resolution_ranks
+
+
+def _run_scan_and_plan_stage(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    run: MonitorOrganizeRun,
+    stop_event: threading.Event | None,
+    stats: dict[str, Any],
+    log: list[str],
+) -> tuple[list[MonitorOrganizePlanItem], bool]:
+    """Stage 2：网盘扫描 → 纯规划器 `planner.scan_and_plan` → 批量落库与洗版/质量预检。"""
+    outcome = scanner.scan_source(db, ctx.source, ctx.adapter, root_fid=ctx.root_fid)
+    stats["scanned_files"] = outcome.scanned_files
+    stats["new_files"] = len(outcome.new_files)
+    stats["changed_files"] = len(outcome.changed_files)
+    stats["dirs_scanned"] = outcome.dirs_scanned
+    stats["errors"].extend(outcome.errors)
+    log.append(
+        f"处理批次 #1: {ctx.source.dir_path} 发现 {outcome.scanned_files} 个媒体文件"
+        f"（累计扫描 {outcome.dirs_scanned} 目录 / {outcome.scanned_files} 文件）"
+    )
+    log.append(f"新增 {len(outcome.new_files)} 个、变化 {len(outcome.changed_files)} 个、未变 {outcome.unchanged} 个")
+
+    todo = _collect_settled_todo(db, ctx, outcome, stats=stats, log=log)
+    cfg = ctx.plan_config
+    log.append(f"整理方式：{'原地改名（不改目录结构）' if cfg.action_type == 'rename' else '移动+改名'}｜目录布局：{cfg.layout}")
+    db.flush()  # 确保扫描新记录已分配主键
+    if ctx.overrides_by_fid:
+        log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
+
+    plan_res = planner.scan_and_plan(
+        todo,
+        config=cfg,
+        overrides_by_fid=ctx.overrides_by_fid,
+        identify_fn=lambda **kw: identify.identify_file(db, **kw),
+        fetch_override_details=lambda **kw: _fetch_override_tmdb_details(db, **kw),
+        should_stop=lambda: (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db),
+    )
+    log.extend(plan_res.logs)
+
+    items, groups, meta, resolution_ranks = _materialize_decisions(
+        db,
+        run=run,
+        decisions=plan_res.decisions,
+        stats=stats,
+    )
+    _apply_dedupe_policy(db, ctx.task, items, meta=meta, resolution_ranks=resolution_ranks, stats=stats, log=log)
+    _dedupe_same_target_paths(db, items, meta=meta, stats=stats)
+
+    qc = _compute_quality_flags(items, use_tmdb=bool(ctx.task.use_tmdb))
+    stats["unmatched"] = qc["unmatched"]
+    stats["tmdb_unmatched"] = qc["unmatched"]
+    stats["unmatched_label"] = "TMDB 未匹配"
+    stats["ambiguous"] = qc["ambiguous"]
+    stats["mismatch"] = qc["mismatch"]
+    for warning_line in qc["warnings"]:
+        log.append(f"[预检查] {warning_line}")
+    db.flush()
+
+    movie_groups = sum(1 for kind, _ in groups if kind == "movie")
+    tv_groups = sum(1 for kind, _ in groups if kind == "tv")
+    stats["movies"] = movie_groups
+    stats["tv"] = tv_groups
+    stats["works"] = len(groups)
+    log.append(f"分组为 {len(groups)} 个作品（电影 {movie_groups} / 剧集 {tv_groups}）")
+    for (kind, dir_key), members in groups.items():
+        label = "电影" if kind == "movie" else ("剧集" if kind == "tv" else "未识别")
+        title_text = next((str(member.title) for member in members if member.title), "")
+        dir_text = "" if dir_key.startswith("#") else dir_key
+        log.append(f'组: {label}|目录="{dir_text}"|标题="{title_text}"|{len(members)}个文件')
+    if stats["needs_confirm"]:
+        log.append(f"待确认 {stats['needs_confirm']} 个文件（识别不出来或整季合集）")
+    log.append("生成完成")
+    return items, plan_res.stopped
+
+
+def _record_item_apply_outcome(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    item: MonitorOrganizePlanItem,
+    result: Any,
+    target_record: MonitorFileRecord | None,
+    src_size: int | None,
+    target_key: str,
+    claimed: dict[str, MonitorOrganizePlanItem],
+    moved_source_dirs: list[str],
+    move_sidecars: bool,
+    sidecar_exts: Any,
+    source_entries_cache: dict[str, list[dict[str, Any]]],
+    effective_redundant_root: str | None,
+    stats: dict[str, Any],
+) -> bool:
+    """回写单项执行结果到计划项与文件记录，返回本项是否算作失败（供连续失败熔断计数）。"""
+    apply_root = ctx.plan_config.apply_root
+    action_type = ctx.plan_config.action_type
+    item.status = result.status
+    if result.status == "applied":
+        claimed[target_key] = item
+    if result.dest_path:
+        norm_root = apply_root.replace("\\", "/").rstrip("/")
+        norm_dest = result.dest_path.replace("\\", "/")
+        relative = norm_dest[len(norm_root):].lstrip("/") if norm_dest.startswith(norm_root) else ""
+        item.target_dir = os.path.dirname(relative) or item.target_dir
+
+    failed_this = False
+    if result.status == "unsupported":
+        item.error = result.error or result.message or "该网盘不支持移动，请改用转存直落"
+        if result.message:
+            item.reason = (item.reason + "；" if item.reason else "") + result.message
+        stats["unsupported"] = int(stats.get("unsupported", 0)) + 1
+        stats["failed"] += 1
+        failed_this = True
+    elif result.error:
+        item.error = result.error
+        stats["failed"] += 1
+        failed_this = True
+    elif result.status == "applied":
+        stats["applied"] += 1
+        if move_sidecars and item.origin_path:
+            src_dir = os.path.dirname(item.origin_path.replace("\\", "/"))
+            sc_outcomes = applier.move_companion_sidecars(
+                ctx.adapter,
+                source_dir=src_dir,
+                video_origin_name=item.origin_name,
+                video_target_name=os.path.basename(result.dest_path) if result.dest_path else (item.target_name or item.origin_name),
+                rel_dir=item.target_dir or "",
+                target_root=apply_root,
+                conflict_policy=ctx.task.conflict_policy or "skip",
+                no_new_dirs=bool(ctx.task.no_new_dirs),
+                dir_cache=ctx.dir_cache,
+                in_place=action_type == "rename",
+                exts=sidecar_exts,
+                source_entries_cache=source_entries_cache,
+            )
+            moved_sc = sum(1 for sc in sc_outcomes if sc.status == "applied")
+            if moved_sc:
+                stats["sidecars_moved"] += moved_sc
+        if item.action != "rename" and item.origin_path:
+            moved_source_dirs.append(os.path.dirname(item.origin_path.replace("\\", "/")))
+    elif result.status == "redundant":
+        stats["redundant_moved"] = int(stats.get("redundant_moved", 0)) + 1
+        if result.message:
+            item.reason = (item.reason + "；" if item.reason else "") + result.message
+        if item.origin_path:
+            moved_source_dirs.append(os.path.dirname(item.origin_path.replace("\\", "/")))
+        try:
+            operation_logs.write_operation_log(
+                db,
+                module="organize_redundant",
+                action="move",
+                status="success",
+                trigger="apply",
+                target_type="file",
+                target_id=str(item.fid),
+                target_name=item.origin_name,
+                summary=f"重复视频移入冗余区：{item.origin_name} → {result.dest_path}",
+                detail={
+                    "task_id": int(ctx.task.id),
+                    "source_id": int(ctx.source.id),
+                    "account_name": ctx.source.account_name,
+                    "origin_name": item.origin_name,
+                    "src_path": item.origin_path or "",
+                    "src_fid": str(item.fid),
+                    "dst_fid": str(result.dest_fid or item.fid),
+                    "dst_path": result.dest_path or "",
+                    "redundant_root": effective_redundant_root or "/冗余",
+                    "size": int(src_size or 0),
+                },
+            )
+        except Exception:
+            logger.warning("写入冗余区台账失败", exc_info=True)
+    elif result.status == "needs_confirm":
+        stats["needs_confirm"] += 1
+        if result.message:
+            item.reason = (item.reason + "；" if item.reason else "") + result.message
+    else:
+        stats["skipped"] += 1
+        if result.message:
+            item.reason = (item.reason + "；" if item.reason else "") + result.message
+
+    if target_record is not None:
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        if item.status == "applied":
+            target_record.status = "applied"
+            target_record.dest_path = result.dest_path
+            target_record.processed_at = now_naive
+        elif item.status == "redundant":
+            target_record.status = "skipped"
+            target_record.dest_path = result.dest_path
+            target_record.processed_at = now_naive
+        elif item.status == "needs_confirm":
+            target_record.status = "needs_confirm"
+        elif item.status in ("failed", "unsupported"):
+            target_record.status = "failed"
+            target_record.last_error = result.error or result.message
+    return failed_this
+
+
+def execute_plan(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    run: MonitorOrganizeRun,
+    items: list[MonitorOrganizePlanItem],
+    stop_event: threading.Event | None,
+    stats: dict[str, Any],
+    log: list[str],
+) -> bool:
+    """Stage 3：逐项执行网盘改名/移动，通过 db.flush() 分批刷新回写并上报 task_heartbeat（R2-21 后处理前统一 db.commit() 释放写锁）。"""
+    from app.services.monitor_organize import redundant as redundant_service
+
+    apply_root = ctx.plan_config.apply_root
+    action_type = ctx.plan_config.action_type
+    claimed: dict[str, MonitorOrganizePlanItem] = {}
+    moved_source_dirs: list[str] = []
+    move_sidecars = bool(getattr(ctx.task, "move_sidecars", False))
+    sidecar_exts = applier.normalize_sidecar_exts(getattr(ctx.task, "sidecar_exts", None))
+    source_entries_cache: dict[str, list[dict[str, Any]]] = {}
+    redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
+    effective_redundant_root = (
+        str(redundant_cfg.get("root") or applier.default_redundant_root(apply_root))
+        if (ctx.task.conflict_policy or "skip") == "redundant"
+        else None
+    )
+
+    drive_type = str(getattr(ctx.source, "drive_type", "") or "").strip().lower()
+    pace_range = {
+        "115": (0.35, 0.60),
+        "quark": (0.20, 0.35),
+        "uc": (0.20, 0.35),
+        "cloud189": (0.12, 0.25),
+        "aliyun": (0.12, 0.25),
+    }.get(drive_type, (0.12, 0.25))
+
+    planned_total = sum(1 for it in items if it.status == "planned")
+    consecutive_failures = 0
+    circuit_limit = 10
+    ops_done = 0
+    stopped = False
+
+    with task_heartbeat.start_task(
+        f"monitor_organize:{run.id}",
+        kind="monitor_organize",
+        module="monitor_organize",
+        action="apply",
+        name=str(ctx.task.name or f"整理任务 #{ctx.task.id}"),
+        stage="apply",
+        progress=f"准备执行 {planned_total} 项",
+        stoppable=True,
+        stop_target=f"monitor_organize:{ctx.task.id}",
+    ) as hb:
+        for item in items:
+            if (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db):
+                stopped = True
+                log.append("收到停止请求，已中止剩余执行")
+                break
+            if item.status != "planned":
+                continue
+            if consecutive_failures >= circuit_limit:
+                log.append(f"连续失败达 {circuit_limit} 次，触发监控整理风控熔断，已自动中止剩余项以保护网盘账号")
+                break
+            if ops_done > 0 and drive_type != "local" and os.getenv("XXM_TESTING") != "1":
+                pace_s = random.uniform(*pace_range)
+                if stop_event is not None:
+                    if stop_event.wait(pace_s):
+                        stopped = True
+                        log.append("收到停止请求，已中止剩余执行")
+                        break
+                else:
+                    time.sleep(pace_s)
+
+            target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
+            force_redundant = item.action == "redundant"
+            if target_key in claimed and not force_redundant:
+                if (ctx.task.conflict_policy or "skip") == "redundant" and effective_redundant_root:
+                    force_redundant = True
+                else:
+                    item.status = "skipped"
+                    item.reason = (
+                        (item.reason + "；" if item.reason else "")
+                        + f"另一项 fid={claimed[target_key].fid} 也将生成同名文件，按 fid 去重跳过"
+                    )
+                    stats["skipped"] += 1
+                    continue
+
+            target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
+            src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
+            result = applier.execute_item(
+                ctx.adapter,
+                fid=item.fid,
+                origin_name=item.origin_name,
+                target_name=item.target_name or item.origin_name,
+                rel_dir=item.target_dir or "",
+                target_root=apply_root,
+                conflict_policy=ctx.task.conflict_policy or "skip",
+                dry_run=False,
+                no_new_dirs=bool(ctx.task.no_new_dirs),
+                dir_cache=ctx.dir_cache,
+                in_place=action_type == "rename",
+                source_size=src_size,
+                redundant_root=effective_redundant_root,
+                redundant_layout=str(redundant_cfg.get("layout") or "month"),
+                redundant_task_name=ctx.task.name,
+                dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
+                force_redundant=force_redundant,
+            )
+            ops_done += 1
+            failed_this = _record_item_apply_outcome(
+                db,
+                ctx,
+                item=item,
+                result=result,
+                target_record=target_record,
+                src_size=src_size,
+                target_key=target_key,
+                claimed=claimed,
+                moved_source_dirs=moved_source_dirs,
+                move_sidecars=move_sidecars,
+                sidecar_exts=sidecar_exts,
+                source_entries_cache=source_entries_cache,
+                effective_redundant_root=effective_redundant_root,
+                stats=stats,
+            )
+            consecutive_failures = (consecutive_failures + 1) if failed_this else 0
+            hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
+            if ops_done % 10 == 0:
+                db.flush()
+
+    sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
+    redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
+    log.append(f"执行完成：成功 {stats['applied']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}{sidecar_msg}{redundant_msg}")
+    if not stopped and getattr(ctx.task, "clean_empty_dirs", False) and moved_source_dirs:
+        _clean_moved_empty_dirs(ctx, moved_source_dirs=moved_source_dirs, stats=stats, log=log)
+    return stopped
+
+
+def _clean_moved_empty_dirs(
+    ctx: OrganizeRunContext,
+    *,
+    moved_source_dirs: list[str],
+    stats: dict[str, Any],
+    log: list[str],
+) -> None:
+    try:
+        cleaned = applier.clean_empty_dirs(
+            ctx.adapter,
+            source_root=str(ctx.source.dir_path or "").strip(),
+            dir_paths=moved_source_dirs,
+            local=ctx.is_local,
+        )
+    except Exception as exc:
+        logger.warning("清理空目录异常 task=%s: %s", ctx.task.id, exc)
+        log.append(f"清理空目录失败：{exc}")
+        cleaned = []
+    stats["cleaned_dirs"] = len(cleaned)
+    if cleaned:
+        log.append(f"清理被搬空的源目录 {len(cleaned)} 个（如 {cleaned[0]}）")
+
+
+def run_post_actions_stage(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    run: MonitorOrganizeRun,
+    items: list[MonitorOrganizePlanItem],
+    stats: dict[str, Any],
+    log: list[str],
+    skip_post_actions: bool,
+) -> None:
+    """Stage 4：STRM / NFO / 刷库 / 通知独立收口，保留 skip_post_actions 语义与 R2-21 先提交再执行保护。"""
+    if skip_post_actions:
+        stats["post_actions"] = {"skipped": "workflow_takeover"}
+        log.append("工作流已接管后置动作，本次跳过整理任务自带 STRM / NFO / 刷库 / 通知")
+        return
+
+    task = ctx.task
+    post_actions = parse_post_actions(task) if callable(parse_post_actions) else []
+    if stats["applied"]:
+        if "refresh" in post_actions and _load_refresh_config(task).get("plugin"):
+            log.append("后处理链已启用 refresh，跳过旧版 refresh_config 钩子以避免重复刷库")
+        else:
+            _run_refresh_hook(db, task, log)
+
+    if run_post_actions is None:
+        return
+
+    try:
+        # R2-21: 先把 apply 阶段的写入落库并释放 SQLite 写锁，避免后处理另开连接撞锁超时
+        run.stats_json = _json_dumps(stats)
+        run.log_text = "\n".join(log)[:200000]
+        if log:
+            run.message = "；".join(log[-3:])
+        db.commit()
+        summary = run_post_actions(db, task=task, run=run, items=items, log=log)
+        if isinstance(summary, dict) and summary:
+            stats["post_actions"] = summary
+            parts: list[str] = []
+            if isinstance(summary.get("strm"), dict):
+                s_res = summary["strm"]
+                parts.append(
+                    f"STRM 跳过({s_res.get('skipped')})"
+                    if s_res.get("skipped")
+                    else f"STRM {s_res.get('files', 0)}"
+                )
+            if isinstance(summary.get("nfo"), dict):
+                n_res = summary["nfo"]
+                parts.append(f"NFO 写入 {n_res.get('written', 0)}/跳过 {n_res.get('skipped', 0)}")
+            if isinstance(summary.get("refresh"), dict):
+                r_res = summary["refresh"]
+                parts.append(f"刷库 成功 {r_res.get('success', 0)}/失败 {r_res.get('failed', 0)}")
+            if isinstance(summary.get("notify"), dict):
+                parts.append(f"通知 {summary['notify'].get('sent', 0)}")
+            errs = summary.get("errors") or []
+            err_suffix = f"（异常 {len(errs)}）" if errs else ""
+            if parts:
+                log.append(f"后处理汇总：{' / '.join(parts)}{err_suffix}")
+        elif summary:
+            log.append(f"后处理汇总：{summary}")
+    except Exception as exc:  # 后处理失败只记日志，不影响本次 run 的落库结果
+        logger.warning("后处理失败 task=%s: %s", task.id, exc)
+        log.append(f"后处理失败：{exc}")
+
+
+def run_task(
+    db: Session,
+    task: MonitorOrganizeTask,
+    *,
+    mode: str | None = None,
+    trigger: str = "manual",
+    adapter: Any = None,
+    log_limit: int = 4000,
+    run: MonitorOrganizeRun | None = None,
+    lock_held: bool = False,
+    skip_post_actions: bool = False,
+) -> MonitorOrganizeRun:
+    """执行一次整理：4 阶段流水线（load_context → scan_and_plan → execute_plan → post_actions）。
+
+    传 `run` 时复用它（API 先建一条 running 记录、再由后台线程执行，见 start_run_async）。
+    """
+    source = db.get(MonitorSource, task.source_id) if task.source_id else None
+    if source is None:
+        raise MonitorOrganizeError("整理任务没有关联有效的监控源")
+
+    run_mode = (mode or (run.mode if run is not None else None) or task.mode or "dry_run").strip()
+    if run_mode not in ("dry_run", "apply"):
+        raise MonitorOrganizeError(f"不支持的模式：{run_mode}")
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    if run is None:
+        run = MonitorOrganizeRun(
+            task_id=task.id,
+            source_id=source.id,
+            mode=run_mode,
+            status="running",
+            trigger=trigger,
+            stats_json="{}",
+            log_text="",
+            started_at=now_naive,
+        )
+        db.add(run)
+        db.flush()
+    else:
+        run.mode = run_mode
+        run.status = "running"
+        run.started_at = run.started_at or now_naive
+        run.finished_at = None
+        run.stats_json = "{}"
+        run.log_text = ""
+        run.message = None
+
+    log: list[str] = []
+    stats = _init_run_stats()
     stop_event = acquire_task_lock(task.id, run.id, db=db) if not lock_held else _STOP_EVENTS.get(run.id)
     stopped = False
 
     try:
-        log.append(f"验证 TMDB 连通性：{'已开启' if task.use_tmdb else '已关闭'}")
-        ai_config = identify.ai_provider.load_ai_config(db)
-        log.append(f"AI 识别：{'可用' if (task.ai_enabled and ai_config.available) else '不可用（自动降级为规则+TMDB）'}")
+        ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
+        items, stopped = _run_scan_and_plan_stage(db, ctx, run=run, stop_event=stop_event, stats=stats, log=log)
 
-        if adapter is None:
-            try:
-                adapter = get_source_adapter(db, source)
-            except Exception as exc:  # 账号配置异常转成可读的运行期错误
-                raise MonitorOrganizeError(f"取网盘适配器失败：{exc}")
-        if adapter is None:
-            if scanner.is_local_source(source):
-                raise MonitorOrganizeError(f"本地目录源初始化失败：{source.dir_path}")
-            raise MonitorOrganizeError(f"取不到网盘账号适配器：{source.account_name}（适配器登录失败，稍后重试）")
-
-        is_local = scanner.is_local_source(source)
-        if is_local:
-            if not os.path.isdir(str(source.dir_path or "").strip()):
-                raise MonitorOrganizeError(f"本地监控目录不存在或不可访问：{source.dir_path}")
-            root_fid = str(source.dir_path or "").strip()
-        else:
-            root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
-            if not root_fid:
-                raise MonitorOrganizeError(f"监控目录不存在或无权访问：{source.dir_path}")
-
-        outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
-        stats["scanned_files"] = outcome.scanned_files
-        stats["new_files"] = len(outcome.new_files)
-        stats["changed_files"] = len(outcome.changed_files)
-        stats["dirs_scanned"] = outcome.dirs_scanned
-        stats["errors"].extend(outcome.errors)
-        log.append(
-            f"处理批次 #1: {source.dir_path} 发现 {outcome.scanned_files} 个媒体文件"
-            f"（累计扫描 {outcome.dirs_scanned} 目录 / {outcome.scanned_files} 文件）"
-        )
-        log.append(f"新增 {len(outcome.new_files)} 个、变化 {len(outcome.changed_files)} 个、未变 {outcome.unchanged} 个")
-
-        # 计划表要覆盖「当前还在源目录里的全部未落盘文件」，不能只看增量：
-        # 上次留成 needs_confirm/skipped 的文件，这次还得重新给出结论（否则计划会丢项）
-        todo = list(outcome.todo)
-        todo_ids = {id(record) for record in todo}
-        for record in outcome.seen:
-            if id(record) in todo_ids or (record.status or "") == "applied":
-                continue
-            todo.append(record)
-        todo.sort(key=lambda record: record.rel_path or "")
-        # F-061: 离线磁力目录/配置了 settle_scans 的监控源，仅让连续指纹稳定 >= settle_scans 的文件进计划
-        source_type_norm = str(getattr(source, "source_type", "account") or "account").strip().lower()
-        required_settle = int(getattr(source, "settle_scans", 0) or 0)
-        if source_type_norm == "offline" and required_settle <= 0:
-            required_settle = 2
-        stats.setdefault("waiting_settle", 0)
-        stats.setdefault("redundant_moved", 0)
-        stats.setdefault("redundant_failed", 0)
-        if required_settle > 0 and todo:
-            settled_todo: list[MonitorFileRecord] = []
-            waiting_cnt = 0
-            for rec in todo:
-                if int(getattr(rec, "stable_scans", 0) or 0) >= required_settle:
-                    settled_todo.append(rec)
-                else:
-                    waiting_cnt += 1
-            stats["waiting_settle"] = waiting_cnt
-            if waiting_cnt > 0:
-                log.append(f"等待停稳：{waiting_cnt} 个文件尚未连续稳定 {required_settle} 次（已跳过本轮计划）")
-                if source_type_norm == "offline":
-                    try:
-                        from app.services import operation_logs
-
-                        operation_logs.write_operation_log(
-                            db,
-                            module="offline",
-                            action="wait_settle",
-                            status="skipped",
-                            trigger="scan",
-                            target_type="monitor_source",
-                            target_id=str(source.id),
-                            target_name=source.name,
-                            summary=f"离线目录停稳等待：{waiting_cnt} 个文件未达 {required_settle} 次稳定阈值",
-                            detail={"waiting_settle": waiting_cnt, "required_settle": required_settle},
-                        )
-                    except Exception as exc:
-                        logger.debug("commit settled organize record failed: %s", exc)
-            todo = settled_todo
-        if task.max_works_per_run and len(todo) > task.max_works_per_run:
-            log.append(f"单次上限 {task.max_works_per_run} 个文件，本次处理前 {task.max_works_per_run} 个")
-            todo = todo[: task.max_works_per_run]
-
-        # 旧版单段默认规则先升级成多段目标（电影/外语电影、电视剧/综艺），用户改过的不动
-        classify.upgrade_legacy_defaults(db)
-        rules_by_type = classify.load_rules(db)  # {media_type: [CategoryRule, ...]}
-        templates = naming.resolve_templates(
-            db,
-            movie_dir_template=task.movie_dir_template,
-            tv_dir_template=task.tv_dir_template,
-            season_folder_template=task.season_folder_template,
-            movie_file_template=task.movie_rename_template,
-            tv_file_template=task.tv_rename_template,
-        )
-        identify_rules = naming.normalize_identify_rules(task.words_replace)
-        fallback_title = (task.name or source.name or "").strip()
-        target_root = (task.target_root or "").strip() or source.dir_path
-
-        # action_type=rename 是「原地改名」：不套分类规则、不用 target_root，目标目录恒为源文件所在目录
-        action_type = str(getattr(task, "action_type", "move") or "move").strip().lower()
-        if action_type not in ("move", "rename"):
-            action_type = "move"
-        # 目录布局：auto（默认）/ flat / source / keep_category，非法值回落 auto
-        layout = naming.normalize_dir_layout(getattr(task, "dir_layout", "auto"))
-        apply_root = str(source.dir_path or "").strip() if action_type == "rename" else target_root
-        log.append(f"整理方式：{'原地改名（不改目录结构）' if action_type == 'rename' else '移动+改名'}｜目录布局：{layout}")
-        dir_cache: dict[str, str] = {}
-
-        db.flush()  # 保证扫描器新插入的记录拿到主键，计划明细要引用 file_record_id
-        items: list[MonitorOrganizePlanItem] = []
-        groups: dict[tuple[str, str], list[MonitorOrganizePlanItem]] = {}
-        meta: dict[int, tuple[int, str]] = {}  # 计划项 → (体积, 更新时间)，同名择优要按它比大小
-        resolution_ranks: dict[int, int] = {}  # 计划项 → 分辨率优先级，洗版择优用
-        # 任务级开关：是否在文件名里输出「第N期」这段标签
-        period_tag = True if getattr(task, "period_tag", True) is None else bool(task.period_tag)
-
-        # 仅取 scan_root 最末级目录名作为「无标题散落文件」的兜底作品名，避免向上漂移到 /app/data/_selftest 等路径
-        root_leaf = os.path.basename(str(source.dir_path or "").rstrip("/\\"))
-        root_title = identify.work_title_from_parent(root_leaf)
-
-        # 加载该任务已锁定的人工覆盖（重新 plan 不被抹掉）
-        overrides_by_fid = _load_locked_overrides(db, task.id)
-        if overrides_by_fid:
-            log.append(f"已加载 {len(overrides_by_fid)} 条人工锁定覆盖")
-
-        # 第一遍：先识别 + 分类，把「作品组」和「期」确定下来（集号要整组一起分配才稳定）
-        # F-149：本次运行的综艺集号策略（任务级 > DB 配置 > 环境变量 > 默认 per_period）
-        variety_episode_mode = system_settings.get_variety_episode_mode(db)
-        _task_mode = str(getattr(task, "variety_episode_mode", "") or "").strip()
-        if _task_mode:
-            if _task_mode in episode_seq.VARIETY_EPISODE_MODES:
-                variety_episode_mode = _task_mode
-                log.append(f"综艺集号策略：{_task_mode}（任务级覆盖）")
-            else:
-                log.append(f"综艺集号策略：任务配置 {_task_mode!r} 非法，已回落全局 {variety_episode_mode}")
-        variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
-        if variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
-            log.append(f"综艺加更/衍生版策略：{variety_extra_policy}" + (f"（自定义词：{','.join(variety_extra_keywords)}）" if variety_extra_keywords else ""))
-        prepared: list[dict] = []
-        for record in todo:
-            if (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db):
-                stopped = True
-                log.append("收到停止请求，已中止识别阶段")
-                break
-            locked_ov = overrides_by_fid.get(str(record.fid))
-            if locked_ov is not None and locked_ov.skip:
-                prepared.append(
-                    {
-                        "record": record,
-                        "payload": None,
-                        "state": {"stage": "manual", "title": locked_ov.title or record.name, "reason": "人工跳过"},
-                        "media_type": locked_ov.media_type,
-                        "rule_reason": "人工覆盖",
-                        "category": locked_ov.category or "未分类",
-                        "category_dir": locked_ov.category or "未分类",
-                        "work_key": f"skip|{record.fid}",
-                        "episode_key": "",
-                        "sort": (0, 0, record.name),
-                        "seq": None,
-                        "key": None,
-                        "override": locked_ov,
-                    }
-                )
-                continue
-
-            # 仅当文件位于 scan_root 内的「真实作品子目录」时才把目录名作为强作品名；
-            # 散落文件（直接位于 scan_root 或 电影/电视剧/综艺 等分类目录下）先取文件名去噪标题，取不到才回落到 root_title / 任务名
-            parent_work_title = identify.work_title_from_parent(record.parent_rel or "", extra_skip=(root_leaf,) if root_leaf else ())
-            effective_fallback = root_title or fallback_title
-            payload = identify.identify_file(
-                db,
-                file_name=record.name,
-                parent_dir=record.parent_rel or "",
-                fallback_title=effective_fallback,
-                directory_title=parent_work_title,
-                path_hint=source.dir_path,
-                media_type_hint=(locked_ov.media_type if (locked_ov and locked_ov.media_type in ("movie", "tv")) else task.media_type),
-                use_tmdb=bool(task.use_tmdb),
-                ai_enabled=bool(task.ai_enabled),
-            )
-            state = payload.to_payload()
-            media_type = _decide_media_type(state, task.media_type)
-            details = payload.details
-
-            # 应用人工锁定覆盖（字段非空时优先于自动识别）
-            if locked_ov is not None:
-                if locked_ov.media_type in ("movie", "tv"):
-                    media_type = locked_ov.media_type
-                    state["media_type"] = media_type
-                if locked_ov.title:
-                    state["title"] = locked_ov.title
-                if locked_ov.year is not None:
-                    state["year"] = locked_ov.year
-                if locked_ov.season is not None:
-                    state["season"] = locked_ov.season
-                if locked_ov.episode is not None:
-                    state["episode"] = locked_ov.episode
-                if locked_ov.tmdb_id is not None:
-                    state["tmdb_id"] = locked_ov.tmdb_id
-                    ov_details = _fetch_override_tmdb_details(db, media_type=media_type, tmdb_id=locked_ov.tmdb_id)
-                    if ov_details:
-                        details = ov_details
-                state["stage"] = "manual"
-                state["is_pack"] = False
-                state["reason"] = f"人工校对锁定（{locked_ov.note}）" if locked_ov.note else "人工校对锁定"
-
-            # 路径强先验（一）：/综艺/、/电视剧/、/电影/ 这类目录直接定类型（未人工覆盖时生效）
-            if locked_ov is None or not locked_ov.media_type:
-                path_type = identify.media_type_from_path(source.dir_path, record.parent_rel or "")
-                if path_type and media_type != path_type:
-                    media_type = path_type
-            rules = rules_by_type.get(media_type or "", [])
-            rule = None
-            rule_reason = ""
-            if locked_ov is not None and locked_ov.category:
-                rule = classify.find_rule_by_name(rules, locked_ov.category)
-                rule_reason = "人工分类"
-            if rule is None:
-                # 路径强先验（二）：父路径里出现分类目录名（综艺/韩剧/国漫…）就按它分类，覆盖元数据
-                segments = classify.path_segments(source.dir_path, record.parent_rel or "")
-                rule = classify.match_rule_by_path(rules, segments)
-                rule_reason = "路径先验" if rule is not None else ""
-            if rule is None:
-                rule, rule_reason = classify.match_rule(rules, details)
-            # 没有 TMDB 元数据时（未配置 key / 查不到），综艺期数是强信号，直接兜到「综艺」
-            if locked_ov is None and payload.is_variety and (rule is None or not (rule.match_json or "").strip("{} ")):
-                variety_rule = classify.find_rule_by_name(rules, "综艺")
-                if variety_rule is not None:
-                    rule, rule_reason = variety_rule, "综艺期数兜底"
-            category = (locked_ov.category if (locked_ov and locked_ov.category and rule is None) else (rule.name if rule else "未分类"))
-            # 规则里的 target 才是落盘用的目录名（可能是多级，如「电视剧/综艺」）
-            category_dir = (rule.target or "").strip("/") if rule else category
-
-            # 已落库的稳定集号（读过就沿用，绝不重算）
-            existing_seq, existing_key = episode_seq.read_persisted(record.identified_json)
-            work_key = f"{media_type or 'unknown'}|{str(state.get('title') or parent_work_title or root_title or '')}"
-            prepared.append(
-                {
-                    "record": record,
-                    "payload": payload,
-                    "state": state,
-                    "media_type": media_type,
-                    "rule_reason": rule_reason,
-                    "category": category,
-                    "category_dir": category_dir,
-                    "parent_work_title": parent_work_title,
-                    "work_key": work_key,
-                    "episode_key": episode_seq.build_episode_key(state, mode=variety_episode_mode),
-                    "sort": episode_seq.build_sort_key(state, file_name=record.name),
-                    "seq": existing_seq,
-                    "key": existing_key,
-                    "override": locked_ov,
-                }
-            )
-
-        # R2-27 + R2-29: 同作品/同目录组级归一（防止 AI 逐文件标题不一致或偶发失败把同一季拆成多个目录）
-        _normalize_prepared_groups(prepared, log=log)
-
-        # 稳定集号：已落库的沿用；全新的一期取组内最大集号 +1（不重排已有文件）
-        seq_map = episode_seq.assign_sequences(
-            [
-                {
-                    "file_record_id": entry["record"].id,
-                    "work_key": entry["work_key"],
-                    "episode_key": entry["episode_key"],
-                    "sort": entry["sort"],
-                    "seq": entry["seq"],
-                    "key": entry["key"],
-                }
-                for entry in prepared
-            ]
-        )
-
-        # 第二遍：生成计划项并写回记录
-        # slot 模式同作品同季撞槽表（预载已持久化槽位，保证增量入库老文件集号零漂移）
-        used_slots: dict[tuple[str, int], set[int]] = {}
-        if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT:
-            for e0 in prepared:
-                if e0.get("media_type") != "tv":
-                    continue
-                persisted_s = _to_int(e0.get("seq"))
-                if persisted_s is not None and e0.get("key") and e0.get("key") == e0.get("episode_key"):
-                    sn0 = _to_int((e0.get("state") or {}).get("season")) or 1
-                    used_slots.setdefault((str(e0.get("work_key") or ""), sn0), set()).add(persisted_s)
-
-        for entry in prepared:
-            record = entry["record"]
-            payload = entry["payload"]
-            state = entry["state"]
-            media_type = entry["media_type"]
-            rule_reason = entry["rule_reason"]
-            category = entry["category"]
-            category_dir = entry["category_dir"]
-            locked_ov = entry.get("override")
-
-            if locked_ov is not None and locked_ov.skip:
-                item = MonitorOrganizePlanItem(
-                    run_id=run.id,
-                    file_record_id=record.id,
-                    fid=record.fid,
-                    origin_name=record.name,
-                    origin_path=applier.norm_join(source.dir_path, record.rel_path),
-                    action="skip",
-                    status="skipped",
-                    media_type=locked_ov.media_type or "",
-                    title=(locked_ov.title or record.name)[:500],
-                    year=locked_ov.year,
-                    season=locked_ov.season,
-                    episode=locked_ov.episode,
-                    tmdb_id=locked_ov.tmdb_id,
-                    category=category,
-                    identify_stage="manual",
-                    is_override=True,
-                    reason=f"人工已跳过（{locked_ov.note}）" if locked_ov.note else "人工已跳过/移出计划",
-                )
-                db.add(item)
-                items.append(item)
-                stats["skipped"] += 1
-                stats["overrides"] += 1
-                record.status = "skipped"
-                record.processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                continue
-
-            ep_seq, ep_key = seq_map.get(record.id, (None, entry["episode_key"]))
-            season_value = _to_int(state.get("season"))
-            episode_value = _to_int(state.get("episode"))
-            period_no = _to_int(state.get("period_no"))
-            date_period = _to_int(state.get("date_period"))
-            part_value = str(state.get("part") or "").strip()
-            version_tag_value = str(state.get("version_tag") or "").strip()
-            has_explicit_episode = bool(state.get("has_explicit_episode"))
-            is_slot_episode = False
-            # v2.38.4 (Issue #4): 综艺加更/衍生版策略（exclude 排除不入库 / season00 独立归入 Season 00 特别篇）
-            variety_extra_excluded_reason = ""
-            if media_type == "tv" and not state.get("is_pack") and locked_ov is None:
-                is_variety_candidate = (
-                    episode_seq.has_variety_slot_signal(state)
-                    or "综艺" in str(category or "")
-                    or "综艺" in str(category_dir or "")
-                )
-                if is_variety_candidate and variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
-                    is_extra_hit, matched_extra_kw = episode_seq.is_variety_extra_file(
-                        record.name,
-                        version_tag=version_tag_value,
-                        extra_keywords=variety_extra_keywords,
-                    )
-                    if is_extra_hit:
-                        if variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
-                            variety_extra_excluded_reason = f"综艺加更/衍生版按策略排除不入库（命中：{matched_extra_kw}）"
-                        elif variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SEASON00:
-                            state["original_season"] = season_value if (season_value is not None and season_value > 0) else 1
-                            state["variety_extra_special"] = True
-                            season_value = 0
-                            state["season"] = 0
-
-            # 集号口径：
-            # 1. 人工覆盖了 episode → 优先尊重人工值；
-            # 2. slot 模式且命中综艺特征 → 按「期号×100 + 档位偏移」计算 Emby 稳定槽位（同季撞槽顺延 +1），普通剧集零影响；
-            # 3. per_file 模式且命中综艺特征且 ep_seq 已分配 → 使用每文件独立顺延集号 ep_seq（修复旧版被 period_no 覆盖的 Bug）；
-            # 4. per_period / 普通剧集 → 保留显式集号/期号，完全无显式集号时回落到组内稳定连续序号 ep_seq。
-            if media_type == "tv" and not state.get("is_pack"):
-                if locked_ov is None or locked_ov.episode is None:
-                    has_variety_sig = episode_seq.has_variety_slot_signal(state)
-                    if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT and has_variety_sig:
-                        slot_sn = season_value if season_value is not None else 1
-                        slot_bucket = used_slots.setdefault((str(entry.get("work_key") or ""), slot_sn), set())
-                        persisted_slot = (
-                            _to_int(entry.get("seq"))
-                            if (entry.get("key") and entry.get("key") == entry.get("episode_key"))
-                            else None
-                        )
-                        if persisted_slot is not None:
-                            slot_val = persisted_slot
-                        else:
-                            slot_val = episode_seq.compute_variety_slot_episode(
-                                period_no=period_no,
-                                date_period=date_period,
-                                part=part_value,
-                                version_tag=version_tag_value,
-                            )
-                            if slot_val is not None:
-                                while slot_val in slot_bucket:
-                                    slot_val += 1
-                        if slot_val is not None:
-                            slot_bucket.add(slot_val)
-                            episode_value = slot_val
-                            ep_seq = slot_val
-                            is_slot_episode = True
-                            state["episode"] = slot_val
-                    elif variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_PER_FILE and has_variety_sig and ep_seq is not None:
-                        episode_value = ep_seq
-                        state["episode"] = ep_seq
-                    elif has_explicit_episode:
-                        if period_no:
-                            episode_value = period_no
-                        elif episode_value is None and date_period:
-                            episode_value = date_period
-                    else:
-                        if period_no:
-                            episode_value = period_no
-                        elif ep_seq is not None:
-                            episode_value = ep_seq
-                if episode_value is not None and season_value is None:
-                    season_value = 1
-                    state["season"] = 1
-
-            # 后缀固定顺序：第N期 → 版本词 → 上/下，避免同期多版本撞名（第 0 期先导片不拼「第0期」）
-            tags: list[str] = []
-            if period_tag and period_no is not None and period_no > 0:
-                tags.append(f"第{period_no}期")
-            if payload is not None:
-                tags.extend(identify.suffix_tags(payload))
-
-            plan = None
-            if state.get("title") and media_type:
-                plan = naming.build_name_plan(
-                    media_type=media_type,
-                    title=str(state["title"]),
-                    year=_to_int(state.get("year")),
-                    season=season_value,
-                    episode=episode_value,
-                    ext=_ext_of(record.name),
-                    category=category_dir,
-                    tmdb_id=state.get("tmdb_id"),
-                    templates=templates,
-                    identify_rules=identify_rules,
-                    suffix_tags=tags,
-                    period_no=period_no,
-                    part=part_value,
-                    variant=version_tag_value,
-                    slot_episode=is_slot_episode,
-                )
-
-            if locked_ov is not None:
-                needs_confirm = (
-                    not state.get("title")
-                    or media_type not in ("movie", "tv")
-                    or (media_type == "tv" and (season_value is None or episode_value is None))
-                )
-                confirm_reason = "人工覆盖信息不完整" if needs_confirm else ""
-            else:
-                needs_confirm, confirm_reason = _need_confirm(state, media_type)
-            if plan is None:
-                needs_confirm = True
-                confirm_reason = confirm_reason or "无法生成目标路径"
-
-            reason = "；".join(
-                text for text in (state.get("reason") or "", rule_reason, confirm_reason) if text
-            )
-            common: dict = dict(
-                run_id=run.id,
-                file_record_id=record.id,
-                fid=record.fid,
-                origin_name=record.name,
-                origin_path=applier.norm_join(source.dir_path, record.rel_path),
-                media_type=media_type or "",
-                title=str(state.get("title") or "")[:500],
-                year=_to_int(state.get("year")),
-                season=season_value,
-                episode=episode_value,
-                tmdb_id=_to_int(state.get("tmdb_id")),
-                identify_stage=str(state.get("stage") or "")[:16],
-                is_override=locked_ov is not None,
-            )
-            if locked_ov is not None:
-                stats["overrides"] += 1
-            if variety_extra_excluded_reason:
-                item = MonitorOrganizePlanItem(
-                    **common,
-                    action="none",
-                    status="skipped",
-                    category=category,
-                    reason=variety_extra_excluded_reason,
-                )
-            elif plan is not None:
-                # rename：目标目录 = 源文件所属目录（仍用「相对监控根」表示，执行时以源目录为基准）；
-                # 其它布局由 naming.derive_dir_parts 按 auto/flat/source/keep_category 推导
-                if action_type == "rename":
-                    rel_dir = (record.parent_rel or "").strip("/")
-                else:
-                    rel_dir = "/".join(
-                        naming.derive_dir_parts(
-                            layout=layout,
-                            category=category_dir,
-                            folder_name=plan.folder_name,
-                            season_folder=plan.season_folder,
-                            source_parent_rel=record.parent_rel or "",
-                        )
-                    )
-                item = MonitorOrganizePlanItem(
-                    **common,
-                    action="none" if needs_confirm else action_type,
-                    status="needs_confirm" if needs_confirm else "planned",
-                    category=category,
-                    target_dir=rel_dir,
-                    target_name=plan.file_name,
-                    reason=reason,
-                )
-            else:
-                item = MonitorOrganizePlanItem(
-                    **common,
-                    action="none",
-                    status="needs_confirm",
-                    reason=reason or "未识别",
-                )
-            db.add(item)
-            items.append(item)
-            meta[id(item)] = (int(record.size or 0), str(record.updated_at_raw or ""))
-            resolution_ranks[id(item)] = _resolution_rank(state.get("screen_size") or record.name)
-
-            group_label = (record.parent_rel or "").strip() if entry.get("parent_work_title") else f"#{state.get('title') or record.name}"
-            group_key = (media_type or "unknown", group_label)
-            groups.setdefault(group_key, []).append(item)
-
-            if needs_confirm:
-                stats["needs_confirm"] += 1
-            else:
-                stats["planned"] += 1
-
-            # identified_json 里合并写 episode_seq / episode_key，其它字段（tmdb_id/title/season）保持不动
-            identified_json = _json_dumps(state)
-            if ep_seq is not None:
-                identified_json = episode_seq.merge_persisted(identified_json, seq=ep_seq, key=ep_key)
-            if record is not None:
-                # 识别不出来的文件也必须留下状态，别让下次扫描把它静默丢掉
-                record.status = "needs_confirm" if needs_confirm else "planned"
-                record.identified_json = identified_json
-                record.plan_json = _json_dumps(
-                    {
-                        "category": category,
-                        "target_dir": item.target_dir,
-                        "target_name": item.target_name,
-                        "action": item.action,
-                        "needs_confirm": needs_confirm,
-                    }
-                )
-                record.dest_path = applier.norm_join(apply_root, item.target_dir, item.target_name) if plan else None
-                record.processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-
-
-        # 洗版择优：同作品同季同集的多个版本只留最优一个进 apply（dedupe_policy=keep_best）
-        _apply_dedupe_policy(
-            db,
-            task,
-            items,
-            meta=meta,
-            resolution_ranks=resolution_ranks,
-            stats=stats,
-            log=log,
-        )
-
-        # 同名不同 fid（夸克残留/秒传副本）会算出同一个目标路径：按体积大 → 更新时间新择优，其余标跳过
-        best_by_target: dict[str, MonitorOrganizePlanItem] = {}
-        for item in items:
-            if item.status != "planned":
-                continue
-            target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
-            current = best_by_target.get(target_key)
-            if current is None:
-                best_by_target[target_key] = item
-                continue
-            current_meta = meta.get(id(current), (0, ""))
-            item_meta = meta.get(id(item), (0, ""))
-            if item_meta > current_meta:
-                loser, winner = current, item
-                best_by_target[target_key] = item
-            else:
-                loser, winner = item, current
-            winner_size = meta.get(id(winner), (0, ""))[0]
-            loser.status = "skipped"
-            loser.action = "none"
-            loser.reason = ((loser.reason + "；") if loser.reason else "") + (
-                f"目标同名，按 fid 去重保留体积更大的 fid={winner.fid}（{winner_size} 字节）"
-            )
-            loser_record = db.get(MonitorFileRecord, loser.file_record_id) if loser.file_record_id else None
-            if loser_record is not None:
-                loser_record.status = "skipped"
-            stats["skipped"] += 1
-            stats["planned"] -= 1
-
-        # 质量预检查标记（unmatched / ambiguous / mismatch）
-        qc = _compute_quality_flags(items, use_tmdb=bool(task.use_tmdb))
-        stats["unmatched"] = qc["unmatched"]
-        stats["tmdb_unmatched"] = qc["unmatched"]
-        stats["unmatched_label"] = "TMDB 未匹配"
-        stats["ambiguous"] = qc["ambiguous"]
-        stats["mismatch"] = qc["mismatch"]
-        for warning_line in qc["warnings"]:
-            log.append(f"[预检查] {warning_line}")
-
-        db.flush()
-
-        # 统计按「作品」计：日志里有几个组，stats 就要对得上
-        movie_groups = sum(1 for kind, _ in groups if kind == "movie")
-        tv_groups = sum(1 for kind, _ in groups if kind == "tv")
-        stats["movies"] = movie_groups
-        stats["tv"] = tv_groups
-        stats["works"] = len(groups)
-        log.append(f"分组为 {len(groups)} 个作品（电影 {movie_groups} / 剧集 {tv_groups}）")
-        for (kind, dir_key), members in groups.items():
-            label = "电影" if kind == "movie" else ("剧集" if kind == "tv" else "未识别")
-            title_text = next((str(member.title) for member in members if member.title), "")
-            dir_text = "" if dir_key.startswith("#") else dir_key
-            log.append(f'组: {label}|目录="{dir_text}"|标题="{title_text}"|{len(members)}个文件')
-        if stats["needs_confirm"]:
-            log.append(f"待确认 {stats['needs_confirm']} 个文件（识别不出来或整季合集）")
-        log.append("生成完成")
-
-        # 执行阶段
         if stopped:
             log.append("已在执行前收到停止信号，跳过后续落盘")
-        elif dry_run:
+        elif ctx.dry_run:
             log.append("[dry-run] 只生成计划表，未对网盘做任何写操作")
         else:
-            # 同名不同 fid（夸克残留/秒传副本）会算出同一个目标路径：只让第一项落盘，其余标跳过
-            claimed: dict[str, MonitorOrganizePlanItem] = {}
-            # 本次真正被「移动」走的源目录：clean_empty_dirs 只清这些路径，绝不递归删别人目录
-            moved_source_dirs: list[str] = []
-            move_sidecars = bool(getattr(task, "move_sidecars", False))
-            sidecar_exts = applier.normalize_sidecar_exts(getattr(task, "sidecar_exts", None))
-            source_entries_cache: dict[str, list[dict[str, Any]]] = {}
-            from app.services.monitor_organize import redundant as redundant_service
-
-            redundant_cfg = redundant_service.parse_redundant_config(task)
-            effective_redundant_root = (
-                str(redundant_cfg.get("root") or applier.default_redundant_root(apply_root))
-                if (task.conflict_policy or "skip") == "redundant"
-                else None
-            )
-
-            # v2.37.1: 批量执行分盘写节流 + 连续失败熔断，防止大批量监控整理触发上游 429/风控
-            _apply_drive_type = str(getattr(source, "drive_type", "") or "").strip().lower()
-            _apply_pace_range = {
-                "115": (0.35, 0.60),
-                "quark": (0.20, 0.35),
-                "uc": (0.20, 0.35),
-                "cloud189": (0.12, 0.25),
-                "aliyun": (0.12, 0.25),
-            }.get(_apply_drive_type, (0.12, 0.25))
-            _consecutive_apply_failures = 0
-            _apply_circuit_limit = 10
-            _apply_ops_done = 0
-
-            for item in items:
-                if (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db):
-                    stopped = True
-                    log.append("收到停止请求，已中止剩余执行")
-                    break
-                if item.status != "planned":
-                    continue
-                if _consecutive_apply_failures >= _apply_circuit_limit:
-                    log.append(
-                        f"连续失败达 {_apply_circuit_limit} 次，触发监控整理风控熔断，已自动中止剩余项以保护网盘账号"
-                    )
-                    break
-                if _apply_ops_done > 0 and _apply_drive_type != "local" and os.getenv("XXM_TESTING") != "1":
-                    pace_s = random.uniform(*_apply_pace_range)
-                    if stop_event is not None:
-                        if stop_event.wait(pace_s):
-                            stopped = True
-                            log.append("收到停止请求，已中止剩余执行")
-                            break
-                    else:
-                        time.sleep(pace_s)
-                target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
-                force_redundant = item.action == "redundant"
-                if target_key in claimed and not force_redundant:
-                    if (task.conflict_policy or "skip") == "redundant" and effective_redundant_root:
-                        force_redundant = True
-                    else:
-                        item.status = "skipped"
-                        item.reason = (
-                            (item.reason + "；" if item.reason else "")
-                            + f"另一项 fid={claimed[target_key].fid} 也将生成同名文件，按 fid 去重跳过"
-                        )
-                        stats["skipped"] += 1
-                        continue
-                target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
-                src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
-                result = applier.execute_item(
-                    adapter,
-                    fid=item.fid,
-                    origin_name=item.origin_name,
-                    target_name=item.target_name or item.origin_name,
-                    rel_dir=item.target_dir or "",
-                    target_root=apply_root,
-                    conflict_policy=task.conflict_policy or "skip",
-                    dry_run=False,
-                    no_new_dirs=bool(task.no_new_dirs),
-                    dir_cache=dir_cache,
-                    in_place=action_type == "rename",
-                    source_size=src_size,
-                    redundant_root=effective_redundant_root,
-                    redundant_layout=str(redundant_cfg.get("layout") or "month"),
-                    redundant_task_name=task.name,
-                    dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
-                    force_redundant=force_redundant,
-                )
-                _apply_ops_done += 1
-                item.status = result.status
-                if result.status == "applied":
-                    claimed[target_key] = item
-                if result.dest_path:
-                    norm_root = apply_root.replace("\\", "/").rstrip("/")
-                    norm_dest = result.dest_path.replace("\\", "/")
-                    relative = norm_dest[len(norm_root):].lstrip("/") if norm_dest.startswith(norm_root) else ""
-                    item.target_dir = os.path.dirname(relative) or item.target_dir
-                if result.status == "unsupported":
-                    item.error = result.error or result.message or "该网盘不支持移动，请改用转存直落"
-                    if result.message:
-                        item.reason = (item.reason + "；" if item.reason else "") + result.message
-                    stats["unsupported"] = int(stats.get("unsupported", 0)) + 1
-                    stats["failed"] += 1
-                    _consecutive_apply_failures += 1
-                elif result.error:
-                    item.error = result.error
-                    stats["failed"] += 1
-                    _consecutive_apply_failures += 1
-                elif result.status == "applied":
-                    _consecutive_apply_failures = 0
-                    stats["applied"] += 1
-                    # 联动搬移/改名同目录的伴随字幕文件
-                    if move_sidecars and item.origin_path:
-                        src_dir = os.path.dirname(item.origin_path.replace("\\", "/"))
-                        sc_outcomes = applier.move_companion_sidecars(
-                            adapter,
-                            source_dir=src_dir,
-                            video_origin_name=item.origin_name,
-                            video_target_name=os.path.basename(result.dest_path) if result.dest_path else (item.target_name or item.origin_name),
-                            rel_dir=item.target_dir or "",
-                            target_root=apply_root,
-                            conflict_policy=task.conflict_policy or "skip",
-                            no_new_dirs=bool(task.no_new_dirs),
-                            dir_cache=dir_cache,
-                            in_place=action_type == "rename",
-                            exts=sidecar_exts,
-                            source_entries_cache=source_entries_cache,
-                        )
-                        moved_sc = sum(1 for sc in sc_outcomes if sc.status == "applied")
-                        if moved_sc:
-                            stats["sidecars_moved"] += moved_sc
-                    # rename 是原地改名，源目录没被搬空，不进清理清单
-                    if item.action != "rename" and item.origin_path:
-                        moved_source_dirs.append(os.path.dirname(item.origin_path.replace("\\", "/")))
-                elif result.status == "redundant":
-                    stats["redundant_moved"] = int(stats.get("redundant_moved", 0)) + 1
-                    if result.message:
-                        item.reason = (item.reason + "；" if item.reason else "") + result.message
-                    if item.origin_path:
-                        moved_source_dirs.append(os.path.dirname(item.origin_path.replace("\\", "/")))
-                    try:
-                        from app.services import operation_logs
-
-                        operation_logs.write_operation_log(
-                            db,
-                            module="organize_redundant",
-                            action="move",
-                            status="success",
-                            trigger="apply",
-                            target_type="file",
-                            target_id=str(item.fid),
-                            target_name=item.origin_name,
-                            summary=f"重复视频移入冗余区：{item.origin_name} → {result.dest_path}",
-                            detail={
-                                "task_id": int(task.id),
-                                "source_id": int(source.id),
-                                "account_name": source.account_name,
-                                "origin_name": item.origin_name,
-                                "src_path": item.origin_path or "",
-                                "src_fid": str(item.fid),
-                                "dst_fid": str(result.dest_fid or item.fid),
-                                "dst_path": result.dest_path or "",
-                                "redundant_root": effective_redundant_root or "/冗余",
-                                "size": int(src_size or 0),
-                            },
-                        )
-                    except Exception:
-                        logger.warning("写入冗余区台账失败", exc_info=True)
-                elif result.status == "needs_confirm":
-                    stats["needs_confirm"] += 1
-                    if result.message:
-                        item.reason = (item.reason + "；" if item.reason else "") + result.message
-                else:
-                    stats["skipped"] += 1
-                    if result.message:
-                        item.reason = (item.reason + "；" if item.reason else "") + result.message
-                if target_record is not None:
-                    if item.status == "applied":
-                        target_record.status = "applied"
-                        target_record.dest_path = result.dest_path
-                        target_record.processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    elif item.status == "redundant":
-                        target_record.status = "skipped"
-                        target_record.dest_path = result.dest_path
-                        target_record.processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    elif item.status == "needs_confirm":
-                        target_record.status = "needs_confirm"
-                    elif item.status in ("failed", "unsupported"):
-                        target_record.status = "failed"
-                        target_record.last_error = result.error or result.message
-            sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
-            redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
-            log.append(f"执行完成：成功 {stats['applied']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}{sidecar_msg}{redundant_msg}")
-
-            # 清理被搬空的源目录（可选）：自底向上，遇到非空立即停；失败只记日志
-            if not stopped and getattr(task, "clean_empty_dirs", False) and moved_source_dirs:
-                try:
-                    cleaned = applier.clean_empty_dirs(
-                        adapter,
-                        source_root=str(source.dir_path or "").strip(),
-                        dir_paths=moved_source_dirs,
-                        local=is_local,
-                    )
-                except Exception as exc:  # 清理失败不能影响 run 结果
-                    logger.warning("清理空目录异常 task=%s: %s", task.id, exc)
-                    log.append(f"清理空目录失败：{exc}")
-                    cleaned = []
-                stats["cleaned_dirs"] = len(cleaned)
-                if cleaned:
-                    log.append(f"清理被搬空的源目录 {len(cleaned)} 个（如 {cleaned[0]}）")
-
+            stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
             if not stopped:
-                if skip_post_actions:
-                    stats["post_actions"] = {"skipped": "workflow_takeover"}
-                    log.append("工作流已接管后置动作，本次跳过整理任务自带 STRM / NFO / 刷库 / 通知")
-                else:
-                    post_actions = parse_post_actions(task) if callable(parse_post_actions) else []
-                    if stats["applied"]:
-                        if "refresh" in post_actions and _load_refresh_config(task).get("plugin"):
-                            log.append("后处理链已启用 refresh，跳过旧版 refresh_config 钩子以避免重复刷库")
-                        else:
-                            _run_refresh_hook(db, task, log)
-
-                    # 后处理（STRM/NFO/刷库/通知）：模块由并行改动提供，未就绪时静默跳过
-                    if run_post_actions is not None:
-                        try:
-                            # R2-21: 先把 apply 阶段的写入落库并释放 SQLite 写锁，
-                            # 避免后处理（尤其 STRM 的 lsdir 定向刷新）通过 SessionLocal() 另开连接写库时撞锁超时。
-                            run.stats_json = _json_dumps(stats)
-                            run.log_text = "\n".join(log)[:200000]
-                            if log:
-                                run.message = "；".join(log[-3:])
-                            db.commit()
-                            summary = run_post_actions(db, task=task, run=run, items=items, log=log)
-                            if isinstance(summary, dict) and summary:
-                                stats["post_actions"] = summary
-                                parts: list[str] = []
-                                if isinstance(summary.get("strm"), dict):
-                                    s_res = summary["strm"]
-                                    parts.append(
-                                        f"STRM 跳过({s_res.get('skipped')})"
-                                        if s_res.get("skipped")
-                                        else f"STRM {s_res.get('files', 0)}"
-                                    )
-                                if isinstance(summary.get("nfo"), dict):
-                                    n_res = summary["nfo"]
-                                    parts.append(f"NFO 写入 {n_res.get('written', 0)}/跳过 {n_res.get('skipped', 0)}")
-                                if isinstance(summary.get("refresh"), dict):
-                                    r_res = summary["refresh"]
-                                    parts.append(f"刷库 成功 {r_res.get('success', 0)}/失败 {r_res.get('failed', 0)}")
-                                if isinstance(summary.get("notify"), dict):
-                                    parts.append(f"通知 {summary['notify'].get('sent', 0)}")
-                                errs = summary.get("errors") or []
-                                err_suffix = f"（异常 {len(errs)}）" if errs else ""
-                                if parts:
-                                    log.append(f"后处理汇总：{' / '.join(parts)}{err_suffix}")
-                            elif summary:
-                                log.append(f"后处理汇总：{summary}")
-                        except Exception as e:  # 后处理失败只记日志，不影响本次 run 的落库结果
-                            logger.warning("后处理失败 task=%s: %s", task.id, e)
-                            log.append(f"后处理失败：{e}")
+                run_post_actions_stage(
+                    db,
+                    ctx,
+                    run=run,
+                    items=items,
+                    stats=stats,
+                    log=log,
+                    skip_post_actions=skip_post_actions,
+                )
 
         if stopped:
             run.status = "stopped"
@@ -2021,9 +1763,10 @@ def run_task(
         else:
             run.status = "success" if not stats["failed"] else ("partial" if stats["applied"] or stats["planned"] else "failed")
             run.message = "；".join(log[-3:])
-        task.last_run_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        done_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        task.last_run_at = done_at
         task.last_error = None
-        source.last_scan_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        source.last_scan_at = done_at
         source.last_scan_summary = (
             f"扫描 {stats['scanned_files']} 文件 / 新增 {stats['new_files']} / 计划 {stats['planned']} / 待确认 {stats['needs_confirm']}"
         )
@@ -2046,14 +1789,12 @@ def run_task(
             release_task_lock(task.id, run.id, db=db)
 
     run.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    run.log_text = "\n".join(log)[: 200000] if log_limit > 200000 else "\n".join(log)[:200000]
+    run.log_text = "\n".join(log)[:200000] if log_limit > 200000 else "\n".join(log)[:200000]
     run.stats_json = _json_dumps(stats)
     db.flush()
-    # F-042: 监控整理异常失败时触发 organize_failed 模板通知（即使未走到 post_actions 阶段也能通知）
+
     if str(run.status or "") == "failed":
         try:
-            from app.services.notifications.sender import send_runtime as _send_runtime_notify
-
             _send_runtime_notify(
                 db,
                 f"媒体整理失败：{task.name}",

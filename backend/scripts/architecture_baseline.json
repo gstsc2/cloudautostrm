@@ -4,23 +4,20 @@
     "NO_SERVICE_IMPORT_API": {
       "extensions/runtime/task_scheduler.py": 1,
       "services/dl2_reverse_proxy.py": 1,
-      "services/selfcheck/checks.py": 1,
-      "services/telegram_bot/actions.py": 1
+      "services/selfcheck/checks.py": 1
     },
     "NO_ROUTE_RAW_THREAD": {
-      "api/routes/sync_tasks.py": 1,
-      "api/routes/tasks.py": 4
+      "api/routes/sync_tasks.py": 1
     },
     "NO_ROUTE_RAW_SESSION": {
       "api/routes/dl2.py": 2,
       "api/routes/drive_accounts.py": 1,
-      "api/routes/sync_tasks.py": 5,
-      "api/routes/tasks.py": 18
+      "api/routes/sync_tasks.py": 5
     }
   },
   "totals": {
-    "NO_SERVICE_IMPORT_API": 4,
-    "NO_ROUTE_RAW_THREAD": 5,
-    "NO_ROUTE_RAW_SESSION": 26
+    "NO_SERVICE_IMPORT_API": 3,
+    "NO_ROUTE_RAW_THREAD": 1,
+    "NO_ROUTE_RAW_SESSION": 8
   }
 }

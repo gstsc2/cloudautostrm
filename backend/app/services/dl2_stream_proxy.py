@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import logging
 import mimetypes
@@ -38,6 +38,9 @@ TAIL_CACHE_WINDOW_BYTES = 1 * 1024 * 1024  # 片尾 1 MiB 窗口
 MAX_SINGLE_CACHED_RANGE_BYTES = 2 * 1024 * 1024  # 单次 Range <= 2 MiB 才进内存块缓存
 STREAM_CHUNK_SIZE = 256 * 1024  # 256 KiB 零缓冲流式转发块
 DEFAULT_PROXY_WINDOW_MB = 8  # D-7 P0: 默认每段 8 MiB 有界窗口（夸克/UC CDN 满速区间）
+DEFAULT_PROXY_PARALLEL = 1  # 默认 1 保持单路串行兼容；>1 为可选多路并行有界 Range 预取（对全部反代驱动生效）
+MAX_PROXY_PARALLEL = 16
+_WINDOW_SHORT_READ_MAX_RETRIES = 3
 
 _PASS_THROUGH_RESP_HEADERS = (
     "content-type",
@@ -73,6 +76,18 @@ def get_proxy_window_bytes() -> int:
     return max(2, min(mb, 16)) * 1024 * 1024
 
 
+def get_proxy_parallel() -> int:
+    """可选多路并行有界 Range 预取并发度（默认 1 保持单路串行，范围 1–16，对全部反代驱动夸克/UC/光鸭生效）。"""
+    raw = os.getenv("DL2_PROXY_PARALLEL", str(DEFAULT_PROXY_PARALLEL))
+    try:
+        val = int(str(raw or DEFAULT_PROXY_PARALLEL).strip())
+    except ValueError:
+        val = DEFAULT_PROXY_PARALLEL
+    if val <= 1:
+        return 1
+    return min(val, MAX_PROXY_PARALLEL)
+
+
 @dataclass(slots=True)
 class _CachedRangeChunk:
     status_code: int
@@ -93,6 +108,8 @@ class _RangeBlockCache:
         self._proxied_requests = 0
         self._proxied_bytes = 0
         self._windowed_requests = 0
+        self._parallel_windows = 0
+        self._prefetch_bytes = 0
 
     def get(self, key: tuple[Any, ...]) -> _CachedRangeChunk | None:
         now = time.monotonic()
@@ -133,6 +150,11 @@ class _RangeBlockCache:
             if windowed:
                 self._windowed_requests += 1
 
+    def record_prefetch(self, nbytes: int) -> None:
+        with self._lock:
+            self._parallel_windows += 1
+            self._prefetch_bytes += max(0, int(nbytes))
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
@@ -157,6 +179,9 @@ class _RangeBlockCache:
                 "proxied_bytes": self._proxied_bytes,
                 "windowed_requests": self._windowed_requests,
                 "window_bytes": get_proxy_window_bytes(),
+                "proxy_parallel": get_proxy_parallel(),
+                "parallel_windows": self._parallel_windows,
+                "prefetch_bytes": self._prefetch_bytes,
             }
 
 
@@ -170,10 +195,15 @@ def _get_async_client() -> httpx.AsyncClient:
     global _async_client
     with _async_client_lock:
         if _async_client is None or _async_client.is_closed:
+            parallel = get_proxy_parallel()
             _async_client = httpx.AsyncClient(
                 follow_redirects=True,
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
-                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+                limits=httpx.Limits(
+                    max_connections=max(64, parallel * 16),
+                    max_keepalive_connections=max(32, parallel * 8),
+                    keepalive_expiry=60.0,
+                ),
             )
         return _async_client
 
@@ -253,6 +283,192 @@ def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
+def _record_windowed_proxy_metrics(drive_key: str, total_sent: int) -> None:
+    range_block_cache.record_proxied(total_sent, windowed=True)
+    if str(drive_key or "").strip().lower() == "quark" and total_sent > 0:
+        from app.services.dl2_redirect import dl2_stats
+
+        dl2_stats.record_quark_window_bytes(total_sent)
+
+
+async def _iter_parallel_windowed_segments(
+    *,
+    first_resp: httpx.Response,
+    r_start: int,
+    r_end: int,
+    target_end: int,
+    window_bytes: int,
+    parallel: int,
+    open_segment: Callable[..., Any],
+    drive_key: str,
+    clean_path: str,
+) -> AsyncIterator[bytes]:
+    """N 路并行有界 Range 预取 + 按 offset 严格升序输出（背压 + 断连立即取消释放全部连接）。"""
+    total_sent = 0
+    first_open = True
+    next_cursor = r_end + 1
+    inflight: deque[tuple[int, int, asyncio.Task[bytes | None]]] = deque()
+    current_task: asyncio.Task[bytes | None] | None = None
+
+    async def _fetch_window(win_start: int, win_end: int) -> bytes | None:
+        expected_len = win_end - win_start + 1
+        if expected_len <= 0:
+            return b""
+        buf = bytearray()
+        cur_start = win_start
+        short_reads = 0
+        try:
+            while len(buf) < expected_len:
+                seg_resp: httpx.Response | None = None
+                try:
+                    seg_resp = await open_segment(cur_start, win_end, allow_refresh=True)
+                    expected_statuses = (206,) if cur_start > 0 else (200, 206)
+                    if seg_resp.status_code not in expected_statuses:
+                        logger.warning(
+                            "dl2 parallel windowed segment status=%s drive=%s path=%s range=%s-%s",
+                            seg_resp.status_code,
+                            drive_key,
+                            clean_path[:120],
+                            cur_start,
+                            win_end,
+                        )
+                        return None
+                    if seg_resp.status_code == 206:
+                        seg_cr = _parse_content_range(seg_resp.headers.get("content-range"))
+                        if seg_cr is not None and seg_cr[0] != cur_start:
+                            logger.warning(
+                                "dl2 parallel content-range start mismatch expected=%s got=%s drive=%s path=%s",
+                                cur_start,
+                                seg_cr[0],
+                                drive_key,
+                                clean_path[:120],
+                            )
+                            return None
+                    seg_got = 0
+                    remaining = expected_len - len(buf)
+                    async for chunk in seg_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                        if not chunk:
+                            continue
+                        if len(chunk) > remaining:
+                            buf.extend(chunk[:remaining])
+                            seg_got += remaining
+                            remaining = 0
+                            break
+                        buf.extend(chunk)
+                        seg_got += len(chunk)
+                        remaining -= len(chunk)
+                        if remaining <= 0:
+                            break
+                finally:
+                    if seg_resp is not None:
+                        try:
+                            await seg_resp.aclose()
+                        except Exception as close_exc:
+                            logger.debug("dl2 parallel close seg_resp skipped: %s", close_exc)
+
+                if len(buf) >= expected_len:
+                    break
+                if seg_got <= 0:
+                    return None
+                short_reads += 1
+                if short_reads > _WINDOW_SHORT_READ_MAX_RETRIES:
+                    logger.warning(
+                        "dl2 parallel windowed short-read exhausted drive=%s path=%s range=%s-%s got=%s/%s",
+                        drive_key,
+                        clean_path[:120],
+                        win_start,
+                        win_end,
+                        len(buf),
+                        expected_len,
+                    )
+                    return None
+                cur_start = win_start + len(buf)
+
+            if buf:
+                range_block_cache.record_prefetch(len(buf))
+            return bytes(buf)
+        except asyncio.CancelledError:
+            raise
+        except Exception as seg_exc:
+            logger.warning(
+                "dl2 parallel windowed segment failed drive=%s path=%s range=%s-%s err=%s",
+                drive_key,
+                clean_path[:120],
+                win_start,
+                win_end,
+                seg_exc,
+            )
+            return None
+
+    def _refill() -> None:
+        nonlocal next_cursor
+        while len(inflight) < parallel and next_cursor <= target_end:
+            ws = next_cursor
+            we = min(ws + window_bytes - 1, target_end)
+            next_cursor = we + 1
+            inflight.append((ws, we, asyncio.create_task(_fetch_window(ws, we))))
+
+    try:
+        # 1) 立即并行启动后续 N 路预取，同时零缓冲流式输出首段（首帧零额外等待）
+        _refill()
+        seg_sent = 0
+        try:
+            async for chunk in first_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                if chunk:
+                    seg_sent += len(chunk)
+                    total_sent += len(chunk)
+                    yield chunk
+        finally:
+            first_open = False
+            await first_resp.aclose()
+
+        expected_first = r_end - r_start + 1
+        if seg_sent <= 0 or seg_sent < expected_first:
+            return
+
+        # 2) 按 offset 升序逐窗取出，按 256 KiB 分块回写客户端，每消费完 1 窗补发 1 窗（严格背压）
+        while inflight:
+            ws, we, task = inflight.popleft()
+            current_task = task
+            data = await task
+            current_task = None
+            if not data:
+                break
+            data_len = len(data)
+            view = memoryview(data)
+            for off in range(0, data_len, STREAM_CHUNK_SIZE):
+                piece = bytes(view[off : off + STREAM_CHUNK_SIZE])
+                total_sent += len(piece)
+                yield piece
+            del view, data
+            if data_len < (we - ws + 1):
+                break
+            _refill()
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if first_open:
+            try:
+                await first_resp.aclose()
+            except Exception as close_exc:
+                logger.debug("dl2 parallel close first_resp skipped: %s", close_exc)
+        pending: list[asyncio.Task[bytes | None]] = []
+        if current_task is not None and not current_task.done():
+            pending.append(current_task)
+        while inflight:
+            _, _, t = inflight.popleft()
+            if not t.done():
+                pending.append(t)
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError) as clean_exc:
+                logger.debug("dl2 parallel cancel wait ended: %s", clean_exc)
+        _record_windowed_proxy_metrics(drive_key, total_sent)
+
+
 async def _proxy_windowed_stream_response(
     *,
     client: httpx.AsyncClient,
@@ -268,9 +484,14 @@ async def _proxy_windowed_stream_response(
     on_auth_error: Any = None,
     refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
 ) -> Response:
-    """D-7 P0 核心：将无 Range / 开放式 Range / 超大 Range 改写为上游 8 MiB 有界窗口连续流式转发。"""
+    """D-7 P0 核心：将无 Range / 开放式 Range / 超大 Range 改写为上游 8 MiB 有界窗口连续流式转发（支持 N 路并行预取）。"""
     cur_url = upstream_url
     cur_base_headers = dict(base_headers)
+    refresh_lock = asyncio.Lock()
+    refresh_attempt_epoch = 0
+    last_refresh_ok = False
+    auth_error_reported_epoch = -1
+    parallel = get_proxy_parallel()
 
     first_end = start + window_bytes - 1
     if req_end is not None:
@@ -281,37 +502,81 @@ async def _proxy_windowed_stream_response(
         h["Range"] = f"bytes={s}-{e}"
         return h
 
+    def _report_auth_error_once(epoch: int) -> None:
+        nonlocal auth_error_reported_epoch
+        if not callable(on_auth_error):
+            return
+        if auth_error_reported_epoch == epoch:
+            return
+        auth_error_reported_epoch = epoch
+        on_auth_error()
+
     async def _open_segment(s: int, e: int, *, allow_refresh: bool = True) -> httpx.Response:
-        nonlocal cur_url, cur_base_headers
+        nonlocal cur_url, cur_base_headers, refresh_attempt_epoch, last_refresh_ok
+        seen_attempt = refresh_attempt_epoch
         req_obj = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
-        resp = await client.send(req_obj, stream=True)
-        if resp.status_code in (401, 403, 412):
-            if allow_refresh and callable(refresh_upstream):
+        resp: httpx.Response | None = await client.send(req_obj, stream=True)
+        retry_resp: httpx.Response | None = None
+        try:
+            if resp.status_code in (401, 403, 412):
+                if allow_refresh and callable(refresh_upstream):
+                    refreshed_ok = False
+                    try:
+                        async with refresh_lock:
+                            if refresh_attempt_epoch == seen_attempt:
+                                try:
+                                    new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
+                                except Exception as refresh_exc:
+                                    logger.warning(
+                                        "dl2 windowed proxy refresh upstream failed drive=%s path=%s err=%s",
+                                        drive_key,
+                                        clean_path[:120],
+                                        refresh_exc,
+                                    )
+                                    new_url, new_hdrs = "", ()
+                                refresh_attempt_epoch += 1
+                                if new_url:
+                                    cur_url = new_url
+                                    cur_base_headers = {k: v for k, v in new_hdrs if k and v}
+                                    last_refresh_ok = True
+                                else:
+                                    last_refresh_ok = False
+                            refreshed_ok = bool(last_refresh_ok and refresh_attempt_epoch > seen_attempt)
+                        if refreshed_ok:
+                            retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
+                            retry_resp = await client.send(retry_req, stream=True)
+                            # v2.38.2 P1-3: 新流成功建立后再关闭旧流，绝不在建连异常时返回已关流触发 StreamClosed
+                            old_resp = resp
+                            resp = None
+                            await old_resp.aclose()
+                            if retry_resp.status_code in (401, 403, 412):
+                                _report_auth_error_once(refresh_attempt_epoch)
+                            out_retry = retry_resp
+                            retry_resp = None
+                            return out_retry
+                    except Exception as retry_exc:
+                        logger.warning(
+                            "dl2 windowed proxy retry upstream failed drive=%s path=%s err=%s",
+                            drive_key,
+                            clean_path[:120],
+                            retry_exc,
+                        )
+                _report_auth_error_once(refresh_attempt_epoch)
+            out_resp = resp
+            resp = None
+            return out_resp
+        except BaseException:
+            if retry_resp is not None:
                 try:
-                    new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
-                    if new_url:
-                        next_base = {k: v for k, v in new_hdrs if k and v}
-                        retry_hdrs = dict(next_base)
-                        retry_hdrs["Range"] = f"bytes={s}-{e}"
-                        retry_req = client.build_request("GET", new_url, headers=retry_hdrs)
-                        retry_resp = await client.send(retry_req, stream=True)
-                        # v2.38.2 P1-3: 新流成功建立后再关闭旧流，绝不在建连异常时返回已关流触发 StreamClosed
-                        await resp.aclose()
-                        cur_url = new_url
-                        cur_base_headers = next_base
-                        if retry_resp.status_code in (401, 403, 412) and callable(on_auth_error):
-                            on_auth_error()
-                        return retry_resp
-                except Exception as refresh_exc:
-                    logger.warning(
-                        "dl2 windowed proxy refresh upstream failed drive=%s path=%s err=%s",
-                        drive_key,
-                        clean_path[:120],
-                        refresh_exc,
-                    )
-            if callable(on_auth_error):
-                on_auth_error()
-        return resp
+                    await retry_resp.aclose()
+                except Exception as close_exc:
+                    logger.debug("dl2 windowed close retry_resp on abort skipped: %s", close_exc)
+            if resp is not None:
+                try:
+                    await resp.aclose()
+                except Exception as close_exc:
+                    logger.debug("dl2 windowed close resp on abort skipped: %s", close_exc)
+            raise
 
     try:
         first_resp = await _open_segment(start, first_end, allow_refresh=True)
@@ -387,6 +652,24 @@ async def _proxy_windowed_stream_response(
     out_headers["X-DL2-Mode"] = "proxy"
     out_headers["X-DL2-Range-Cache"] = "windowed"
     out_headers["X-DL2-Window-MB"] = str(max(1, window_bytes // (1024 * 1024)))
+    if parallel > 1 and r_end < target_end:
+        out_headers["X-DL2-Parallel"] = str(parallel)
+        return StreamingResponse(
+            _iter_parallel_windowed_segments(
+                first_resp=first_resp,
+                r_start=r_start,
+                r_end=r_end,
+                target_end=target_end,
+                window_bytes=window_bytes,
+                parallel=parallel,
+                open_segment=_open_segment,
+                drive_key=drive_key,
+                clean_path=clean_path,
+            ),
+            status_code=client_status,
+            headers=out_headers,
+            media_type=out_headers.get("content-type"),
+        )
 
     async def _iter_windowed() -> AsyncIterator[bytes]:
         total_sent = 0
@@ -463,11 +746,7 @@ async def _proxy_windowed_stream_response(
                     await active_resp.aclose()
                 except Exception as close_exc:
                     logger.debug("dl2 windowed close active_resp skipped: %s", close_exc)
-            range_block_cache.record_proxied(total_sent, windowed=True)
-            if str(drive_key or "").strip().lower() == "quark" and total_sent > 0:
-                from app.services.dl2_redirect import dl2_stats
-
-                dl2_stats.record_quark_window_bytes(total_sent)
+            _record_windowed_proxy_metrics(drive_key, total_sent)
 
     return StreamingResponse(
         _iter_windowed(),

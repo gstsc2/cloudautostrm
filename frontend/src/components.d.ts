@@ -111,7 +111,6 @@ declare module 'vue' {
     Toaster: typeof import('./components/ui/toast/Toaster.vue')['default']
     ToggleSwitch: typeof import('./components/ui/toggle-switch/ToggleSwitch.vue')['default']
     TransferAndRenameSection: typeof import('./components/business/settings/system/TransferAndRenameSection.vue')['default']
-    TransferSection: typeof import('./components/business/settings/system/TransferSection.vue')['default']
     VarietyRenumberPanel: typeof import('./components/business/tools/VarietyRenumberPanel.vue')['default']
     WebPushCard: typeof import('./components/business/settings/WebPushCard.vue')['default']
   }

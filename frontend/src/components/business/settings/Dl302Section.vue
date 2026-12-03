@@ -360,6 +360,7 @@ const form = reactive({
   auto_balance: false,
   cas_root_dir: '',
   cas_workers: 4,
+  copy_download_mode: '0' as '0' | '1',
   dl2_strm_drives: ['cloud189'] as string[],
   dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart',
   dl2_prefer_cached_account: true,
@@ -515,6 +516,7 @@ function applyConfig(data: DL302Config) {
   form.auto_balance = Boolean(data.auto_balance)
   form.cas_root_dir = String(data.cas_root_dir || '')
   form.cas_workers = Number(data.cas_workers) > 0 ? Number(data.cas_workers) : 4
+  form.copy_download_mode = data.copy_download_mode === '1' ? '1' : '0'
   form.dl2_strm_drives = Array.isArray(data.dl2_strm_drives) ? [...data.dl2_strm_drives] : ['cloud189']
   form.dl2_route_strategy =
     data.dl2_route_strategy === 'weighted_rr' || data.dl2_route_strategy === 'smart'
@@ -879,6 +881,7 @@ async function saveCas() {
     const data = await patchDL302Config({
       cas_root_dir: form.cas_root_dir ? form.cas_root_dir.trim() : null,
       cas_workers: Number(form.cas_workers) > 0 ? Number(form.cas_workers) : 4,
+      copy_download_mode: form.copy_download_mode,
     })
     applyConfig(data)
     toast.success('CAS 设置已保存')
@@ -1331,7 +1334,7 @@ onBeforeUnmount(() => {
               参数说明
             </a>
           </template>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
               <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 文件生成目录</label>
               <Input v-model="form.cas_root_dir" placeholder="/cas" :disabled="!canWrite" />
@@ -1341,6 +1344,30 @@ onBeforeUnmount(() => {
               <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 并发 Worker</label>
               <Input v-model="form.cas_workers" type="number" placeholder="4" :disabled="!canWrite" />
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">并发数（1-32），与复制任务独立，默认 4。</p>
+            </div>
+            <div>
+              <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 复制下载模式</label>
+              <div class="mp-tabs flex w-full">
+                <button
+                  type="button"
+                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                  :class="form.copy_download_mode === '0' ? 'mp-tab--active' : ''"
+                  :disabled="!canWrite"
+                  @click="form.copy_download_mode = '0'"
+                >
+                  流式（边下边传）
+                </button>
+                <button
+                  type="button"
+                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                  :class="form.copy_download_mode === '1' ? 'mp-tab--active' : ''"
+                  :disabled="!canWrite"
+                  @click="form.copy_download_mode = '1'"
+                >
+                  下载（先下后传）
+                </button>
+              </div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">CAS 跨盘复制任务的下载传输方式（0=流式 / 1=先下载再上传）。</p>
             </div>
           </div>
           <div v-if="legacyCasResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-3 text-xs space-y-1">

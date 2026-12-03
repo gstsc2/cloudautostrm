@@ -64,6 +64,15 @@ const statusTone = computed(() => {
 
 const isEnded = computed(() => props.task.tmdb_is_ended === true || props.task.extra?.ended === true)
 
+const isMovie = computed(() => {
+  const mediaType = String(
+    props.task.tmdb_media_type || props.task.extra?.media_type || props.task.extra?.tmdb_media_type || '',
+  )
+    .trim()
+    .toLowerCase()
+  return mediaType === 'movie'
+})
+
 /** 除当前主链接外的其它分享链接数量（每次运行均会逐条转存） */
 const backupLinkCount = computed(() => {
   const links = props.task.shareurls || []
@@ -263,7 +272,7 @@ async function handleAutoSearchNow() {
         <span v-if="progress.reason" class="drama-card__reason truncate">{{ progress.reason }}</span>
       </div>
     </div>
-    <div v-else class="glass-inset drama-card__progress drama-card__progress--empty">
+    <div v-else-if="!isMovie" class="glass-inset drama-card__progress drama-card__progress--empty">
       <span class="pill pill--muted">未关联剧集</span>
       <span class="drama-card__hint">关联 TMDB 剧集后可显示更新进度</span>
     </div>
@@ -628,6 +637,7 @@ async function handleAutoSearchNow() {
 }
 
 .drama-card__foot {
+  margin-top: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;

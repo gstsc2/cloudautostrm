@@ -268,8 +268,8 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
             "id": target_id,
             "name": str(item.get("name") or "").strip(),
             "type": str(item.get("type") or "generic").strip(),
-            "target_url": str(item.get("target_url") or "").strip(),
-            "listen_addr": str(item.get("listen_addr") or "").strip(),
+            "target_url": str(item.get("target_url") or item.get("url") or "").strip(),
+            "listen_addr": _normalize_proxy_listen_addr(item.get("listen_addr"), item.get("listen_port")),
             "path_offset": int(item.get("path_offset") or 0),
             "enabled": bool(item.get("enabled", True)),
         })
@@ -295,19 +295,19 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         target_type = str(item.get("type") or "generic").strip().lower()
         if target_type not in DL302_PROXY_TARGET_TYPES:
             raise bad_request("DL302_PROXY_TARGET_TYPE_INVALID", f"反代目标类型不合法: {target_type}")
-        target_url = str(item.get("target_url") or "").strip()
+        target_url = str(item.get("target_url") or item.get("url") or "").strip()
         if target_url:
             parsed = urlparse(target_url)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise bad_request("DL302_PROXY_TARGET_URL_INVALID", f"反代目标地址不合法: {target_url}")
-        listen_addr = str(item.get("listen_addr") or "").strip()
+        listen_addr = _normalize_proxy_listen_addr(item.get("listen_addr"), item.get("listen_port"))
         if not listen_addr:
             raise bad_request("DL302_PROXY_TARGET_LISTEN_ADDR_EMPTY", "反代目标监听地址不能为空")
-        # Auto-prepend colon if user only entered a port number.
         if listen_addr.isdigit():
             listen_addr = ":" + listen_addr
         elif not listen_addr.startswith(":") and ":" not in listen_addr:
             listen_addr = ":" + listen_addr
+        _validate_proxy_target_listen_addr(listen_addr)
         if listen_addr in seen_addrs:
             raise bad_request("DL302_PROXY_TARGET_LISTEN_ADDR_DUPLICATE", f"反代目标监听地址重复: {listen_addr}")
         seen_addrs.add(listen_addr)
@@ -954,3 +954,30 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
 
 def supported_dl302_drive_types() -> tuple[str, ...]:
     return tuple(DL302_SUPPORTED_DRIVE_TYPES)
+
+
+def _normalize_proxy_listen_addr(raw_addr: object, raw_port: object = None) -> str:
+    addr = str(raw_addr or "").strip()
+    if not addr and raw_port is not None and str(raw_port).strip():
+        port_text = str(raw_port).strip()
+        addr = f":{port_text}" if port_text.isdigit() else port_text
+    elif addr.isdigit():
+        addr = f":{addr}"
+    return addr
+
+
+def _validate_proxy_target_listen_addr(listen_addr: str) -> None:
+    """保存阶段即拦截非法端口（非 1024-65535）与保留端口（5115/8000），避免推迟到 reload 才跳过。"""
+    from app.services.dl2_reverse_proxy import _RESERVED_PORTS, parse_proxy_target_listen_addr
+
+    _host, port = parse_proxy_target_listen_addr({"listen_addr": listen_addr, "enabled": True})
+    if port < 1024 or port > 65535:
+        raise bad_request(
+            "DL302_PROXY_TARGET_LISTEN_ADDR_INVALID",
+            f"反代目标监听端口不合法（需为 1024-65535）: {listen_addr}",
+        )
+    if port in _RESERVED_PORTS:
+        raise bad_request(
+            "DL302_PROXY_TARGET_LISTEN_ADDR_INVALID",
+            f"反代目标监听端口与内置服务保留端口冲突（5115/8000）: {listen_addr}",
+        )

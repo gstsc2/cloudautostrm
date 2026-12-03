@@ -301,10 +301,10 @@ _CLOUD139_MAX_INIT_PARTS = 100
 
 
 def _build_cloud139_part_infos(file_size: int) -> list[dict[str, Any]]:
-    """按移动云盘个人云 /hcy/file/create 协议构造分片元数据（对齐 OpenList drivers/139）。"""
+    """按移动云盘个人云 /hcy/file/create 协议构造分片元数据（严格对齐 OpenList drivers/139 PartInfo 结构）。"""
     size = max(0, int(file_size or 0))
     if size == 0:
-        return [{"partNumber": 1, "partSize": 0, "start": 0, "end": 0, "parallelHashCtx": {"partOffset": 0}}]
+        return [{"partNumber": 1, "partSize": 0, "parallelHashCtx": {"partOffset": 0}}]
     part_size = _CLOUD139_PART_SIZE_LARGE if size > _CLOUD139_LARGE_FILE_THRESHOLD else _CLOUD139_PART_SIZE_SMALL
     parts: list[dict[str, Any]] = []
     offset = 0
@@ -315,8 +315,6 @@ def _build_cloud139_part_infos(file_size: int) -> list[dict[str, Any]]:
             {
                 "partNumber": part_no,
                 "partSize": cur_size,
-                "start": offset,
-                "end": offset + cur_size,
                 "parallelHashCtx": {"partOffset": offset},
             }
         )
@@ -356,8 +354,8 @@ def _rapid_cloud139(
         "fileRenameMode": "auto_rename",
         "contentHash": hashes.sha256.lower(),
         "contentHashAlgorithm": "SHA256",
-        "contentType": "application/oct-stream",
-        "parallelUpload": True,
+        "contentType": "application/octet-stream",
+        "parallelUpload": False,
         "partInfos": part_infos,
     }
     try:

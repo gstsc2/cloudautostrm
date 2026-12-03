@@ -5,6 +5,49 @@
 
 ---
 
+## [v2.39.7] - 2026-12-03（增量审计 4 项 Major + 4 项 Minor 全面收口：并行预取断连零泄漏/防刷链惊群/短读续拉 + 旧 CAS 迁移直达缓存与报错透出 + 反代 Content-Length/并发锁与探针降级，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删）。
+>
+> **4 项 Major 修复**：
+> 1. **[Major-1] 并行预取取消刷链连接防泄漏**：[dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) `_open_segment()` 将 401/403/412 刷链与重试逻辑整体纳入 `try ... except BaseException:` 保护，客户端断连/seek 抛出 `asyncio.CancelledError` 时确保立即 `aclose()` 尚未移交的 `resp` / `retry_resp`，消除连接泄漏。
+> 2. **[Major-2] 刷链失败单飞防惊群与防冷却误扣**：`_open_segment()` 在 `refresh_lock` 内引入 `refresh_attempt_epoch` 与 `last_refresh_ok`（无论成功或失败均推进 epoch），同批并发任务遇 401/403/412 且刷链失败时其余等待协程直接短路退出，且经 `_report_auth_error_once()` 仅上报一次 `on_auth_error()`，避免 N 路抖动瞬间打穿连续 3 次冷却阈值。
+> 3. **[Major-3] 窗内短读自动续拉 + `Content-Range` 与字节上限校验**：`_fetch_window()` 补齐有限次（最多 3 次）窗内剩余区间续拉循环，避免 CDN 提前收流触发提前 EOF 断播；同时严格校验 206 `Content-Range` 起始偏移匹配当前请求起点，并按 `win_end - win_start + 1` 硬截断单窗缓冲上限。
+> 4. **[Major-4] 旧 CAS 迁移直达已知缓存并杜绝下载异常伪报 `not_found`**：[native_cas.py](./backend/app/services/native_cas.py) `migrate_legacy_casx_files()` 直接把 `(account_id, fid, full_path)` 传入 `resolve_or_convert_legacy_cas_from_cloud()` 避免剥离 `cas/` 后二次查缓存失配；`_download_small_cloud_cas_bytes()` 同步补齐 `/{cas_root_dir}/{norm}` 候选路径兜底，并严格区分「缓存未命中（`not_found`）」与「侧车下载失败（`download_failed`，透出真实 HTTP 状态码或异常原因）」。
+>
+> **4 项 Minor 与线上影视发现修复收口**：
+> 5. **[Minor-1] 反代未压缩 `HEAD`/`206` 保留 `Content-Length`**：[dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py) 仅在上游响应含 `content-encoding` 或 `transfer-encoding: chunked` 时剥离 `content-length`，其余未压缩透传响应原样保留 `Content-Length`。
+> 6. **[Minor-2] 反代并发状态锁与保存期端口拦截**：`_STATE_LOCK` 升为 `threading.RLock()`，`get_reverse_proxy_status()` 加锁快照避免并发 `reload` 竞态，`_serve_one()` 回写状态前核对 `info.get("server") is server_obj`；[dl302_settings.py](./backend/app/services/dl302_settings.py) `validate_proxy_targets()` 兼容旧 `url`/`listen_port` 入参，并在保存阶段拦截越界端口与内置保留端口 `5115`/`8000`（新增注册错误码 `DL302_PROXY_TARGET_LISTEN_ADDR_INVALID`）。
+> 7. **[Minor-3] 实事求是口径与峰值内存/响应头细节**：明确 `DL2_PROXY_PARALLEL` 默认 `1` 保持纯串行、`>1` 为实验性可选多路并行有界 Range 预取且对全部反代驱动（夸克/UC/光鸭）生效（NAS 实机高并发压测按需开启验证）；`_iter_parallel_windowed_segments()` 先释放 `view`/`data` 再 `_refill()` 严格收紧峰值内存；单窗已覆盖 `target_end` 时（0 并行任务）不输出 `X-DL2-Parallel` 头。
+> 8. **[Minor-4] 探针如实反映反代异常**：[health.py](./backend/app/api/routes/health.py) `/api/health/probes` `dl302` 探针在 `REVERSE_PROXY_302_ENABLED=1` 时改为统计 `listening=True` 真实端口数，并在存在 `last_error` 时如实标记降级与原因。
+> 9. **修复「影视发现」豆瓣电影榜空海报/仅 3 条兜底数据**：豆瓣上游 `rexxar/api/v2/subject/recent_hot/movie` 接口现已返回空列表，导致页面落入 3 条无海报模拟数据；[douban_client.py](./backend/app/thirdparty/douban_client.py) 现自动回退至豆瓣官方 `movie/recommend` 与 `subject_collection`（`movie_showing`/`movie_top250`），兼容提取 `pic` / `cover.url` 与 `card_subtitle` 年份并过滤广告卡，同步消除 1 处静默 `except`（`swallow_baseline` 由 `220` 净降至 `219`）。
+> 10. **手机端系统设置二级分组对齐**：[SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 手机端不再将 9 个设置项全铺成多行胶囊，改为与网页端一致的两级分类（顶行 3 大分组「识别与规则 / 通知与搜索 / 网络与系统」分段栏 + 次行当前分组子项横向胶囊，搜索态仍按分组展示匹配结果）。
+>
+> **验证基线**：在 [test_three_issues_proxy_parallel_cas139.py](./backend/tests/test_three_issues_proxy_parallel_cas139.py) 新增 6 条回归单测覆盖全部 Major-1..4 与 Minor-1..4，11 个关联 pytest 套件 `77/77` 全绿；5 道静态门禁 0 报错（`SWALLOW_BASELINE_OK 220/220 new=0`、`CROSS_MODULE_CALLS_OK 0 issues`、`ERROR_CATALOG_OK missing=0`、`ARCHITECTURE_BOUNDS_OK`）；OpenAPI `413` 路由零增删。
+
+---
+
+## [v2.39.6] - 2026-12-03（后端架构重构 Batch C3+C1 + 反代 8097/流式并行预取/移动 139 秒传 3 项修复提速 + 前端「方案 A」归位与电影卡降噪，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由，Schema 零破坏）。
+>
+> **后端架构重构 Batch C（C3 + C1）与审计 Minor 收口**：
+> 1. **监控整理流水线 4 阶段拆解（方案 C3）**：新增纯逻辑规划模块 [planner.py](./backend/app/services/monitor_organize/planner.py)（无 DB 依赖可直接单测），将 [runner.py](./backend/app/services/monitor_organize/runner.py) 1,008 行 `run_task()` 拆解为 `load_context` → `_run_scan_and_plan_stage` → `execute_plan` → `run_post_actions_stage`（缩至 127 行，统一 LF 换行并对齐 `execute_plan` 分批 `db.flush()` + R2-21 后处理前 `db.commit()` 事务边界注释）；顺手修复 `variety_extra_policy="exclude"` 决策精确计入 `stats["skipped"]`、`record.status="skipped"` 与 `dest_path=None`（Minor-1）。
+> 2. **追剧路由瘦身与反向依赖消除（方案 C1）**：[api/routes/tasks.py](./backend/app/api/routes/tasks.py) 由 2,584 行拆薄至 **506 行**，业务下沉至 3 个独立 Service：[task_share_preview.py](./backend/app/services/task_share_preview.py)、[task_stream_runner.py](./backend/app/services/task_stream_runner.py)（内部短事务统一走 `session_scope(bind=..., auto_commit=False)`）与 [task_drama_ops.py](./backend/app/services/task_drama_ops.py)，清零 `tasks.py` 全部 4 处裸线程与 18 处裸 `SessionLocal()`；[telegram_bot/actions.py](./backend/app/services/telegram_bot/actions.py) 改调 `task_share_preview` 消除反向导入，并向下锁死 [architecture_baseline.json](./backend/scripts/architecture_baseline.json)（`NO_SERVICE_IMPORT_API: 4→3`、`NO_ROUTE_RAW_THREAD: 5→1`、`NO_ROUTE_RAW_SESSION: 26→8`）。
+>
+> **播放通道与 139 CAS 秒传 3 项线上修复/提速**：
+> 3. **可选反代 8097 修复**：[dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py) 响应侧 `_HOP_BY_HOP` 剥离 `content-encoding`（解决 `httpx` 自动解压后仍透传 `Content-Encoding: gzip` 导致 yamby 等客户端报 `0x7b22 != 0x1f8b`）；加固 `_stop_all_locked()`（`timeout_graceful_shutdown=2` + `force_exit` + 底层 socket 释放轮询）保证连续 `reload_reverse_proxy()` 幂等；与 [dl302_settings.py](./backend/app/services/dl302_settings.py) 统一规整 `proxy_targets` 为 `target_url` + `listen_addr`（兼容读旧 `url` / `listen_port`）。
+> 4. **流式反代多路并行有界 Range 预取（实验性可选）**：[dl2_stream_proxy.py](./backend/app/services/dl2_stream_proxy.py) 新增 `DL2_PROXY_PARALLEL`（默认 `1` 保持纯串行兼容，`>1` 为可选并行预取且对全部反代驱动夸克/UC/光鸭生效），采用滑动窗口 N 路并发预取 + 严格 FIFO 按 offset 升序分块输出 + 背压控制；[dl2_redirect.py](./backend/app/services/dl2_redirect.py) `/api/dl2/stats` 新增 `parallel_windows` 与 `prefetch_bytes` 实时计数（并行取消泄漏/刷链惊群/短读续拉已于 `v2.39.7` 收口修复）。
+> 5. **移动 139 旧版 CAS 秒传协议修复**：[cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) 严格对齐官方 OpenList `drivers/139` 实现，修正 `/hcy/file/create` 的 `contentType="application/octet-stream"`、`parallelUpload=False` 并移除 `partInfos` 中非协议字段 `start`/`end`。
+>
+> **前端交互与功能归位（方案 A + 电影订阅降噪）**：
+> 6. **「方案 A」功能归位与孤儿清理**：[SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 与 [TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue) 精简冗余二级 Tab 改为「重命名正则规则」（旧 `?section=transfer` 自动跳转并删除零引用孤儿 `TransferSection.vue`）；[TasksPage.vue](./frontend/src/pages/TasksPage.vue) 全局策略栏直接接入「跳过已转存历史」开关；[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue)「CAS 设置」接入 `CAS 复制下载模式（流式/下载）`；同步更新 [MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue) 与 [CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue) 深链。
+> 7. **电影订阅卡片降噪**：[TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue) 对电影类订阅（`tmdb_media_type === 'movie'`）隐藏「未关联剧集 · 关联 TMDB 剧集后可显示更新进度」占位条并保持底部操作栏对齐。
+>
+> **验证基线**：新增 [test_monitor_organize_planner.py](./backend/tests/test_monitor_organize_planner.py) 与 [test_three_issues_proxy_parallel_cas139.py](./backend/tests/test_three_issues_proxy_parallel_cas139.py)，全部 5 道静态门禁 0 报错（`SWALLOW_BASELINE_OK 220/220`、`CROSS_MODULE_CALLS_OK 0 issues`、`ARCHITECTURE_BOUNDS_OK`）、OpenAPI 413 路由 Schema SHA-256 逐字节零回归、关联 pytest 全绿、`corepack pnpm build`（含 `vue-tsc`）0 报错。
+
+---
+
 ## [v2.39.5] - 2026-12-03（后端架构重构 Batch A+B 底座与统一后台作业引擎 + 审计二轮收口 + 前端工作流编排归位「整理」，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI 413 路由，Schema 零破坏）。

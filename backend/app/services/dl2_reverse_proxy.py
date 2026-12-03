@@ -37,14 +37,18 @@ _EMBY_STREAM_RE = re.compile(
     re.IGNORECASE,
 )
 _STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
-_HOP_BY_HOP = frozenset({
+_REQ_HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
 })
+# httpx 默认自动解压 gzip/deflate/br，转发压缩响应时必须同步剥离 content-encoding 与 content-length；
+# 未压缩的 HEAD / 206 透传响应则保留 Content-Length（仅剥离 _RESP_UNCOMPRESSED_HOP_BY_HOP）。
+_HOP_BY_HOP = _REQ_HOP_BY_HOP | frozenset({"content-encoding"})
+_RESP_UNCOMPRESSED_HOP_BY_HOP = _HOP_BY_HOP - frozenset({"content-length"})
 _RESERVED_PORTS = frozenset({5115, 8000})
 MAX_REVERSE_PROXY_BODY_BYTES = 50 * 1024 * 1024  # 50 MiB 请求体上限，防止大 POST OOM
 
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
 _LOOP: asyncio.AbstractEventLoop | None = None
 _THREAD: threading.Thread | None = None
 _SERVERS: dict[int, dict[str, Any]] = {}
@@ -121,8 +125,9 @@ def _extract_emby_token(request: Request) -> str:
 
 
 def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starlette:
-    target_url = str(target.get("url") or target.get("target_url") or "").strip().rstrip("/")
-    target_type = str(target.get("type") or "generic").strip().lower()
+    norm = normalize_proxy_target(target)
+    target_url = str(norm.get("target_url") or "").strip().rstrip("/")
+    target_type = str(norm.get("type") or "generic").strip().lower()
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0),
         follow_redirects=False,
@@ -209,7 +214,7 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
 
         fwd_headers = {
             k: v for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP
+            if k.lower() not in _REQ_HOP_BY_HOP
         }
         body: bytes | None = None
         if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
@@ -231,9 +236,12 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
             logger.warning("reverse_proxy upstream error target=%s err=%s", target_url, exc)
             return Response(content=f"Bad Gateway: {type(exc).__name__}", status_code=502)
 
+        has_ce = bool(str(up_resp.headers.get("content-encoding") or "").strip())
+        is_chunked = "chunked" in str(up_resp.headers.get("transfer-encoding") or "").lower()
+        strip_resp_headers = _HOP_BY_HOP if (has_ce or is_chunked) else _RESP_UNCOMPRESSED_HOP_BY_HOP
         resp_headers = {
             k: v for k, v in up_resp.headers.items()
-            if k.lower() not in _HOP_BY_HOP
+            if k.lower() not in strip_resp_headers
         }
 
         async def _stream():
@@ -254,25 +262,111 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
     )
 
 
+def _is_port_released(host: str, port: int) -> bool:
+    """确认指定端口已无活动监听且可重新绑定，防止 reload 时 EADDRINUSE。"""
+    if port <= 0:
+        return True
+    listening, _ = _probe_tcp_listening(host, port, timeout=0.08)
+    if listening:
+        return False
+    bind_host = "0.0.0.0" if host in ("", "*") else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((bind_host, int(port)))
+            return True
+    except OSError as exc:
+        logger.debug("reverse_proxy port still busy %s:%s (%s)", bind_host, port, exc)
+        return False
+
+
+def _wait_ports_released(ports: list[tuple[str, int]], *, timeout: float = 2.0) -> None:
+    if not ports:
+        return
+    deadline = time.monotonic() + max(0.2, timeout)
+    while time.monotonic() < deadline:
+        if all(_is_port_released(h, p) for h, p in ports):
+            return
+        time.sleep(0.05)
+
+
+def _wake_event_loop(loop: asyncio.AbstractEventLoop | None) -> None:
+    if loop is None or loop.is_closed() or not loop.is_running():
+        return
+    try:
+        loop.call_soon_threadsafe(lambda: None)
+    except RuntimeError as exc:
+        logger.debug("reverse_proxy wake loop ignored: %s", exc)
+
+
 def _stop_all_locked() -> None:
     global _LOOP, _THREAD
+    old_ports: list[tuple[str, int]] = []
+    old_servers: list[Any] = []
     for info in list(_SERVERS.values()):
+        host = str(info.get("host") or "0.0.0.0")
+        port = int(info.get("port") or 0)
+        if port > 0:
+            old_ports.append((host, port))
         srv = info.get("server")
         if srv is not None:
+            old_servers.append(srv)
             srv.should_exit = True
     old_loop = _LOOP
     old_thread = _THREAD
     if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
-        old_thread.join(timeout=3.0)
-        if old_thread.is_alive() and old_loop is not None and old_loop.is_running():
-            try:
-                old_loop.call_soon_threadsafe(old_loop.stop)
-            except Exception as exc:
-                logger.debug("reverse_proxy loop stop ignored: %s", exc)
+        _wake_event_loop(old_loop)
+        old_thread.join(timeout=3.5)
+        if old_thread.is_alive():
+            # 存在长连接导致优雅退出超时：先发 force_exit 让 uvicorn 走 shutdown() 释放监听 socket
+            for srv in old_servers:
+                srv.force_exit = True
+                srv.should_exit = True
+            _wake_event_loop(old_loop)
+            old_thread.join(timeout=2.5)
+        if old_thread.is_alive():
+            # 兜底显式关闭底层监听 socket，避免停 loop 时遗留绑定端口导致下次 reload 失败
+            for srv in old_servers:
+                for raw_srv in getattr(srv, "servers", None) or []:
+                    try:
+                        if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
+                            old_loop.call_soon_threadsafe(raw_srv.close)
+                        else:
+                            raw_srv.close()
+                    except Exception as exc:
+                        logger.debug("reverse_proxy close raw server ignored: %s", exc)
+            if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
+                try:
+                    old_loop.call_soon_threadsafe(old_loop.stop)
+                except Exception as exc:
+                    logger.debug("reverse_proxy loop stop ignored: %s", exc)
             old_thread.join(timeout=1.5)
     _SERVERS.clear()
     _LOOP = None
     _THREAD = None
+    _wait_ports_released(old_ports, timeout=2.0)
+
+
+def normalize_proxy_target(target: dict[str, Any]) -> dict[str, Any]:
+    """将反代目标规整为统一规范字段（target_url + listen_addr），同时向下兼容旧 url / listen_port。"""
+    if not isinstance(target, dict):
+        return {}
+    out = dict(target)
+    target_url = str(target.get("target_url") or target.get("url") or "").strip()
+    out["target_url"] = target_url
+    out.pop("url", None)
+    raw_addr = str(target.get("listen_addr") or "").strip()
+    raw_port = target.get("listen_port")
+    if not raw_addr and raw_port is not None and str(raw_port).strip():
+        port_text = str(raw_port).strip()
+        raw_addr = f":{port_text}" if port_text.isdigit() else port_text
+    elif raw_addr.isdigit():
+        raw_addr = f":{raw_addr}"
+    out["listen_addr"] = raw_addr
+    out.pop("listen_port", None)
+    return out
 
 
 class _ThreadedUvicornServer(uvicorn.Server):
@@ -354,16 +448,17 @@ def reload_reverse_proxy() -> dict[str, Any]:
         valid_targets: list[tuple[str, int, dict[str, Any]]] = []
         seen_ports: set[int] = set()
         skipped_reasons: list[str] = []
-        for t in raw_targets:
-            if not isinstance(t, dict):
+        for raw_t in raw_targets:
+            if not isinstance(raw_t, dict):
                 continue
+            t = normalize_proxy_target(raw_t)
             if t.get("enabled") is False:
                 continue
             bind_host, port = parse_proxy_target_listen_addr(t)
-            url = str(t.get("target_url") or t.get("url") or "").strip()
+            url = str(t.get("target_url") or "").strip()
             scheme = urlsplit(url).scheme.lower()
             if port < 1024 or port > 65535 or port in _RESERVED_PORTS or port in seen_ports:
-                skipped_reasons.append(f"非法或冲突端口({t.get('listen_addr') or t.get('listen_port')})")
+                skipped_reasons.append(f"非法或冲突端口({t.get('listen_addr') or raw_t.get('listen_port')})")
                 continue
             if scheme not in ("http", "https"):
                 skipped_reasons.append(f"非法目标地址({url or '空'})")
@@ -388,6 +483,7 @@ def reload_reverse_proxy() -> dict[str, Any]:
                 log_level="warning",
                 access_log=False,
                 lifespan="on",
+                timeout_graceful_shutdown=2,
             )
             srv = _ThreadedUvicornServer(u_cfg)
             servers_to_run.append((bind_host, port, srv))
@@ -415,18 +511,21 @@ def reload_reverse_proxy() -> dict[str, Any]:
                     else:
                         err_msg = f"端口 {port_num} 监听失败：{exc}"
                     logger.warning("reverse_proxy listener failed port=%s err=%s", port_num, err_msg)
-                    info = _SERVERS.get(port_num)
-                    if info is not None:
-                        info["listening"] = False
-                        info["error"] = err_msg
-                    _LAST_ERROR = err_msg
+                    with _STATE_LOCK:
+                        info = _SERVERS.get(port_num)
+                        if info is not None and info.get("server") is server_obj:
+                            info["listening"] = False
+                            info["error"] = err_msg
+                            _LAST_ERROR = err_msg
 
             try:
                 loop.run_until_complete(asyncio.gather(*(_serve_one(p, s) for _, p, s in servers_to_run)))
             except BaseException as exc:
                 err_msg = f"反代监听线程异常退出：{exc}"
                 logger.warning("reverse_proxy runner stopped: %s", exc)
-                _LAST_ERROR = err_msg
+                with _STATE_LOCK:
+                    if _THREAD is threading.current_thread():
+                        _LAST_ERROR = err_msg
             finally:
                 try:
                     loop.close()
@@ -485,46 +584,49 @@ def reload_reverse_proxy() -> dict[str, Any]:
 
 def get_reverse_proxy_status() -> dict[str, Any]:
     enabled = is_reverse_proxy_enabled()
-    thread_alive = bool(_THREAD is not None and _THREAD.is_alive())
-    listeners: list[dict[str, Any]] = []
-    verified_count = 0
-    for info in sorted(_SERVERS.values(), key=lambda x: x["port"]):
-        srv = info.get("server")
-        is_listening = bool(
-            enabled
-            and thread_alive
-            and srv is not None
-            and getattr(srv, "started", False)
-            and not getattr(srv, "should_exit", False)
-            and info.get("listening")
-            and not info.get("error")
-        )
-        if is_listening:
-            verified_count += 1
-        listeners.append(
-            {
-                "host": info.get("host", "0.0.0.0"),
-                "port": info["port"],
-                "listen_addr": info.get("listen_addr", f":{info['port']}"),
-                "type": info["type"],
-                "target_url": info["target_url"],
-                "listening": is_listening,
-                "error": info.get("error"),
-            }
-        )
+    with _STATE_LOCK:
+        thread_alive = bool(_THREAD is not None and _THREAD.is_alive())
+        last_error = _LAST_ERROR
+        server_infos = sorted(_SERVERS.values(), key=lambda x: x["port"])
+        listeners: list[dict[str, Any]] = []
+        verified_count = 0
+        for info in server_infos:
+            srv = info.get("server")
+            is_listening = bool(
+                enabled
+                and thread_alive
+                and srv is not None
+                and getattr(srv, "started", False)
+                and not getattr(srv, "should_exit", False)
+                and info.get("listening")
+                and not info.get("error")
+            )
+            if is_listening:
+                verified_count += 1
+            listeners.append(
+                {
+                    "host": info.get("host", "0.0.0.0"),
+                    "port": info["port"],
+                    "listen_addr": info.get("listen_addr", f":{info['port']}"),
+                    "type": info["type"],
+                    "target_url": info["target_url"],
+                    "listening": is_listening,
+                    "error": info.get("error"),
+                }
+            )
     running = bool(enabled and verified_count > 0)
     return {
         "enabled": enabled,
         "running": running,
         "mode": "python_plugin",
         "listeners": listeners,
-        "last_error": _LAST_ERROR or None,
+        "last_error": last_error or None,
         "note": (
             f"可选纯 Python 反代 302 插件运行中（已校验监听 {verified_count}/{len(listeners)} 个端口）"
             if running
             else (
-                f"反代启动异常：{_LAST_ERROR}"
-                if (enabled and _LAST_ERROR)
+                f"反代启动异常：{last_error}"
+                if (enabled and last_error)
                 else (
                     "已启用但尚未配置有效 proxy_targets"
                     if enabled

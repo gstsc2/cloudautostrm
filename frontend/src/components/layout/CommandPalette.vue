@@ -4,7 +4,6 @@ import { useRouter } from 'vue-router'
 import {
   Activity,
   Archive,
-  ArrowLeftRight,
   Bell,
   BookOpen,
   Bot,
@@ -60,7 +59,7 @@ type CommandEntry = {
 const COMMANDS: CommandEntry[] = [
   // 核心工作台 & 追剧
   { id: 'home', group: '常用入口', label: '首页工作台', desc: '海报墙、运行 KPI、网盘容量与今日播出日历', to: '/', keywords: ['首页', 'home', '大盘', '海报'], icon: Home, permission: null },
-  { id: 'tasks', group: '追剧与发现', label: '追剧任务与 115 磁力离线', desc: '管理分享链接转存、追更任务、115 磁力离线与广告过滤订阅', to: '/tasks', keywords: ['追剧', '任务', '转存', '分享', '离线', '115', '磁力', '广告过滤', 'tasks'], icon: Film, permission: TASK_READ },
+  { id: 'tasks', group: '追剧与发现', label: '追剧任务与 115 磁力离线', desc: '管理分享链接转存、跳过已转存历史策略、追更任务与 115 磁力离线', to: '/tasks', keywords: ['追剧', '任务', '转存', '跳过已转存历史', '分享', '离线', '115', '磁力', '广告过滤', 'tasks'], icon: Film, permission: TASK_READ },
   { id: 'discover', group: '追剧与发现', label: '影视发现', desc: '搜索 TMDB / 豆瓣热门影视并一键建追剧任务', to: '/discover', keywords: ['发现', '搜片', '热门', '电影', '电视剧', 'discover'], icon: Search, permission: TASK_READ },
   { id: 'subscriptions', group: '追剧与发现', label: '订阅中心', desc: '豆瓣 / 关键词 / RSS / TMDB 榜单 / MoviePilot / 求片审批', to: '/tools/subscriptions-hub', keywords: ['订阅', '豆瓣', 'rss', '关键词', 'moviepilot', '求片', '榜单'], icon: Rss, permission: TASK_READ },
   { id: 'telegram', group: '追剧与发现', label: 'Telegram 监控与机器人', desc: '配置 TG 机器人、个人号 MTProto 频道监听与捕获记录', to: '/telegram', keywords: ['telegram', 'tg', '机器人', '频道', 'mtproto', '监控'], icon: Radio, permission: TASK_READ },
@@ -84,7 +83,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'dl302-strm', group: '播放与 302', label: 'STRM 生成与同步运维', desc: '全量/增量/80T 异步断点同步 STRM 与目录差异预览', to: '/dl302?tab=strm', keywords: ['strm', '生成', '同步', '预览', '80t', '断点'], icon: FileCode2, permission: null },
   { id: 'dl302-config', group: '播放与 302', label: '302 直链设置与夸克/多账号加速', desc: '夸克 TV 真 302、Range 分级代理、多账号负载均衡与 Token 鉴权', to: '/dl302?tab=dl302', keywords: ['302', '直链', '夸克', '加速', '负载均衡', 'token', '播放'], icon: Globe, permission: null },
   { id: 'dl302-analytics', group: '播放与 302', label: '播放分析（统计 / 日志 / 质量）', desc: '查看 302 命中率、播放会话明细与夸克播放质量遥测', to: '/dl302?tab=analytics', keywords: ['播放统计', '播放日志', '播放质量', '遥测', 'analytics'], icon: PlayCircle, permission: null },
-  { id: 'dl302-cas', group: '播放与 302', label: '进阶 · CAS 秒传与旧版迁移', desc: 'CAS 索引管理、移动 139 秒传与旧版 CASX .cas 迁移', to: '/dl302?tab=advanced&sub=cas', keywords: ['cas', '秒传', 'casx', '139', '迁移'], icon: Database, permission: null },
+  { id: 'dl302-cas', group: '播放与 302', label: '进阶 · CAS 秒传与旧版迁移', desc: 'CAS 索引管理、流式/下载复制模式、移动 139 秒传与旧版 CASX .cas 迁移', to: '/dl302?tab=advanced&sub=cas', keywords: ['cas', '秒传', 'casx', '139', '迁移', '下载模式', '流式', '边下边传'], icon: Database, permission: null },
   { id: 'dl302-proxy', group: '播放与 302', label: '进阶 · 播放器反代设置', desc: '配置可选 Emby/Jellyfin 透明反代端口（如 8097）', to: '/dl302?tab=advanced&sub=proxy', keywords: ['反代', '8097', 'emby反代', 'proxy'], icon: Server, permission: null },
 
   // 网盘存储
@@ -102,8 +101,7 @@ const COMMANDS: CommandEntry[] = [
   // 系统设置
   { id: 'set-tmdb', group: '系统设置', label: '设置 · TMDB 与重命名模板', desc: '配置 TMDB API Key、语言与电影/剧集默认命名模板', to: '/settings?section=tmdb', keywords: ['tmdb', 'api key', '模板', '刮削key'], icon: Clapperboard, permission: null },
   { id: 'set-ai', group: '系统设置', label: '设置 · AI 模型配置（OpenCode / OpenAI）', desc: '配置整理兜底与 AI 智能体模型、预设与连通性测试', to: '/settings?section=ai', keywords: ['ai', 'llm', 'opencode', 'deepseek', 'openai', '模型'], icon: Bot, permission: null },
-  { id: 'set-regex', group: '系统设置', label: '设置 · 重命名魔法正则规则', desc: '管理自定义正则与内置魔法重命名规则（已并入转存与命名规则）', to: '/settings?section=transfer&sub=regex', keywords: ['正则', '魔法规则', 'regex', '重命名规则'], icon: Wand2, permission: null },
-  { id: 'set-transfer', group: '系统设置', label: '设置 · 转存与命名规则', desc: '全局转存文件大小、后缀防覆盖偏好与重命名正则', to: '/settings?section=transfer', keywords: ['转存', '后缀', '过滤', 'transfer'], icon: ArrowLeftRight, permission: null },
+  { id: 'set-regex', group: '系统设置', label: '设置 · 重命名正则规则', desc: '管理自定义正则与内置魔法重命名规则', to: '/settings?section=magic_regex', keywords: ['正则', '魔法规则', 'regex', '重命名规则', '命名'], icon: Wand2, permission: null },
   { id: 'set-notify', group: '系统设置', label: '设置 · 通知渠道与企微应用', desc: '企业微信应用（推送+双向AI+自定义菜单）、TG/飞书/Bark 等通知', to: '/settings?section=notifications', keywords: ['通知', '企微', '企业微信', '菜单', '飞书', 'bark', '推送'], icon: Bell, permission: null },
   { id: 'set-search', group: '系统设置', label: '设置 · 资源搜索与 HDHive', desc: '配置聚影、RE0、盘搜等网盘资源搜索接口与 HDHive 账号签到', to: '/settings?section=resource_search', keywords: ['资源搜索', '聚影', 're0', 'hdhive', '盘搜', '签到'], icon: Search, permission: null },
   { id: 'set-hdhive', group: '系统设置', label: '设置 · HDHive / RE0 多账号签到', desc: '管理 HDHive / re0.me 账号凭据、自动签到与解锁积分上限', to: '/settings?section=resource_search&sub=hdhive', keywords: ['hdhive', 're0', '账号', '签到', '积分'], icon: Search, permission: null },

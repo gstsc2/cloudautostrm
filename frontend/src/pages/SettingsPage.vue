@@ -7,7 +7,7 @@ import {
   Database,
   Clapperboard,
   Bot,
-  ArrowLeftRight,
+  Wand2,
   Search,
   Network,
   Settings,
@@ -53,11 +53,11 @@ const categories: SettingsCategory[] = [
     component: markRaw(AiConfigSection),
   },
   {
-    key: 'transfer',
+    key: 'magic_regex',
     group: '识别与规则',
-    label: '转存与命名规则',
-    keywords: ['转存', '过滤', '后缀', '大小', 'transfer', '正则', '魔法', '重命名', 'regex', '规则'],
-    icon: markRaw(ArrowLeftRight),
+    label: '重命名正则规则',
+    keywords: ['正则', '魔法', '重命名', 'regex', '规则', '命名'],
+    icon: markRaw(Wand2),
     component: markRaw(TransferAndRenameSection),
   },
   // 2. 通知与搜索
@@ -135,7 +135,7 @@ function redirectMovedSection(value: unknown): boolean {
 
 function resolveKey(value: unknown): string {
   const key = String(value || '')
-  if (key === 'magic_regex') return 'transfer'
+  if (key === 'transfer') return 'magic_regex'
   if (key === 'openlist') return 'outbound_proxy'
   return validKeys.includes(key) ? key : 'tmdb'
 }
@@ -153,7 +153,7 @@ watch(
   (value) => {
     if (redirectMovedSection(value)) return
     const key = String(value || '')
-    if (key === 'magic_regex') activeKey.value = 'transfer'
+    if (key === 'transfer') activeKey.value = 'magic_regex'
     else if (key === 'openlist') activeKey.value = 'outbound_proxy'
     else if (validKeys.includes(key)) activeKey.value = key
   },
@@ -179,6 +179,16 @@ const groupedCategories = computed(() => {
 })
 
 const activeCategory = computed(() => categories.find((c) => c.key === activeKey.value) || categories[0])
+
+const activeGroup = computed<string>(() => activeCategory.value?.group || GROUP_ORDER[0])
+
+const activeGroupItems = computed(() => categories.filter((c) => c.group === activeGroup.value))
+
+function selectGroup(groupName: string) {
+  if (activeGroup.value === groupName) return
+  const firstItem = categories.find((c) => c.group === groupName)
+  if (firstItem) selectSection(firstItem.key)
+}
 </script>
 
 <template>
@@ -189,8 +199,8 @@ const activeCategory = computed(() => categories.find((c) => c.key === activeKey
       :icon="Settings"
     />
 
-    <!-- Mobile: search + wrapped pill tabs -->
-    <div class="space-y-2 border-b border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.65)] px-4 py-2.5 md:hidden">
+    <!-- Mobile: search + two-level group/section segmented tabs -->
+    <div class="space-y-2.5 border-b border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.65)] px-4 py-2.5 md:hidden">
       <div class="relative">
         <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
         <input
@@ -208,21 +218,66 @@ const activeCategory = computed(() => categories.find((c) => c.key === activeKey
           <X class="h-3.5 w-3.5" />
         </button>
       </div>
-      <div class="flex flex-wrap gap-1.5">
-        <button
-          v-for="cat in filteredCategories"
-          :key="cat.key"
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-all"
-          :class="activeKey === cat.key
-            ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
-            : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'"
-          @click="selectSection(cat.key)"
-        >
-          <component :is="cat.icon" class="h-3.5 w-3.5" />
-          {{ cat.label }}
-        </button>
+
+      <!-- 搜索态：按分组呈现匹配结果 -->
+      <div v-if="filterText.trim()" class="space-y-2">
+        <div v-for="grp in groupedCategories" :key="grp.name" class="space-y-1">
+          <div class="px-0.5 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
+            {{ grp.name }}
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="cat in grp.items"
+              :key="cat.key"
+              type="button"
+              class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-all"
+              :class="activeKey === cat.key
+                ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
+                : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'"
+              @click="selectSection(cat.key)"
+            >
+              <component :is="cat.icon" class="h-3.5 w-3.5" />
+              {{ cat.label }}
+            </button>
+          </div>
+        </div>
+        <div v-if="!groupedCategories.length" class="py-1 text-center text-xs text-[hsl(var(--muted-foreground))]">
+          未找到匹配的设置项
+        </div>
       </div>
+
+      <!-- 常态：与网页端一致的两级分类（一级 3 大分组分段栏 + 二级当前分组子项） -->
+      <template v-else>
+        <div class="grid grid-cols-3 gap-1 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.55)] p-1">
+          <button
+            v-for="grpName in GROUP_ORDER"
+            :key="grpName"
+            type="button"
+            class="rounded-lg px-2 py-1.5 text-xs font-medium transition-all"
+            :class="activeGroup === grpName
+              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-sm'
+              : 'text-[hsl(var(--muted-foreground))]'"
+            @click="selectGroup(grpName)"
+          >
+            {{ grpName }}
+          </button>
+        </div>
+        <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <button
+            v-for="cat in activeGroupItems"
+            :key="cat.key"
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-all"
+            :class="activeKey === cat.key
+              ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
+              : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'"
+            @click="selectSection(cat.key)"
+          >
+            <component :is="cat.icon" class="h-3.5 w-3.5" />
+            {{ cat.label }}
+          </button>
+        </div>
+      </template>
     </div>
 
     <!-- Content area (aligned with 1440px Swiss Editorial grid) -->
