@@ -793,6 +793,9 @@ def apply_item_override(
             movie_file_template=task.movie_rename_template,
             tv_file_template=task.tv_rename_template,
         )
+        from app.services.magic_regex import get_enabled_magic_regex_map
+
+        magic_regex_map = get_enabled_magic_regex_map(db)
         identify_rules = naming.normalize_identify_rules(task.words_replace)
         plan = None
         if item.title and eff_media_type in ("movie", "tv"):
@@ -807,6 +810,8 @@ def apply_item_override(
                 tmdb_id=item.tmdb_id,
                 templates=templates,
                 identify_rules=identify_rules,
+                origin_name=item.origin_name,
+                magic_regex_map=magic_regex_map,
             )
 
         still_needs_confirm = (
@@ -1034,6 +1039,9 @@ def load_context(
         else:
             mode_log = f"综艺集号策略：任务配置 {task_mode!r} 非法，已回落全局 {variety_episode_mode}"
 
+    from app.services.magic_regex import get_enabled_magic_regex_map
+
+    magic_regex_map = get_enabled_magic_regex_map(db)
     variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
     plan_config = planner.OrganizePlanConfig(
         source_dir_path=str(source.dir_path or ""),
@@ -1053,6 +1061,7 @@ def load_context(
         rules_by_type=rules_by_type,
         templates=templates,
         identify_rules=identify_rules,
+        magic_regex_map=magic_regex_map,
     )
     if mode_log:
         log.append(mode_log)
@@ -1731,10 +1740,29 @@ def run_task(
         run.log_text = ""
         run.message = None
 
+    run_id = int(run.id)
+    task_id = int(task.id)
+    source_id = int(source.id)
+    task_name_snapshot = str(task.name or "")
+    source_account_snapshot = str(getattr(source, "account_name", "") or "")
+
     log: list[str] = []
     stats = _init_run_stats()
-    stop_event = acquire_task_lock(task.id, run.id, db=db) if not lock_held else _STOP_EVENTS.get(run.id)
+    stop_event = acquire_task_lock(task_id, run_id, db=db) if not lock_held else _STOP_EVENTS.get(run_id)
     stopped = False
+
+    def _reload_entities_after_rollback() -> tuple[MonitorOrganizeRun, MonitorOrganizeTask | None, MonitorSource | None]:
+        """m6: 异常分支先回滚脏事务，再重新加载 ORM 实例，防止 PendingRollbackError 导致 run 卡死在 running。"""
+        try:
+            db.rollback()
+        except Exception as rb_exc:
+            logger.debug("run_task rollback failed task=%s run=%s: %s", task_id, run_id, rb_exc)
+        reloaded_run = db.get(MonitorOrganizeRun, run_id)
+        reloaded_task = db.get(MonitorOrganizeTask, task_id)
+        reloaded_source = db.get(MonitorSource, source_id)
+        if reloaded_run is None:
+            reloaded_run = run
+        return reloaded_run, reloaded_task, reloaded_source
 
     try:
         ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
@@ -1772,21 +1800,31 @@ def run_task(
         )
         source.last_error = None
     except MonitorOrganizeError as exc:
+        run, reloaded_task, reloaded_source = _reload_entities_after_rollback()
         run.status = "failed"
         run.message = str(exc)
         log.append(f"失败：{exc}")
-        task.last_error = str(exc)
-        source.last_error = str(exc)
+        if reloaded_task is not None:
+            reloaded_task.last_error = str(exc)
+            task = reloaded_task
+        if reloaded_source is not None:
+            reloaded_source.last_error = str(exc)
+            source = reloaded_source
     except Exception as exc:  # 兜底：任何异常都要落库，别让 run 卡在 running
-        logger.exception("监控整理运行失败 task=%s", task.id)
+        logger.exception("监控整理运行失败 task=%s", task_id)
+        run, reloaded_task, reloaded_source = _reload_entities_after_rollback()
         run.status = "failed"
         run.message = f"运行异常：{exc}"
         log.append(f"运行异常：{exc}")
-        task.last_error = str(exc)
-        source.last_error = str(exc)
+        if reloaded_task is not None:
+            reloaded_task.last_error = str(exc)
+            task = reloaded_task
+        if reloaded_source is not None:
+            reloaded_source.last_error = str(exc)
+            source = reloaded_source
     finally:
         if not lock_held:
-            release_task_lock(task.id, run.id, db=db)
+            release_task_lock(task_id, run_id, db=db)
 
     run.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
     run.log_text = "\n".join(log)[:200000] if log_limit > 200000 else "\n".join(log)[:200000]
@@ -1797,19 +1835,19 @@ def run_task(
         try:
             _send_runtime_notify(
                 db,
-                f"媒体整理失败：{task.name}",
+                f"媒体整理失败：{task_name_snapshot}",
                 str(run.message or "监控整理执行失败"),
                 event_key="organize_failed",
                 ctx={
-                    "task_name": str(task.name or ""),
+                    "task_name": task_name_snapshot,
                     "status": "failed",
                     "reason": str(run.message or "监控整理执行失败"),
-                    "account": str(getattr(source, "account_name", "") or ""),
+                    "account": source_account_snapshot,
                     "count": int(stats.get("failed") or 0),
                 },
             )
         except Exception:
-            logger.debug("发送 organize_failed 通知失败 task=%s", task.id, exc_info=True)
+            logger.debug("发送 organize_failed 通知失败 task=%s", task_id, exc_info=True)
     return run
 
 

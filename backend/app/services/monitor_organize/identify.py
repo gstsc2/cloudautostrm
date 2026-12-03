@@ -1515,10 +1515,15 @@ def enrich_payload(result: IdentifyResult, *, db: Session | None = None, file_na
     ext = os.path.splitext(str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1])[1].lower()
     title = result.title or ""
     templates = naming.NamingTemplates()
+    magic_regex_map: dict[str, dict[str, str]] | None = None
     if db is not None:
         try:
+            from app.services.magic_regex import get_enabled_magic_regex_map
+
             templates = naming.resolve_templates(db)
-        except Exception:
+            magic_regex_map = get_enabled_magic_regex_map(db)
+        except Exception as exc:
+            logger.debug("identify_preview load templates/magic_regex failed: %s", exc)
             templates = naming.NamingTemplates()
     if title and result.media_type in ("movie", "tv"):
         plan = naming.build_name_plan(
@@ -1534,6 +1539,8 @@ def enrich_payload(result: IdentifyResult, *, db: Session | None = None, file_na
             period_no=getattr(result, "period_no", None),
             part=getattr(result, "part", "") or "",
             variant=getattr(result, "version_tag", "") or "",
+            origin_name=str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1],
+            magic_regex_map=magic_regex_map,
         )
         payload["folder_name"] = plan.folder_name
         payload["file_name"] = plan.file_name

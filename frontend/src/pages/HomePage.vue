@@ -859,35 +859,44 @@ const allWidgetIds = computed(() => layout.order)
                   </form>
                 </div>
 
-                <!-- Live 5-KPI Inline Ribbon -->
-                <div class="mt-3.5 flex flex-wrap items-center gap-2">
+                <!-- Live KPI Ribbon: 手机端 2 列整齐网格（5 项时空间使用横跨 2 列避免落单），桌面端紧凑横向胶囊 -->
+                <div class="mt-3.5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
                   <button
                     type="button"
                     class="hero-kpi-pill"
                     @click="router.push('/tasks')"
                   >
-                    <span>活跃订阅</span>
-                    <b>{{ dash.activeTaskCount.value }}</b>
-                    <span v-if="dash.todayUpdateCount.value > 0" class="rounded-full bg-[var(--apple-gold-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--apple-gold)]">
-                      今日 {{ dash.todayUpdateCount.value }}
+                    <span class="hero-kpi-label">活跃订阅</span>
+                    <span class="hero-kpi-val">
+                      <b>{{ dash.activeTaskCount.value }}</b>
+                      <span v-if="dash.todayUpdateCount.value > 0" class="rounded-full bg-[var(--apple-gold-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--apple-gold)]">
+                        今日 {{ dash.todayUpdateCount.value }}
+                      </span>
                     </span>
                   </button>
                   <button type="button" class="hero-kpi-pill" @click="router.push('/tasks')">
-                    <span>本月转存</span>
-                    <b>{{ dash.monthSuccessCount.value }}</b>
+                    <span class="hero-kpi-label">本月转存</span>
+                    <span class="hero-kpi-val"><b>{{ dash.monthSuccessCount.value }}</b></span>
                   </button>
-                  <button type="button" class="hero-kpi-pill" @click="router.push('/settings/drive-accounts')">
-                    <span>空间使用</span>
-                    <b>{{ dash.capacityUsageText.value }}</b>
-                    <span class="text-[11.5px] opacity-75">{{ dash.capacityUsedShort.value }}</span>
+                  <button
+                    type="button"
+                    class="hero-kpi-pill"
+                    :class="(dash.systemOverview.value?.oplogs?.failed || 0) <= 0 ? 'col-span-2 sm:col-span-1' : ''"
+                    @click="router.push('/settings/drive-accounts')"
+                  >
+                    <span class="hero-kpi-label">空间使用</span>
+                    <span class="hero-kpi-val">
+                      <b>{{ dash.capacityUsageText.value }}</b>
+                      <span class="text-[11px] opacity-75">{{ dash.capacityUsedShort.value }}</span>
+                    </span>
                   </button>
                   <button type="button" class="hero-kpi-pill" @click="router.push('/logs')">
-                    <span>成功率</span>
-                    <b class="text-emerald-600 dark:text-emerald-400">{{ dash.successRateText.value }}</b>
+                    <span class="hero-kpi-label">成功率</span>
+                    <span class="hero-kpi-val"><b class="text-emerald-600 dark:text-emerald-400">{{ dash.successRateText.value }}</b></span>
                   </button>
                   <button type="button" class="hero-kpi-pill" @click="router.push('/tasks')">
-                    <span>追更最新</span>
-                    <b class="text-[var(--apple-gold)]">{{ dash.updateProgressStats.value.rateText }}</b>
+                    <span class="hero-kpi-label">追更最新</span>
+                    <span class="hero-kpi-val"><b class="text-[var(--apple-gold)]">{{ dash.updateProgressStats.value.rateText }}</b></span>
                   </button>
                   <button
                     v-if="(dash.systemOverview.value?.oplogs?.failed || 0) > 0"
@@ -896,8 +905,8 @@ const allWidgetIds = computed(() => layout.order)
                     :title="failedModulesTitle"
                     @click="router.push('/logs?status=failed&hours=24')"
                   >
-                    <span class="text-rose-600 dark:text-rose-400">24h 异常</span>
-                    <b class="text-rose-600 dark:text-rose-400">{{ dash.systemOverview.value?.oplogs?.failed }}</b>
+                    <span class="hero-kpi-label text-rose-600 dark:text-rose-400">24h 异常</span>
+                    <span class="hero-kpi-val"><b class="text-rose-600 dark:text-rose-400">{{ dash.systemOverview.value?.oplogs?.failed }}</b></span>
                   </button>
                 </div>
               </div>
@@ -1392,17 +1401,46 @@ const allWidgetIds = computed(() => layout.order)
 
 <style scoped>
 .hero-kpi-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 11px;
   border-radius: 14px;
   border: 0.5px solid var(--apple-hairline);
   background: var(--apple-recessed);
-  font-size: 12.5px;
+  font-size: 12px;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
+  text-align: left;
   transition: border-color 0.16s ease, background 0.16s ease;
+}
+.hero-kpi-label {
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.hero-kpi-val {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+@media (min-width: 640px) {
+  .hero-kpi-pill {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 13px;
+    font-size: 12.5px;
+  }
+  .hero-kpi-label {
+    font-size: 12.5px;
+  }
 }
 .hero-kpi-pill:hover {
   border-color: var(--apple-gold-ring);

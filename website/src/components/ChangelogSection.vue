@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.8',
+    tag: '全量审计 4+7 收口 · 自定义规则/追剧同源 · HDR 多版本识别',
+    title: '上线前全量审计（4 Major + 7 Minor + 库健康 404）全面收口 + 监控整理自定义规则 & 追剧命名/综艺同源同步 + HDR/SDR/杜比多版本识别 & 手机首页网格重构（零新迁移）',
+    highlights: [
+      '线上库健康 404 & 4+7 审计收口：库健康扫描默认根改为 / 并返回 available_roots 选择器；dl2 Token 冷启动读库失败 Fail-Closed 返 503；STRM 同步根锁单一互斥消 TOCTOU；库内重整与综艺重编号/后台作业消除伪绿且定向重刮削改为精确文件名 SQL 筛选；AI 工具落库脱敏与 pending 加密、高风险禁 IM 端批准；Nginx 日志移除 $sent_http_location、swallow 基线收紧至 218/218',
+      '规则跨模块打通 & 多版本画质引擎：监控整理支持内置/自定义 $XXX 规则与一键 MP 多版本模板；追剧实时同步 $KEY 规则与综艺 slot / 加更 Season 00 策略；新增共享 media_tags.py（DV.HDR/DV/HDR10+/HDR/HLG/SDR/60fps 等）与内置 $AUTO_MEDIA_TAGS / $VARIETY_SLOT，宽容渲染根治单未知占位符回退默认',
+      '手机首页网格 & 设置直出：HomePage 手机端状态指标改为 2 列等宽卡片网格；302 设置补齐 dl2_url_token 显隐与 24 位随机生成；13 组 pytest 105/105、5 道静态门禁 0 报错、OpenAPI 413 路由零增删',
+    ],
+  },
+  {
     version: 'v2.39.7',
     tag: '并行预取与反代 4+4 审计 · 豆瓣映画海报恢复 · 手机设置分级',
     title: '增量审计 4 Major + 4 Minor 收口（并行预取零泄漏/防刷链惊群/短读续拉 + 旧 CAS 迁移直达缓存 + 反代 Content-Length/并发锁与探针）+ 豆瓣电影榜海报恢复 + 手机端设置二级分组（零新迁移）',
@@ -357,7 +367,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.39.7）
+                更新记录（最新 v2.39.8）
               </h2>
             </div>
             <button

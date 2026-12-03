@@ -99,6 +99,7 @@ class OrganizePlanConfig:
     rules_by_type: dict[str, list[Any]]
     templates: Any
     identify_rules: Any
+    magic_regex_map: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -474,6 +475,8 @@ def _build_name_plan_for_entry(
         part=part_value,
         variant=version_tag_value,
         slot_episode=is_slot_episode,
+        origin_name=rec_name,
+        magic_regex_map=config.magic_regex_map,
     )
 
 

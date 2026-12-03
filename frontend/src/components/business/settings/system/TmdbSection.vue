@@ -40,6 +40,18 @@ const LANGS = [
   { value: 'ko-KR', label: '한국어 (ko-KR)' },
 ]
 
+function applyPreset(preset: 'simple' | 'mp_auto') {
+  if (preset === 'simple') {
+    form.tvRenameTemplate = '{title}.S{season}E{episode}{ext}'
+    form.movieRenameTemplate = '{title_dot}.{year}{ext}'
+    toast.info('已切换为「标准简洁」模板，点击下方保存生效')
+  } else {
+    form.tvRenameTemplate = '{title}.S{season}E{episode}.{media_tags}{ext}'
+    form.movieRenameTemplate = '{title_dot}.{year}.{media_tags}{ext}'
+    toast.info('已切换为「MoviePilot 自动保留画质/多版本」模板（HDR/SDR/杜比自动分开），点击下方保存生效')
+  }
+}
+
 function save() {
   const payload: Parameters<typeof mutation.mutate>[0] = {
     language: form.language.trim() || null,
@@ -96,31 +108,42 @@ function save() {
       </div>
 
       <div>
-        <div class="mb-1.5 flex items-center justify-between">
-          <span class="text-sm font-medium text-[hsl(var(--foreground))]">重命名模板</span>
-          <a
-            href="/docs#tmdb-variables"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="查看模板变量说明（新页面打开）"
-            class="inline-flex items-center gap-0.5 text-xs text-[hsl(var(--primary))] hover:underline"
-          >
-            <BookOpen class="h-3 w-3" />
-            模板变量说明
-          </a>
+        <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <span class="text-sm font-medium text-[hsl(var(--foreground))]">全局重命名模板（追剧任务与监控整理共享同步）</span>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyPreset('simple')">
+              标准简洁
+            </Button>
+            <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyPreset('mp_auto')">
+              ✨ MP 自动多版本（HDR/SDR/杜比分开）
+            </Button>
+            <a
+              href="/docs#tmdb-variables"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="查看模板变量说明（新页面打开）"
+              class="inline-flex items-center gap-0.5 text-xs text-[hsl(var(--primary))] hover:underline"
+            >
+              <BookOpen class="h-3 w-3" />
+              模板变量说明
+            </a>
+          </div>
         </div>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label class="mb-1.5 block text-xs text-[hsl(var(--muted-foreground))]">剧集模板</label>
-            <Input v-model="form.tvRenameTemplate" placeholder="{title}.S{season}E{episode}{ext}" />
+            <Input v-model="form.tvRenameTemplate" placeholder="{title}.S{season}E{episode}.{media_tags}{ext}" />
           </div>
           <div>
             <label class="mb-1.5 block text-xs text-[hsl(var(--muted-foreground))]">电影模板</label>
-            <Input v-model="form.movieRenameTemplate" placeholder="{title_dot}.{year}{ext}" />
+            <Input v-model="form.movieRenameTemplate" placeholder="{title_dot}.{year}.{media_tags}{ext}" />
           </div>
         </div>
-        <p class="mt-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-          模板支持 <code class="rounded bg-[hsl(var(--muted))] px-1">{title}</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">{season}</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">{episode}</code> 等变量，详见上方说明。
+        <p class="mt-1.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+          此模板同时作用于<strong>追剧任务 TMDB 兜底重命名</strong>与<strong>监控整理默认文件名模板</strong>（两边自动同步）。支持
+          <code class="rounded bg-[hsl(var(--muted))] px-1">{media_tags}</code>（自动提取分辨率/片源/HDR/SDR/DV/帧率/编码/音轨，自动分开多版本）、
+          <code class="rounded bg-[hsl(var(--muted))] px-1">{hdr}</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">{fps}</code>、
+          <code class="rounded bg-[hsl(var(--muted))] px-1">{screen_size}</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">{video_codec}</code> 等全部变量与 MoviePilot 别名。
         </p>
       </div>
 

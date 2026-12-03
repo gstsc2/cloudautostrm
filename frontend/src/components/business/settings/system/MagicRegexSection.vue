@@ -96,7 +96,7 @@ function testRegex() {
       <div>
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">✨ 重命名规则</h2>
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-          规则 key 需以 <code class="rounded bg-[hsl(var(--muted))] px-1">$</code> 开头，在追剧任务中将 pattern 设为该 key 即可使用。
+          规则 key 需以 <code class="rounded bg-[hsl(var(--muted))] px-1">$</code> 开头，<strong>追剧任务与监控整理共享此规则库</strong>（追剧任务设 pattern 为该 key，监控整理在文件名模板直接选用该 key 即可生效）。内置含 <code class="rounded bg-[hsl(var(--muted))] px-1">$AUTO_MEDIA_TAGS</code>（MP 风格自动区分 HDR/SDR/杜比）与 <code class="rounded bg-[hsl(var(--muted))] px-1">$VARIETY_SLOT</code>（同步监控整理的综艺 Emby 槽位命名）。
           <a
             href="/docs#regex"
             target="_blank"
@@ -105,7 +105,7 @@ function testRegex() {
             class="inline-flex items-center gap-0.5 text-[hsl(var(--primary))] hover:underline"
           >
             <BookOpen class="h-3 w-3" />
-            正则使用说明
+            正则与变量说明
           </a>
         </p>
       </div>

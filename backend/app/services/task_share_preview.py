@@ -169,13 +169,20 @@ class _TmdbPreviewMeta:
     tmdb_tv_seasons: list[Any] | None = None
     tmdb_tv_seasons_full: list[Any] | None = None
     tmdb_year: int | None = None
+    variety_episode_mode: str = "per_period"
+    variety_extra_policy: str = "same_season"
+    variety_extra_keywords: tuple[str, ...] = ()
 
 
 def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPreviewMeta:
+    from app.services import system_settings as _sys_settings
+
     tmdb_cfg = get_tmdb_runtime_config(get_or_create_tmdb_setting(db))
     disable_fb = bool(tmdb_cfg.get("disable_guessit_tmdb_fallback_rename") or False)
     tv_tpl = str(tmdb_cfg.get("guessit_tmdb_tv_rename_template") or "").strip()
     movie_tpl = str(tmdb_cfg.get("guessit_tmdb_movie_rename_template") or "").strip()
+    v_mode = _sys_settings.get_variety_episode_mode(db)
+    v_extra_pol, v_extra_kws = _sys_settings.get_variety_extra_config(db)
     tmdb_id = int(payload.tmdb_id) if payload.tmdb_id is not None else 0
     tmdb_media_type = str(payload.tmdb_media_type or "").strip().lower()
     meta = _TmdbPreviewMeta(
@@ -183,6 +190,9 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
         tv_tpl=tv_tpl,
         movie_tpl=movie_tpl,
         tmdb_media_type=tmdb_media_type,
+        variety_episode_mode=v_mode,
+        variety_extra_policy=v_extra_pol,
+        variety_extra_keywords=tuple(v_extra_kws or ()),
     )
     if not disable_fb and tmdb_id > 0 and tmdb_media_type in ("movie", "tv"):
         try:
@@ -352,6 +362,16 @@ def _evaluate_preview_item(
         and (not replace.strip())
         and bool(tmdb_meta.tmdb_series_title)
     ):
+        from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+        ex_hit, ex_kw = check_variety_extra_excluded(
+            file_name,
+            variety_extra_policy=tmdb_meta.variety_extra_policy,
+            variety_extra_keywords=tmdb_meta.variety_extra_keywords,
+        )
+        if ex_hit:
+            item["file_name_saved"] = f"已按综艺加更排除策略跳过（{ex_kw}）"
+            return item
         try:
             file_name_re = (
                 guessit_media_target(
@@ -363,6 +383,9 @@ def _evaluate_preview_item(
                     tv_seasons_full=tmdb_meta.tmdb_tv_seasons_full,
                     tv_rename_template=tmdb_meta.tv_tpl or None,
                     movie_rename_template=tmdb_meta.movie_tpl or None,
+                    variety_episode_mode=tmdb_meta.variety_episode_mode,
+                    variety_extra_policy=tmdb_meta.variety_extra_policy,
+                    variety_extra_keywords=tmdb_meta.variety_extra_keywords,
                     trace_tag="preview",
                 )
                 or file_name

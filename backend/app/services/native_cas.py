@@ -2412,8 +2412,11 @@ def migrate_legacy_casx_files(
             items.append({"path": rel, "ok": False, "format": res.get("format"), "reason": str(res.get("reason") or "")})
 
     remaining_count = max(0, len(unmanaged_entries) - len(batch_slice))
+    batch_ok = (converted > 0) or (failed == 0)
+    batch_status = "success" if failed == 0 else ("partial" if converted > 0 else "failed")
     return {
-        "ok": True,
+        "ok": batch_ok,
+        "status": batch_status,
         "dry_run": False,
         "total_cas_in_cache": len(seen_paths),
         "already_managed": already_managed,

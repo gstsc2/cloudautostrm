@@ -409,45 +409,82 @@ def _run_scoped_strm_scrape(
             "message": f"刷新本地 STRM 索引失败：{exc}",
         }
 
-    # 为每个目标网盘视频路径生成精确 .strm 相对后缀候选（兼容 flat / account 两种 STRM 布局）
-    exact_rels: set[str] = set()
-    tail_suffixes: set[str] = set()
-    base_stems: set[str] = set()
+    # 为每个目标网盘视频路径生成精确 .strm 相对路径（仅允许精确匹配或「单层账号前缀 + 完整相对路径」，禁止 2-3 级短后缀跨剧误匹配）
+    target_strm_rels: list[str] = []
+    target_file_names: set[str] = set()
     for p in clean_paths:
         rel_no_lead = p.lstrip("/")
         stem_rel, _ = posixpath.splitext(rel_no_lead)
         if not stem_rel:
             continue
         strm_rel = f"{stem_rel}.strm"
-        exact_rels.add(strm_rel.lower())
-        parts = [seg for seg in strm_rel.split("/") if seg]
-        if len(parts) >= 2:
-            tail_suffixes.add("/" + "/".join(parts[-2:]).lower())
-            exact_rels.add("/".join(parts[-2:]).lower())
-        if len(parts) >= 3:
-            tail_suffixes.add("/" + "/".join(parts[-3:]).lower())
-            exact_rels.add("/".join(parts[-3:]).lower())
-        base_stems.add(parts[-1].lower())
+        target_strm_rels.append(strm_rel.lower())
+        fn = posixpath.basename(strm_rel).lower()
+        if fn:
+            target_file_names.add(fn)
 
-    all_rows = list(db.scalars(select(StrmScrapeItem)).all())
+    if not target_strm_rels:
+        return {"ok": True, "matched": 0, "scraped": 0, "skipped": 0, "failed": 0, "message": "无待刮削文件"}
+
+    # SQL 按文件名精确筛选候选，避免将 StrmScrapeItem 全表载入内存
+    from sqlalchemy import func
+
+    candidate_rows: list[StrmScrapeItem] = []
+    fn_list = sorted(target_file_names)
+    chunk_size = 200
+    for i in range(0, len(fn_list), chunk_size):
+        chunk = fn_list[i : i + chunk_size]
+        rows_chunk = list(
+            db.scalars(
+                select(StrmScrapeItem).where(func.lower(StrmScrapeItem.file_name).in_(chunk))
+            ).all()
+        )
+        candidate_rows.extend(rows_chunk)
+
+    rows_by_file_name: dict[str, list[StrmScrapeItem]] = {}
+    for row in candidate_rows:
+        fn_low = str(row.file_name or "").strip().lower()
+        rows_by_file_name.setdefault(fn_low, []).append(row)
+
     matched_ids: list[int] = []
-    # 优先精确路径或 2~3 级目录后缀匹配
-    for row in all_rows:
-        r_low = str(row.rel_path or "").strip().lstrip("/").lower()
-        r_with_slash = "/" + r_low
-        if r_low in exact_rels or any(r_with_slash.endswith(suf) for suf in tail_suffixes):
-            matched_ids.append(int(row.id))
+    ambiguous_targets: list[str] = []
+    for target_rel in target_strm_rels:
+        fn_low = posixpath.basename(target_rel)
+        cands = rows_by_file_name.get(fn_low) or []
+        exact_hits: list[int] = []
+        account_prefix_hits: list[int] = []
+        suffix_with_slash = "/" + target_rel
+        for row in cands:
+            r_low = str(row.rel_path or "").strip().lstrip("/").lower()
+            if r_low == target_rel:
+                exact_hits.append(int(row.id))
+            elif r_low.endswith(suffix_with_slash):
+                prefix_part = r_low[: -len(suffix_with_slash)]
+                # 仅接受单层账号目录前缀（如 "夸克/媒体库/..."），不跨多级乱匹配
+                if prefix_part and "/" not in prefix_part:
+                    account_prefix_hits.append(int(row.id))
 
-    # 若精确后缀未命中但文件名唯一匹配，做兜底匹配（仅限单条唯一同名）
-    if not matched_ids and base_stems:
-        by_name: dict[str, list[int]] = {}
-        for row in all_rows:
-            fn = str(row.file_name or "").strip().lower()
-            if fn in base_stems:
-                by_name.setdefault(fn, []).append(int(row.id))
-        for ids in by_name.values():
-            if len(ids) == 1:
-                matched_ids.extend(ids)
+        hits = exact_hits if exact_hits else account_prefix_hits
+        uniq_hits = sorted(set(hits))
+        if len(uniq_hits) == 1:
+            matched_ids.append(uniq_hits[0])
+        elif len(uniq_hits) > 1:
+            ambiguous_targets.append(f"{target_rel}（命中 {len(uniq_hits)} 条）")
+
+    if ambiguous_targets:
+        msg = (
+            f"定向重刮削检测到同名多路径冲突，已拒绝自动覆写以防误伤其他剧集/账号："
+            f"{'；'.join(ambiguous_targets[:5])}"
+        )
+        return {
+            "ok": False,
+            "matched": 0,
+            "scraped": 0,
+            "skipped": 0,
+            "failed": len(ambiguous_targets),
+            "ambiguous": ambiguous_targets[:20],
+            "message": msg,
+        }
 
     matched_ids = sorted(set(matched_ids))
     if not matched_ids:
@@ -1004,6 +1041,7 @@ def _preview_library_repair_impl(
                         tmdb_id=a_tmdb_id,
                         templates=templates,
                         suffix_tags=m.get("suffix_tags") or (),
+                        origin_name=posixpath.basename(src_path),
                     )
 
                 if plan is None or (m["needs_confirm"] and anchor["needs_confirm"]) or (m["stage"] == "rule" and anchor["stage"] == "rule" and anchor["confidence"] < 0.75) or identify._is_residue_title(effective_title):
@@ -1614,6 +1652,34 @@ def apply_library_repair(
                 paths=scrape_target_paths or [r["dst_path"] for r in executed_records if r.get("dst_path")],
             )
 
+        strm_ok = True
+        if need_strm_rebuild:
+            if not isinstance(strm_result, dict) or not bool(strm_result.get("ok", True)):
+                strm_ok = False
+                strm_err = str((strm_result or {}).get("error") or (strm_result or {}).get("message") or "STRM 重建失败")
+                errors.append(f"STRM 重建：{strm_err}")
+            if isinstance(strm_result, dict) and strm_result.get("cache_refresh_error"):
+                strm_ok = False
+                errors.append(f"网盘目录缓存刷新失败：{strm_result.get('cache_refresh_error')}")
+
+        emby_ok = True
+        need_emby_refresh = bool(refresh_emby and not dry_run and ((moved + renamed + scraped_count) > 0))
+        if need_emby_refresh:
+            if not isinstance(emby_refresh_result, dict):
+                emby_ok = False
+                errors.append("媒体库刷新：返回结果异常")
+            else:
+                emby_failed = int(emby_refresh_result.get("failed") or 0)
+                explicit_ok = emby_refresh_result.get("ok")
+                if explicit_ok is False or emby_failed > 0 or bool(emby_refresh_result.get("error")):
+                    emby_ok = False
+                    emby_err = str(
+                        emby_refresh_result.get("error")
+                        or emby_refresh_result.get("message")
+                        or (f"媒体库刷新部分失败（failed={emby_failed}）" if emby_failed > 0 else "媒体库刷新失败")
+                    )
+                    errors.append(f"媒体库刷新：{emby_err}")
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
         suffix_tag = ""
         if cancelled_early:
@@ -1621,6 +1687,16 @@ def apply_library_repair(
         elif circuit_broken:
             suffix_tag = "（已触发连续失败熔断）"
         scrape_ok = (not eff_do_scrape) or (not scrape_target_paths) or bool(scrape_result.get("ok", True))
+        all_steps_ok = (failed == 0) and (not circuit_broken) and scrape_ok and strm_ok and emby_ok
+        batch_status = (
+            "aborted"
+            if cancelled_early
+            else (
+                "success"
+                if all_steps_ok
+                else ("partial" if (moved + renamed + planned + scraped_count) > 0 else "failed")
+            )
+        )
         scrape_part = f" / 刮削 {scraped_count}" if eff_do_scrape else ""
         summary_text = (
             f"库内重整预演完成：计划执行 {planned} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
@@ -1631,11 +1707,7 @@ def apply_library_repair(
             db,
             module="library_repair",
             action="apply",
-            status=(
-                "aborted"
-                if cancelled_early
-                else ("success" if (failed == 0 and not circuit_broken and scrape_ok) else ("partial" if (moved + renamed + planned + scraped_count) > 0 else "failed"))
-            ),
+            status=batch_status,
             trigger="manual",
             target_type="library",
             target_id=str(acc_id),
@@ -1672,7 +1744,8 @@ def apply_library_repair(
         db.commit()
         batch_id_val = int(batch_log) if isinstance(batch_log, int) else (int(batch_log.id) if getattr(batch_log, "id", None) is not None else 0)
         return {
-            "ok": failed == 0 and not cancelled_early and not circuit_broken and scrape_ok,
+            "ok": all_steps_ok and not cancelled_early,
+            "status": batch_status,
             "dry_run": bool(dry_run),
             "batch_id": batch_id_val,
             "planned": planned,
@@ -1963,7 +2036,13 @@ def submit_library_repair_apply_job(
                 )
                 is_cancelled = bool(res.get("cancelled"))
                 is_cb = bool(res.get("circuit_broken"))
-                final_status = "cancelled" if is_cancelled else ("success" if res.get("ok") else "partial")
+                res_status = str(res.get("status") or "").strip().lower()
+                if is_cancelled:
+                    final_status = "cancelled"
+                elif res_status in {"success", "partial", "failed"}:
+                    final_status = res_status
+                else:
+                    final_status = "success" if res.get("ok") else "partial"
                 msg_done = (
                     f"已安全停止（批次 #{res.get('batch_id')}）：移动 {res.get('moved', 0)} / 改名 {res.get('renamed', 0)} / 失败 {res.get('failed', 0)}"
                     if is_cancelled

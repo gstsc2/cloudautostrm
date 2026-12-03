@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import os
 import re
 import secrets
 import time
@@ -130,6 +131,12 @@ async def dl2_redirect_endpoint(
         if not is_dl2_enabled():
             raise Dl2DisabledError()
         playback_opts = get_dl2_playback_options(db)
+        if str(playback_opts.get("token_state") or "") == "unknown":
+            raise ApiError(
+                code="DL2_CONFIG_UNAVAILABLE",
+                message="播放鉴权配置暂时不可用，请稍后重试",
+                http_status=503,
+            )
         expected_token = str(playback_opts.get("dl2_url_token") or "").strip()
         if expected_token:
             provided_token = str(token or request.headers.get("x-dl2-token") or "").strip()
@@ -244,8 +251,9 @@ async def dl2_redirect_endpoint(
             "X-DL2-Elapsed-Ms": f"{elapsed_ms:.2f}",
             "X-DL2-Resolve-Ms": f"{resolve_ms:.2f}",
             "X-DL2-Hop-Ms": f"{hop_ms:.2f}",
-            "X-DL2-Account-Id": str(int(link.account_id or 0)),
         }
+        if str(os.getenv("DL2_DEBUG_HEADERS", "0") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            headers["X-DL2-Account-Id"] = str(int(link.account_id or 0))
         if transport_reason:
             headers["X-DL2-Transport-Reason"] = transport_reason
         if link.quality:

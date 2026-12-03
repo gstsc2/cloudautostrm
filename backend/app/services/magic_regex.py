@@ -19,6 +19,8 @@ def builtin_magic_regex_labels() -> dict[str, str]:
     return {
         "$TV_REGEX": "剧集集数（SxxExx）",
         "$TV_MAGIC": "通用视频命名",
+        "$AUTO_MEDIA_TAGS": "MoviePilot 自动保留画质与多版本（HDR/SDR/杜比分开）",
+        "$VARIETY_SLOT": "综艺 Emby 槽位统一命名（同步监控整理）",
         "$SHOW_MAGIC": "综艺期数命名",
         "$SHOW_PRO": "综艺期数命名（含日期）",
         "$BLACK_WORD": "黑名单过滤（仅筛选不改名）",
@@ -46,7 +48,15 @@ def list_rules(db: Session) -> list[dict[str, Any]]:
     db_rules = db.execute(select(MagicRegexRule).order_by(MagicRegexRule.key.asc())).scalars().all()
     db_by_key = {r.key: r for r in db_rules}
 
-    preferred_order = ["$TV_REGEX", "$TV_MAGIC", "$SHOW_MAGIC", "$SHOW_PRO", "$BLACK_WORD"]
+    preferred_order = [
+        "$TV_REGEX",
+        "$TV_MAGIC",
+        "$AUTO_MEDIA_TAGS",
+        "$VARIETY_SLOT",
+        "$SHOW_MAGIC",
+        "$SHOW_PRO",
+        "$BLACK_WORD",
+    ]
     ordered_keys: list[str] = []
     seen: set[str] = set()
     for key in preferred_order:

@@ -245,6 +245,7 @@ def decide_im_agent_approval(
                 current,
                 approval_id=int(approval_id),
                 expected_session_id=expected_sid,
+                allow_high_risk=False,
                 ip=f"im:{channel}",
                 user_agent=f"{channel}:{peer_id}",
             )
@@ -295,7 +296,14 @@ def format_im_agent_reply(result: dict[str, Any], *, channel: str = "telegram") 
             risk = str(ap.get("risk_level") or "medium").upper()
             summary = str(ap.get("summary") or "").strip()
             lines.append(f"• #{aid} [{risk}] {title}" + (f"：{summary}" if summary else ""))
-        if channel == "wecom":
+        has_high = any(str(ap.get("risk_level") or "").strip().lower() == "high" for ap in pending)
+        if has_high:
+            first_id = pending[0].get("id")
+            if channel == "wecom":
+                lines.append(f"⚠️ 含高危操作，安全策略要求前往 Web 管理台手动批准（IM 内仅可回复「拒绝 {first_id}」取消）。")
+            else:
+                lines.append("⚠️ 含高危操作，安全策略要求前往 Web 管理台手动批准（IM 内仅可点击「❌ 拒绝」取消）。")
+        elif channel == "wecom":
             first_id = pending[0].get("id")
             lines.append(f"请直接回复「同意 {first_id}」批准执行，或回复「拒绝 {first_id}」取消。")
         else:

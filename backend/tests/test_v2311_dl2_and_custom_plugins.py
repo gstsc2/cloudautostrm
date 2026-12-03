@@ -95,18 +95,27 @@ def test_d3_d4_dl2_head_200_and_resolve_privacy_and_expiry(db_session):
             assert r_head.headers["content-length"] == "1714848346"
             assert r_head.headers["accept-ranges"] == "bytes"
             assert r_head.headers["content-type"] == "video/x-matroska"
-            # D-4 响应头脱敏：移除 X-DL2-Account，改为数字 X-DL2-Account-Id
+            # D-4 / m5 响应头脱敏：默认不暴露 X-DL2-Account 与 X-DL2-Account-Id（仅 DL2_DEBUG_HEADERS=1 输出）
             assert "x-dl2-account" not in r_head.headers
-            assert r_head.headers["x-dl2-account-id"] == str(acc.id)
+            assert "x-dl2-account-id" not in r_head.headers
 
-            # 2) GET /dl2/189/... 保持 307 重定向且同样无 X-DL2-Account
+            # 2) GET /dl2/189/... 保持 307 重定向且同样不暴露内部账号标识
             r_get = client.get(
                 "/dl2/189/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E8%A7%86%E5%89%A7/%E5%86%AC%E5%AD%A3.S01E01.mkv",
                 follow_redirects=False,
             )
             assert r_get.status_code == 307
             assert "x-dl2-account" not in r_get.headers
-            assert r_get.headers["x-dl2-account-id"] == str(acc.id)
+            assert "x-dl2-account-id" not in r_get.headers
+
+            # 2b) 显式开启 DL2_DEBUG_HEADERS=1 时输出数字 X-DL2-Account-Id 便于运维排查
+            with patch.dict("os.environ", {"DL2_DEBUG_HEADERS": "1"}):
+                r_dbg = client.head(
+                    "/dl2/189/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E8%A7%86%E5%89%A7/%E5%86%AC%E5%AD%A3.S01E01.mkv",
+                    follow_redirects=False,
+                )
+                assert r_dbg.status_code == 200
+                assert r_dbg.headers["x-dl2-account-id"] == str(acc.id)
 
             # 3) D-4: POST /api/dl2/resolve 默认不含 account_name，返回 expires_in & expires_at(Z)
             r_res = client.post(

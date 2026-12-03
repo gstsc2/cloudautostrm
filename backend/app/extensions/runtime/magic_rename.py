@@ -25,6 +25,14 @@ class MagicRename:
             "pattern": r".*\.(mp4|mkv|mov|m4v|avi|mpeg|ts|zip|cas|iso)$",
             "replace": r"{TASKNAME}.{SXX}E{E}.{EXT}",
         },
+        "$AUTO_MEDIA_TAGS": {
+            "pattern": r".*\.(mp4|mkv|mov|m4v|avi|mpeg|ts|zip|cas|iso)$",
+            "replace": r"{TASKNAME}.{SXX}E{E}.{MEDIA_TAGS}.{EXT}",
+        },
+        "$VARIETY_SLOT": {
+            "pattern": r".*\.(mp4|mkv|mov|m4v|avi|mpeg|ts|zip|cas|iso)$",
+            "replace": r"{TASKNAME}.{SXX}E{SLOT_E}.{PERIOD}{PART}{VER}.{EXT}",
+        },
         "$SHOW_MAGIC": {
             "pattern": r"^(?!.*纯享)(?!.*加更)(?!.*抢先)(?!.*预告).*?第\d+期.*",
             "replace": r"{TASKNAME}.{SXX}E{II}.第{E}期{PART}.{EXT}",
@@ -59,6 +67,19 @@ class MagicRename:
         ],
         "{PART}": [r"(?<=[集期话部篇第])[上中下一二三四五六七八九十]", r"[上中下一二三四五六七八九十]"],
         "{VER}": [r"[\u4e00-\u9fa5]+版"],
+        "{RES}": "__media_tag__:screen_size",
+        "{SCREEN_SIZE}": "__media_tag__:screen_size",
+        "{HDR}": "__media_tag__:hdr",
+        "{EFFECT}": "__media_tag__:effect",
+        "{FPS}": "__media_tag__:fps",
+        "{SOURCE}": "__media_tag__:source",
+        "{EDITION}": "__media_tag__:edition",
+        "{VCODEC}": "__media_tag__:video_codec",
+        "{ACODEC}": "__media_tag__:audio_codec",
+        "{GROUP}": "__media_tag__:release_group",
+        "{MEDIA_TAGS}": "__media_tag__:media_tags",
+        "{SLOT_E}": "__variety_slot__:slot_e",
+        "{PERIOD}": "__variety_slot__:period",
         "{I}": "",
     }
 
@@ -137,8 +158,8 @@ class MagicRename:
         self._compiled_cache[pattern] = compiled
         return compiled
 
-    def _prepare_sub(self, replace: str) -> list[tuple[str, str, list[re.Pattern[str]] | None]]:
-        relevant: list[tuple[str, str, list[re.Pattern[str]] | None]] = []
+    def _prepare_sub(self, replace: str) -> list[tuple[str, str, Any]]:
+        relevant: list[tuple[str, str, Any]] = []
         for key, p_list in self.magic_variable.items():
             if key not in replace:
                 continue
@@ -146,6 +167,12 @@ class MagicRename:
                 continue
             if key == "{TASKNAME}":
                 relevant.append(("taskname", key, None))
+                continue
+            if isinstance(p_list, str) and p_list.startswith("__media_tag__:"):
+                relevant.append(("media_tag", key, p_list.split(":", 1)[1]))
+                continue
+            if isinstance(p_list, str) and p_list.startswith("__variety_slot__:"):
+                relevant.append(("variety_slot", key, p_list.split(":", 1)[1]))
                 continue
             if p_list and isinstance(p_list, list):
                 compiled_list = [cp for p in p_list if (cp := self._get_compiled(p)) is not None]
@@ -158,17 +185,51 @@ class MagicRename:
         self,
         compiled_pattern: re.Pattern[str] | None,
         replace_template: str,
-        prep: list[tuple[str, str, list[re.Pattern[str]] | None]],
+        prep: list[tuple[str, str, Any]],
         file_name: str,
     ) -> str:
         replace = replace_template
-        for key_type, key, compiled_list in prep:
+        media_tags_cache: dict[str, str] | None = None
+        variety_cache: dict[str, str] | None = None
+        used_smart_var = False
+
+        for key_type, key, payload in prep:
             if key_type == "taskname":
                 replace = replace.replace(key, str(self.magic_variable.get("{TASKNAME}", "")))
                 continue
+            if key_type == "media_tag":
+                used_smart_var = True
+                if media_tags_cache is None:
+                    from app.services.media_tags import extract_media_tags
+
+                    media_tags_cache = extract_media_tags(file_name)
+                replace = replace.replace(key, str(media_tags_cache.get(str(payload), "") or ""))
+                continue
+            if key_type == "variety_slot":
+                used_smart_var = True
+                if variety_cache is None:
+                    from app.services.monitor_organize import episode_seq, identify
+
+                    parsed = identify.parse_media_name(file_name)
+                    slot_ep = episode_seq.compute_variety_slot_episode(
+                        parsed.period_no,
+                        parsed.date_period,
+                        parsed.part,
+                        parsed.version_tag,
+                    )
+                    if slot_ep is not None:
+                        slot_str = f"{int(slot_ep):04d}"
+                    elif parsed.episode is not None:
+                        slot_str = f"{int(parsed.episode):02d}"
+                    else:
+                        slot_str = "0001"
+                    period_str = f"第{int(parsed.period_no)}期" if parsed.period_no else ""
+                    variety_cache = {"slot_e": slot_str, "period": period_str}
+                replace = replace.replace(key, str(variety_cache.get(str(payload), "") or ""))
+                continue
             if key_type == "regex":
                 matched = False
-                for cp in compiled_list or []:
+                for cp in payload or []:
                     m = cp.search(file_name)
                     if not m:
                         continue
@@ -185,8 +246,15 @@ class MagicRename:
             replace = replace.replace(key, "")
 
         if compiled_pattern is not None:
-            return compiled_pattern.sub(replace, file_name)
-        return replace
+            result = compiled_pattern.sub(replace, file_name)
+        else:
+            result = replace
+        if used_smart_var:
+            from app.services.media_tags import clean_rendered_filename
+
+            _, ext = os.path.splitext(file_name)
+            result = clean_rendered_filename(result, ext=ext)
+        return result
 
     def sub(self, pattern: str, replace: str, file_name: str) -> str:
         if not pattern and replace == "":

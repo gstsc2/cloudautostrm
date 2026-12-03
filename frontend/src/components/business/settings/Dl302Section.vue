@@ -37,6 +37,10 @@ import {
   BookOpen,
   History,
   ShieldAlert,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Copy,
   GitCompareArrows,
   Wrench,
 } from 'lucide-vue-next'
@@ -377,6 +381,30 @@ const form = reactive({
   strm_include_cas_root_dir: false,
   strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
 })
+
+const showDl2UrlToken = ref(false)
+function generateDl2UrlToken() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+  const bytes = new Uint8Array(24)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  form.dl2_url_token = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('')
+  showDl2UrlToken.value = true
+  toast.info('已生成 24 位随机 Token，请点击下方「保存 302 设置」使其生效')
+}
+async function copyDl2UrlToken() {
+  const tok = form.dl2_url_token.trim()
+  if (!tok) return
+  try {
+    await navigator.clipboard.writeText(tok)
+    toast.success('已复制播放直链 Token')
+  } catch {
+    toast.error('复制失败，请手动选中复制')
+  }
+}
 
 const DL2_ROUTE_STRATEGY_OPTIONS = [
   {
@@ -1815,6 +1843,97 @@ onBeforeUnmount(() => {
                   <ToggleSwitch v-model="form.quark_wan_streaming_enabled" :disabled="!canWrite" />
                 </div>
               </div>
+            </div>
+
+            <!-- 播放直链访问 Token（可选安全锁 + 开与不开使用说明） -->
+            <div class="space-y-2.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-3 py-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
+                  <KeyRound class="h-3.5 w-3.5 text-amber-500" />
+                  <span>播放直链访问 Token（可选防盗链安全锁）</span>
+                </div>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                  :class="
+                    form.dl2_url_token.trim()
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                  "
+                >
+                  {{ form.dl2_url_token.trim() ? '已配置（保存后对 /dl2/ 与 /dl/ 生效）' : '未启用（留空不鉴权）' }}
+                </span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative min-w-[220px] flex-1">
+                  <Input
+                    v-model="form.dl2_url_token"
+                    :type="showDl2UrlToken ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="留空 = 关闭鉴权；填写 4–128 位字母/数字/-/_/. 即可开启"
+                    :disabled="!canWrite"
+                    class="pr-9 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+                    :title="showDl2UrlToken ? '隐藏 Token' : '显示 Token'"
+                    @click="showDl2UrlToken = !showDl2UrlToken"
+                  >
+                    <EyeOff v-if="showDl2UrlToken" class="h-3.5 w-3.5" />
+                    <Eye v-else class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  :disabled="!canWrite"
+                  @click="generateDl2UrlToken"
+                >
+                  <RefreshCw class="mr-1 h-3.5 w-3.5" />
+                  一键生成
+                </Button>
+                <Button
+                  v-if="form.dl2_url_token.trim()"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  @click="copyDl2UrlToken"
+                >
+                  <Copy class="mr-1 h-3.5 w-3.5" />
+                  复制
+                </Button>
+                <Button
+                  v-if="form.dl2_url_token.trim()"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  :disabled="!canWrite"
+                  @click="form.dl2_url_token = ''"
+                >
+                  <Trash2 class="mr-1 h-3.5 w-3.5" />
+                  清空关闭
+                </Button>
+              </div>
+
+              <div class="grid gap-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] sm:grid-cols-2">
+                <div class="rounded-md border border-[hsl(var(--border))]/70 bg-[hsl(var(--background))]/70 p-2">
+                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">不开启（留空，默认）</div>
+                  <p>
+                    适合仅在<strong>局域网</strong>使用，或外网通过 <strong>Tailscale / WireGuard / 飞牛中继</strong> 等组网回家的个人用户；开箱即用，无需重新生成存量 <code>.strm</code>。
+                  </p>
+                </div>
+                <div class="rounded-md border border-amber-500/30 bg-amber-500/5 p-2">
+                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">开启（填写 Token，公网强烈推荐）</div>
+                  <p>
+                    适合将 <code>/dl2/</code> 通过<strong>公网端口映射 / DDNS / 反代域名</strong>暴露到公网的场景，防止路径猜测或爬虫盗刷网盘流量。Token 会自动写入新生成的 <code>.strm</code>，内/外网播放均全自动无感。
+                  </p>
+                </div>
+              </div>
+              <p class="text-[11px] text-amber-700 dark:text-amber-300">
+                提示：首次开启、更换或清空 Token 并保存后，请前往「STRM 生成」执行一次<strong>全量同步（无需勾选删孤儿）</strong>，以更新现有 <code>.strm</code> 文件中的 <code>?token=</code> 参数，否则旧 <code>.strm</code> 播放会返回 403。
+              </p>
             </div>
 
             <!-- 实时账号路由健康遥测 -->

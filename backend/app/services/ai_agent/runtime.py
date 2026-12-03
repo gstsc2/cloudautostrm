@@ -14,6 +14,7 @@ import requests
 from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import Session
 
+from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
 from app.core.deps import CurrentUser
 from app.core.errors import bad_request, forbidden, not_found
 from app.models.ai_agent import AgentActionApproval, AgentMessage, AgentSession
@@ -75,7 +76,9 @@ def _serialize_message(row: AgentMessage) -> dict[str, Any]:
     }
 
 
-_SENSITIVE_APPROVAL_TOOLS = frozenset({"update_notification_config", "update_wecom_agent_config"})
+_SENSITIVE_APPROVAL_TOOLS = frozenset(
+    {"update_notification_config", "update_wecom_agent_config", "manage_drive_account"}
+)
 _SENSITIVE_ARG_KEYWORDS = (
     "secret",
     "token",
@@ -88,6 +91,23 @@ _SENSITIVE_ARG_KEYWORDS = (
     "authorization",
     "aes",
 )
+
+
+def _has_sensitive_arg(value: Any) -> bool:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            kl = str(k or "").strip().lower()
+            if isinstance(v, (dict, list)):
+                if _has_sensitive_arg(v):
+                    return True
+            elif any(kw in kl for kw in _SENSITIVE_ARG_KEYWORDS):
+                sv = str(v or "").strip()
+                if sv and sv != "***":
+                    return True
+        return False
+    if isinstance(value, list):
+        return any(_has_sensitive_arg(item) for item in value)
+    return False
 
 
 def _mask_approval_args(value: Any) -> Any:
@@ -107,9 +127,112 @@ def _mask_approval_args(value: Any) -> Any:
     return value
 
 
+def _mask_tool_calls_for_storage(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """落库 AgentMessage.tool_calls_json 前统一脱敏所有敏感参数，严禁明文 Secret/Token 进入消息表。"""
+    masked: list[dict[str, Any]] = []
+    for tc in calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or "").strip()
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            parsed = _safe_json_loads(raw_args, None)
+            if isinstance(parsed, (dict, list)):
+                safe_args_str = json.dumps(_mask_approval_args(parsed), ensure_ascii=False)
+            elif name in _SENSITIVE_APPROVAL_TOOLS and raw_args.strip():
+                safe_args_str = "{}"
+            else:
+                safe_args_str = raw_args
+        elif isinstance(raw_args, (dict, list)):
+            safe_args_str = json.dumps(_mask_approval_args(raw_args), ensure_ascii=False)
+        else:
+            safe_args_str = "{}"
+        masked.append(
+            {
+                "id": str(tc.get("id") or ""),
+                "type": str(tc.get("type") or "function"),
+                "function": {"name": name, "arguments": safe_args_str},
+            }
+        )
+    return masked
+
+
+def _encode_approval_args_for_storage(tool_name: str, args: dict[str, Any]) -> str:
+    """待审批参数若涉及敏感工具或敏感键，使用 Fernet 加密落库（避免 pending 态明文泄露）。"""
+    raw_json = json.dumps(args or {}, ensure_ascii=False)
+    if str(tool_name or "") in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(args):
+        enc = encrypt_secret(raw_json)
+        return str(enc or raw_json)
+    return raw_json
+
+
+def _decode_approval_args_from_storage(raw: str | None) -> dict[str, Any]:
+    """透明读取审批参数：自动解密 enc:v1: 密文，并向后兼容历史明文 JSON。"""
+    if not raw:
+        return {}
+    text = str(raw)
+    if is_encrypted(text):
+        decrypted = decrypt_secret(text, table="agent_action_approvals", field="arguments_json")
+        if not decrypted:
+            return {}
+        text = str(decrypted)
+    parsed = _safe_json_loads(text, {})
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def sanitize_legacy_agent_secrets(db: Session) -> dict[str, int]:
+    """启动期幂等清洗历史存量表中的未脱敏工具参数与待审批凭据（零数据库迁移）。"""
+    messages_masked = 0
+    approvals_encrypted = 0
+    approvals_masked = 0
+
+    msg_rows = (
+        db.execute(select(AgentMessage).where(AgentMessage.tool_calls_json.is_not(None)))
+        .scalars()
+        .all()
+    )
+    for row in msg_rows:
+        parsed = _safe_json_loads(row.tool_calls_json, None)
+        if not isinstance(parsed, list) or not parsed:
+            continue
+        masked_calls = _mask_tool_calls_for_storage(parsed)
+        new_json = json.dumps(masked_calls, ensure_ascii=False)
+        if new_json != str(row.tool_calls_json or ""):
+            row.tool_calls_json = new_json
+            messages_masked += 1
+
+    ap_rows = (
+        db.execute(select(AgentActionApproval).where(AgentActionApproval.arguments_json.is_not(None)))
+        .scalars()
+        .all()
+    )
+    for ap in ap_rows:
+        raw = str(ap.arguments_json or "")
+        if not raw or is_encrypted(raw):
+            continue
+        parsed_args = _safe_json_loads(raw, None)
+        if not isinstance(parsed_args, dict) or not _has_sensitive_arg(parsed_args):
+            continue
+        if str(ap.status or "") == "pending":
+            ap.arguments_json = _encode_approval_args_for_storage(str(ap.tool_name or ""), parsed_args)
+            approvals_encrypted += 1
+        else:
+            ap.arguments_json = json.dumps(_mask_approval_args(parsed_args), ensure_ascii=False)
+            approvals_masked += 1
+
+    if messages_masked or approvals_encrypted or approvals_masked:
+        db.flush()
+    return {
+        "messages_masked": messages_masked,
+        "approvals_encrypted": approvals_encrypted,
+        "approvals_masked": approvals_masked,
+    }
+
+
 def _serialize_approval(row: AgentActionApproval) -> dict[str, Any]:
-    raw_args = _safe_json_loads(row.arguments_json, {})
-    safe_args = _mask_approval_args(raw_args) if str(row.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS else raw_args
+    raw_args = _decode_approval_args_from_storage(row.arguments_json)
+    safe_args = _mask_approval_args(raw_args)
     return {
         "id": int(row.id),
         "session_id": int(row.session_id),
@@ -476,11 +599,12 @@ def _run_agent_loop(
                 }
             )
 
+        stored_calls = _mask_tool_calls_for_storage(normalized_calls)
         assistant_msg = AgentMessage(
             session_id=int(sess.id),
             role="assistant",
             content=content,
-            tool_calls_json=json.dumps(normalized_calls, ensure_ascii=False),
+            tool_calls_json=json.dumps(stored_calls, ensure_ascii=False),
             meta_json=json.dumps(meta, ensure_ascii=False),
         )
         db.add(assistant_msg)
@@ -520,7 +644,7 @@ def _run_agent_loop(
                     risk_level=risk,
                     title=title[:255],
                     summary=summary,
-                    arguments_json=json.dumps(args, ensure_ascii=False),
+                    arguments_json=_encode_approval_args_for_storage(tool_name, args),
                     status="pending",
                 )
                 db.add(approval)
@@ -650,6 +774,7 @@ def approve_action(
     *,
     approval_id: int,
     expected_session_id: int | None = None,
+    allow_high_risk: bool = True,
     ip: str | None = None,
     user_agent: str | None = None,
 ) -> dict[str, Any]:
@@ -660,6 +785,11 @@ def approve_action(
         raise not_found("AI_AGENT_APPROVAL_NOT_FOUND", f"待审批操作 #{approval_id} 不存在")
     if ap.status != "pending":
         raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", f"该操作已处理（当前状态：{ap.status}）")
+    if not allow_high_risk and str(ap.risk_level or "").strip().lower() == "high":
+        raise forbidden(
+            "AI_AGENT_HIGH_RISK_IM_FORBIDDEN",
+            f"操作 #{approval_id}（{ap.title}）属于高危敏感操作，禁止在 IM 渠道内批准，请登录 Web 管理台核对后手动批准",
+        )
 
     spec = TOOL_MAP.get(str(ap.tool_name or ""))
     if spec is not None and not has_tool_permission(current, spec.required_permission):
@@ -669,7 +799,7 @@ def approve_action(
         )
 
     sess = _get_owned_session(db, current, int(ap.session_id))
-    args = _safe_json_loads(ap.arguments_json, {})
+    args = _decode_approval_args_from_storage(ap.arguments_json)
     ap.status = "approved"
     ap.decided_by = int(current.user.id)
     ap.decided_at = datetime.utcnow()
@@ -684,7 +814,7 @@ def approve_action(
     if ap is not None:
         ap.status = "executed" if ok_flag else "failed"
         ap.result_json = truncate_tool_output(result)
-        if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS:
+        if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(args):
             ap.arguments_json = json.dumps(_mask_approval_args(args), ensure_ascii=False)
 
     audit.write_audit_log(
@@ -764,8 +894,9 @@ def reject_action(
     ap.decided_by = int(current.user.id)
     ap.decided_at = datetime.utcnow()
     ap.result_json = json.dumps({"ok": False, "rejected": True, "reason": clean_reason}, ensure_ascii=False)
-    if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS:
-        ap.arguments_json = json.dumps(_mask_approval_args(_safe_json_loads(ap.arguments_json, {})), ensure_ascii=False)
+    raw_ap_args = _decode_approval_args_from_storage(ap.arguments_json)
+    if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(raw_ap_args):
+        ap.arguments_json = json.dumps(_mask_approval_args(raw_ap_args), ensure_ascii=False)
 
     audit.write_audit_log(
         db,

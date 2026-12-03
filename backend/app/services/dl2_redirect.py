@@ -869,6 +869,7 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
         "quark_wan_streaming_enabled": False,
         "quark_wan_default_quality": "super",
         "dl2_url_token": "",
+        "token_state": "empty",
         "intranet_cidrs": [],
     }
     loaded_ok = db is None
@@ -882,12 +883,14 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
             opts["quark_wan_streaming_enabled"] = bool(cfg.get("quark_wan_streaming_enabled", False))
             opts["quark_wan_default_quality"] = str(cfg.get("quark_wan_default_quality") or "super").strip().lower()
             opts["dl2_url_token"] = str(cfg.get("dl2_url_token") or "").strip()
+            opts["token_state"] = "configured" if opts["dl2_url_token"] else "empty"
             opts["intranet_cidrs"] = list(cfg.get("intranet_cidrs") or [])
             loaded_ok = True
         except Exception as exc:
             logger.warning("dl2 load playback options failed, preserving previous cache to avoid fail-open: %s", exc)
             if stale_cached:
                 return stale_cached
+            opts["token_state"] = "unknown"
             return opts
 
     if loaded_ok:

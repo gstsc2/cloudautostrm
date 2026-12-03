@@ -1085,6 +1085,19 @@ class DramaTaskExecutor:
                 if is_transfer_junk(origin_name, allow_archives=self._allow_archives_for_task()):
                     self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
                     continue
+                v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
+                v_extra_kws = self.task_data.get("variety_extra_keywords")
+                if v_extra_pol == "exclude" and not pattern.strip():
+                    from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+                    ex_hit, ex_kw = check_variety_extra_excluded(
+                        origin_name,
+                        variety_extra_policy=v_extra_pol,
+                        variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+                    )
+                    if ex_hit:
+                        self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {origin_name}")
+                        continue
                 if filter_only_mode:
                     file_name_re = origin_name
                 elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
@@ -1095,16 +1108,19 @@ class DramaTaskExecutor:
                         from app.extensions.runtime.guessit_fallback import guessit_media_target
 
                         target = guessit_media_target(
-                                origin_name,
-                                media_type=tmdb_media_type,
-                                tmdb_title=tmdb_series_title,
-                                tmdb_year=tmdb_year,
-                                tv_seasons=tmdb_tv_seasons,
-                                tv_seasons_full=tmdb_tv_seasons_full,
-                                tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
-                                movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
-                                trace_tag="drama_plan",
-                            )
+                            origin_name,
+                            media_type=tmdb_media_type,
+                            tmdb_title=tmdb_series_title,
+                            tmdb_year=tmdb_year,
+                            tv_seasons=tmdb_tv_seasons,
+                            tv_seasons_full=tmdb_tv_seasons_full,
+                            tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
+                            movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
+                            variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+                            variety_extra_policy=v_extra_pol or None,
+                            variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+                            trace_tag="drama_plan",
+                        )
                         file_name_re = target or mr.sub(pattern, replace, origin_name)
                     except Exception:
                         file_name_re = mr.sub(pattern, replace, origin_name)

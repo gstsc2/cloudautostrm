@@ -301,7 +301,16 @@ _CLOUD139_MAX_INIT_PARTS = 100
 
 
 def _build_cloud139_part_infos(file_size: int) -> list[dict[str, Any]]:
-    """按移动云盘个人云 /hcy/file/create 协议构造分片元数据（严格对齐 OpenList drivers/139 PartInfo 结构）。"""
+    """按移动云盘个人云 /hcy/file/create 协议构造分片元数据。
+
+    协议来源与边界（核对自 OpenListTeam/OpenList `drivers/139/driver.go`）：
+    - `size > 30 GiB` 时单分片取 `512 MiB`，其余取 `100 MiB`；
+    - `/hcy/file/create` 初始请求按上游接口上限固定仅携带前 `100` 个 `partInfos`
+      （`firstPartInfos = partInfos[:100]`）；
+    - 本模块仅做秒传判定（云端按全文件 `contentHash` SHA-256 与 `size` 命中后直接返回
+      `exist=true` / `rapidUpload=true`，不会进入非秒传的分批 `/file/getUploadUrl` 实体上传流程）。
+      注：`> 50 GiB`（超过 100×512 MiB）超大文件在 139 线上秒传尚未实机验证。
+    """
     size = max(0, int(file_size or 0))
     if size == 0:
         return [{"partNumber": 1, "partSize": 0, "parallelHashCtx": {"partOffset": 0}}]

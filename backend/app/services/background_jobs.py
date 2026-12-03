@@ -336,12 +336,25 @@ class BackgroundJobManager:
                     with self._lock:
                         already_finished = record.explicitly_finished
                     if not already_finished:
-                        final_status = "cancelled" if record.cancel_event.is_set() else "completed"
+                        if record.cancel_event.is_set():
+                            final_status = "cancelled"
+                            outcome_err = None
+                        elif isinstance(outcome, dict) and outcome.get("ok") is False:
+                            final_status = "failed"
+                            outcome_err = str(
+                                outcome.get("error")
+                                or outcome.get("message")
+                                or "后台作业返回失败（ok=False）"
+                            )[:500]
+                        else:
+                            final_status = "completed"
+                            outcome_err = None
                         self._finish_record(
                             record,
                             status=final_status,
                             stage="done",
                             result=outcome,
+                            error=outcome_err,
                         )
                 except Exception as exc:
                     err_text = str(exc)[:500] or type(exc).__name__

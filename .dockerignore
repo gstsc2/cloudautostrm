@@ -13,6 +13,7 @@ test.py
 old_project
 frontend-old
 backend/data
+backend/Users
 docs
 .git
 frontend/node_modules

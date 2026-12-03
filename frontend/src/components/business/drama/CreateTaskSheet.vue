@@ -69,6 +69,8 @@ const state = reactive({
   pattern: '',
   replace: '',
   ignore_extension: true,
+  variety_episode_mode: '' as '' | 'slot' | 'per_file' | 'per_period',
+  variety_extra_policy: '' as '' | 'same_season' | 'season00' | 'exclude',
   runweek_mode: 'manual' as 'auto' | 'manual',
   runweek: [] as number[],
   enddate: '',
@@ -208,23 +210,25 @@ function togglePluginEnabled(key: string, event: Event) {
   }
 }
 
-// Builtin rename rules —— 从后端 /tasks/magic-regex 拉取「生效值」，
-// 这样在「设置 → 重命名规则」里对内置规则的覆盖能被追剧任务正确引用，而非写死的默认值。
+// Builtin & custom rename rules —— 与「设置 → 重命名正则规则」及监控整理共享同一套规则库
 const builtinRules = computed(() => {
   const fetched = (magicRegexData.value?.rules || []).map((r) => ({
+    key: r.key,
     label: r.label ? `${r.label}（${r.key}）` : r.key,
     pattern: r.pattern || '',
     replace: r.replace || '',
   }))
-  return [{ label: '自定义 / 不使用', pattern: '', replace: '' }, ...fetched]
+  return [{ key: '', label: '自定义 / 走全局 TMDB 模板（留空）', pattern: '', replace: '' }, ...fetched]
 })
-// 依据当前 pattern/replace 反查命中的内置规则，便于编辑已有任务时回显选择
+// 依据当前 pattern/replace 或 $KEY 反查命中的规则，便于编辑已有任务时回显选择
 const selectedRuleIdx = computed(() => {
   const rules = builtinRules.value
   const p = state.pattern || ''
   const r = state.replace || ''
   if (!p && !r) return 0
-  const idx = rules.findIndex((rule, i) => i > 0 && rule.pattern === p && rule.replace === r)
+  const idx = rules.findIndex(
+    (rule, i) => i > 0 && ((rule.key && p === rule.key && !r) || (rule.pattern === p && rule.replace === r)),
+  )
   return idx >= 0 ? idx : 0
 })
 
@@ -232,10 +236,40 @@ function applyBuiltinRule(event: Event) {
   const idx = Number((event.target as HTMLSelectElement).value)
   const rules = builtinRules.value
   if (idx >= 0 && idx < rules.length) {
-    state.pattern = rules[idx].pattern
-    state.replace = rules[idx].replace
+    if (rules[idx].key) {
+      // 直接填入 $KEY 引用，后续在「设置 → 重命名正则规则」调整后追剧与监控整理自动同步生效
+      state.pattern = rules[idx].key
+      state.replace = ''
+    } else {
+      state.pattern = rules[idx].pattern
+      state.replace = rules[idx].replace
+    }
   }
 }
+
+const DRAMA_VARIETY_MODE_DESC: Record<string, { title: string; example: string; desc: string }> = {
+  '': {
+    title: '跟随全局策略（与监控整理实时同步）',
+    example: '在「监控整理 → 综艺命名策略」修改一次，追剧任务与监控整理同时生效。',
+    desc: '留空自动读取全局综艺集号与加更策略；普通电视剧完全不受影响。',
+  },
+  slot: {
+    title: 'Emby 槽位编号（slot · 推荐综艺）',
+    example: '第3期上 → S01E0301 · 第3期下 → S01E0310 · 抢鲜版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
+    desc: '期号 × 100 + 档位偏移，与监控整理使用完全相同的 4 位槽位公式，乱序补发永不漂移、Emby 独立展示不折叠。',
+  },
+  per_file: {
+    title: '每文件顺延（per_file · S01E01, E02…）',
+    example: '第1期上 → S01E01 · 第1期下 → S01E02 · 第1期加更 → S01E03',
+    desc: '每个文件占独立连续集号；若乱序入库集号可能与 TMDB 集数错位，新追更综艺更推荐 slot。',
+  },
+  per_period: {
+    title: '每期同号（per_period · 默认兼容）',
+    example: '第3期上 / 第3期下 / 第3期加更 → 均编为 S01E03（带「 - 上 / - 加更版」后缀防覆盖）',
+    desc: '同期多版本共用同一集号，Emby 自动折叠为同集多版本下拉项。',
+  },
+}
+const activeVarietyDesc = computed(() => DRAMA_VARIETY_MODE_DESC[state.variety_episode_mode] || DRAMA_VARIETY_MODE_DESC[''])
 
 // Weekday options
 const weekdays = [
@@ -306,6 +340,8 @@ watch(
       state.auto_search_keep_manual = autoSearchRaw.keep_manual !== false
       state.auto_search_trigger = (autoSearchRaw.trigger || 'both') as any
       state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
+      state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
+      state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
       const rawOnlyAfter = (task.extra as any)?.only_after_episode
       state.only_after_episode = rawOnlyAfter != null && Number(rawOnlyAfter) > 0 ? Number(rawOnlyAfter) : null
       state.auto_delete_on_complete = Boolean((task.extra as any)?.auto_delete_on_complete)
@@ -401,6 +437,8 @@ function resetForm() {
   state.auto_search_keep_manual = true
   state.auto_search_trigger = 'both'
   state.dedup_library_episodes = true
+  state.variety_episode_mode = ''
+  state.variety_extra_policy = ''
   state.only_after_episode = null
   state.auto_delete_on_complete = false
   state.sync_task_uids = []
@@ -1387,6 +1425,8 @@ function buildPayload() {
     auto_update_115_shareurl: Boolean(state.auto_update_115_shareurl),
     dedup_library_episodes: Boolean(state.dedup_library_episodes),
     auto_delete_on_complete: Boolean(state.auto_delete_on_complete),
+    ...(state.variety_episode_mode ? { variety_episode_mode: state.variety_episode_mode } : {}),
+    ...(state.variety_extra_policy ? { variety_extra_policy: state.variety_extra_policy } : {}),
     ...(state.only_after_episode && Number(state.only_after_episode) > 0
       ? { only_after_episode: Number(state.only_after_episode) }
       : {}),
@@ -2117,24 +2157,32 @@ function getTmdbPoster(item: TMDBBrief): string {
               </div>
             </section>
 
-            <!-- ===== 重命名规则 ===== -->
+            <!-- ===== 重命名规则（与监控整理 & 设置页实时同步） ===== -->
             <section class="space-y-4">
               <h3 class="flex items-center justify-between section-heading">
-                <span>重命名规则（可选）</span>
+                <span>重命名规则（可选 · 与监控整理同步）</span>
                 <a
                   href="/docs#regex"
                   target="_blank"
                   rel="noopener noreferrer"
-                  title="查看正则使用说明（新页面打开）"
+                  title="查看正则与模板变量说明（新页面打开）"
                   class="inline-flex items-center gap-1 text-xs font-normal text-[hsl(var(--primary))] hover:underline"
                 >
                   <BookOpen class="h-3.5 w-3.5" />
                   使用说明
                 </a>
               </h3>
-              <!-- 内置规则选择 -->
+              <!-- 内置 / 自定义规则选择 -->
               <div>
-                <label class="field-label">内置规则</label>
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <label class="field-label !mb-0">内置 / 自定义规则</label>
+                  <router-link
+                    to="/settings?section=magic_regex"
+                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                  >
+                    去管理规则 / MP 模板
+                  </router-link>
+                </div>
                 <select
                   :value="selectedRuleIdx"
                   class="field-input"
@@ -2144,15 +2192,57 @@ function getTmdbPoster(item: TMDBBrief): string {
                     {{ rule.label }}
                   </option>
                 </select>
+                <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  留空时自动使用「设置 → TMDB 全局重命名模板」（支持 HDR/SDR/杜比/帧率多版本自动分开，与监控整理保持一致）；也可选用 <code>$AUTO_MEDIA_TAGS</code>（MP 自动画质格式）或 <code>$VARIETY_SLOT</code>（综艺槽位命名）。
+                </p>
               </div>
               <div>
                 <label class="field-label">匹配正则 (pattern)</label>
-                <Input v-model="state.pattern" placeholder="如 .*\.(mp4|mkv)$，或内置规则 key 如 $TV_REGEX" />
+                <Input v-model="state.pattern" placeholder="留空 = 走全局 TMDB 模板；或填 $AUTO_MEDIA_TAGS / $VARIETY_SLOT / 自定义正则" />
               </div>
               <div>
                 <label class="field-label">替换字符串 (replace)</label>
-                <Input v-model="state.replace" placeholder="如 {TASKNAME}.{SXX}E{E}.{EXT}，留空则仅筛选不改名" />
+                <Input v-model="state.replace" placeholder="填 $KEY 时可留空自动继承规则定义；或自定义如 {TASKNAME}.{SXX}E{E}.{MEDIA_TAGS}.{EXT}" />
               </div>
+
+              <!-- 同步监控整理的综艺命名规则与介绍说明 -->
+              <div class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">🎭 综艺命名策略（与监控整理同源同步，普通剧集零影响）</span>
+                  <router-link
+                    to="/tasks/monitor-organize"
+                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                  >
+                    修改全局默认
+                  </router-link>
+                </div>
+                <div class="grid gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
+                    <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
+                      <option value="">跟随全局（同步监控整理）</option>
+                      <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
+                      <option value="per_file">每文件顺延 (per_file)</option>
+                      <option value="per_period">每期同号 (per_period)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">加更/衍生版处理</label>
+                    <select v-model="state.variety_extra_policy" class="field-input !h-9 !text-xs">
+                      <option value="">跟随全局（同步监控整理）</option>
+                      <option value="same_season">同季保留（默认）</option>
+                      <option value="season00">独立归入 Season 00 (S00E...)</option>
+                      <option value="exclude">排除跳过（加更/纯享/花絮不转存）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="space-y-1 rounded-lg bg-[hsl(var(--background))]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  <div class="font-medium text-[hsl(var(--foreground))]">{{ activeVarietyDesc.title }}</div>
+                  <p>{{ activeVarietyDesc.desc }}</p>
+                  <p class="font-mono text-[10.5px] text-[hsl(var(--primary))]">示例：{{ activeVarietyDesc.example }}</p>
+                </div>
+              </div>
+
               <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
                 <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
                 忽略扩展名

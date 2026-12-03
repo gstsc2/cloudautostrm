@@ -23,14 +23,14 @@ router = APIRouter()
 class LibraryHealthScanIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    root: str = Field(default="/媒体库", min_length=1, max_length=512)
+    root: str = Field(default="/", min_length=1, max_length=512)
     send_notify: bool = False
 
 
 class LibraryMediainfoSyncIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    root: str = Field(default="/媒体库", min_length=1, max_length=512)
+    root: str = Field(default="/", min_length=1, max_length=512)
     overwrite: bool = False
     probe_missing: bool = False
     max_probe: int = Field(default=15, ge=1, le=30)
@@ -93,7 +93,7 @@ def get_library_health_job(
 @router.get("/export", dependencies=[Depends(require_permissions(TASK_READ))])
 def export_library_health_report(
     format: str = Query("csv", pattern="^(csv|json)$"),
-    root: str = Query("/媒体库", min_length=1, max_length=512),
+    root: str = Query("/", min_length=1, max_length=512),
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):

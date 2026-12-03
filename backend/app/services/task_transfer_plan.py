@@ -310,10 +310,12 @@ def plan_drama_task_transfer(
             except Exception as exc:
                 logger.debug("plan-transfer 查询目标目录现存文件跳过 savepath=%s err=%s", savepath, exc)
 
+    from app.services.magic_regex import get_enabled_magic_regex_map
+
     pattern = str(getattr(task, "pattern", "") or "")
     replace = str(getattr(task, "replace", "") or "")
     ignore_ext = bool(getattr(task, "ignore_extension", False))
-    mr = MagicRename()
+    mr = MagicRename(magic_regex=get_enabled_magic_regex_map(db))
     mr.set_taskname(str(getattr(task, "taskname", "") or ""))
     pattern_conv, replace_conv = mr.magic_regex_conv(pattern, replace)
     try:

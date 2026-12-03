@@ -1296,6 +1296,12 @@ def get_strm_sync_states(db: Session) -> dict[str, Any]:
     }
 
 
+def _strm_root_lock_key(root_dir: str | None) -> str:
+    """规范化 STRM 根目录互斥锁键（按 root_dir 单一互斥，避免全量与子集账号并发写同一目录）。"""
+    raw = str(root_dir or "/strm").strip().replace("\\", "/")
+    return raw.rstrip("/") or "/"
+
+
 def run_strm_sync(
     db: Session,
     *,
@@ -1312,6 +1318,7 @@ def run_strm_sync(
     skip_static_if_cached: bool | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    _lock_preacquired: bool = False,
 ) -> dict[str, Any]:
     """F-060: 显式全量同步（full，默认不删孤儿）与增量同步（incremental，合并 manifest 绝不删）。"""
     sync_mode = "full" if str(mode or "").strip().lower() == "full" else "incremental"
@@ -1345,16 +1352,17 @@ def run_strm_sync(
             "message": "STRM 前缀 URL 为空，无法同步",
         }
 
-    lock_key = f"{root_dir}:{','.join(str(i) for i in sorted(account_ids or [0]))}"
-    with _strm_sync_guard_lock:
-        if lock_key in _active_strm_sync_keys or f"{root_dir}:0" in _active_strm_sync_keys:
-            return {
-                "ok": False,
-                "mode": sync_mode,
-                "reason": "sync_already_running",
-                "message": "已有 STRM 同步任务正在运行，请稍后再试",
-            }
-        _active_strm_sync_keys.add(lock_key)
+    lock_key = _strm_root_lock_key(root_dir)
+    if not _lock_preacquired:
+        with _strm_sync_guard_lock:
+            if lock_key in _active_strm_sync_keys:
+                return {
+                    "ok": False,
+                    "mode": sync_mode,
+                    "reason": "sync_already_running",
+                    "message": "已有 STRM 同步任务正在运行，请稍后再试",
+                }
+            _active_strm_sync_keys.add(lock_key)
 
     try:
         from app.services import task_heartbeat
@@ -3374,16 +3382,8 @@ def submit_strm_sync_job(
             "message": "STRM 前缀 URL 为空，无法同步",
         }
 
-    # 若已有同目录运行中的后台任务，直接返回正在运行的任务便于前端自动重连进度条
-    with _STRM_SYNC_JOBS_LOCK:
-        for existing in _STRM_SYNC_JOBS.values():
-            if not existing.get("finished"):
-                return {
-                    "ok": True,
-                    "reused": True,
-                    "async": True,
-                    **_public_strm_sync_job(existing),
-                }
+    root_dir = str(config.get("strm_root_dir") or "/strm")
+    root_lock_key = _strm_root_lock_key(root_dir)
 
     all_accounts = list_strm_source_accounts(db)
     if account_ids:
@@ -3402,6 +3402,7 @@ def submit_strm_sync_job(
     now_iso = _now_utc_z()
     job_record: dict[str, Any] = {
         "job_id": job_id,
+        "root_lock_key": root_lock_key,
         "status": "running",
         "finished": False,
         "paused": False,
@@ -3437,10 +3438,28 @@ def submit_strm_sync_job(
         "_started_mono": time.monotonic(),
         "_finished_mono": 0.0,
     }
+    # 原子临界区：同一次持锁内完成运行态检查、根锁预占与作业登记，消除 TOCTOU
     with _STRM_SYNC_JOBS_LOCK:
-        _STRM_SYNC_JOBS[job_id] = job_record
-        _STRM_SYNC_CANCEL_EVENTS[job_id] = cancel_event
-        _prune_old_strm_sync_jobs_locked()
+        with _strm_sync_guard_lock:
+            for existing in _STRM_SYNC_JOBS.values():
+                if not existing.get("finished") and str(existing.get("root_lock_key") or root_lock_key) == root_lock_key:
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "async": True,
+                        **_public_strm_sync_job(existing),
+                    }
+            if root_lock_key in _active_strm_sync_keys:
+                return {
+                    "ok": False,
+                    "mode": sync_mode,
+                    "reason": "sync_already_running",
+                    "message": "已有 STRM 同步任务正在运行，请稍后再试",
+                }
+            _active_strm_sync_keys.add(root_lock_key)
+            _STRM_SYNC_JOBS[job_id] = job_record
+            _STRM_SYNC_CANCEL_EVENTS[job_id] = cancel_event
+            _prune_old_strm_sync_jobs_locked()
 
     def _on_progress(payload: dict[str, Any]) -> None:
         if isinstance(payload, dict):
@@ -3464,6 +3483,7 @@ def submit_strm_sync_job(
                     skip_static_if_cached=skip_static_if_cached,
                     progress_cb=_on_progress,
                     cancel_event=cancel_event,
+                    _lock_preacquired=True,
                 )
                 bg_db.commit()
             is_paused = bool(res.get("paused"))
@@ -3494,6 +3514,17 @@ def submit_strm_sync_job(
                 error=str(exc),
                 finished_at=_now_utc_z(),
             )
+        finally:
+            with _strm_sync_guard_lock:
+                _active_strm_sync_keys.discard(root_lock_key)
 
-    _STRM_SYNC_EXECUTOR.submit(_runner)
+    try:
+        _STRM_SYNC_EXECUTOR.submit(_runner)
+    except Exception as exc:
+        with _STRM_SYNC_JOBS_LOCK:
+            with _strm_sync_guard_lock:
+                _active_strm_sync_keys.discard(root_lock_key)
+                _STRM_SYNC_JOBS.pop(job_id, None)
+                _STRM_SYNC_CANCEL_EVENTS.pop(job_id, None)
+        raise exc
     return {"ok": True, "async": True, **get_strm_sync_job(job_id)}

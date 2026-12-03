@@ -655,8 +655,28 @@ class TaskExecutor:
             task_data["skip_transferred_history_enabled"] = False
         task_data["transferred_history"] = _normalize_transferred_history(task_data.get("transferred_history"))
 
-        # F-078: 收集目标媒体库已入库的集/期签名，避免重命名后重复转存全套文件
+        # 同步监控整理的全局综艺集号与加更/衍生版策略（支持单任务 extra 覆写）
         extra_cfg = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
+        try:
+            from app.services import system_settings as _sys_settings
+
+            global_v_mode, global_v_extra_pol, global_v_extra_kws = self._read_with_session(
+                lambda db: (
+                    _sys_settings.get_variety_episode_mode(db),
+                    *_sys_settings.get_variety_extra_config(db),
+                )
+            )
+            task_data["variety_episode_mode"] = str(extra_cfg.get("variety_episode_mode") or "").strip() or global_v_mode
+            task_data["variety_extra_policy"] = str(extra_cfg.get("variety_extra_policy") or "").strip() or global_v_extra_pol
+            raw_task_kws = extra_cfg.get("variety_extra_keywords")
+            task_data["variety_extra_keywords"] = list(raw_task_kws) if isinstance(raw_task_kws, list) and raw_task_kws else list(global_v_extra_kws or [])
+        except Exception as v_exc:
+            logger.debug("load variety rename policy for drama task failed: %s", v_exc)
+            task_data["variety_episode_mode"] = str(extra_cfg.get("variety_episode_mode") or "per_period")
+            task_data["variety_extra_policy"] = str(extra_cfg.get("variety_extra_policy") or "same_season")
+            task_data["variety_extra_keywords"] = []
+
+        # F-078: 收集目标媒体库已入库的集/期签名，避免重命名后重复转存全套文件
         if extra_cfg.get("dedup_library_episodes", True) is not False:
             try:
                 from app.services.library_episode_dedup import collect_library_existing_episodes

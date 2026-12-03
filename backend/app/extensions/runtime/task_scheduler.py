@@ -1072,7 +1072,7 @@ def run_library_health_weekly() -> None:
         from app.services.library_health import run_library_health_job
 
         res = run_library_health_job(
-            root="/媒体库",
+            root="/",
             trigger="scheduler",
             action="weekly",
             send_notify=True,

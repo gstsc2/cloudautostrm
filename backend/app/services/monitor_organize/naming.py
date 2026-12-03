@@ -197,6 +197,13 @@ def apply_identify_rules(text: str, rules: Iterable[dict[str, str]]) -> str:
     return result
 
 
+class _SafeFormatDict(dict):
+    """模板渲染容错字典：遇到未知占位符时优雅回落为空串，避免整条模板因单个未识别变量而报废。"""
+
+    def __missing__(self, key: object) -> str:
+        return ""
+
+
 def build_template_values(
     *,
     title: str,
@@ -210,14 +217,17 @@ def build_template_values(
     part: str = "",
     variant: str = "",
     slot_episode: bool = False,
+    origin_name: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """返回 (零填充字符串版, 原始整型版) 两套模板变量。
+    """返回 (零填充字符串版, 原始整型版) 两套模板变量（全量对齐 TMDB / MoviePilot / 监控整理变量口径）。
 
     站点既有文件名模板用的是「已零填充的字符串」({season}→"01")，
     而现网目录模板用的是格式说明符（{season:02d}，需要整型），所以两套都要有。
     槽位模式（slot_episode=True）下集号按至少 4 位零填充（如 S01E0001 / S01E0301 / S01E112601），
     普通剧集维持 2 位零填充（S01E03）。
     """
+    from app.services.media_tags import extract_media_tags
+
     safe_title = sanitize_name(title)
     normalized_ext = ext if str(ext).startswith(".") or not ext else f".{ext}"
     if isinstance(episode, int):
@@ -225,26 +235,39 @@ def build_template_values(
         ep_formatted = f"{episode:04d}" if use_slot_pad else f"{episode:02d}"
     else:
         ep_formatted = ""
+
+    media_tags = extract_media_tags(origin_name) if origin_name else extract_media_tags("")
+    season_str = f"{season:02d}" if isinstance(season, int) else ""
+    se_tag = f"S{season_str}E{ep_formatted}" if (season_str and ep_formatted) else ""
+    variety_suffix = " ".join(p for p in (part or "", variant or "") if p)
+
+    common_extras: dict[str, Any] = {
+        **media_tags,
+        "tmdb_id": str(tmdb_id) if tmdb_id else "",
+        "category": category or "",
+        "part": part or "",
+        "variant": variant or "",
+        "version_tag": variant or "",
+        "variety_suffix": variety_suffix,
+        "variant_suffix": f".{variant}" if variant else "",
+        "season_episode": se_tag,
+    }
     string_values: dict[str, Any] = {
+        **common_extras,
         "title": safe_title,
         "title_dot": safe_title.replace(" ", "."),
         "title_clean": safe_title.replace(" ", ""),
         "year": str(year) if year else "",
         "ext": normalized_ext,
-        "season": f"{season:02d}" if isinstance(season, int) else "",
+        "season": season_str,
         "episode": ep_formatted,
         "season_num": str(season) if isinstance(season, int) else "",
         "episode_num": str(episode) if isinstance(episode, int) else "",
-        "tmdb_id": str(tmdb_id) if tmdb_id else "",
-        "category": category or "",
-        # F-149：综艺多版本可用占位符（避免「同期多版本」共用一个集号/文件名）
         "period": f"{period:02d}" if isinstance(period, int) else "",
         "period_num": str(period) if isinstance(period, int) else "",
-        "part": part or "",
-        "variant": variant or "",
-        "variant_suffix": f".{variant}" if variant else "",
     }
     int_values: dict[str, Any] = {
+        **common_extras,
         "title": safe_title,
         "title_dot": safe_title.replace(" ", "."),
         "title_clean": safe_title.replace(" ", ""),
@@ -254,26 +277,22 @@ def build_template_values(
         "episode": episode if isinstance(episode, int) else 0,
         "season_num": season if isinstance(season, int) else 0,
         "episode_num": episode if isinstance(episode, int) else 0,
-        "tmdb_id": str(tmdb_id) if tmdb_id else "",
-        "category": category or "",
         "period": period if isinstance(period, int) else 0,
         "period_num": period if isinstance(period, int) else 0,
-        "part": part or "",
-        "variant": variant or "",
-        "variant_suffix": f".{variant}" if variant else "",
     }
     return string_values, int_values
 
 
 def render_template(template: str, values: tuple[dict[str, Any], dict[str, Any]]) -> str | None:
-    """渲染模板：先按字符串变量试，失败再按整型变量试（兼容 {season:02d}）。"""
+    """渲染模板：先按字符串变量试，失败再按整型变量试（兼容 {season:02d}）；未知变量优雅置空不报废整条模板。"""
     if not template:
         return None
     string_values, int_values = values
     for candidate in (string_values, int_values):
         try:
-            return str(template).format(**candidate)
-        except (KeyError, IndexError, ValueError):
+            return str(template).format_map(_SafeFormatDict(candidate))
+        except (IndexError, ValueError) as exc:
+            logger.debug("命名模板候选格式尝试失败 template=%r err=%s", template, exc)
             continue
     logger.warning("命名模板渲染失败：%s", template)
     return None
@@ -325,6 +344,32 @@ def derive_dir_parts(
     return [part for part in (category, folder_name, season_folder) if part]
 
 
+def _render_magic_regex_filename(
+    rule_key: str,
+    *,
+    origin_name: str,
+    title: str,
+    ext: str,
+    magic_regex_map: dict[str, dict[str, str]] | None = None,
+) -> str:
+    """在监控整理中直接应用「设置 → 重命名正则规则」的内置/自定义 `$XXX` 规则。"""
+    from app.extensions.runtime.magic_rename import MagicRename
+    from app.services.media_tags import clean_rendered_filename
+
+    mr = MagicRename(magic_regex=magic_regex_map or None)
+    mr.set_taskname(title)
+    pat, rep = mr.magic_regex_conv(rule_key, "")
+    if not pat or not rep:
+        return ""
+    sample_name = str(origin_name or "").strip()
+    if not sample_name:
+        norm_ext = ext if (not ext or str(ext).startswith(".")) else f".{ext}"
+        sample_name = f"{title}{norm_ext}"
+    rendered = mr.sub(pat, rep, sample_name)
+    cleaned = clean_rendered_filename(rendered, ext=ext)
+    return sanitize_name(cleaned) if cleaned else ""
+
+
 def build_name_plan(
     *,
     media_type: str,
@@ -343,15 +388,21 @@ def build_name_plan(
     part: str = "",
     variant: str = "",
     slot_episode: bool = False,
+    origin_name: str = "",
+    magic_regex_map: dict[str, dict[str, str]] | None = None,
 ) -> NamePlan:
     """生成「分类目录/作品目录/季目录/文件名」。
 
     - 电影：<分类>/<作品 (年份)>/<作品.年份.ext>
     - 剧集：<分类>/<作品 (年份)>/Season NN/<作品.SxxExx.ext>
+    - 支持 `movie_file`/`tv_file` 直接填写 `$XXX` 魔法正则规则（如 `$AUTO_MEDIA_TAGS`、`$VARIETY_SLOT` 或用户自定义规则），
+      与「设置 → 重命名正则规则」及追剧任务完全同步。
 
     `suffix_tags` 是文件名后缀（综艺的「沉浸版/加更版/上/下」），
     插在扩展名之前，否则同一期的多个版本会算出同一个目标名。
     """
+    from app.services.media_tags import clean_rendered_filename
+
     tpl = templates or NamingTemplates()
     rules = list(identify_rules or [])
 
@@ -371,6 +422,7 @@ def build_name_plan(
         part=part,
         variant=variant,
         slot_episode=slot_episode,
+        origin_name=origin_name,
     )
 
     dir_template = tpl.tv_dir if media_type == "tv" else tpl.movie_dir
@@ -384,9 +436,21 @@ def build_name_plan(
         if not season_folder:
             season_folder = f"Season {season:02d}"
 
-    file_template = tpl.tv_file if media_type == "tv" else tpl.movie_file
-    rendered = render_template(file_template, values)
-    file_name = sanitize_name(rendered or "") if rendered else ""
+    file_template = (tpl.tv_file if media_type == "tv" else tpl.movie_file).strip()
+    used_magic_rule = False
+    if file_template.startswith("$") and " " not in file_template:
+        file_name = _render_magic_regex_filename(
+            file_template,
+            origin_name=origin_name,
+            title=display_title,
+            ext=ext,
+            magic_regex_map=magic_regex_map,
+        )
+        used_magic_rule = bool(file_name)
+    else:
+        rendered = render_template(file_template, values)
+        file_name = sanitize_name(clean_rendered_filename(rendered or "", ext=ext)) if rendered else ""
+
     if not file_name:
         if media_type == "tv":
             season_text = values[0]["season"] or "00"
@@ -397,9 +461,11 @@ def build_name_plan(
             file_name = sanitize_name(f"{values[0]['title']}{year_text}{values[0]['ext']}")
 
     tags = [sanitize_name(tag) for tag in (suffix_tags or ()) if str(tag or "").strip()]
-    if tags and file_name:
+    if tags and file_name and not used_magic_rule:
         stem, file_ext = os.path.splitext(file_name)
-        file_name = f"{stem}.{'.'.join(tags)}{file_ext}"
+        dedup_tags = [t for t in tags if t.lower() not in stem.lower()]
+        if dedup_tags:
+            file_name = f"{stem}.{'.'.join(dedup_tags)}{file_ext}"
 
     dir_parts = [part for part in (category, folder_name, season_folder) if part]
     return NamePlan(dir_parts=dir_parts, file_name=file_name, folder_name=folder_name, season_folder=season_folder)

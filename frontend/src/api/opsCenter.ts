@@ -1767,6 +1767,7 @@ export interface LibraryHealthLatestResult {
   has_report: boolean
   running: boolean
   job_id?: string | null
+  available_roots?: string[]
   latest: LibraryHealthReport | null
   trend: LibraryHealthTrendPoint[]
 }
@@ -1852,7 +1853,7 @@ export async function syncLibraryMediainfo(payload?: {
   return data
 }
 
-export async function downloadLibraryHealthExport(format: 'csv' | 'json' = 'csv', root = '/媒体库') {
+export async function downloadLibraryHealthExport(format: 'csv' | 'json' = 'csv', root = '/') {
   const { data } = await http.get<Blob>('/library-health/export', {
     params: { format, root },
     responseType: 'blob',

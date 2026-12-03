@@ -303,6 +303,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请在播放链接中携带正确的 ?token= 参数，或在「302 设置与加速」中核对访问 Token。",
         retryable=False,
     ),
+    "DL2_CONFIG_UNAVAILABLE": _entry(
+        "播放鉴权配置暂时不可用（数据库繁忙或未就绪）",
+        "为防止配置读取失败导致鉴权绕过，本次请求已按安全失败策略拒绝，请稍后重试。",
+        retryable=True,
+    ),
     "DL2_QUARK_TV_REQUIRED": _entry(
         "夸克 TV API / 转码多码率需要 TV 凭据",
         "请先为该夸克账号补充 TV 扫码登录（含 refresh_token 与 device_id），或切换为自动/网页模式。",
@@ -794,6 +799,11 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "AI_AGENT_APPROVAL_ALREADY_DECIDED": _entry(
         "该待审批操作已经处理过",
         "无需重复点击，请查看对话中的执行结果。",
+        retryable=False,
+    ),
+    "AI_AGENT_HIGH_RISK_IM_FORBIDDEN": _entry(
+        "高危敏感操作禁止在 IM 渠道内直接批准",
+        "涉及凭据、密钥或删除类高危操作请登录 Web 管理台核对参数后手动批准。",
         retryable=False,
     ),
     "AI_AGENT_UPSTREAM_ERROR": _entry(

@@ -729,6 +729,32 @@ def _resolve_variety_or_cn_episode(
     return signals, matched
 
 
+def check_variety_extra_excluded(
+    file_name: str,
+    *,
+    variety_extra_policy: str | None = None,
+    variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, str]:
+    """同步监控整理的综艺加更/衍生版排除策略（policy='exclude' 时返回 True + 命中关键词）。"""
+    pol = str(variety_extra_policy or "").strip().lower()
+    if pol != "exclude":
+        return False, ""
+    from app.services.monitor_organize import episode_seq, identify
+
+    parsed = identify.parse_media_name(file_name)
+    is_var = bool(parsed.is_variety or parsed.period_no is not None or parsed.date_period is not None or parsed.version_tag)
+    if not is_var:
+        # 即使不含期号，只要文件名明确命中加更/纯享/花絮等衍生关键词也按策略判定
+        hit, kw = episode_seq.is_variety_extra_file(file_name, extra_keywords=variety_extra_keywords)
+        return (hit, kw) if hit else (False, "")
+    hit, kw = episode_seq.is_variety_extra_file(
+        file_name,
+        version_tag=parsed.version_tag,
+        extra_keywords=variety_extra_keywords,
+    )
+    return (hit, kw) if hit else (False, "")
+
+
 def guessit_episode_target(
     file_name: str,
     *,
@@ -736,6 +762,9 @@ def guessit_episode_target(
     tv_seasons: list[dict] | None = None,
     tv_seasons_full: list[dict] | None = None,
     rename_template: str | None = None,
+    variety_episode_mode: str | None = None,
+    variety_extra_policy: str | None = None,
+    variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
     trace_tag: str | None = None,
 ) -> str | None:
     origin = str(file_name or "").strip()
@@ -846,40 +875,88 @@ def guessit_episode_target(
     if "{ext}" not in template:
         template = f"{template}{{ext}}"
 
+    # 同步监控整理的综艺命名策略（slot Emby 4 位槽位编号 + season00 加更归入特别篇）
+    use_slot_pad = False
+    eff_v_mode = str(variety_episode_mode or "").strip().lower()
+    eff_v_extra = str(variety_extra_policy or "").strip().lower()
+    has_variety_hint = bool(
+        signals.get("period_no")
+        or signals.get("part")
+        or signals.get("version_tag")
+        or (variety_match is not None)
+    )
+    if has_variety_hint:
+        from app.services.monitor_organize import episode_seq, identify
+
+        if eff_v_extra == "season00":
+            is_extra_hit, _ = episode_seq.is_variety_extra_file(
+                origin,
+                version_tag=str(signals.get("version_tag") or ""),
+                extra_keywords=variety_extra_keywords,
+            )
+            if is_extra_hit:
+                season = 0
+        if eff_v_mode == "slot":
+            parsed_var = identify.parse_media_name(origin)
+            slot_ep = episode_seq.compute_variety_slot_episode(
+                signals.get("period_no") or parsed_var.period_no or (episode if episode and episode < 100 else None),
+                parsed_var.date_period,
+                str(signals.get("part") or parsed_var.part or ""),
+                str(signals.get("version_tag") or parsed_var.version_tag or ""),
+            )
+            if slot_ep is not None and slot_ep > 0:
+                episode = int(slot_ep)
+                use_slot_pad = True
+
     # 综艺多版本防碰撞（Emby/Jellyfin 原生多版本规范 `<name> SxxEyy - <label>.ext`）：
     # 若文件名包含「上/中/下」或「加更版/纯享版/沉浸版」且模板未显式引用相关变量，自动在扩展名前附加 ` - <suffix>`，
     # 既避免同集上下半场/加更版被判重吞掉，又让媒体库自动合并为同一 TMDB 剧集的多版本下拉项。
     variety_suffix = str(signals.get("variety_suffix") or "").strip()
     if (
         variety_suffix
-        and not any(tok in template for tok in ("{variety_suffix}", "{part}", "{version_tag}", "{orig}", "{orig_base}"))
+        and not any(tok in template for tok in ("{variety_suffix}", "{part}", "{version_tag}", "{variant}", "{orig}", "{orig_base}"))
     ):
-        template = template.replace("{ext}", " - {variety_suffix}{ext}", 1)
+        if use_slot_pad:
+            period_prefix = f"第{int(signals['period_no'])}期." if signals.get("period_no") else ""
+            slot_tail = ".".join(p for p in (period_prefix.rstrip("."), str(signals.get("part") or ""), str(signals.get("version_tag") or "")) if p)
+            if slot_tail:
+                template = template.replace("{ext}", f".{slot_tail}{{ext}}", 1)
+        else:
+            template = template.replace("{ext}", " - {variety_suffix}{ext}", 1)
 
-    tags = _build_guessit_tags(info)
+    from app.services.media_tags import merge_media_tags
+
+    tags = merge_media_tags(_build_guessit_tags(info), origin)
     origin_full = origin
     origin_base = base
     period_str = f"{int(signals['period_no']):02d}" if signals.get("period_no") else ""
+    ep_str = f"{episode:04d}" if use_slot_pad else f"{episode:02d}"
+    season_str = f"{season:02d}"
     ctx = _SafeDict(
         {
+            **tags,
             "title": title,
             "title_dot": _dot_title(title),
-            "season": f"{season:02d}",
-            "episode": f"{episode:02d}",
+            "title_clean": title.replace(" ", ""),
+            "season": season_str,
+            "episode": ep_str,
             "season_num": str(season),
             "episode_num": str(episode),
+            "season_episode": f"S{season_str}E{ep_str}",
             "year": matched_air_date[:4] if matched_air_date else "",
             "air_date": matched_air_date,
             "period": period_str,
+            "period_num": str(signals.get("period_no") or ""),
             "part": str(signals.get("part") or ""),
             "version_tag": str(signals.get("version_tag") or ""),
+            "variant": str(signals.get("version_tag") or ""),
+            "variant_suffix": f".{signals['version_tag']}" if signals.get("version_tag") else "",
             "variety_suffix": variety_suffix,
             "ep_title": _clean_title(matched_ep_title),
             "ext": ext,
             "orig": origin_full,
             "orig_base": origin_base,
             "orig_base_dot": _dot_title(origin_base),
-            **tags,
         }
     )
     try:
@@ -1078,6 +1155,9 @@ def guessit_media_target(
     tv_seasons_full: list[dict] | None = None,
     tv_rename_template: str | None = None,
     movie_rename_template: str | None = None,
+    variety_episode_mode: str | None = None,
+    variety_extra_policy: str | None = None,
+    variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
     trace_tag: str | None = None,
 ) -> str | None:
     mt = str(media_type or "").strip().lower()
@@ -1090,6 +1170,9 @@ def guessit_media_target(
             tv_seasons=tv_seasons,
             tv_seasons_full=tv_seasons_full,
             rename_template=tv_rename_template,
+            variety_episode_mode=variety_episode_mode,
+            variety_extra_policy=variety_extra_policy,
+            variety_extra_keywords=variety_extra_keywords,
             trace_tag=trace_tag,
         )
 
@@ -1125,23 +1208,27 @@ def guessit_media_target(
     template = str(movie_rename_template or "").strip() or "{title_dot}.{year}{ext}"
     if "{ext}" not in template:
         template = f"{template}{{ext}}"
-    tags = _build_guessit_tags(info)
+    from app.services.media_tags import merge_media_tags
+
+    tags = merge_media_tags(_build_guessit_tags(info), origin)
     origin_full = origin
     origin_base = base
     ctx = _SafeDict(
         {
+            **tags,
             "title": title,
             "title_dot": dot,
+            "title_clean": title.replace(" ", ""),
             "season": "",
             "episode": "",
             "season_num": "",
             "episode_num": "",
+            "season_episode": "",
             "year": str(year) if year else "",
             "ext": ext,
             "orig": origin_full,
             "orig_base": origin_base,
             "orig_base_dot": _dot_title(origin_base),
-            **tags,
         }
     )
     try:

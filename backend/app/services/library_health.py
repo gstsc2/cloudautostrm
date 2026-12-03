@@ -466,6 +466,45 @@ def _escape_sql_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def list_library_health_candidate_roots(
+    db: Session,
+    *,
+    strm_root_override: str | None = None,
+    limit: int = 30,
+) -> list[str]:
+    """从网盘目录缓存与本地 STRM 根目录推导实际存在的一级候选扫描目录（首位始终包含全量 `/`）。"""
+    roots: set[str] = set()
+    try:
+        rows = db.scalars(
+            select(DriveAccountLsdirCache.full_path)
+            .where(DriveAccountLsdirCache.full_path.is_not(None))
+            .distinct()
+            .limit(5000)
+        ).all()
+        for fp in rows:
+            norm = _norm_posix(str(fp or ""))
+            if norm == "/":
+                continue
+            first_seg = norm.lstrip("/").split("/", 1)[0].strip()
+            if first_seg and first_seg not in {".", ".."}:
+                roots.add(f"/{first_seg}")
+    except Exception as exc:
+        logger.debug("list_library_health_candidate_roots cache query failed: %s", exc)
+
+    try:
+        config = dl302_strm.load_effective_strm_config(db)
+        strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm"))
+        if strm_root.is_dir():
+            for child in strm_root.iterdir():
+                if child.is_dir() and not child.name.startswith("."):
+                    roots.add(f"/{child.name}")
+    except Exception as exc:
+        logger.debug("list_library_health_candidate_roots strm_root scan failed: %s", exc)
+
+    sorted_subs = sorted(roots)[: max(1, int(limit or 30) - 1)]
+    return ["/"] + sorted_subs
+
+
 def validate_library_health_root(
     db: Session,
     *,
@@ -516,9 +555,12 @@ def validate_library_health_root(
     if local_sub_exists:
         return 0
 
+    candidates = list_library_health_candidate_roots(db, strm_root_override=strm_root_override, limit=12)
+    cand_hint = f"；可用顶层目录：{', '.join(candidates)}" if candidates else ""
     raise not_found(
         "LIBRARY_HEALTH_ROOT_NOT_FOUND",
-        f"扫描目录 {norm_root} 在网盘目录缓存与本地 STRM 目录中均不存在（root_matched_rows=0）",
+        f"扫描目录 {norm_root} 在网盘目录缓存与本地 STRM 目录中均不存在（root_matched_rows=0）{cand_hint}",
+        detail=json.dumps({"available_roots": candidates}, ensure_ascii=False),
     )
 
 
@@ -903,7 +945,7 @@ def _evaluate_library_snapshot(
 def scan_library_health(
     db: Session,
     *,
-    root: str = "/媒体库",
+    root: str = "/",
     limits: dict[str, int] | None = None,
     sample_limit: int = 50,
     progress_cb: Callable[[str, str], None] | None = None,
@@ -966,7 +1008,7 @@ def _build_weekly_notify_text(report: dict[str, Any]) -> tuple[str, str]:
 
 def run_library_health_job(
     *,
-    root: str = "/媒体库",
+    root: str = "/",
     trigger: str = "manual",
     action: str = "manual",
     send_notify: bool = False,
@@ -1111,7 +1153,7 @@ def _health_scan_worker(job_id: str, root: str, send_notify: bool) -> None:
         )
 
 
-def start_library_health_scan_job(*, root: str = "/媒体库", send_notify: bool = False) -> dict[str, Any]:
+def start_library_health_scan_job(*, root: str = "/", send_notify: bool = False) -> dict[str, Any]:
     """启动异步库健康扫描，供 POST /api/library-health/scan 立即 202 返回。"""
     job_id = uuid.uuid4().hex[:16]
     norm_root = _norm_posix(root)
@@ -1250,12 +1292,13 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
         "has_report": latest_report is not None,
         "running": running,
         "job_id": active_job_id,
+        "available_roots": list_library_health_candidate_roots(db),
         "latest": latest_report,
         "trend": list(reversed(trend)),
     }
 
 
-def export_library_health_csv(db: Session, *, root: str = "/媒体库") -> tuple[str, dict[str, Any]]:
+def export_library_health_csv(db: Session, *, root: str = "/") -> tuple[str, dict[str, Any]]:
     """导出全量媒体库健康明细 CSV（UTF-8 BOM）。"""
     with _JOB_LOCK:
         cached = dict(_LATEST_FULL_REPORT) if _LATEST_FULL_REPORT is not None else None

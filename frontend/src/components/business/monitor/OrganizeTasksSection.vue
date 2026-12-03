@@ -22,6 +22,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
+import { useMagicRegexRulesQuery } from '@/hooks/queries/settings'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import {
@@ -57,6 +58,25 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const { toast } = useToast()
+const { data: magicRegexData } = useMagicRegexRulesQuery()
+const availableMagicRules = computed(() =>
+  (magicRegexData.value?.rules || []).filter((r) => r.built_in || r.enabled),
+)
+
+function applyMpAutoFormatTemplates() {
+  taskDialog.form.movie_rename_template = '{title_dot}.{year}.{media_tags}{ext}'
+  taskDialog.form.tv_rename_template = '{title}.S{season}E{episode}.{media_tags}{ext}'
+  toast.success('已套用 MoviePilot 风格自动画质/多版本模板（自动区分 HDR / SDR / 杜比 / 帧率 / 分辨率）')
+}
+
+function applyMagicRuleToTemplate(target: 'movie' | 'tv', event: Event) {
+  const key = String((event.target as HTMLSelectElement).value || '').trim()
+  if (!key) return
+  if (target === 'movie') taskDialog.form.movie_rename_template = key
+  else taskDialog.form.tv_rename_template = key
+  toast.info(`已应用自定义/内置规则 ${key} 到${target === 'movie' ? '电影' : '剧集'}文件名模板`)
+  ;(event.target as HTMLSelectElement).value = ''
+}
 const confirm = useConfirm()
 
 const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
@@ -952,9 +972,27 @@ onMounted(async () => {
         </div>
 
         <div class="border-t border-[hsl(var(--border))] pt-3">
-          <p class="mb-3 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
-            命名模板（留空 = 继承全局 / 站点默认）
-          </p>
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+                命名模板与自定义规则（留空 = 继承站点 TMDB 模板，与追剧任务共享同一套规则）
+              </p>
+              <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                支持 TMDB/MoviePilot 全套变量（<code>{hdr}</code>、<code>{fps}</code>、<code>{screen_size}</code>、<code>{video_codec}</code>、<code>{media_tags}</code>）以及「设置 → 重命名正则规则」的 <code>$XXX</code> 自定义规则。
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
+                ✨ 一键套用 MP 多版本格式（HDR/SDR/杜比分开）
+              </Button>
+              <router-link
+                to="/settings?section=magic_regex"
+                class="inline-flex h-7 items-center rounded-md border border-[hsl(var(--border))] px-2 text-[11px] font-medium text-[hsl(var(--primary))] hover:bg-[hsl(var(--muted))]/40"
+              >
+                管理自定义规则
+              </router-link>
+            </div>
+          </div>
           <div class="grid gap-4 sm:grid-cols-3">
             <label class="block">
               <span class="field-label">电影目录模板</span>
@@ -974,20 +1012,44 @@ onMounted(async () => {
             </label>
           </div>
           <div class="mt-4 grid gap-4 sm:grid-cols-2">
-            <label class="block">
-              <span class="field-label">电影文件名模板</span>
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="field-label !mb-0">电影文件名模板 / 自定义规则</span>
+                <select
+                  v-if="availableMagicRules.length"
+                  class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
+                  @change="applyMagicRuleToTemplate('movie', $event)"
+                >
+                  <option value="">套用 $规则...</option>
+                  <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
+                    {{ r.key }} · {{ r.label || '自定义' }}
+                  </option>
+                </select>
+              </div>
               <Input
                 v-model="taskDialog.form.movie_rename_template"
-                placeholder="留空 = 用站点 TMDB 设置里的 guessit 模板"
+                placeholder="留空 = 继承全局；或填 {title_dot}.{year}.{media_tags}{ext} / $规则Key"
               />
-            </label>
-            <label class="block">
-              <span class="field-label">剧集文件名模板</span>
+            </div>
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="field-label !mb-0">剧集文件名模板 / 自定义规则</span>
+                <select
+                  v-if="availableMagicRules.length"
+                  class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
+                  @change="applyMagicRuleToTemplate('tv', $event)"
+                >
+                  <option value="">套用 $规则...</option>
+                  <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
+                    {{ r.key }} · {{ r.label || '自定义' }}
+                  </option>
+                </select>
+              </div>
               <Input
                 v-model="taskDialog.form.tv_rename_template"
-                placeholder="留空 = 用站点 TMDB 设置里的 guessit 模板"
+                placeholder="留空 = 继承全局；或填 {title}.S{season}E{episode}.{media_tags}{ext} / $VARIETY_SLOT"
               />
-            </label>
+            </div>
           </div>
         </div>
 

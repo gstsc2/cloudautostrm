@@ -5,6 +5,34 @@
 
 ---
 
+## [v2.39.8] - 2026-12-03（上线前全量审计 4 Major + 7 Minor + 线上库健康 404 收口 + 监控整理自定义规则 & 追剧命名/综艺规则同源同步 + HDR/SDR/杜比多版本自动识别与手机首页网格重构，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删，零新依赖）。
+>
+> **一、线上库健康 Bug 与上线前深度审计（4 Major + 7 Minor + Info/K-1）全面收口**：
+> 1. **[Bug-1] 修复库健康周报在非 `/媒体库` 结构下必报 404**：[library_health.py](./backend/app/services/library_health.py)、[routes/library_health.py](./backend/app/api/routes/library_health.py) 与 [task_scheduler.py](./backend/app/extensions/runtime/task_scheduler.py) 统一将 `/scan`、`/sync-mediainfo`、`/export` 与周一 08:07 定时周报默认 `root` 改为 **`/`**；新增 `list_library_health_candidate_roots(db)` 推导有效一级顶层目录并通过 `/latest` 的 `available_roots` 返回，404 报错附带可选顶层目录（保留非法路径校验）；前端 [LibraryHealthSection.vue](./frontend/src/components/business/mediaTargets/LibraryHealthSection.vue) 新增「扫描目录」下拉/输入框默认选中 `/` 或最近有效目录。
+> 2. **[Major M1] 播放 Token 冷启动读库失败 Fail-Closed**：[dl2_redirect.py](./backend/app/services/dl2_redirect.py) `get_dl2_playback_options()` 新增 `token_state`（`configured`/`empty`/`unknown`），冷启动读库失败且无旧缓存时返回 `unknown`；[routes/dl2.py](./backend/app/api/routes/dl2.py) 据此 Fail-Closed 返回 **`503 DL2_CONFIG_UNAVAILABLE`**（已登记 [error_catalog.py](./backend/app/core/error_catalog.py)）。
+> 3. **[Major M2] STRM 同步根锁单一互斥与消除 TOCTOU**：[dl302_strm.py](./backend/app/services/dl302_strm.py) 新增 `_strm_root_lock_key(root_dir)` 按规范化根目录单一互斥（全量与子集账号互斥）；`submit_strm_sync_job()` 在锁内原子完成运行态复检、根锁预占与作业登记，消除并发窗口。
+> 4. **[Major M3] 根治库内重整 STRM/缓存/Emby 失败伪绿**：[library_repair/service.py](./backend/app/services/library_repair/service.py) 将 `strm_ok`（含 `cache_refresh_error`）与 `emby_ok`（`ok=False`/`failed>0`/`error`）严格纳入 `ok` 与 `status` 推导，失败标为 `partial` 并透出原因；[ai_agent/tools.py](./backend/app/services/ai_agent/tools.py) `_tool_apply_library_repair()` 同步透出真实 `ok`/`status`。
+> 5. **[Major M4] AI 智能体工具参数敏感信息脱敏与加密落库**：[ai_agent/runtime.py](./backend/app/services/ai_agent/runtime.py) 落库前全量脱敏 `AgentMessage.tool_calls_json`；`AgentActionApproval.arguments_json` 在 `pending` 态以 `encrypt_secret()` (`enc:v1:`) 加密存储，执行时解密，审批终态覆写为脱敏明文；新增幂等 `sanitize_legacy_agent_secrets()` 于 [main.py](./backend/app/main.py) lifespan 自动清洗存量表。
+> 6. **[Minor m1–m7 + Info I-1/I-3/K-1]**：
+>    - **m1**：[ai_agent/tools.py](./backend/app/services/ai_agent/tools.py) 将 `update_notification_config`/`update_wecom_agent_config`/`manage_drive_account`（启用/停用/设默认）升为 `high` 风险，IM 渠道（[im_agent_bridge.py](./backend/app/services/im_agent_bridge.py)）禁止审批 `high` 风险返回 `403 AI_AGENT_HIGH_RISK_IM_FORBIDDEN`（仅允许 Web 端审批）；
+>    - **m2 / m3**：[renumber.py](./backend/app/services/monitor_organize/renumber.py)、[background_jobs.py](./backend/app/services/background_jobs.py) 与 [native_cas.py](./backend/app/services/native_cas.py) 消除 `failed>0` / 全失败伪绿；
+>    - **m4**：实核 `OpenListTeam/OpenList` `drivers/139/driver.go`，于 [cas_rapid_upload.py](./backend/app/services/cas_rapid_upload.py) 标注 `/hcy/file/create` 协议固定前 100 片及 `>50 GiB` 未实机验证边界；
+>    - **m5**：[default](./default) Nginx 访问日志移除 `$sent_http_location` 避免泄露预签名参数；[routes/dl2.py](./backend/app/api/routes/dl2.py) 仅在 `DL2_DEBUG_HEADERS=1` 时输出 `X-DL2-Account-Id`；
+>    - **m6 / m7**：[runner.py](./backend/app/services/monitor_organize/runner.py) 异常分支先 `db.rollback()` 并重载 ORM 对象避免 `PendingRollbackError` 卡死；[library_repair/service.py](./backend/app/services/library_repair/service.py) 定向重刮削改为按文件名 SQL 分批精确筛选、仅允许完整相对路径或单层账号前缀匹配、拒绝多账号同名冲突；
+>    - **I-1 / I-3 / K-1**：[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 补齐 `dl2_url_token` 显隐输入/一键 24 位随机生成/复制/清空与「开启 vs 不开启」双栏使用说明；[swallow_baseline.json](./backend/scripts/swallow_baseline.json) 净收紧至 **`218/218`**；清理残留 `backend/Users/` 测试目录并写入 [.dockerignore](./.dockerignore)。
+>
+> **二、4 项核心新功能与体验升级**：
+> 7. **监控整理支持自定义 `$XXX` 魔法正则规则**：[naming.py](./backend/app/services/monitor_organize/naming.py)、[planner.py](./backend/app/services/monitor_organize/planner.py)、[runner.py](./backend/app/services/monitor_organize/runner.py) 与 [identify.py](./backend/app/services/monitor_organize/identify.py) 全面打通设置页内置及自定义 `$XXX` 规则；[OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue) 模板区新增「套用 `$规则`」下拉与「一键套用 MP 多版本格式」按钮。
+> 8. **监控整理 ↔ 追剧任务综艺命名与重命名规则彻底同源同步**：[guessit_fallback.py](./backend/app/extensions/runtime/guessit_fallback.py)、[task_executor.py](./backend/app/extensions/runtime/task_executor.py)、[drama_executor.py](./backend/app/extensions/runtime/drama_executor.py)、[task_share_preview.py](./backend/app/services/task_share_preview.py) 与 [task_transfer_plan.py](./backend/app/services/task_transfer_plan.py) 统一读取全局/单任务覆写的 `variety_episode_mode`（`slot` Emby 4 位槽位编号 / `per_file` / `per_period`）与 `variety_extra_policy`（`same_season`/`season00`/`exclude`），共用 `compute_variety_slot_episode()`，并修复 `task_transfer_plan.py` 漏载 DB 自定义规则；新增内置规则 **`$VARIETY_SLOT`**；[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 绑定 `$KEY` 实时同步并新增「🎭 综艺命名策略」配置区与示例说明。
+> 9. **统一媒体画质标签引擎（HDR/SDR/杜比多版本分离）+ MoviePilot 风格自动保留预设**：新增共享提取器 [media_tags.py](./backend/app/services/media_tags.py)，精准区分 `DV.HDR`/`DV`/`HDR10+`/`HDR10`/`HDR`/`HLG`/`HDRVivid`/`SDR`、`60fps`/`120fps`、`10bit`、分辨率、片源、音视频编码与制作组，兼容全部标准变量与 MoviePilot 驼峰别名（`{videoFormat}`, `{videoCodec}`, `{audioCodec}`, `{effect}`, `{edition}`, `{resourceTeam}`, `{hdr}`, `{fps}`, `{media_tags}`）；`naming.render_template()` 改用宽容 `_SafeFormatDict` + 自动清理多余点号/空括号，根治单个未知变量导致整条模板退回默认；新增内置规则 **`$AUTO_MEDIA_TAGS`**（[magic_regex.py](./backend/app/services/magic_regex.py) / [magic_rename.py](./backend/app/extensions/runtime/magic_rename.py)）并同步更新 [TmdbSection.vue](./frontend/src/components/business/settings/system/TmdbSection.vue)、[MagicRegexSection.vue](./frontend/src/components/business/settings/system/MagicRegexSection.vue) 与 [DocsPage.vue](./frontend/src/pages/DocsPage.vue)。
+> 10. **手机端首页 Hero 状态指标 2 列等宽网格重构**：[HomePage.vue](./frontend/src/pages/HomePage.vue) 移动端（`<sm`）由不均匀胶囊换行改为整齐 2 列双行等宽卡片网格（5 项时「空间使用」自动横跨 2 列避免落单），桌面端保持横向胶囊丝带。
+>
+> **验证基线**：新增 [test_v2398_bugfix_and_audit.py](./backend/tests/test_v2398_bugfix_and_audit.py)，13 个关联 pytest 套件 `105/105` 全绿；5 道静态门禁 0 报错（`F823_F821_STATIC_CHECK_OK`、`SWALLOW_BASELINE_OK 218/218 new=0`、`CROSS_MODULE_CALLS_OK 0 issues`、`ERROR_CATALOG_OK missing=0`、`ARCHITECTURE_BOUNDS_OK`）；OpenAPI `413` 路由零增删；`corepack pnpm build`（`gen-types` + `vue-tsc -b` + `vite build`）0 报错。
+
+---
+
 ## [v2.39.7] - 2026-12-03（增量审计 4 项 Major + 4 项 Minor 全面收口：并行预取断连零泄漏/防刷链惊群/短读续拉 + 旧 CAS 迁移直达缓存与报错透出 + 反代 Content-Length/并发锁与探针降级，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删）。

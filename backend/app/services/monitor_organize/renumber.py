@@ -665,8 +665,14 @@ def renumber_variety(
         }
     )
 
+    final_status = (
+        "cancelled"
+        if cancelled
+        else ("success" if failed == 0 else ("partial" if changed > 0 else "failed"))
+    )
     return {
-        "ok": True,
+        "ok": (failed == 0 and not cancelled),
+        "status": final_status,
         "dry_run": False,
         "strategy": strat,
         "extra_policy": eff_extra_policy,
@@ -834,19 +840,30 @@ def submit_renumber_job(
                     cancel_event=ctx.cancel_event,
                 )
             is_cancelled = bool(res.get("cancelled"))
+            failed_cnt = int(res.get("failed") or 0)
+            changed_cnt = int(res.get("changed") or 0)
+            if is_cancelled:
+                job_status = "cancelled"
+            elif failed_cnt == 0 and bool(res.get("ok", True)):
+                job_status = "success"
+            elif changed_cnt > 0:
+                job_status = "partial"
+            else:
+                job_status = "failed"
             ctx.finish(
-                status="cancelled" if is_cancelled else "success",
+                status=job_status,
                 stage="done",
                 result=res,
+                error=(f"共有 {failed_cnt} 个文件重编号失败" if failed_cnt > 0 and not is_cancelled else None),
                 extra={
                     "account_name": str(res.get("account_name") or clean_acct),
                     "dirs_scanned": int(res.get("dirs_scanned") or 0),
                     "files_seen": int(res.get("files_seen") or 0),
-                    "changed": int(res.get("changed") or 0),
+                    "changed": changed_cnt,
                     "moved_to_specials": int(res.get("moved_to_specials") or 0),
                     "excluded": int(res.get("excluded") or 0),
                     "skipped": int(res.get("skipped") or 0),
-                    "failed": int(res.get("failed") or 0),
+                    "failed": failed_cnt,
                     "cancelled": is_cancelled,
                 },
             )

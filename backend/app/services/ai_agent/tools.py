@@ -293,7 +293,7 @@ def _tool_apply_library_repair(db: Session, _current: CurrentUser, args: dict[st
         ),
         download_images=bool(args.get("download_images", True)),
     )
-    return {"ok": True, "result": res}
+    return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
 
 def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -319,7 +319,7 @@ def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dic
         extra_policy=extra_policy,
         extra_keywords=extra_keywords,
     )
-    return {"ok": True, "result": res}
+    return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
 
 def _tool_scrape_strm_nfo(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -438,7 +438,7 @@ def _tool_sync_strm_files(db: Session, _current: CurrentUser, args: dict[str, An
         refresh_first=bool(args.get("refresh_first", False)),
         trigger="ai_agent",
     )
-    return {"ok": True, "result": res}
+    return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
 
 def _tool_refresh_drive_lsdir_cache(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -524,7 +524,7 @@ def _tool_migrate_library_work(db: Session, current: CurrentUser, args: dict[str
         dry_run=bool(args.get("dry_run", True)),
         actor=f"ai_agent:{getattr(current.user, 'username', '')}",
     )
-    return {"ok": True, "result": res}
+    return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
 
 # =============================================================================
@@ -1064,7 +1064,7 @@ def _tool_delete_library_media(db: Session, current: CurrentUser, args: dict[str
         deleted_by=f"ai_agent:{getattr(current.user, 'username', '')}",
         trigger="ai_agent",
     )
-    return {"ok": True, "result": res}
+    return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
 
 # =============================================================================
@@ -1766,7 +1766,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category_label="系统与网盘运维",
             label="管理与运维网盘账号",
             description="对指定网盘账号执行运维操作：probe（连通探测）、sign_in（立即签到）、refresh_cache（刷新目录缓存）、enable（启用）、disable（禁用）、set_default（设为默认账号）；所有操作都会自动写入网盘账号日志。",
-            default_risk="medium",
+            default_risk="high",
             required_permission=DRIVE_ACCOUNT_WRITE,
             parameters={
                 "type": "object",
@@ -1782,7 +1782,11 @@ def _build_registry() -> list[AgentToolSpec]:
                 "required": ["operation"],
             },
             handler=_tool_manage_drive_account,
-            risk_resolver=lambda a: "read" if str(a.get("operation") or "").strip().lower() in {"probe", "sign_in"} else "medium",
+            risk_resolver=lambda a: (
+                "read"
+                if str(a.get("operation") or "").strip().lower() in {"probe", "sign_in"}
+                else ("medium" if str(a.get("operation") or "").strip().lower() == "refresh_cache" else "high")
+            ),
             summary_builder=lambda a: (
                 f"网盘账号运维：{a.get('operation')}（{a.get('account_name') or a.get('account_id')}）",
                 f"将对网盘账号「{a.get('account_name') or a.get('account_id')}」执行 `{a.get('operation')}` 操作并记录账号日志。",
@@ -1847,7 +1851,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category_label="通知与 IM 渠道",
             label="更新通知渠道配置",
             description="更新推送通知配置项（如 QYWX_KEY 企微机器人支持裸 UUID 或完整 URL、QYWX_AM 企微应用 corpid,corpsecret,agentid,touser、QYWX_ORIGIN、FSKEY 飞书、TG_BOT_TOKEN、TG_USER_ID、BARK_PUSH）以及渠道/事件开关。自动执行 SSRF 校验并脱敏审计。",
-            default_risk="medium",
+            default_risk="high",
             required_permission=NOTIFY_WRITE,
             parameters={
                 "type": "object",
@@ -1908,7 +1912,7 @@ def _build_registry() -> list[AgentToolSpec]:
             category_label="通知与 IM 渠道",
             label="配置企业微信双向智能体",
             description="保存企业微信自建应用双向回调配置（启用开关、CorpID、AgentId、Secret、Token、43位 EncodingAESKey、允许对话的 UserID 白名单 allowed_users、默认接收人 default_touser、自动转存链接开关 auto_save_links）。敏感凭据自动 Fernet 加密存储。",
-            default_risk="medium",
+            default_risk="high",
             required_permission=TASK_WRITE,
             parameters={
                 "type": "object",

@@ -43,8 +43,21 @@ const probingMediainfo = ref(false)
 const overwriteMediainfo = ref(false)
 const exporting = ref(false)
 const data = ref<LibraryHealthLatestResult | null>(null)
+const scanRoot = ref('/')
+const scanRootTouched = ref(false)
 const lastMediainfoSync = ref<LibraryMediainfoSyncResult | null>(null)
 const activeCategory = ref<keyof LibraryHealthCounts>('duplicate')
+
+const availableRoots = computed<string[]>(() => {
+  const raw = data.value?.available_roots
+  if (Array.isArray(raw) && raw.length > 0) return raw
+  return ['/']
+})
+
+function effectiveScanRoot(): string {
+  const cleaned = String(scanRoot.value || '').trim()
+  return cleaned || '/'
+}
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -71,6 +84,15 @@ async function loadLatest() {
   loading.value = true
   try {
     data.value = await fetchLibraryHealthLatest(8)
+    if (!scanRootTouched.value) {
+      const latestRoot = String(data.value?.latest?.root || '').trim()
+      const candidates = data.value?.available_roots || []
+      if (latestRoot && (candidates.length === 0 || candidates.includes(latestRoot))) {
+        scanRoot.value = latestRoot
+      } else {
+        scanRoot.value = '/'
+      }
+    }
     scanning.value = Boolean(data.value.running)
     if (data.value.running && data.value.job_id) {
       void pollScanJob(data.value.job_id)
@@ -110,12 +132,12 @@ async function pollScanJob(jobId: string) {
 async function handleScanNow() {
   scanning.value = true
   try {
-    const res = await startLibraryHealthScan({ root: '/媒体库', send_notify: false })
-    toast.info('已启动后台只读健康扫描')
+    const res = await startLibraryHealthScan({ root: effectiveScanRoot(), send_notify: false })
+    toast.info(`已启动后台只读健康扫描（目录：${effectiveScanRoot()}）`)
     void pollScanJob(res.job_id)
   } catch (e: any) {
     scanning.value = false
-    toast.error(e?.message || '启动库健康扫描失败')
+    toast.error(extractErrorMessage(e, '启动库健康扫描失败'))
   }
 }
 
@@ -126,7 +148,7 @@ async function handleSyncMediainfo(probeMissing = false, dryRun = false) {
   else syncingMediainfo.value = true
   try {
     const res = await syncLibraryMediainfo({
-      root: data.value?.latest?.root || '/媒体库',
+      root: effectiveScanRoot(),
       overwrite: overwriteMediainfo.value,
       probe_missing: dryRun ? false : probeMissing,
       max_probe: 15,
@@ -163,7 +185,7 @@ function formatPlannedAction(action: string): string {
 async function handleExportCsv() {
   exporting.value = true
   try {
-    const blob = await downloadLibraryHealthExport('csv', data.value?.latest?.root || '/媒体库')
+    const blob = await downloadLibraryHealthExport('csv', effectiveScanRoot())
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -217,6 +239,24 @@ onMounted(() => {
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <div
+          class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-xs"
+          title="选择或输入要扫描的网盘/STRM 根目录（默认 / 全量扫描）"
+        >
+          <span class="shrink-0 text-[hsl(var(--muted-foreground))]">目录</span>
+          <input
+            v-model="scanRoot"
+            list="library-health-root-options"
+            type="text"
+            placeholder="/"
+            class="w-28 bg-transparent font-mono text-xs text-[hsl(var(--foreground))] outline-none sm:w-36"
+            :disabled="scanning || syncingMediainfo || previewingMediainfo || probingMediainfo"
+            @input="scanRootTouched = true"
+          />
+          <datalist id="library-health-root-options">
+            <option v-for="cand in availableRoots" :key="cand" :value="cand" />
+          </datalist>
+        </div>
         <Button variant="outline" size="sm" :disabled="loading" @click="loadLatest">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
           刷新
