@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { BookmarkPlus, Copy, History, ListChecks, ListOrdered, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
 
 import { createItemTemplate } from '@/api/opsCenter'
 
@@ -49,10 +49,6 @@ import type {
 import ConfirmDialog from './ConfirmDialog.vue'
 import MonitorModal from './MonitorModal.vue'
 import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
-
-const emit = defineEmits<{
-  'open-variety-renumber': []
-}>()
 
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -524,6 +520,10 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-4">
+    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+      <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
+      「整理任务」负责<strong>增量新文件</strong>（持续监控源目录，自动识别重命名并移入媒体库）；已入库旧目录修复/存量综艺重编号请切到<strong>「库内重整」</strong>，全库补刮 .nfo 与海报请前往<strong>「媒体库与刮削」</strong>。
+    </div>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
         <div class="relative w-full sm:w-72">
@@ -539,10 +539,6 @@ onMounted(async () => {
         </select>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" @click="emit('open-variety-renumber')">
-          <ListOrdered class="mr-1 h-4 w-4" />
-          存量综艺重编（去库内重整）
-        </Button>
         <Button variant="outline" size="sm" :disabled="tasksLoading" @click="loadTasks">
           <RefreshCw class="mr-1 h-4 w-4" :class="tasksLoading ? 'animate-spin' : ''" />
           刷新

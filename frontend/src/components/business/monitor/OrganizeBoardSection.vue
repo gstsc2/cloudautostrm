@@ -90,7 +90,7 @@ async function loadBoard() {
   try {
     board.value = await fetchOrganizeRunBoard(selectedTaskId.value, selectedRunId.value)
   } catch (err) {
-    toast.error(extractErrorMessage(err, '加载整理看板失败'))
+    toast.error(extractErrorMessage(err, '加载计划校对列表失败'))
   } finally {
     loading.value = false
   }
@@ -165,6 +165,21 @@ onMounted(() => void loadTasks())
 
 <template>
   <div class="space-y-4">
+    <!-- 计划校对使用说明卡 -->
+    <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.22)] px-4 py-3 text-xs space-y-1.5">
+      <div class="font-medium text-[hsl(var(--foreground))]">
+        什么是「计划校对」？—— 按作品分组审单与人工纠偏工作台
+      </div>
+      <p class="text-[hsl(var(--muted-foreground))] leading-relaxed">
+        用于检查整理任务生成的入库计划，集中处理识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）或错配的文件。全自动识别准确时可不用理会；遇复杂目录或怕移错时按以下 3 步使用：
+      </p>
+      <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+        <span><strong class="text-[hsl(var(--foreground))]">① 生成计划</strong>：先在「整理任务」点一次「生成计划」</span>
+        <span><strong class="text-[hsl(var(--foreground))]">② 筛出待确认并纠正</strong>：勾选下方「仅看人工复核队列」，点「纠正」重搜 TMDB 或点「人工复核」锁定季/集/跳过</span>
+        <span><strong class="text-[hsl(var(--foreground))]">③ 正式执行</strong>：校对满意后回到「整理任务」点「执行」</span>
+      </div>
+    </div>
+
     <div class="flex flex-wrap items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
       <select
         v-model="selectedTaskId"
@@ -199,7 +214,7 @@ onMounted(() => void loadTasks())
         </Button>
         <Button size="sm" variant="outline" :disabled="loading" @click="loadBoard">
           <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-          刷新看板
+          刷新列表
         </Button>
       </div>
     </div>
@@ -225,7 +240,7 @@ onMounted(() => void loadTasks())
 
     <div v-if="!filteredWorks.length" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-14 text-center text-sm text-[hsl(var(--muted-foreground))]">
       <LayoutGrid class="mx-auto mb-2 h-8 w-8 opacity-60" />
-      {{ board ? '当前筛选条件下没有需要处理的作品' : '请先在「整理任务」运行一次生成计划，即可在看板按作品复核' }}
+      {{ board ? '当前筛选条件下没有需要校对的作品' : '暂无计划数据：请先在「整理任务」点一次「生成计划」，即可在此按作品核对与纠正' }}
     </div>
 
     <div v-else class="space-y-3">

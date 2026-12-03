@@ -6,7 +6,7 @@
 
 **10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
 
-[![Version](https://img.shields.io/badge/Version-v2.39.8-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.39.9-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -24,10 +24,10 @@
 >
 > 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
 >
-> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.39.8`**）：
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.39.9`**）：
 > - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302（含夸克 TV 302/Range 分级/外网码率、冷启动 Token Fail-Closed 与 80T 后台断点 STRM 扫盘）与 8 MiB 有界窗口流式反代引擎（可选 `DL2_PROXY_PARALLEL` 多路预取 + 零泄漏防惊群保护）、纯 Python CAS 秒传与 115 原生上传、天翼流式分片直传全面替代；
-> - **云盘 / 本地监控整理 + 多版本识别 + 后处理链**：4 阶段可测规划/执行流水线（规则 / TMDB / AI 三阶识别）、统一 `media_tags.py`（`DV.HDR`/`DV`/`HDR10+`/`SDR`/`60fps` 与 `$AUTO_MEDIA_TAGS` / `$VARIETY_SLOT` 规则及追剧同源同步）、`dry_run` 预演强校验、洗版/冗余清理、综艺加更 `Season 00` 分流或排除、手选重刮快捷搜 TMDB、`.strm → NFO → 刷库 → 通知` 四步闭环；
-> - **现代控制台与效率运维闭环**：桌面端 `⌘K / Ctrl+K` 全局快捷面板、手机端玻璃拟态弹性胶囊底栏（适配 iOS 防自动放大、设置二级分组与 2 列等宽首页指标网格）、AI 智能体助手（`/agent`，32 工具 + 敏感参数脱敏加密落库 + 三档审批，高风险工具仅 Web 端批准，兼容 OpenCode Zen/Go 与 Anthropic）、Telegram Bot & MTProto 监控（`/telegram`，统一复用全局出站代理）与企业微信双向收发/菜单合一、115 磁力订阅与广告过滤、工作流编排、库内三开关一站式重整与综艺 Emby 槽位重编（`/tools/library-repair`）、统一 `BackgroundJobManager` 后台作业池、全站 Fernet 加密与 6 道（含 F821 与架构边界棘轮）静态门禁。
+> - **云盘 / 本地监控整理 + 智能追剧 + 多版本识别 + 后处理链**：4 阶段可测规划/执行流水线（规则 / TMDB / AI 三阶识别）、统一 `media_tags.py`（`DV.HDR`/`DV`/`HDR10+`/`SDR`/`60fps` 与 `$AUTO_MEDIA_TAGS` / `$VARIETY_SLOT` 规则及追剧同源同步）、追剧 `when_outdated` 进度对比与单任务搜源冷却、`dry_run` 预演与「计划校对」、洗版/冗余清理、综艺加更 `Season 00` 分流或排除、手选重刮快捷搜 TMDB、`.strm → NFO → 刷库 → 通知` 四步闭环；
+> - **现代控制台与效率运维闭环**：桌面端 `⌘K / Ctrl+K` 全局快捷面板、手机端玻璃拟态弹性胶囊底栏（适配 iOS 防自动放大、设置二级分组与 2 列等宽首页指标网格）、全站功能定位指引与同步手册、AI 智能体助手（`/agent`，32 工具 + 敏感参数脱敏加密落库 + 三档审批，高风险工具仅 Web 端批准，兼容 OpenCode Zen/Go 与 Anthropic）、Telegram Bot & MTProto 监控（`/telegram`，统一复用全局出站代理）与企业微信双向收发/菜单合一、115 磁力订阅与广告过滤、工作流编排、库内三开关一站式重整与综艺 Emby 槽位重编（`/tools/library-repair`）、统一 `BackgroundJobManager` 后台作业池、全站 Fernet 加密与 6 道（含 F821 与架构边界棘轮）静态门禁。
 
 > [!CAUTION]
 > ## 免责声明（Disclaimer）
@@ -135,7 +135,7 @@ docker run -d \
   -v ~/cloudautostrm/strm:/strm \
   ghcr.io/hufangchao123/cloudautostrm:latest
 ```
-> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.39.8`。
+> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.39.9`。
 
 ### 方式 3：Docker Compose + MySQL 8.0 生产版（大库高并发推荐）
 
@@ -157,7 +157,7 @@ cd cloudautostrm
 # 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
 docker build -t cloudautostrm:latest .
 # 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.39.8
+# sh deploy/build-image.sh --tag v2.39.9
 # 如需使用本地自建镜像启动，在 deploy/.env 中设置 CLOUDAUTOSTRM_IMAGE=cloudautostrm:latest
 ```
 
@@ -203,7 +203,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、声明、功能首页图与使用入口
 ├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.39.8 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.39.9 全版本详细变更日志
 ├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
 ├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

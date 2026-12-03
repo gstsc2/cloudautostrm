@@ -308,8 +308,8 @@ function handleStopCompleted() {
 
 function handleSyncSnapshots() {
   syncMutation.mutate(undefined, {
-    onSuccess: () => toast.success('同步快照完成'),
-    onError: (e: any) => toast.error(e?.message || '同步快照失败'),
+    onSuccess: () => toast.success('已存进度快照刷新完成'),
+    onError: (e: any) => toast.error(e?.message || '刷新进度快照失败'),
   })
 }
 
@@ -579,8 +579,15 @@ async function handleSaveTemplate(task: TaskItem) {
         <Button size="sm" variant="outline" class="rounded-full" :disabled="stopMutation.isPending.value" @click="handleStopCompleted">
           <Square class="mr-1 h-3.5 w-3.5" /> 停止完结
         </Button>
-        <Button size="sm" variant="outline" class="rounded-full" :disabled="syncMutation.isPending.value" @click="handleSyncSnapshots">
-          <Camera class="mr-1 h-3.5 w-3.5" /> 同步快照
+        <Button
+          size="sm"
+          variant="outline"
+          class="rounded-full"
+          title="重扫全部追剧保存目录更新卡片已存集数；平时各任务运行时会自动刷新自身快照"
+          :disabled="syncMutation.isPending.value"
+          @click="handleSyncSnapshots"
+        >
+          <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度快照
         </Button>
         <div class="ml-auto flex items-center gap-2">
           <Button v-if="hasActiveFilters" size="sm" variant="ghost" class="rounded-full" @click="clearFilters">

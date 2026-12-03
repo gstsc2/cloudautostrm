@@ -295,6 +295,10 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-4">
+    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+      <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
+      「NFO 刮削」专责给本地 <code>.strm</code> 批量补全 <code>.nfo</code> 元数据与海报/背景图（<strong>绝不移动或修改网盘原文件</strong>）；新文件自动入库归类请用<strong>「监控整理 → 整理任务」</strong>，存量目录改名搬移请用<strong>「库内重整」</strong>。
+    </div>
     <!-- 汇总卡片 -->
     <div class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
       <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">

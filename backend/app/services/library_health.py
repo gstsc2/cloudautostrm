@@ -485,7 +485,12 @@ def list_library_health_candidate_roots(
             norm = _norm_posix(str(fp or ""))
             if norm == "/":
                 continue
-            first_seg = norm.lstrip("/").split("/", 1)[0].strip()
+            parts = [seg.strip() for seg in norm.lstrip("/").split("/") if seg.strip()]
+            # 仅保留真正含子文件的顶层目录（至少 2 级路径如 `/媒体库/电影/xxx.mkv`），
+            # 过滤掉网盘根目录自带的单文件（如 `/夸克网盘使用指南.pdf`）
+            if len(parts) < 2:
+                continue
+            first_seg = parts[0]
             if first_seg and first_seg not in {".", ".."}:
                 roots.add(f"/{first_seg}")
     except Exception as exc:

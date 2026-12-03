@@ -338,7 +338,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖正则/TMDB 重命名、追剧与 115 离线、Telegram 监控、监控整理与健康巡检、自研 302/CAS/STRM、网盘回收站、AI 助手与自定义插件（同步至 v2.37.9），点击标题旁 🔗 可复制直达链接
+          覆盖正则/TMDB/HDR多版本重命名、追剧与 115 离线、Telegram 监控、监控整理/计划校对/任务模板与健康巡检、自研 302/CAS/STRM、网盘回收站、AI 助手与自定义插件（同步至 v2.39.9），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -726,7 +726,10 @@ const cronExamples = [
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">TMDB 全类型搜索与零链接订阅</strong>：新建/编辑追剧任务搜索 TMDB 时默认同时检索<strong>电影 + 剧集</strong>（带类型徽章），选中后自动识别并同步视频类型；支持不填分享链接直接建任务，开启自动搜源后定时从已启用搜索源回填。</li>
             <li><strong class="text-[hsl(var(--foreground))]">「已完结」精准分组口径</strong>：电影需 TMDB 已上映（<code class="rounded bg-[hsl(var(--muted))] px-1">Released</code>）且已实际转存/入库，剧集需 TMDB 已完结且已追齐至最新集，才会归入「已完结」分组。尚未搜到资源转存的已上映电影会显示<strong>「已上映」</strong>、未追齐的完结剧显示<strong>「全集已出」</strong>，均留在「进行中」，且不会被顶部「停止已完结任务」误停。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">自动搜源触发策略与巡检冷却（v2.39.9）</strong>：支持 4 种触发策略——<strong>「仅缺源或封禁时触发」</strong>（已有正常链接时跳过定时搜源，最省搜源额度）、<strong>「落后新集时触发」</strong>（巡检先比对快照/媒体库进度与 TMDB 最新已播集，已追平自动跳过）、<strong>「定时 + 缺源/封禁时均触发」</strong>与<strong>「按周期定时巡检新集」</strong>；并支持单任务配置<strong>巡检冷却间隔</strong>（默认 3 小时，可选 15 分钟～24 小时；缺源或链接封禁时豁免冷却立即补救）。实际转存周期仍由任务内「更新日模式（自动按 TMDB 播出日 / 手动星期）+ 顶部全局定时调度」控制。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">进度快照与「刷新进度快照」</strong>：每次追剧任务正常执行完成后会自动刷新该任务的保存目录快照与已存集数（目录被监控整理移走时自动回退读取媒体库缓存）；顶栏「刷新进度快照」按钮仅在手动改了网盘文件或批量新建任务尚未跑过时按需点击即可。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">综艺命名与重命名规则全站同源</strong>：追剧任务直接同步监控整理的综艺命名策略（Emby 4 位槽位 <code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> / 每文件 / 每期）与加更/衍生版策略（同季 / <code class="rounded bg-[hsl(var(--muted))] px-1">Season 00</code> / 排除），并共用「设置 → 重命名正则规则」与内置 <code class="rounded bg-[hsl(var(--muted))] px-1">$AUTO_MEDIA_TAGS</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">$VARIETY_SLOT</code>。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务（保留网盘文件与 STRM）。</li>
           </ul>
         </section>
 
@@ -790,6 +793,8 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理任务</strong>管「增量新文件」（持续监控源目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>库内重整</strong>管「已入库老目录」（修复命名混乱、同剧分家、指定文件夹重命名/移动/定向重刮削，或存量综艺一键槽位重编）；<strong>媒体库与刮削 → NFO 刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">计划校对（原整理看板）与「任务模板」vs「工作流」</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先在「整理任务」点「生成计划」，再到<strong>「计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后回「整理任务」点「执行」。<strong>「工作流」</strong>是会定时/触发自动串联执行的流水线，而「规则与工具 → <strong>任务模板</strong>」只是一份静态配置蓝图（本身不运行），用于套用官方 5 套配置或批量复制 1~20 份同类任务。</li>
             <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
             <li><strong class="text-[hsl(var(--foreground))]">库内重整与路径先验解锁</strong>：支持先「生成预览差异」再后台分批应用，内置单任务并发控制与频控退避、实时进度轮询及一键回滚；针对历史落入「未分类」目录的作品，勾选忽略路径先验（<code class="rounded bg-[hsl(var(--muted))] px-1">ignore_path_prior</code>）即可按 TMDB 重新归入正确分类。</li>
           </ul>
@@ -803,6 +808,7 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">自适应扫描目录（默认全量 <code class="rounded bg-[hsl(var(--muted))] px-1">/</code>）</strong>：手动扫描与每周一 08:07 定时周报默认扫描全量根目录 <code class="rounded bg-[hsl(var(--muted))] px-1">/</code>，系统会自动列出实际含子文件的顶层目录供下拉切换（自动排除网盘根目录散落单文件与空目录），彻底避免非 <code class="rounded bg-[hsl(var(--muted))] px-1">/媒体库</code> 目录结构报 404。</li>
             <li><strong class="text-[hsl(var(--foreground))]">分辨率分档码率口径</strong>：HD/4K 电影默认低码率阈值 <code class="rounded bg-[hsl(var(--muted))] px-1">8 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">4 Mbps</code>；标清（&lt;720p）电影 <code class="rounded bg-[hsl(var(--muted))] px-1">3 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">2 Mbps</code>（均支持环境变量自定义）。缺少码率/分辨率元数据的条目单列为 <strong>「缺少码率/分辨率」提示项</strong>，不误报为严重异常。</li>
             <li><strong class="text-[hsl(var(--foreground))]">两级忽略规则</strong>：默认忽略 <code class="rounded bg-[hsl(var(--muted))] px-1">**/综艺/**,**/预告/**,**/花絮/**</code>（可通过 <code class="rounded bg-[hsl(var(--muted))] px-1">LIBRARY_HEALTH_IGNORE_GLOBS</code> 调整），并支持在媒体目录放置更高优先级的 <code class="rounded bg-[hsl(var(--muted))] px-1">.healthignore</code> 文件精细排除。</li>
             <li><strong class="text-[hsl(var(--foreground))]">告警分级与 Emby 对账</strong>：系统自检仅在存在<strong>严重项（severe）</strong>时标黄告警，提示项（info）仅作参考展示；Emby 漂移对账会自动排除尚未挂载 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 的 Emby 媒体库，聚焦真实缺漏与死链。</li>
@@ -891,7 +897,9 @@ const cronExamples = [
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">5 盘真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 307 触发 S3 403。</li>
               <li><strong class="text-[hsl(var(--foreground))]">3 盘流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）、光鸭（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「播放与 302 → 302 设置」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">死链巡检 vs 三方对账</strong>：「STRM 运维 → 死链巡检」仅校验本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 空文件/坏链并一键自愈（快，适合日常）；「三方对账」跨网盘、本地 STRM 与 Emby 核对漏缺差集（全，只报告不自动删，适合深度排查）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名与内部账号 ID）。</li>
             </ul>
           </div>
         </section>

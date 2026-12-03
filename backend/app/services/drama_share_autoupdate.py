@@ -836,6 +836,17 @@ def resolve_drama_shareurl_update(
     auto_search = _get_auto_search_cfg(task)
     is_generic_auto = bool(auto_search.get("enabled"))
     extra = _task_extra(task)
+    if respect_toggle and trigger not in {"manual", "scheduled_batch"} and is_generic_auto:
+        mode = str(auto_search.get("trigger") or "both").strip().lower()
+        has_healthy_url = bool(str(getattr(task, "shareurl", "") or "").strip()) and not bool(
+            getattr(task, "shareurl_ban", False)
+        )
+        if mode == "on_missing" and has_healthy_url and not bool(extra.get("auto_update_115_shareurl")):
+            return {"checked": False, "updated": False, "reason": "trigger_on_missing_healthy"}
+        if mode == "when_outdated" and has_healthy_url:
+            caught_up, caught_reason = _is_drama_task_caught_up_with_tmdb(db, task)
+            if caught_up:
+                return {"checked": False, "updated": False, "reason": caught_reason}
     raw_budget = extra.get("search_budget_s")
     if raw_budget is None:
         raw_budget = auto_search.get("search_budget_s")
@@ -1267,35 +1278,238 @@ def resolve_drama_shareurl_update(
     }
 
 
+DEFAULT_AUTO_SEARCH_MIN_INTERVAL_MINUTES = 180
+MAX_AUTO_SEARCH_MIN_INTERVAL_MINUTES = 10080
+
+
+def _resolve_auto_search_interval_minutes(cfg: dict[str, Any]) -> int:
+    """解析任务级自动搜源巡检冷却间隔（分钟）：默认 180 分钟（3 小时），0 表示跟随全局 15 分钟每次巡检。"""
+    raw = cfg.get("min_interval_minutes")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_AUTO_SEARCH_MIN_INTERVAL_MINUTES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_AUTO_SEARCH_MIN_INTERVAL_MINUTES
+    if val <= 0:
+        return 0
+    return max(15, min(MAX_AUTO_SEARCH_MIN_INTERVAL_MINUTES, val))
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        logger.debug("parse auto_search timestamp %r failed: %s", raw, exc)
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_in_auto_search_cooldown(
+    cfg: dict[str, Any],
+    *,
+    now_utc: datetime,
+) -> tuple[bool, int]:
+    """检查已有正常链接的常规巡检是否仍处于冷却窗口内，返回 (in_cooldown, remaining_minutes)。"""
+    interval_minutes = _resolve_auto_search_interval_minutes(cfg)
+    if interval_minutes <= 0:
+        return False, 0
+    last_dt = _parse_iso_utc(cfg.get("last_auto_search_at"))
+    if last_dt is None:
+        return False, 0
+    elapsed_seconds = (now_utc - last_dt).total_seconds()
+    interval_seconds = interval_minutes * 60
+    if elapsed_seconds < 0:
+        return False, 0
+    if elapsed_seconds < interval_seconds:
+        remaining = max(1, int((interval_seconds - elapsed_seconds + 59) // 60))
+        return True, remaining
+    return False, 0
+
+
+def _is_drama_task_caught_up_with_tmdb(
+    db: Session,
+    task: Any,
+    *,
+    video_rows: list[tuple[int, str, str]] | None = None,
+    acc_id_by_name: dict[str, int] | None = None,
+) -> tuple[bool, str]:
+    """判断追剧任务是否已追平 TMDB 最新已播集（仅用于 when_outdated 触发模式的前置跳过判断）。
+
+    保守策略：拿不到 TMDB 详情或快照/媒体库均无法确认进度时返回 False（照常搜源），
+    仅当明确确认已追平最新集（或电影已入库）时返回 True 跳过搜源。
+    """
+    from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+    from app.services.drama_update_progress import (
+        apply_library_fallback,
+        build_drama_update_progress,
+        compute_task_library_progress,
+        load_library_video_cache_rows,
+    )
+    from app.services.tmdb_cache import get_tmdb_detail_cached
+
+    extra = _task_extra(task)
+    media_type = str(getattr(task, "tmdb_media_type", "") or extra.get("media_type") or "").strip().lower()
+    try:
+        tmdb_id = int(getattr(task, "tmdb_id", 0) or 0)
+    except (TypeError, ValueError):
+        tmdb_id = 0
+    task_uid = str(getattr(task, "task_uid", "") or "").strip()
+
+    if media_type == "movie":
+        if video_rows is None or acc_id_by_name is None:
+            video_rows, acc_id_by_name = load_library_video_cache_rows(db)
+        lib_prog = compute_task_library_progress(
+            task=task,
+            tmdb_payload=None,
+            extra=extra,
+            video_rows=video_rows,
+            acc_id_by_name=acc_id_by_name,
+        )
+        if int(lib_prog.get("saved_files_count") or 0) >= 1:
+            return True, "movie_already_saved"
+        raw_hist = getattr(task, "transferred_history_json", None)
+        if raw_hist:
+            try:
+                hist = json.loads(str(raw_hist))
+                if isinstance(hist, (list, dict)) and len(hist) >= 1:
+                    return True, "movie_already_transferred"
+            except Exception as exc:
+                logger.debug("parse transferred_history_json failed: %s", exc)
+        return False, "movie_not_saved"
+
+    if tmdb_id <= 0 or media_type != "tv":
+        return False, "no_tmdb_tv"
+
+    try:
+        configured, detail_obj, _uw, _ew, _row = get_tmdb_detail_cached(db, media_type="tv", tmdb_id=tmdb_id)
+    except Exception as exc:
+        logger.debug("when_outdated load tmdb detail failed task_id=%s err=%s", getattr(task, "id", None), exc)
+        return False, "tmdb_unavailable"
+    if not configured or not isinstance(detail_obj, dict):
+        return False, "tmdb_missing"
+
+    snapshot = None
+    if task_uid:
+        snapshot = (
+            db.execute(
+                select(TaskSavepathSnapshot)
+                .where(TaskSavepathSnapshot.task_uid == task_uid)
+                .order_by(TaskSavepathSnapshot.captured_at.desc(), TaskSavepathSnapshot.id.desc())
+            )
+            .scalars()
+            .first()
+        )
+
+    progress = build_drama_update_progress(tmdb_details=detail_obj, snapshot=snapshot)
+    if not progress.available:
+        if video_rows is None or acc_id_by_name is None:
+            video_rows, acc_id_by_name = load_library_video_cache_rows(db)
+        lib_prog = compute_task_library_progress(
+            task=task,
+            tmdb_payload=detail_obj,
+            extra=extra,
+            video_rows=video_rows,
+            acc_id_by_name=acc_id_by_name,
+        )
+        saved_ep_nums = [int(n) for n in (lib_prog.get("saved_episode_numbers") or []) if int(n or 0) > 0]
+        if saved_ep_nums:
+            progress = apply_library_fallback(progress, library_episode_numbers=saved_ep_nums)
+
+    if progress.available and progress.is_latest is True:
+        return True, f"caught_up_S{int(progress.saved_season or 1):02d}E{int(progress.saved_episode or 0):02d}"
+    return False, str(progress.reason or "behind_or_unknown")
+
+
+def _record_auto_search_timestamp(task: Any, *, now_utc: datetime) -> None:
+    extra = _task_extra(task)
+    auto_cfg = dict(extra.get("auto_search") or {}) if isinstance(extra.get("auto_search"), dict) else {}
+    auto_cfg["last_auto_search_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    extra["auto_search"] = auto_cfg
+    task.extra_json = json.dumps(extra, ensure_ascii=False)
+
+
 def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
-    """F-064: 定时为开启 extra.auto_search.enabled 的追剧任务自动搜源补全/换链。"""
+    """F-064: 定时为开启 extra.auto_search.enabled 的追剧任务自动搜源补全/换链。
+
+    触发策略与冷却规则：
+    - `on_missing`：已有正常链接且未封禁时直接跳过；
+    - `when_outdated`：已有正常链接且未封禁时，先核对快照/媒体库进度与 TMDB 最新集，已追平直接跳过；
+    - 缺链接或链接已封禁时不受冷却窗口限制立即补救；已有正常链接的常规巡检遵守
+      `extra.auto_search.min_interval_minutes`（默认 180 分钟 / 3 小时，0 表示跟随 15 分钟全局巡检）。
+    """
     from app.models.task import Task
+    from app.services.drama_update_progress import load_library_video_cache_rows
 
     rows = (
         db.execute(select(Task).where(Task.enabled.is_(True), Task.task_type == "drama"))
         .scalars()
         .all()
     )
+    now_utc = datetime.now(timezone.utc)
     checked = 0
     updated = 0
     failed = 0
+    skipped_cooldown = 0
+    skipped_caught_up = 0
+    cached_video_rows: list[tuple[int, str, str]] | None = None
+    cached_acc_map: dict[str, int] | None = None
+
     for task in rows:
         cfg = _get_auto_search_cfg(task)
         if not bool(cfg.get("enabled")):
             continue
         trigger = str(cfg.get("trigger") or "both").strip().lower()
         has_url = bool(str(getattr(task, "shareurl", "") or "").strip())
-        if trigger == "on_missing" and has_url and not bool(getattr(task, "shareurl_ban", False)):
+        is_banned = bool(getattr(task, "shareurl_ban", False))
+        has_healthy_url = has_url and not is_banned
+
+        if trigger == "on_missing" and has_healthy_url:
             continue
+
+        if has_healthy_url:
+            in_cooldown, _rem = _is_in_auto_search_cooldown(cfg, now_utc=now_utc)
+            if in_cooldown:
+                skipped_cooldown += 1
+                continue
+
+        if trigger == "when_outdated" and has_healthy_url:
+            if cached_video_rows is None or cached_acc_map is None:
+                cached_video_rows, cached_acc_map = load_library_video_cache_rows(db)
+            caught_up, _reason = _is_drama_task_caught_up_with_tmdb(
+                db,
+                task,
+                video_rows=cached_video_rows,
+                acc_id_by_name=cached_acc_map,
+            )
+            if caught_up:
+                skipped_caught_up += 1
+                continue
+
         checked += 1
         try:
-            res = resolve_drama_shareurl_update(db, task, respect_toggle=True)
+            res = resolve_drama_shareurl_update(db, task, respect_toggle=True, trigger="scheduled_batch")
+            _record_auto_search_timestamp(task, now_utc=now_utc)
             if res.get("updated"):
                 updated += 1
         except Exception as exc:
             failed += 1
+            _record_auto_search_timestamp(task, now_utc=now_utc)
             logger.warning("追剧任务自动搜源失败 task_id=%s err=%s", getattr(task, "id", None), exc)
-    return {"checked": checked, "updated": updated, "failed": failed}
+    return {
+        "checked": checked,
+        "updated": updated,
+        "failed": failed,
+        "skipped_cooldown": skipped_cooldown,
+        "skipped_caught_up": skipped_caught_up,
+    }
 
 
 import threading as _auto_search_threading

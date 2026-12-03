@@ -33,7 +33,7 @@ const PRIMARY_TABS: { key: TabKey; label: string; icon: typeof Radar }[] = [
   { key: 'tasks', label: '整理任务', icon: ListChecks },
   { key: 'sources', label: '监控源', icon: Radar },
   { key: 'repair', label: '库内重整', icon: FolderSync },
-  { key: 'board', label: '整理看板', icon: LayoutGrid },
+  { key: 'board', label: '计划校对', icon: LayoutGrid },
 ]
 
 const TOOL_TABS: { key: TabKey; label: string; desc: string; icon: typeof Radar }[] = [
@@ -124,11 +124,6 @@ const activeLabel = computed(() => ALL_TABS.find((tab) => tab.key === activeTab.
 
 function refreshActive() {
   refreshKeys[activeTab.value] += 1
-}
-
-function openVarietyRenumber() {
-  repairInitialMode.value = 'variety_renumber'
-  selectTab('repair')
 }
 
 function handleDocumentClick(e: MouseEvent) {
@@ -222,11 +217,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <MonitorSourcesSection v-show="activeTab === 'sources'" :key="`sources-${refreshKeys.sources}`" />
-        <OrganizeTasksSection
-          v-show="activeTab === 'tasks'"
-          :key="`tasks-${refreshKeys.tasks}`"
-          @open-variety-renumber="openVarietyRenumber"
-        />
+        <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
         <ItemTemplatesSection v-if="activeTab === 'templates'" :key="`templates-${refreshKeys.templates}`" />
         <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
         <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />

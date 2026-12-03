@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.39.9',
+    tag: '追剧搜源冷却闭环 · 库健康目录净化 · 计划校对与全站说明完善',
+    title: '追剧自动搜源策略语义闭环与巡检冷却间隔 + 库健康顶层目录过滤 + 整理看板更名「计划校对」与全站功能定位/使用说明补全 + 站内用户手册同步（零新迁移）',
+    highlights: [
+      '追剧自动搜源语义闭环 & 库健康目录净化：drama_share_autoupdate.py 落地 when_outdated 进度对比跳过已追平剧集与单任务巡检冷却 min_interval_minutes（默认 3 小时，缺链接/封禁豁免冷却）；library_health.py available_roots 仅保留 / 与含子文件真实顶层目录',
+      '全站交互去重 & 命名明确化：追剧同步快照更名「刷新进度快照」，编辑抽屉补全巡检间隔与动态说明；移除整理任务顶部重复按钮；整理看板更名「计划校对」并配 3 步指引（兼容 ?tab=board）',
+      '功能定位边界 & 站内手册同步：为计划校对/任务模板/冗余区/识别测试/整理任务/库内重整/NFO 刮削及死链巡检 vs 三方对账补齐一句话清晰定位；DocsPage.vue 同步至 v2.39.9，25/25 回归与 5 道门禁全绿',
+    ],
+  },
+  {
     version: 'v2.39.8',
     tag: '全量审计 4+7 收口 · 自定义规则/追剧同源 · HDR 多版本识别',
     title: '上线前全量审计（4 Major + 7 Minor + 库健康 404）全面收口 + 监控整理自定义规则 & 追剧命名/综艺同源同步 + HDR/SDR/杜比多版本识别 & 手机首页网格重构（零新迁移）',
@@ -367,7 +377,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.39.8）
+                更新记录（最新 v2.39.9）
               </h2>
             </div>
             <button

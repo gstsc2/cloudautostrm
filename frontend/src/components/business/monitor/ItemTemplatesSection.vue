@@ -135,11 +135,20 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="text-xs text-[hsl(var(--muted-foreground))]">
-        在「追剧任务」「监控源」「整理任务」「工作流」页点击「另存为模板」即可沉淀套装配置，支持一键克隆 1~20 份（默认停用且自动错峰防撞车）。
+    <div class="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.22)] px-4 py-3 text-xs">
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="font-medium text-[hsl(var(--foreground))]">
+          什么是「任务模板」？—— 配置蓝图与批量复制器（本身不会自动运行）
+        </div>
+        <p class="text-[hsl(var(--muted-foreground))] leading-relaxed">
+          与自动串联干活的<strong>「工作流」</strong>不同，「任务模板」只是一份可复用的配置蓝图，用来一键批量新建 1~20 份同类配置（默认停用并自动错峰防撞车）：
+        </p>
+        <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+          <span><strong class="text-[hsl(var(--foreground))]">① 套用官方套装</strong>：对内置「电影 / 剧集 / 综艺 / 离线磁力 / 本地目录」点「新建 N 份（一般填 1）」，再去对应页面补填链接并启用</span>
+          <span><strong class="text-[hsl(var(--foreground))]">② 沉淀自己的配置</strong>：在「追剧任务」「监控源」「整理任务」「工作流」点「另存为模板」即可收藏复用</span>
+        </div>
       </div>
-      <Button variant="outline" size="sm" :disabled="loading" @click="loadTemplates">
+      <Button variant="outline" size="sm" class="shrink-0" :disabled="loading" @click="loadTemplates">
         <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
         刷新模板
       </Button>

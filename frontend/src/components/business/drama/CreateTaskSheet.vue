@@ -79,6 +79,7 @@ const state = reactive({
   auto_search_enabled: false,
   auto_search_keep_manual: true,
   auto_search_trigger: 'both' as 'both' | 'on_missing' | 'scheduled' | 'when_outdated',
+  auto_search_min_interval_minutes: 180,
   dedup_library_episodes: true,
   only_after_episode: null as number | null,
   auto_delete_on_complete: false,
@@ -339,6 +340,10 @@ watch(
       state.auto_search_enabled = Boolean(autoSearchRaw.enabled)
       state.auto_search_keep_manual = autoSearchRaw.keep_manual !== false
       state.auto_search_trigger = (autoSearchRaw.trigger || 'both') as any
+      state.auto_search_min_interval_minutes =
+        autoSearchRaw.min_interval_minutes !== undefined && autoSearchRaw.min_interval_minutes !== null
+          ? Number(autoSearchRaw.min_interval_minutes)
+          : 180
       state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
       state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
       state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
@@ -436,6 +441,7 @@ function resetForm() {
   state.auto_search_enabled = false
   state.auto_search_keep_manual = true
   state.auto_search_trigger = 'both'
+  state.auto_search_min_interval_minutes = 180
   state.dedup_library_episodes = true
   state.variety_episode_mode = ''
   state.variety_extra_policy = ''
@@ -1434,6 +1440,7 @@ function buildPayload() {
       enabled: effectiveAutoSearch,
       keep_manual: Boolean(state.auto_search_keep_manual),
       trigger: state.auto_search_trigger,
+      min_interval_minutes: Number(state.auto_search_min_interval_minutes),
     },
   }
   return {
@@ -2006,20 +2013,47 @@ function getTmdbPoster(item: TMDBBrief): string {
                   <input v-model="state.auto_search_enabled" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
                   自动从资源源搜索更新（全网盘适用）
                 </label>
-                <div v-if="state.auto_search_enabled" class="flex flex-wrap items-center gap-3 pl-6 text-xs text-[hsl(var(--muted-foreground))]">
-                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input v-model="state.auto_search_keep_manual" type="checkbox" class="rounded" />
-                    保留手动链接为备用
-                  </label>
-                  <select
-                    v-model="state.auto_search_trigger"
-                    class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="both">定时 + 缺源/封禁时均触发</option>
-                    <option value="when_outdated">落后新集时触发</option>
-                    <option value="on_missing">仅缺源或封禁时触发</option>
-                    <option value="scheduled">按周期定时巡检新集</option>
-                  </select>
+                <div v-if="state.auto_search_enabled" class="space-y-2 pl-6 text-xs text-[hsl(var(--muted-foreground))]">
+                  <div class="flex flex-wrap items-center gap-2.5">
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input v-model="state.auto_search_keep_manual" type="checkbox" class="rounded" />
+                      保留手动链接为备用
+                    </label>
+                    <select
+                      v-model="state.auto_search_trigger"
+                      class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                    >
+                      <option value="both">定时 + 缺源/封禁时均触发</option>
+                      <option value="when_outdated">落后新集时触发（对比 TMDB）</option>
+                      <option value="on_missing">仅缺源或封禁时触发（最省配额）</option>
+                      <option value="scheduled">按周期定时巡检新集</option>
+                    </select>
+                    <select
+                      v-if="state.auto_search_trigger !== 'on_missing'"
+                      v-model.number="state.auto_search_min_interval_minutes"
+                      title="已有正常链接时的最小自动搜源间隔；缺源或链接被封禁时不受此冷却限制立即补救"
+                      class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                    >
+                      <option :value="0">巡检间隔：每 15 分钟（跟随全局）</option>
+                      <option :value="60">巡检间隔：每 1 小时</option>
+                      <option :value="120">巡检间隔：每 2 小时</option>
+                      <option :value="180">巡检间隔：每 3 小时（推荐）</option>
+                      <option :value="360">巡检间隔：每 6 小时</option>
+                      <option :value="720">巡检间隔：每 12 小时</option>
+                      <option :value="1440">巡检间隔：每 24 小时</option>
+                    </select>
+                  </div>
+                  <p class="text-[11px] leading-relaxed">
+                    <template v-if="state.auto_search_trigger === 'on_missing'">
+                      已有正常链接时跳过定时搜源，仅当链接留空或失效/封禁时才自动搜索新源，最省搜源额度。
+                    </template>
+                    <template v-else-if="state.auto_search_trigger === 'when_outdated'">
+                      定时巡检先核对已存集数与 TMDB 最新已播集：已追平直接跳过，仅在落后新集、缺源或链接封禁时才发起搜源。
+                    </template>
+                    <template v-else>
+                      系统按所选冷却间隔自动巡检更全/更新的分享链（缺源或封禁时立即补救，不受冷却限制）；实际转存周期仍由下方「更新日模式 + 全局调度」控制。
+                    </template>
+                  </p>
                 </div>
                 <label v-if="currentDriveType() === '115'" class="flex items-center gap-2 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
                   <input v-model="state.auto_update_115_shareurl" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />

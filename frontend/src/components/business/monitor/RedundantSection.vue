@@ -76,6 +76,10 @@ onMounted(() => void loadData())
 
 <template>
   <div class="space-y-4">
+    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+      <span class="font-medium text-[hsl(var(--foreground))]">用途说明：</span>
+      「冗余区」集中展示监控整理在<strong>洗版替换或重复判定</strong>时自动移入的旧版本文件（默认隔离在 <code class="rounded bg-[hsl(var(--muted))] px-1">/冗余</code> 防止直接误删），确认无用后可在此批量清理释放网盘空间。
+    </div>
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
         <div class="text-xs text-[hsl(var(--muted-foreground))]">默认冗余根目录</div>

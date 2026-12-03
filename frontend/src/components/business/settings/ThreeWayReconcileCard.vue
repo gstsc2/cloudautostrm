@@ -223,7 +223,7 @@ onMounted(() => {
 <template>
   <SettingCard
     title="数据库缓存 ↔ 网盘实时清单 ↔ 本地 STRM 三方差集对账"
-    description="支持快速对账（缓存 ↔ STRM ↔ 外部媒体库）以及含网盘实时扫描的完整三方差集核对（只报告、绝不自动删），并支持导出 CSV"
+    description="【深度全面核对】跨网盘、本地 STRM 与 Emby 找出多出或遗漏的条目（只报告、绝不自动删，耗时相对较长）；日常快速检查坏链请用左侧「死链巡检」"
     :icon="GitCompareArrows"
   >
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">

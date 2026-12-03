@@ -5,6 +5,29 @@
 
 ---
 
+## [v2.39.9] - 2026-12-03（追剧自动搜源策略闭环与冷却间隔 + 库健康顶层目录过滤 + 整理看板更名「计划校对」与全站功能定位/使用说明补全 + 站内用户手册同步，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删，零新依赖）。
+>
+> **一、后端逻辑优化（2 项）**：
+> 1. **追剧自动搜源策略语义闭环与可配巡检冷却间隔**：[drama_share_autoupdate.py](./backend/app/services/drama_share_autoupdate.py) 新增 `_is_drama_task_caught_up_with_tmdb()` 与 `_is_in_auto_search_cooldown()`：
+>    - `when_outdated`（落后新集时触发）在定时巡检及任务执行后均先核对快照与媒体库缓存兜底进度 vs TMDB 最新已播集，已追平且链接健康时直接跳过搜源；
+>    - 新增单任务巡检冷却间隔 `extra.auto_search.min_interval_minutes`（默认 `180` 分钟 / 3 小时，可选 `0` 跟随 15 分钟至 24 小时），已有正常链接的常规巡检遵守冷却并记录 UTC `Z` `last_auto_search_at`，**缺链接或链接封禁时豁免冷却立即补救**。
+> 2. **媒体库健康扫描目录净化**：[library_health.py](./backend/app/services/library_health.py) `list_library_health_candidate_roots()` 仅保留 `/` 与真正含子文件的顶层目录（路径段 `>= 2` 或本地 STRM 真实子目录），过滤网盘根目录自带单文件（如宣传 PDF/图片/视频）与空目录。
+>
+> **二、前端交互、去重与清晰使用说明（8 项）**：
+> 3. **追剧搜源冷却选择器与动态说明**：[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 新增「巡检间隔」下拉与随触发模式切换的说明提示。
+> 4. **追剧顶部「同步快照」按钮更名**：[TasksPage.vue](./frontend/src/pages/TasksPage.vue) 改为更直观的 **`刷新进度快照`** 并补充悬浮说明，消除「是否为全局定时同步」歧义。
+> 5. **整理任务顶部去重**：移除 [OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue) 顶部多余的「存量综艺重编（去库内重整）」按钮及 [MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue) 冗余跳转，统一只保留「库内重整 → 存量综艺重编号」。
+> 6. **「整理看板」更名为 `计划校对` + 3 步使用说明卡**：同步更新 [MonitorOrganizePage.vue](./frontend/src/pages/MonitorOrganizePage.vue)、[CommandPalette.vue](./frontend/src/components/layout/CommandPalette.vue)（保留 `?tab=board` 与旧关键词搜索兼容）及 [OrganizeBoardSection.vue](./frontend/src/components/business/monitor/OrganizeBoardSection.vue) 顶部 3 步指引。
+> 7. **「任务模板 / 冗余区 / 识别测试」统一使用说明卡**：[ItemTemplatesSection.vue](./frontend/src/components/business/monitor/ItemTemplatesSection.vue) 明确与「工作流」的一句话区别及官方套装/另存复用指引，[RedundantSection.vue](./frontend/src/components/business/monitor/RedundantSection.vue) 与 [IdentifyTestSection.vue](./frontend/src/components/business/monitor/IdentifyTestSection.vue) 同步补齐用途说明条。
+> 8. **高频相近功能一句话划清定位**：为 `整理任务 / 库内重整 / NFO 刮削`（[OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue)、[LibraryRepairSection.vue](./frontend/src/components/business/tools/LibraryRepairSection.vue)、[StrmScrapeSection.vue](./frontend/src/components/business/scrape/StrmScrapeSection.vue)）及 `死链巡检 vs 三方对账`（[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue)、[ThreeWayReconcileCard.vue](./frontend/src/components/business/settings/ThreeWayReconcileCard.vue)）补齐清晰定位说明。
+> 9. **站内用户手册全面同步至 `v2.39.9`**：[DocsPage.vue](./frontend/src/pages/DocsPage.vue) 补齐追剧自动搜源策略与冷却、进度快照、综艺/重命名同源规则、监控整理与计划校对/任务模板边界、库健康默认 `/` 扫描、播放直链 Token 开/关建议及死链巡检 vs 三方对账说明。
+>
+> **验证基线**：新增 [test_v2399_enhancements.py](./backend/tests/test_v2399_enhancements.py)，关联 pytest 套件 `25/25` 全绿；5 道静态门禁 0 报错（`SWALLOW_BASELINE_OK 218/218 new=0`、`CROSS_MODULE_CALLS_OK 0 issues`、`ERROR_CATALOG_OK missing=0`、`ARCHITECTURE_BOUNDS_OK`）；OpenAPI `413` 路由零增删；`corepack pnpm build` 0 报错。
+
+---
+
 ## [v2.39.8] - 2026-12-03（上线前全量审计 4 Major + 7 Minor + 线上库健康 404 收口 + 监控整理自定义规则 & 追剧命名/综艺规则同源同步 + HDR/SDR/杜比多版本自动识别与手机首页网格重构，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`，OpenAPI `413` 路由零增删，零新依赖）。

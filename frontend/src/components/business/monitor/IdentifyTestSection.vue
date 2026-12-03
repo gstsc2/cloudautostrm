@@ -109,6 +109,10 @@ async function runIdentify() {
 
 <template>
   <div class="space-y-4">
+    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+      <span class="font-medium text-[hsl(var(--foreground))]">用途说明：</span>
+      「识别测试」为<strong>纯只读演练工具</strong>，输入任意文件名（及可选父目录）即可预览「规则 / TMDB / AI」识别结果、命中的分类目录与最终命名，不会对网盘做任何移动或改名操作。
+    </div>
     <section class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 sm:p-5">
       <div class="space-y-4">
         <label class="block">

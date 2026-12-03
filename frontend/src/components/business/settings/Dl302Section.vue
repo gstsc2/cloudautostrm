@@ -2668,7 +2668,7 @@ onBeforeUnmount(() => {
         </SettingCard>
 
         <!-- 子卡 4：STRM 死链巡检与一键自愈 -->
-        <SettingCard v-show="strmSubTab === 'health'" title="STRM 死链巡检与一键自愈" description="校验本地 .strm 是否为空、URL 无效或网盘缓存已失效，并支持一键重建修复" :icon="ShieldAlert">
+        <SettingCard v-show="strmSubTab === 'health'" title="STRM 死链巡检与一键自愈" description="【日常快速排查】仅校验本地 .strm 是否为空、URL 无效或网盘缓存已失效，并支持一键重建修复（耗时短）；如需核对网盘 / STRM / Emby 三方漏缺请切右侧「三方对账」" :icon="ShieldAlert">
           <div v-if="strmHealthResult" class="space-y-2 text-xs">
             <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3">
               {{ strmHealthResult.message }}（检查 {{ strmHealthResult.checked }} / 健康 {{ strmHealthResult.healthy }} / 异常 {{ strmHealthResult.broken }}）

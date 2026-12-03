@@ -496,6 +496,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="space-y-5">
+    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+      <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
+      「库内重整」专治<strong>已入库旧目录</strong>（修复命名混乱、同剧分家、指定文件夹重命名/移动/定向重刮削，或存量综艺一键槽位重编）；日常新文件持续入库请用<strong>「整理任务」</strong>，全库批量补刮 .nfo 与海报请前往<strong>「媒体库与刮削」</strong>。
+    </div>
     <!-- 库内重整工具切换：常规库内重整 / 存量综艺重编号 -->
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2">
       <div class="flex flex-wrap items-center gap-1.5">
