@@ -134,8 +134,35 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const showQuarkCompareTable = ref(false)
-const showAdvancedAccordion = ref(false)
-const policyAdvancedTab = ref<'cas' | 'proxy'>('cas')
+
+type PolicySubTabKey = 'routes' | 'quark' | 'cas' | 'proxy'
+const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'cas', 'proxy']
+const policySubTab = ref<PolicySubTabKey>('routes')
+
+const POLICY_SUB_TABS: ReadonlyArray<{
+  key: PolicySubTabKey
+  label: string
+  icon: any
+  advanced?: boolean
+}> = [
+  { key: 'routes', label: '302 路由与加速', icon: Zap },
+  { key: 'quark', label: '夸克转码策略', icon: Sparkles },
+  { key: 'cas', label: 'CAS 秒传', icon: Database, advanced: true },
+  { key: 'proxy', label: '播放器反代', icon: Server, advanced: true },
+]
+
+function selectPolicySubTab(sub: PolicySubTabKey) {
+  policySubTab.value = sub
+  if (sub === 'cas') void loadCasEngine()
+  else if (sub === 'routes') {
+    void loadDl2Stats()
+    void loadAccelStats()
+  }
+  void router.replace({
+    path: route.path,
+    query: { ...route.query, sub: sub === 'routes' ? undefined : sub },
+  })
+}
 
 type Dl302TabKey = 'strm' | 'dl302' | 'telemetry' | 'sessions' | 'quality' | 'cas' | 'proxy'
 type PrimaryTabKey = 'strm' | 'dl302' | 'analytics' | 'advanced'
@@ -370,10 +397,17 @@ function applyRouteTab(val: unknown) {
   }
   if (props.mode === 'policy') {
     handleTabSelect('dl302')
-    if (sub === 'cas' || sub === 'proxy') {
-      showAdvancedAccordion.value = true
-      policyAdvancedTab.value = sub
+    if (sub === 'accel') {
+      policySubTab.value = 'routes'
+      void loadAccelStats()
+    } else if (POLICY_SUB_KEYS.includes(sub)) {
+      policySubTab.value = sub as PolicySubTabKey
       if (sub === 'cas') void loadCasEngine()
+    } else if (key === 'cas' || key === 'proxy') {
+      policySubTab.value = key
+      if (key === 'cas') void loadCasEngine()
+    } else {
+      policySubTab.value = 'routes'
     }
     return
   }
@@ -1452,7 +1486,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl">
+  <div :class="props.mode === 'full' ? 'mx-auto max-w-6xl' : 'w-full'">
     <!-- Header（仅 full 独立页展示；三路归位时由宿主页面提供精简头） -->
     <div v-if="props.mode === 'full'" class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div>
@@ -1529,6 +1563,53 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
+    <!-- policy 模式全宽标题 + 4 分区胶囊导航（与「搜索与 AI」「系统与维护」视觉统一） -->
+    <div
+      v-if="props.mode === 'policy'"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3"
+    >
+      <div>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">播放与 302</h2>
+        <p class="text-xs text-[hsl(var(--muted-foreground))]">
+          全宽分栏管理 8 大网盘 /dl2/ 直链路由、多账号负载均衡、夸克转码策略，以及 CAS 秒传与播放器反代进阶引擎
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.5)] p-1 text-xs">
+          <button
+            v-for="sub in POLICY_SUB_TABS"
+            :key="sub.key"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              policySubTab === sub.key
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectPolicySubTab(sub.key)"
+          >
+            <component :is="sub.icon" class="h-3.5 w-3.5" />
+            <span>{{ sub.label }}</span>
+            <span
+              v-if="sub.advanced"
+              class="rounded px-1 py-0.5 text-[9.5px] leading-none"
+              :class="
+                policySubTab === sub.key
+                  ? 'bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                  : 'bg-[hsl(var(--background)/0.7)] text-[hsl(var(--muted-foreground))]'
+              "
+            >
+              进阶
+            </span>
+          </button>
+        </div>
+        <Button variant="outline" size="sm" class="h-8 px-2.5 text-xs" :disabled="loading" @click="loadPage">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+          刷新
+        </Button>
+      </div>
+    </div>
+
     <!-- Loading -->
     <div v-if="loading" class="space-y-4">
       <Skeleton v-for="i in 4" :key="i" class="h-28 w-full rounded-xl" />
@@ -1561,8 +1642,646 @@ onBeforeUnmount(() => {
         <PlaybackTelemetryTab />
       </div>
 
+      <!-- ================= 302 设置与播放加速 ================= -->
+      <div v-show="activeTab === 'dl302'" class="w-full space-y-5">
+        <!-- 子区 1：302 路由与加速（全宽 12 栅格左右两栏：左 7 列网盘开关+播放加速，右 5 列多账号选路+Token+健康表） -->
+        <div v-show="props.mode !== 'policy' || policySubTab === 'routes'" class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+          <div class="space-y-5 xl:col-span-7">
+        <!-- v2.31.0: 自研 /dl2/ 全网盘 302 / 流式反代引擎面板 -->
+        <SettingCard
+          title="自研 /dl2/ 全网盘 302 与流式反代引擎"
+          description="8 大网盘全原生支持（5 盘真 302 直连 + 夸克/UC/光鸭 Range 流式反代与片头片尾内存快缓 + 下一集自动预热）；外部反代可对接 POST /api/dl2/resolve"
+          :icon="Zap"
+        >
+          <div class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+              <span>
+                通道状态：{{ dl2Stats?.enabled !== false ? '已启用' : '已关闭' }} · 已接入 {{ dl2Stats?.supported_drives?.length ?? 8 }} 大网盘
+              </span>
+              <span v-if="dl2Stats" class="tabular-nums">
+                直链缓存 {{ dl2Stats.cache_size }} 条 · 命中 {{ dl2Stats.hits }} / 未中 {{ dl2Stats.misses }}
+                <template v-if="dl2Stats.proxy_cache">
+                  · 片头片尾快缓 {{ dl2Stats.proxy_cache.hits }} 命中 / {{ formatBytes(dl2Stats.proxy_cache.used_bytes) }}
+                </template>
+                <template v-if="dl2Stats.p95_ms !== null"> · p95 {{ dl2Stats.p95_ms }} ms</template>
+              </span>
+            </div>
+
+            <div>
+              <div class="mb-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                勾选以下网盘生成 `.strm` 时直接写入自研 `/dl2/` 地址（保存后执行一次 STRM 同步生效）：
+              </div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <button
+                  v-for="opt in DL2_DRIVE_OPTIONS"
+                  :key="opt.driveType"
+                  type="button"
+                  :disabled="!canWrite"
+                  class="flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors"
+                  :class="
+                    form.dl2_strm_drives.includes(opt.driveType)
+                      ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10'
+                      : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 hover:bg-[hsl(var(--muted))]/60'
+                  "
+                  @click="toggleDl2StrmDrive(opt.driveType)"
+                >
+                  <input
+                    type="checkbox"
+                    class="mt-0.5 h-4 w-4 accent-[hsl(var(--primary))]"
+                    :checked="form.dl2_strm_drives.includes(opt.driveType)"
+                    :disabled="!canWrite"
+                    tabindex="-1"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center justify-between gap-1 text-xs font-semibold text-[hsl(var(--foreground))]">
+                      <span>{{ opt.label }}</span>
+                      <div class="flex items-center gap-1">
+                        <span
+                          class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          :class="opt.mode === '302 直连' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'"
+                        >
+                          {{ opt.mode }}
+                        </span>
+                        <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ opt.route }}</code>
+                      </div>
+                    </div>
+                    <p class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.note }}</p>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+          <template #footer>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+                <Save class="mr-1 h-4 w-4" />
+                {{ savingDl302 ? '保存中...' : '保存自研 302 路由' }}
+              </Button>
+              <Button variant="outline" size="sm" :disabled="dl2Warming" @click="handleWarmupDl2">
+                <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': dl2Warming }" />
+                {{ dl2Warming ? '预热中...' : '预热 /dl2 适配器' }}
+              </Button>
+            </div>
+          </template>
+        </SettingCard>
+
+        <!-- 播放加速（Nginx 零缓冲直通 + 片头首段 LRU 缓存） -->
+        <SettingCard title="播放加速" description="Nginx /dl/ 零缓冲直通 + 长连接复用已启用，并支持本地片头首段 LRU 缓存参数管理" :icon="Zap">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-300">
+            <span>Nginx /dl/ 零缓冲直通 + upstream keepalive 32 已激活</span>
+            <span v-if="accelStats">
+              片头缓存：{{ accelStats.files }} 个文件 / {{ formatBytes(accelStats.total_bytes) }} · 命中率 {{ (accelStats.hit_rate * 100).toFixed(1) }}%
+            </span>
+          </div>
+          <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+            <div class="min-w-0">
+              <div class="text-sm font-medium">启用片头首段缓存</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">缓存每部影片开头片段加速 Emby/Infuse 探测与起播首帧，容量按 LRU 自动淘汰。</p>
+            </div>
+            <ToggleSwitch v-model="accelForm.head_cache_enabled" :disabled="!canWrite" />
+          </div>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div>
+              <label class="mb-1.5 block text-xs font-medium">单文件片头大小 (MB, 2-64)</label>
+              <Input v-model.number="accelForm.head_cache_mb_per_file" type="number" min="2" max="64" :disabled="!canWrite" />
+            </div>
+            <div>
+              <label class="mb-1.5 block text-xs font-medium">总缓存上限 (MB, 64-8192)</label>
+              <Input v-model.number="accelForm.head_cache_max_total_mb" type="number" min="64" max="8192" :disabled="!canWrite" />
+            </div>
+            <div>
+              <label class="mb-1.5 block text-xs font-medium">预读并发分片数 (1-4)</label>
+              <Input v-model.number="accelForm.prefetch_chunks" type="number" min="1" max="4" :disabled="!canWrite" />
+            </div>
+          </div>
+          <template #footer>
+            <Button size="sm" :disabled="!canWrite || savingAccel" @click="handleSaveAccel">
+              <Save class="mr-1 h-4 w-4" />
+              {{ savingAccel ? '保存中...' : '保存加速参数' }}
+            </Button>
+            <Button size="sm" variant="outline" @click="loadAccelStats">刷新统计</Button>
+            <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
+          </template>
+        </SettingCard>
+          </div>
+
+          <div class="xl:col-span-5">
+        <SettingCard
+          title="多账号播放选路与负载均衡"
+          description="同一网盘配置多个账号时控制 /dl2/ 播放解析的账号分配、缓存命中优先与自动故障切换（各账号播放权重可在「网盘账号 → 编辑」调整）"
+          :icon="Activity"
+        >
+          <div class="space-y-4">
+            <div class="grid gap-2.5 sm:grid-cols-3">
+              <button
+                v-for="opt in DL2_ROUTE_STRATEGY_OPTIONS"
+                :key="opt.value"
+                type="button"
+                :disabled="!canWrite"
+                class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
+                :class="
+                  form.dl2_route_strategy === opt.value
+                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary))]/40'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 hover:bg-[hsl(var(--muted))]/55'
+                "
+                @click="form.dl2_route_strategy = opt.value"
+              >
+                <div class="flex w-full items-center justify-between gap-1.5">
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="
+                      form.dl2_route_strategy === opt.value
+                        ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
+                        : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                    "
+                  >
+                    {{ opt.badge }}
+                  </span>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
+              </button>
+            </div>
+
+            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">lsdir 缓存精准命中优先</div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  开启后：若同网盘仅部分账号的目录缓存里存在该文件，直接锁定命中账号组选路，避免对无该文件的账号无效探盘；当多个账号目录结构一致（均命中）时，再按上方选路策略分配。
+                </p>
+              </div>
+              <ToggleSwitch v-model="form.dl2_prefer_cached_account" :disabled="!canWrite" />
+            </div>
+
+            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">自动均衡（历史兼容开关）</div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  开启后保留全局多账号自动故障切换与复用语义；单账号故障时将自动无缝切至其余可用候选账号。
+                </p>
+              </div>
+              <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
+            </div>
+
+            <!-- 播放直链访问 Token（可选安全锁 + 开与不开使用说明） -->
+            <div class="space-y-2.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-3 py-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
+                  <KeyRound class="h-3.5 w-3.5 text-amber-500" />
+                  <span>播放直链访问 Token（可选防盗链安全锁）</span>
+                </div>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                  :class="
+                    form.dl2_url_token.trim()
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                  "
+                >
+                  {{ form.dl2_url_token.trim() ? '已配置（保存后对 /dl2/ 与 /dl/ 生效）' : '未启用（留空不鉴权）' }}
+                </span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative min-w-[220px] flex-1">
+                  <Input
+                    v-model="form.dl2_url_token"
+                    :type="showDl2UrlToken ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="留空 = 关闭鉴权；填写 4–128 位字母/数字/-/_/. 即可开启"
+                    :disabled="!canWrite"
+                    class="pr-9 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+                    :title="showDl2UrlToken ? '隐藏 Token' : '显示 Token'"
+                    @click="showDl2UrlToken = !showDl2UrlToken"
+                  >
+                    <EyeOff v-if="showDl2UrlToken" class="h-3.5 w-3.5" />
+                    <Eye v-else class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  :disabled="!canWrite"
+                  @click="generateDl2UrlToken"
+                >
+                  <RefreshCw class="mr-1 h-3.5 w-3.5" />
+                  一键生成
+                </Button>
+                <Button
+                  v-if="form.dl2_url_token.trim()"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  @click="copyDl2UrlToken"
+                >
+                  <Copy class="mr-1 h-3.5 w-3.5" />
+                  复制
+                </Button>
+                <Button
+                  v-if="form.dl2_url_token.trim()"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  :disabled="!canWrite"
+                  @click="form.dl2_url_token = ''"
+                >
+                  <Trash2 class="mr-1 h-3.5 w-3.5" />
+                  清空关闭
+                </Button>
+              </div>
+
+              <div class="grid gap-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] sm:grid-cols-2">
+                <div class="rounded-md border border-[hsl(var(--border))]/70 bg-[hsl(var(--background))]/70 p-2">
+                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">不开启（留空，默认）</div>
+                  <p>
+                    适合仅在<strong>局域网</strong>使用，或外网通过 <strong>Tailscale / WireGuard / 飞牛中继</strong> 等组网回家的个人用户；开箱即用，无需重新生成存量 <code>.strm</code>。
+                  </p>
+                </div>
+                <div class="rounded-md border border-amber-500/30 bg-amber-500/5 p-2">
+                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">开启（填写 Token，公网强烈推荐）</div>
+                  <p>
+                    适合将 <code>/dl2/</code> 通过<strong>公网端口映射 / DDNS / 反代域名</strong>暴露到公网的场景，防止路径猜测或爬虫盗刷网盘流量。Token 会自动写入新生成的 <code>.strm</code>，内/外网播放均全自动无感。
+                  </p>
+                </div>
+              </div>
+              <p class="text-[11px] text-amber-700 dark:text-amber-300">
+                提示：首次开启、更换或清空 Token 并保存后，请前往「STRM 生成」执行一次<strong>全量同步（无需勾选删孤儿）</strong>，以更新现有 <code>.strm</code> 文件中的 <code>?token=</code> 参数，否则旧 <code>.strm</code> 播放会返回 403。
+              </p>
+            </div>
+
+            <!-- 实时账号路由健康遥测 -->
+            <div v-if="dl2Stats?.routing?.accounts?.length" class="space-y-2">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span class="font-medium text-[hsl(var(--foreground))]">
+                  实时账号路由状态（{{ dl2Stats.routing.accounts.length }} 个已启用账号 · 故障切换 {{ dl2Stats.failover_switches ?? 0 }} 次）
+                </span>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/drives')"
+                >
+                  去调整账号权重
+                </button>
+              </div>
+              <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
+                <table class="w-full text-left text-xs">
+                  <thead class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    <tr>
+                      <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>
+                      <th class="px-2 py-2 font-medium text-right">权重</th>
+                      <th class="px-2 py-2 font-medium text-right">健康分</th>
+                      <th class="px-2 py-2 font-medium text-right">选中 / 成功</th>
+                      <th class="px-2 py-2 font-medium text-right">均耗时</th>
+                      <th class="px-2.5 py-2 font-medium">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[hsl(var(--border))]">
+                    <tr v-for="acc in dl2Stats.routing.accounts" :key="acc.account_id" class="hover:bg-[hsl(var(--muted))]/25">
+                      <td class="px-2.5 py-1.5">
+                        <div class="flex items-center gap-1.5">
+                          <span class="font-medium text-[hsl(var(--foreground))]">{{ acc.account_name || `#${acc.account_id}` }}</span>
+                          <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ acc.drive_key }}</code>
+                        </div>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums">
+                        <span
+                          v-if="acc.weight === 0"
+                          class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                        >
+                          备胎 (0)
+                        </span>
+                        <span v-else class="font-medium text-[hsl(var(--foreground))]">{{ acc.weight }}</span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums">
+                        <span
+                          class="font-semibold"
+                          :class="
+                            acc.health_score >= 80
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : acc.health_score >= 50
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-red-500'
+                          "
+                        >
+                          {{ acc.health_score }}
+                        </span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
+                        {{ acc.selected_count }} / {{ acc.success_count }}
+                        <span v-if="acc.failover_in_count > 0" class="text-[10px] text-sky-600 dark:text-sky-400">(接管 {{ acc.failover_in_count }})</span>
+                      </td>
+                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
+                        {{ acc.avg_resolve_ms !== null ? `${acc.avg_resolve_ms} ms` : '-' }}
+                      </td>
+                      <td class="px-2.5 py-1.5">
+                        <div class="flex flex-wrap items-center gap-1">
+                          <span
+                            v-if="acc.in_cooldown"
+                            class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400"
+                            :title="acc.last_error || ''"
+                          >
+                            冷却 {{ acc.cooldown_remaining_s }}s
+                          </span>
+                          <span
+                            v-if="acc.vip_limited"
+                            class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                            :title="acc.last_error || ''"
+                          >
+                            非会员大文件降权 {{ acc.vip_limited_remaining_s }}s
+                          </span>
+                          <span
+                            v-if="!acc.in_cooldown && !acc.vip_limited"
+                            class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                          >
+                            正常
+                          </span>
+                          <span
+                            v-if="acc.error_rate > 0"
+                            class="text-[10px] text-amber-600 dark:text-amber-400"
+                            :title="acc.last_error || ''"
+                          >
+                            错误率 {{ Math.round(acc.error_rate * 100) }}%
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+          <template #footer>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+                <Save class="mr-1 h-4 w-4" />
+                {{ savingDl302 ? '保存中...' : '保存选路与 302 设置' }}
+              </Button>
+              <Button size="sm" variant="outline" @click="loadDl2Stats">
+                <RefreshCw class="mr-1 h-3.5 w-3.5" />
+                刷新路由指标
+              </Button>
+            </div>
+          </template>
+        </SettingCard>
+          </div>
+        </div>
+
+        <!-- 子区 2：夸克转码策略（全宽 12 栅格分栏，一屏直达） -->
+        <div v-show="props.mode !== 'policy' || policySubTab === 'quark'" class="space-y-6">
+          <SettingCard
+            title="夸克播放策略（全场景转码 302 防限速 / TV API）"
+            description="按使用场景一键套用，或微调 3 大板块参数；每个选项均附适用场景与优缺点说明"
+            :icon="Sparkles"
+          >
+            <template #actions>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                @click="showQuarkCompareTable = !showQuarkCompareTable"
+              >
+                <BookOpen class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                <span>{{ showQuarkCompareTable ? '收起完整对比表' : '三模式完整对比表' }}</span>
+                <ChevronDown class="h-3.5 w-3.5 transition-transform" :class="showQuarkCompareTable ? 'rotate-180' : ''" />
+              </button>
+            </template>
+            <div class="space-y-4">
+
+              <!-- 3 场景一键预设卡片 -->
+              <div class="space-y-1.5">
+                <div class="flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                  <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                  <span>一键按场景配置（点击自动填充下方 3 项，保存后生效）</span>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <button
+                    v-for="preset in QUARK_PRESETS"
+                    :key="preset.key"
+                    type="button"
+                    :disabled="!canWrite"
+                    class="flex flex-col items-start gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-2.5 text-left transition hover:border-[hsl(var(--primary)/0.6)] hover:bg-[hsl(var(--primary)/0.06)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                    @click="applyQuarkPreset(preset.key)"
+                  >
+                    <div class="flex w-full items-center justify-between gap-1">
+                      <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ preset.title }}</span>
+                      <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
+                        {{ preset.badge }}
+                      </span>
+                    </div>
+                    <p class="text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ preset.desc }}</p>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 实时组合体检提示 -->
+              <div class="space-y-1.5">
+                <div
+                  v-for="(diag, idx) in quarkComboDiagnostics"
+                  :key="idx"
+                  class="flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed"
+                  :class="
+                    diag.level === 'warn'
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      : diag.level === 'info'
+                        ? 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  "
+                >
+                  <AlertTriangle v-if="diag.level === 'warn'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <Info v-else-if="diag.level === 'info'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <CheckCircle2 v-else class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{{ diag.text }}</span>
+                </div>
+              </div>
+
+              <!-- 折叠三模式优缺点总表 + 并发风控边界 -->
+              <div v-if="showQuarkCompareTable" class="overflow-x-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-2.5 text-[11px]">
+                <table class="w-full min-w-[540px] border-collapse text-left">
+                  <thead>
+                    <tr class="border-b border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))]">
+                      <th class="py-1.5 pr-2 font-medium">模式</th>
+                      <th class="px-2 py-1.5 font-medium">下载额度</th>
+                      <th class="px-2 py-1.5 font-medium">NAS 带宽</th>
+                      <th class="px-2 py-1.5 font-medium">画质/音轨</th>
+                      <th class="pl-2 py-1.5 font-medium">最适合谁</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[hsl(var(--border)/0.5)]">
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-emerald-600 dark:text-emerald-400">全场景转码 302</td>
+                      <td class="px-2 py-1.5">几乎零消耗</td>
+                      <td class="px-2 py-1.5">零占用（真 302）</td>
+                      <td class="px-2 py-1.5">4K/超清转码流（部分原盘音轨精简）</td>
+                      <td class="pl-2 py-1.5">日常追剧/综艺/防限速首选</td>
+                    </tr>
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-sky-600 dark:text-sky-400">仅外网转码 302</td>
+                      <td class="px-2 py-1.5">仅内网原画消耗</td>
+                      <td class="px-2 py-1.5">外网零占用</td>
+                      <td class="px-2 py-1.5">内网原盘无损 / 外网流畅转码</td>
+                      <td class="pl-2 py-1.5">家看 4K 原盘 + 外出手机追剧</td>
+                    </tr>
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-amber-600 dark:text-amber-400">原画下载（传统）</td>
+                      <td class="px-2 py-1.5">全额消耗（易限速）</td>
+                      <td class="px-2 py-1.5">网页反代占带宽</td>
+                      <td class="px-2 py-1.5">100% 原始比特流 / 杜比全景声</td>
+                      <td class="pl-2 py-1.5">影音室极致画质 / .iso 原盘</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div class="mt-2 rounded-md bg-[hsl(var(--background)/0.75)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <strong>夸克并发与异地风控边界：</strong>单账号 TV 接口通常适合个人/家庭同宽带使用；若多人多地异地同时播放，夸克官方可能触发并发数或风控校验，推荐搭配「多账号负载均衡」或将降级接口切为「仅网页反代」统一由 NAS 出口转发。
+                </div>
+              </div>
+
+              <!-- 全宽 12 栅格分栏：左 7 列播放模式与清晰度，右 5 列原画取链与传输策略 -->
+              <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+                <div class="space-y-4 xl:col-span-7">
+              <!-- 板块 1：夸克播放模式三档 -->
+              <div class="space-y-2">
+                <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">① 夸克播放模式（控制是否走云端转码 302）</label>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <button
+                    v-for="modeKey in (['all_streaming', 'wan_streaming', 'download'] as const)"
+                    :key="modeKey"
+                    type="button"
+                    :disabled="!canWrite"
+                    class="flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition cursor-pointer disabled:cursor-not-allowed"
+                    :class="
+                      form.quark_play_mode === modeKey
+                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
+                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] hover:bg-[hsl(var(--muted)/0.5)]'
+                    "
+                    @click="
+                      form.quark_play_mode = modeKey;
+                      form.quark_wan_streaming_enabled = modeKey !== 'download'
+                    "
+                  >
+                    <span class="text-xs font-semibold text-[hsl(var(--foreground))]">
+                      {{ QUARK_PLAY_MODE_GUIDES[modeKey].title }}
+                    </span>
+                    <div class="flex flex-wrap gap-1">
+                      <span
+                        v-for="tag in QUARK_PLAY_MODE_GUIDES[modeKey].tags"
+                        :key="tag.text"
+                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                        :class="
+                          tag.tone === 'emerald'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : tag.tone === 'sky'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        "
+                      >
+                        {{ tag.text }}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+                <!-- 当前选中模式的场景与优缺点卡片 -->
+                <div class="rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.3)] p-2.5 text-[11.5px] leading-relaxed space-y-1">
+                  <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].scenario }}</span></div>
+                  <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].pros }}</span></div>
+                  <div><strong class="text-amber-600 dark:text-amber-400">缺点/注意：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].cons }}</span></div>
+                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">单次播放仍可在 URL 末尾追加 <code>?q=4k|super|high|low|raw</code> 临时强制切换画质。</div>
+                </div>
+              </div>
+
+              <!-- 转码画质与无转码流兜底策略 -->
+              <div
+                v-if="form.quark_play_mode !== 'download'"
+                class="grid grid-cols-1 gap-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3 sm:grid-cols-3"
+              >
+                <div v-if="form.quark_play_mode === 'all_streaming'">
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">内网默认清晰度</label>
+                  <select
+                    v-model="form.quark_lan_default_quality"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="4k">4K 优先（无则降超清）</option>
+                    <option value="super">超清 HLS (super)</option>
+                    <option value="high">高清 HLS (high)</option>
+                    <option value="low">流畅 HLS (low)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">外网默认清晰度</label>
+                  <select
+                    v-model="form.quark_wan_default_quality"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="4k">4K 优先 MP4</option>
+                    <option value="super">超清 HLS (super · 推荐)</option>
+                    <option value="high">高清 HLS (high)</option>
+                    <option value="low">流畅 HLS (low)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">无转码流兜底策略</label>
+                  <select
+                    v-model="form.quark_streaming_fallback"
+                    :disabled="!canWrite"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="fallback_raw">自动降级原画（兼容 .iso/新片）</option>
+                    <option value="strict">严格仅转码（零下载额度消耗）</option>
+                  </select>
+                </div>
+              </div>
+
+                </div>
+                <!-- 板块 2 & 板块 3：原画下载/降级取链接口 + 原画下载传输策略 -->
+                <div class="space-y-3 xl:col-span-5">
+                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
+                  <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">② 原画下载 / 降级取链接口</label>
+                  <div class="mp-tabs flex w-full">
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'auto'">自动（TV 优先）</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'tv' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'tv'">仅 TV API</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
+                  </div>
+                  <div class="space-y-1 text-[11px] leading-relaxed">
+                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].scenario }}</span></div>
+                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].pros }}</span></div>
+                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].cons }}</span></div>
+                  </div>
+                </div>
+
+                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
+                  <span class="block text-xs font-semibold text-[hsl(var(--foreground))]">③ 原画下载传输策略</span>
+                  <div class="mp-tabs flex w-full">
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'auto'">自动（推荐）</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'proxy' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'proxy'">强制窗口反代</button>
+                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'redirect' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'redirect'">强制 307 直链</button>
+                  </div>
+                  <div class="space-y-1 text-[11px] leading-relaxed">
+                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].scenario }}</span></div>
+                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].pros }}</span></div>
+                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].cons }}</span></div>
+                  </div>
+                </div>
+                </div>
+              </div>
+            </div>
+            <template #footer>
+              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+                <Save class="mr-1 h-4 w-4" />
+                {{ savingDl302 ? '保存中...' : '保存夸克播放策略' }}
+              </Button>
+            </template>
+          </SettingCard>
+        </div>
+
+      </div>
+
       <!-- ================= CAS 管理 ================= -->
-      <div v-show="activeTab === 'cas' || (props.mode === 'policy' && showAdvancedAccordion && policyAdvancedTab === 'cas')" class="mt-4 space-y-6">
+      <div v-show="activeTab === 'cas' || (props.mode === 'policy' && policySubTab === 'cas')" class="w-full space-y-5">
         <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-semibold text-emerald-700 dark:text-emerald-300">
@@ -1793,7 +2512,8 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ================= 反代设置 ================= -->
-      <div v-show="activeTab === 'proxy' || (props.mode === 'policy' && showAdvancedAccordion && policyAdvancedTab === 'proxy')" class="mt-4 max-w-3xl space-y-4">
+      <div v-show="activeTab === 'proxy' || (props.mode === 'policy' && policySubTab === 'proxy')" class="grid w-full grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        <div class="xl:col-span-7">
         <!-- 多目标反代列表 -->
         <SettingCard title="反代目标" description="配置多个反代目标，每个系统独立端口和处理方式" :icon="Server">
           <template #actions>
@@ -1861,7 +2581,9 @@ onBeforeUnmount(() => {
             类型说明：飞牛影视＝响应改写模式，Emby/Jellyfin＝下载接口 302 拦截，通用透传＝纯代理无干预。
           </p>
         </SettingCard>
+        </div>
 
+        <div class="xl:col-span-5">
         <!-- 全局配置（内网CIDR等） -->
         <SettingCard title="全局设置" description="所有反代目标共享的全局配置" :icon="Globe">
           <div>
@@ -1882,665 +2604,6 @@ onBeforeUnmount(() => {
             </Button>
           </template>
         </SettingCard>
-      </div>
-
-      <!-- ================= 302 设置与播放加速 ================= -->
-      <div v-show="activeTab === 'dl302'" class="max-w-3xl space-y-6">
-        <!-- v2.31.0: 自研 /dl2/ 全网盘 302 / 流式反代引擎面板 -->
-        <SettingCard
-          title="自研 /dl2/ 全网盘 302 与流式反代引擎"
-          description="8 大网盘全原生支持（5 盘真 302 直连 + 夸克/UC/光鸭 Range 流式反代与片头片尾内存快缓 + 下一集自动预热）；外部反代可对接 POST /api/dl2/resolve"
-          :icon="Zap"
-        >
-          <div class="space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
-              <span>
-                通道状态：{{ dl2Stats?.enabled !== false ? '已启用' : '已关闭' }} · 已接入 {{ dl2Stats?.supported_drives?.length ?? 8 }} 大网盘
-              </span>
-              <span v-if="dl2Stats" class="tabular-nums">
-                直链缓存 {{ dl2Stats.cache_size }} 条 · 命中 {{ dl2Stats.hits }} / 未中 {{ dl2Stats.misses }}
-                <template v-if="dl2Stats.proxy_cache">
-                  · 片头片尾快缓 {{ dl2Stats.proxy_cache.hits }} 命中 / {{ formatBytes(dl2Stats.proxy_cache.used_bytes) }}
-                </template>
-                <template v-if="dl2Stats.p95_ms !== null"> · p95 {{ dl2Stats.p95_ms }} ms</template>
-              </span>
-            </div>
-
-            <div>
-              <div class="mb-2 text-xs font-medium text-[hsl(var(--foreground))]">
-                勾选以下网盘生成 `.strm` 时直接写入自研 `/dl2/` 地址（保存后执行一次 STRM 同步生效）：
-              </div>
-              <div class="grid gap-2 sm:grid-cols-2">
-                <button
-                  v-for="opt in DL2_DRIVE_OPTIONS"
-                  :key="opt.driveType"
-                  type="button"
-                  :disabled="!canWrite"
-                  class="flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors"
-                  :class="
-                    form.dl2_strm_drives.includes(opt.driveType)
-                      ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10'
-                      : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 hover:bg-[hsl(var(--muted))]/60'
-                  "
-                  @click="toggleDl2StrmDrive(opt.driveType)"
-                >
-                  <input
-                    type="checkbox"
-                    class="mt-0.5 h-4 w-4 accent-[hsl(var(--primary))]"
-                    :checked="form.dl2_strm_drives.includes(opt.driveType)"
-                    :disabled="!canWrite"
-                    tabindex="-1"
-                  />
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center justify-between gap-1 text-xs font-semibold text-[hsl(var(--foreground))]">
-                      <span>{{ opt.label }}</span>
-                      <div class="flex items-center gap-1">
-                        <span
-                          class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                          :class="opt.mode === '302 直连' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'"
-                        >
-                          {{ opt.mode }}
-                        </span>
-                        <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ opt.route }}</code>
-                      </div>
-                    </div>
-                    <p class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.note }}</p>
-                  </div>
-                </button>
-              </div>
-            </div>
-          </div>
-          <template #footer>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
-                <Save class="mr-1 h-4 w-4" />
-                {{ savingDl302 ? '保存中...' : '保存自研 302 路由' }}
-              </Button>
-              <Button variant="outline" size="sm" :disabled="dl2Warming" @click="handleWarmupDl2">
-                <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': dl2Warming }" />
-                {{ dl2Warming ? '预热中...' : '预热 /dl2 适配器' }}
-              </Button>
-            </div>
-          </template>
-        </SettingCard>
-
-        <SettingCard
-          title="多账号播放选路与负载均衡"
-          description="同一网盘配置多个账号时控制 /dl2/ 播放解析的账号分配、缓存命中优先与自动故障切换（各账号播放权重可在「网盘账号 → 编辑」调整）"
-          :icon="Activity"
-        >
-          <div class="space-y-4">
-            <div class="grid gap-2.5 sm:grid-cols-3">
-              <button
-                v-for="opt in DL2_ROUTE_STRATEGY_OPTIONS"
-                :key="opt.value"
-                type="button"
-                :disabled="!canWrite"
-                class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
-                :class="
-                  form.dl2_route_strategy === opt.value
-                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary))]/40'
-                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 hover:bg-[hsl(var(--muted))]/55'
-                "
-                @click="form.dl2_route_strategy = opt.value"
-              >
-                <div class="flex w-full items-center justify-between gap-1.5">
-                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
-                  <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                    :class="
-                      form.dl2_route_strategy === opt.value
-                        ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
-                        : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                    "
-                  >
-                    {{ opt.badge }}
-                  </span>
-                </div>
-                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
-              </button>
-            </div>
-
-            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-              <div class="min-w-0">
-                <div class="text-sm font-medium text-[hsl(var(--foreground))]">lsdir 缓存精准命中优先</div>
-                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  开启后：若同网盘仅部分账号的目录缓存里存在该文件，直接锁定命中账号组选路，避免对无该文件的账号无效探盘；当多个账号目录结构一致（均命中）时，再按上方选路策略分配。
-                </p>
-              </div>
-              <ToggleSwitch v-model="form.dl2_prefer_cached_account" :disabled="!canWrite" />
-            </div>
-
-            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-              <div class="min-w-0">
-                <div class="text-sm font-medium text-[hsl(var(--foreground))]">自动均衡（历史兼容开关）</div>
-                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  开启后保留全局多账号自动故障切换与复用语义；单账号故障时将自动无缝切至其余可用候选账号。
-                </p>
-              </div>
-              <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
-            </div>
-
-            <!-- 夸克全场景转码 302 + TV API 提速策略（v2.39.12 三板块场景与优缺点 + 3 场景一键预设 + 实时组合体检） -->
-            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div class="text-sm font-semibold text-[hsl(var(--foreground))]">夸克播放策略（全场景转码 302 防限速 / TV API）</div>
-                  <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    按使用场景一键套用，或分别微调下方 3 大板块参数；每个选项均附适用场景与优缺点说明。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                  @click="showQuarkCompareTable = !showQuarkCompareTable"
-                >
-                  <BookOpen class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-                  <span>{{ showQuarkCompareTable ? '收起完整对比表' : '三模式完整对比表' }}</span>
-                  <ChevronDown class="h-3.5 w-3.5 transition-transform" :class="showQuarkCompareTable ? 'rotate-180' : ''" />
-                </button>
-              </div>
-
-              <!-- 3 场景一键预设卡片 -->
-              <div class="space-y-1.5">
-                <div class="flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
-                  <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-                  <span>一键按场景配置（点击自动填充下方 3 项，保存后生效）</span>
-                </div>
-                <div class="grid gap-2 sm:grid-cols-3">
-                  <button
-                    v-for="preset in QUARK_PRESETS"
-                    :key="preset.key"
-                    type="button"
-                    :disabled="!canWrite"
-                    class="flex flex-col items-start gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-2.5 text-left transition hover:border-[hsl(var(--primary)/0.6)] hover:bg-[hsl(var(--primary)/0.06)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                    @click="applyQuarkPreset(preset.key)"
-                  >
-                    <div class="flex w-full items-center justify-between gap-1">
-                      <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ preset.title }}</span>
-                      <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
-                        {{ preset.badge }}
-                      </span>
-                    </div>
-                    <p class="text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ preset.desc }}</p>
-                  </button>
-                </div>
-              </div>
-
-              <!-- 实时组合体检提示 -->
-              <div class="space-y-1.5">
-                <div
-                  v-for="(diag, idx) in quarkComboDiagnostics"
-                  :key="idx"
-                  class="flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed"
-                  :class="
-                    diag.level === 'warn'
-                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-                      : diag.level === 'info'
-                        ? 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-300'
-                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
-                  "
-                >
-                  <AlertTriangle v-if="diag.level === 'warn'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <Info v-else-if="diag.level === 'info'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <CheckCircle2 v-else class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{{ diag.text }}</span>
-                </div>
-              </div>
-
-              <!-- 折叠三模式优缺点总表 + 并发风控边界 -->
-              <div v-if="showQuarkCompareTable" class="overflow-x-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-2.5 text-[11px]">
-                <table class="w-full min-w-[540px] border-collapse text-left">
-                  <thead>
-                    <tr class="border-b border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))]">
-                      <th class="py-1.5 pr-2 font-medium">模式</th>
-                      <th class="px-2 py-1.5 font-medium">下载额度</th>
-                      <th class="px-2 py-1.5 font-medium">NAS 带宽</th>
-                      <th class="px-2 py-1.5 font-medium">画质/音轨</th>
-                      <th class="pl-2 py-1.5 font-medium">最适合谁</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-[hsl(var(--border)/0.5)]">
-                    <tr>
-                      <td class="py-1.5 pr-2 font-semibold text-emerald-600 dark:text-emerald-400">全场景转码 302</td>
-                      <td class="px-2 py-1.5">几乎零消耗</td>
-                      <td class="px-2 py-1.5">零占用（真 302）</td>
-                      <td class="px-2 py-1.5">4K/超清转码流（部分原盘音轨精简）</td>
-                      <td class="pl-2 py-1.5">日常追剧/综艺/防限速首选</td>
-                    </tr>
-                    <tr>
-                      <td class="py-1.5 pr-2 font-semibold text-sky-600 dark:text-sky-400">仅外网转码 302</td>
-                      <td class="px-2 py-1.5">仅内网原画消耗</td>
-                      <td class="px-2 py-1.5">外网零占用</td>
-                      <td class="px-2 py-1.5">内网原盘无损 / 外网流畅转码</td>
-                      <td class="pl-2 py-1.5">家看 4K 原盘 + 外出手机追剧</td>
-                    </tr>
-                    <tr>
-                      <td class="py-1.5 pr-2 font-semibold text-amber-600 dark:text-amber-400">原画下载（传统）</td>
-                      <td class="px-2 py-1.5">全额消耗（易限速）</td>
-                      <td class="px-2 py-1.5">网页反代占带宽</td>
-                      <td class="px-2 py-1.5">100% 原始比特流 / 杜比全景声</td>
-                      <td class="pl-2 py-1.5">影音室极致画质 / .iso 原盘</td>
-                    </tr>
-                  </tbody>
-                </table>
-                <div class="mt-2 rounded-md bg-[hsl(var(--background)/0.75)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                  <strong>夸克并发与异地风控边界：</strong>单账号 TV 接口通常适合个人/家庭同宽带使用；若多人多地异地同时播放，夸克官方可能触发并发数或风控校验，推荐搭配「多账号负载均衡」或将降级接口切为「仅网页反代」统一由 NAS 出口转发。
-                </div>
-              </div>
-
-              <!-- 板块 1：夸克播放模式三档 -->
-              <div class="space-y-2">
-                <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">① 夸克播放模式（控制是否走云端转码 302）</label>
-                <div class="grid gap-2 sm:grid-cols-3">
-                  <button
-                    v-for="modeKey in (['all_streaming', 'wan_streaming', 'download'] as const)"
-                    :key="modeKey"
-                    type="button"
-                    :disabled="!canWrite"
-                    class="flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition cursor-pointer disabled:cursor-not-allowed"
-                    :class="
-                      form.quark_play_mode === modeKey
-                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
-                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] hover:bg-[hsl(var(--muted)/0.5)]'
-                    "
-                    @click="
-                      form.quark_play_mode = modeKey;
-                      form.quark_wan_streaming_enabled = modeKey !== 'download'
-                    "
-                  >
-                    <span class="text-xs font-semibold text-[hsl(var(--foreground))]">
-                      {{ QUARK_PLAY_MODE_GUIDES[modeKey].title }}
-                    </span>
-                    <div class="flex flex-wrap gap-1">
-                      <span
-                        v-for="tag in QUARK_PLAY_MODE_GUIDES[modeKey].tags"
-                        :key="tag.text"
-                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                        :class="
-                          tag.tone === 'emerald'
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : tag.tone === 'sky'
-                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        "
-                      >
-                        {{ tag.text }}
-                      </span>
-                    </div>
-                  </button>
-                </div>
-                <!-- 当前选中模式的场景与优缺点卡片 -->
-                <div class="rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.3)] p-2.5 text-[11.5px] leading-relaxed space-y-1">
-                  <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].scenario }}</span></div>
-                  <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].pros }}</span></div>
-                  <div><strong class="text-amber-600 dark:text-amber-400">缺点/注意：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].cons }}</span></div>
-                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">单次播放仍可在 URL 末尾追加 <code>?q=4k|super|high|low|raw</code> 临时强制切换画质。</div>
-                </div>
-              </div>
-
-              <!-- 转码画质与无转码流兜底策略 -->
-              <div
-                v-if="form.quark_play_mode !== 'download'"
-                class="grid grid-cols-1 gap-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3 sm:grid-cols-3"
-              >
-                <div v-if="form.quark_play_mode === 'all_streaming'">
-                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">内网默认清晰度</label>
-                  <select
-                    v-model="form.quark_lan_default_quality"
-                    :disabled="!canWrite"
-                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="4k">4K 优先（无则降超清）</option>
-                    <option value="super">超清 HLS (super)</option>
-                    <option value="high">高清 HLS (high)</option>
-                    <option value="low">流畅 HLS (low)</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">外网默认清晰度</label>
-                  <select
-                    v-model="form.quark_wan_default_quality"
-                    :disabled="!canWrite"
-                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="4k">4K 优先 MP4</option>
-                    <option value="super">超清 HLS (super · 推荐)</option>
-                    <option value="high">高清 HLS (high)</option>
-                    <option value="low">流畅 HLS (low)</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">无转码流兜底策略</label>
-                  <select
-                    v-model="form.quark_streaming_fallback"
-                    :disabled="!canWrite"
-                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="fallback_raw">自动降级原画（兼容 .iso/新片）</option>
-                    <option value="strict">严格仅转码（零下载额度消耗）</option>
-                  </select>
-                </div>
-              </div>
-
-              <!-- 板块 2 & 板块 3：原画下载/降级取链接口 + 原画下载传输策略（均附当前选项的场景与优缺点卡片） -->
-              <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
-                  <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">② 原画下载 / 降级取链接口</label>
-                  <div class="mp-tabs flex w-full">
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'auto'">自动（TV 优先）</button>
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'tv' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'tv'">仅 TV API</button>
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
-                  </div>
-                  <div class="space-y-1 text-[11px] leading-relaxed">
-                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].scenario }}</span></div>
-                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].pros }}</span></div>
-                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].cons }}</span></div>
-                  </div>
-                </div>
-
-                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
-                  <span class="block text-xs font-semibold text-[hsl(var(--foreground))]">③ 原画下载传输策略</span>
-                  <div class="mp-tabs flex w-full">
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'auto'">自动（推荐）</button>
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'proxy' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'proxy'">强制窗口反代</button>
-                    <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'redirect' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'redirect'">强制 307 直链</button>
-                  </div>
-                  <div class="space-y-1 text-[11px] leading-relaxed">
-                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].scenario }}</span></div>
-                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].pros }}</span></div>
-                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].cons }}</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 播放直链访问 Token（可选安全锁 + 开与不开使用说明） -->
-            <div class="space-y-2.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-3 py-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
-                  <KeyRound class="h-3.5 w-3.5 text-amber-500" />
-                  <span>播放直链访问 Token（可选防盗链安全锁）</span>
-                </div>
-                <span
-                  class="rounded-full px-2 py-0.5 text-[10px] font-medium"
-                  :class="
-                    form.dl2_url_token.trim()
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                  "
-                >
-                  {{ form.dl2_url_token.trim() ? '已配置（保存后对 /dl2/ 与 /dl/ 生效）' : '未启用（留空不鉴权）' }}
-                </span>
-              </div>
-
-              <div class="flex flex-wrap items-center gap-2">
-                <div class="relative min-w-[220px] flex-1">
-                  <Input
-                    v-model="form.dl2_url_token"
-                    :type="showDl2UrlToken ? 'text' : 'password'"
-                    autocomplete="off"
-                    placeholder="留空 = 关闭鉴权；填写 4–128 位字母/数字/-/_/. 即可开启"
-                    :disabled="!canWrite"
-                    class="pr-9 font-mono text-xs"
-                  />
-                  <button
-                    type="button"
-                    class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-                    :title="showDl2UrlToken ? '隐藏 Token' : '显示 Token'"
-                    @click="showDl2UrlToken = !showDl2UrlToken"
-                  >
-                    <EyeOff v-if="showDl2UrlToken" class="h-3.5 w-3.5" />
-                    <Eye v-else class="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  :disabled="!canWrite"
-                  @click="generateDl2UrlToken"
-                >
-                  <RefreshCw class="mr-1 h-3.5 w-3.5" />
-                  一键生成
-                </Button>
-                <Button
-                  v-if="form.dl2_url_token.trim()"
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  @click="copyDl2UrlToken"
-                >
-                  <Copy class="mr-1 h-3.5 w-3.5" />
-                  复制
-                </Button>
-                <Button
-                  v-if="form.dl2_url_token.trim()"
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  :disabled="!canWrite"
-                  @click="form.dl2_url_token = ''"
-                >
-                  <Trash2 class="mr-1 h-3.5 w-3.5" />
-                  清空关闭
-                </Button>
-              </div>
-
-              <div class="grid gap-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] sm:grid-cols-2">
-                <div class="rounded-md border border-[hsl(var(--border))]/70 bg-[hsl(var(--background))]/70 p-2">
-                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">不开启（留空，默认）</div>
-                  <p>
-                    适合仅在<strong>局域网</strong>使用，或外网通过 <strong>Tailscale / WireGuard / 飞牛中继</strong> 等组网回家的个人用户；开箱即用，无需重新生成存量 <code>.strm</code>。
-                  </p>
-                </div>
-                <div class="rounded-md border border-amber-500/30 bg-amber-500/5 p-2">
-                  <div class="mb-0.5 font-medium text-[hsl(var(--foreground))]">开启（填写 Token，公网强烈推荐）</div>
-                  <p>
-                    适合将 <code>/dl2/</code> 通过<strong>公网端口映射 / DDNS / 反代域名</strong>暴露到公网的场景，防止路径猜测或爬虫盗刷网盘流量。Token 会自动写入新生成的 <code>.strm</code>，内/外网播放均全自动无感。
-                  </p>
-                </div>
-              </div>
-              <p class="text-[11px] text-amber-700 dark:text-amber-300">
-                提示：首次开启、更换或清空 Token 并保存后，请前往「STRM 生成」执行一次<strong>全量同步（无需勾选删孤儿）</strong>，以更新现有 <code>.strm</code> 文件中的 <code>?token=</code> 参数，否则旧 <code>.strm</code> 播放会返回 403。
-              </p>
-            </div>
-
-            <!-- 实时账号路由健康遥测 -->
-            <div v-if="dl2Stats?.routing?.accounts?.length" class="space-y-2">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span class="font-medium text-[hsl(var(--foreground))]">
-                  实时账号路由状态（{{ dl2Stats.routing.accounts.length }} 个已启用账号 · 故障切换 {{ dl2Stats.failover_switches ?? 0 }} 次）
-                </span>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                  @click="router.push('/drives')"
-                >
-                  去调整账号权重
-                </button>
-              </div>
-              <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
-                <table class="w-full text-left text-xs">
-                  <thead class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <tr>
-                      <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>
-                      <th class="px-2 py-2 font-medium text-right">权重</th>
-                      <th class="px-2 py-2 font-medium text-right">健康分</th>
-                      <th class="px-2 py-2 font-medium text-right">选中 / 成功</th>
-                      <th class="px-2 py-2 font-medium text-right">均耗时</th>
-                      <th class="px-2.5 py-2 font-medium">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-[hsl(var(--border))]">
-                    <tr v-for="acc in dl2Stats.routing.accounts" :key="acc.account_id" class="hover:bg-[hsl(var(--muted))]/25">
-                      <td class="px-2.5 py-1.5">
-                        <div class="flex items-center gap-1.5">
-                          <span class="font-medium text-[hsl(var(--foreground))]">{{ acc.account_name || `#${acc.account_id}` }}</span>
-                          <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ acc.drive_key }}</code>
-                        </div>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums">
-                        <span
-                          v-if="acc.weight === 0"
-                          class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                        >
-                          备胎 (0)
-                        </span>
-                        <span v-else class="font-medium text-[hsl(var(--foreground))]">{{ acc.weight }}</span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums">
-                        <span
-                          class="font-semibold"
-                          :class="
-                            acc.health_score >= 80
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : acc.health_score >= 50
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-red-500'
-                          "
-                        >
-                          {{ acc.health_score }}
-                        </span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
-                        {{ acc.selected_count }} / {{ acc.success_count }}
-                        <span v-if="acc.failover_in_count > 0" class="text-[10px] text-sky-600 dark:text-sky-400">(接管 {{ acc.failover_in_count }})</span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
-                        {{ acc.avg_resolve_ms !== null ? `${acc.avg_resolve_ms} ms` : '-' }}
-                      </td>
-                      <td class="px-2.5 py-1.5">
-                        <div class="flex flex-wrap items-center gap-1">
-                          <span
-                            v-if="acc.in_cooldown"
-                            class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400"
-                            :title="acc.last_error || ''"
-                          >
-                            冷却 {{ acc.cooldown_remaining_s }}s
-                          </span>
-                          <span
-                            v-if="acc.vip_limited"
-                            class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                            :title="acc.last_error || ''"
-                          >
-                            非会员大文件降权 {{ acc.vip_limited_remaining_s }}s
-                          </span>
-                          <span
-                            v-if="!acc.in_cooldown && !acc.vip_limited"
-                            class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                          >
-                            正常
-                          </span>
-                          <span
-                            v-if="acc.error_rate > 0"
-                            class="text-[10px] text-amber-600 dark:text-amber-400"
-                            :title="acc.last_error || ''"
-                          >
-                            错误率 {{ Math.round(acc.error_rate * 100) }}%
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          <template #footer>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
-                <Save class="mr-1 h-4 w-4" />
-                {{ savingDl302 ? '保存中...' : '保存选路与 302 设置' }}
-              </Button>
-              <Button size="sm" variant="outline" @click="loadDl2Stats">
-                <RefreshCw class="mr-1 h-3.5 w-3.5" />
-                刷新路由指标
-              </Button>
-            </div>
-          </template>
-        </SettingCard>
-
-        <!-- 播放加速（Nginx 零缓冲直通 + 片头首段 LRU 缓存） -->
-        <SettingCard title="播放加速" description="Nginx /dl/ 零缓冲直通 + 长连接复用已启用，并支持本地片头首段 LRU 缓存参数管理" :icon="Zap">
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-300">
-            <span>Nginx /dl/ 零缓冲直通 + upstream keepalive 32 已激活</span>
-            <span v-if="accelStats">
-              片头缓存：{{ accelStats.files }} 个文件 / {{ formatBytes(accelStats.total_bytes) }} · 命中率 {{ (accelStats.hit_rate * 100).toFixed(1) }}%
-            </span>
-          </div>
-          <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
-            <div class="min-w-0">
-              <div class="text-sm font-medium">启用片头首段缓存</div>
-              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">缓存每部影片开头片段加速 Emby/Infuse 探测与起播首帧，容量按 LRU 自动淘汰。</p>
-            </div>
-            <ToggleSwitch v-model="accelForm.head_cache_enabled" :disabled="!canWrite" />
-          </div>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">单文件片头大小 (MB, 2-64)</label>
-              <Input v-model.number="accelForm.head_cache_mb_per_file" type="number" min="2" max="64" :disabled="!canWrite" />
-            </div>
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">总缓存上限 (MB, 64-8192)</label>
-              <Input v-model.number="accelForm.head_cache_max_total_mb" type="number" min="64" max="8192" :disabled="!canWrite" />
-            </div>
-            <div>
-              <label class="mb-1.5 block text-xs font-medium">预读并发分片数 (1-4)</label>
-              <Input v-model.number="accelForm.prefetch_chunks" type="number" min="1" max="4" :disabled="!canWrite" />
-            </div>
-          </div>
-          <template #footer>
-            <Button size="sm" :disabled="!canWrite || savingAccel" @click="handleSaveAccel">
-              <Save class="mr-1 h-4 w-4" />
-              {{ savingAccel ? '保存中...' : '保存加速参数' }}
-            </Button>
-            <Button size="sm" variant="outline" @click="loadAccelStats">刷新统计</Button>
-            <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
-          </template>
-        </SettingCard>
-
-        <!-- v2.39.12: policy 模式下将低频 CAS 秒传与播放器反代折叠至底部「进阶引擎」 -->
-        <div v-if="props.mode === 'policy'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
-          <button
-            type="button"
-            class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-[hsl(var(--accent)/0.5)] cursor-pointer"
-            @click="
-              showAdvancedAccordion = !showAdvancedAccordion;
-              if (showAdvancedAccordion && policyAdvancedTab === 'cas') void loadCasEngine()
-            "
-          >
-            <div class="flex items-center gap-2">
-              <Wrench class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-              <div>
-                <div class="text-sm font-medium text-[hsl(var(--foreground))]">进阶引擎（CAS 秒传 / 播放器反代）</div>
-                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">普通 STRM + 302 播放无需配置，仅旧版 CAS 迁移或 8097 透明反代按需展开</div>
-              </div>
-            </div>
-            <ChevronDown class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform" :class="showAdvancedAccordion ? 'rotate-180' : ''" />
-          </button>
-          <div v-if="showAdvancedAccordion" class="border-t border-[hsl(var(--border))] px-4 py-3 space-y-3">
-            <div class="flex flex-wrap items-center gap-2">
-              <button
-                v-for="sub in ADVANCED_SUB_TABS"
-                :key="sub.key"
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer"
-                :class="
-                  policyAdvancedTab === sub.key
-                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
-                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] text-[hsl(var(--muted-foreground))]'
-                "
-                @click="
-                  policyAdvancedTab = sub.key;
-                  if (sub.key === 'cas') void loadCasEngine()
-                "
-              >
-                <component :is="sub.icon" class="h-3.5 w-3.5" />
-                <span>{{ sub.label }}</span>
-              </button>
-            </div>
-          </div>
         </div>
       </div>
 

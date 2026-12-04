@@ -306,7 +306,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-6">
+  <div class="w-full space-y-5">
     <SettingCard
       title="🤖 AI 兜底识别配置"
       description="当规则解析与 TMDB 搜索置信度不足或无法命中时，自动调用 OpenAI 兼容大模型进行影视名称、季集与 TMDB 候选裁决"
@@ -368,8 +368,9 @@ onMounted(() => {
         <p class="mt-1.5 text-xs text-[hsl(var(--muted-foreground))]">{{ currentPresetHint }}</p>
       </div>
 
-      <!-- 接口地址 + API Key -->
-      <div class="space-y-4">
+      <!-- 接口与模型（左 7 列）+ 策略参数与附加提示词（右 5 列） -->
+      <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+      <div class="space-y-4 xl:col-span-7">
         <div>
           <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">接口地址（Base URL）</label>
           <Input
@@ -457,8 +458,9 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 识别策略参数 -->
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <!-- 识别策略参数 + 附加提示词 + 测试结果（右 5 列） -->
+      <div class="space-y-4 xl:col-span-5">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div>
           <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">请求超时（秒）</label>
           <Input v-model.number="form.timeout" type="number" min="5" max="300" step="1" :disabled="loading" />
@@ -478,7 +480,7 @@ onMounted(() => {
         <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">附加识别规则提示词（可选）</label>
         <textarea
           v-model="form.extraPrompt"
-          rows="3"
+          rows="5"
           :disabled="loading"
           placeholder="例如：遇到日漫剧场版优先判定为 movie；国内综艺日期期号保持 8 位数字原样输出..."
           class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
@@ -508,6 +510,8 @@ onMounted(() => {
           v-if="testResult.parsed"
           class="mt-2 max-h-36 overflow-auto rounded bg-black/10 p-2 font-mono text-[11px] dark:bg-black/30"
         >{{ JSON.stringify(testResult.parsed, null, 2) }}</pre>
+      </div>
+      </div>
       </div>
 
       <template #footer>

@@ -157,14 +157,28 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
 
             ua = str(request.headers.get("user-agent") or "")
             is_head = request.method.upper() == "HEAD"
+            req_client_ip = (request.client.host if request.client else "") or ""
 
             def _resolve_sync():
                 with session_scope(auto_commit=False) as db:
-                    return dl2_redirect.resolve_for_redirect(
-                        db, drive_key, rel_path, user_agent=ua, is_head=is_head
+                    pb_opts = dl2_redirect.get_dl2_playback_options(db)
+                    eff_quality = dl2_redirect.resolve_effective_quark_quality(
+                        drive_key,
+                        pb_opts,
+                        client_ip=req_client_ip,
+                        force_wan=True,
                     )
+                    res = dl2_redirect.resolve_for_redirect(
+                        db,
+                        drive_key,
+                        rel_path,
+                        user_agent=ua,
+                        is_head=is_head,
+                        quality=eff_quality,
+                    )
+                    return res, pb_opts
 
-            link, _cache_state, _res_ms, _hop_ms = await asyncio.to_thread(_resolve_sync)
+            (link, _cache_state, _res_ms, _hop_ms), pb_opts = await asyncio.to_thread(_resolve_sync)
             if link.mode == "redirect":
                 if is_head:
                     total_size, ct = await asyncio.to_thread(
@@ -178,15 +192,14 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
                     if total_size and total_size > 0:
                         hdrs["Content-Length"] = str(total_size)
                     return Response(status_code=200, headers=hdrs)
-                # 夸克无界 Range 307 直连会被限速 ~100KB/s，回退走 Emby→/dl2/ 8MiB 窗口反代
+                # 夸克无界 Range 307 直连会被限速 ~100KB/s，回退走 Emby→/dl2/ 8MiB 窗口反代；
+                # 转码流（.m3u8 / tv_streaming MP4）与 /dl2/ 主路由保持一致，直接放行 307
                 if drive_key == "quark" or "quark.cn" in urlsplit(str(link.url or "")).netloc.lower():
-                    with session_scope(auto_commit=False) as opt_db:
-                        pb_opts = dl2_redirect.get_dl2_playback_options(opt_db)
                     force_px, _ = dl2_redirect.should_force_quark_windowed_proxy(
                         request.headers.get("range"),
                         is_head=False,
                         transport_mode=str(pb_opts.get("quark_intranet_transport") or "auto"),
-                        is_m3u8=(".m3u8" in str(link.url or "").lower()),
+                        is_m3u8=dl2_redirect.is_streaming_direct_link(link),
                     )
                     if force_px:
                         return None

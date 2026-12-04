@@ -3,7 +3,9 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Activity,
+  ArrowRight,
   Clock,
+  Command,
   Database,
   FolderCog,
   LayoutGrid,
@@ -77,6 +79,11 @@ async function runQuickIdentifyTest() {
 function go(path: string) {
   open.value = false
   void router.push(path)
+}
+
+function openCommandPalette() {
+  open.value = false
+  window.dispatchEvent(new CustomEvent('cloudautostrm:open-command-palette'))
 }
 
 const shortcuts = [
@@ -225,6 +232,19 @@ onBeforeUnmount(() => {
             </div>
           </button>
         </div>
+
+        <button
+          type="button"
+          class="mt-2.5 flex w-full items-center justify-between rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.45)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary)/0.4)] hover:bg-[hsl(var(--accent)/0.7)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+          @click="openCommandPalette"
+        >
+          <span class="inline-flex items-center gap-1.5 font-medium">
+            <Command class="h-3.5 w-3.5 text-[var(--apple-gold)]" />
+            <kbd class="rounded bg-[hsl(var(--card))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--foreground))] shadow-xs">⌘K</kbd>
+            <span>搜索全部功能与设置</span>
+          </span>
+          <ArrowRight class="h-3.5 w-3.5 opacity-70" />
+        </button>
       </div>
     </Transition>
 

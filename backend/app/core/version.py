@@ -6,7 +6,7 @@ import os
 import re
 
 APP_BRAND = "cloudautostrm"
-APP_VERSION = "v2.40.1"
+APP_VERSION = "v2.41.0"
 APP_GITHUB_REPO = "hufangchao123/cloudautostrm"
 APP_GITHUB_URL = f"https://github.com/{APP_GITHUB_REPO}"
 

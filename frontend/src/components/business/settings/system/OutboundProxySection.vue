@@ -128,96 +128,103 @@ onMounted(() => void loadConfig())
       description="支持 HTTP / SOCKS5 代理、按业务作用域生效，并自动对内网网段（Emby / AI 网关 / 本机）直连放行"
       :icon="Network"
     >
-      <div class="flex items-start justify-between gap-4 rounded-xl bg-[hsl(var(--muted)/0.45)] p-3.5">
-        <div>
-          <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用出站代理</div>
-          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-            仅用于解决外网连通性、地域限制与多账号风控隔离；302 视频流代理转发由内置 dl302 独立处理。
-          </p>
-        </div>
-        <ToggleSwitch v-model="form.enabled" :disabled="!canWrite" />
-      </div>
-
-      <div class="grid gap-4 sm:grid-cols-2">
-        <div class="sm:col-span-2">
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">代理地址（HTTP / SOCKS5）</label>
-          <Input
-            v-model="form.url"
-            placeholder="例如：http://192.168.9.123:7890 或 socks5://192.168.9.123:7891"
-            :disabled="!canWrite"
-          />
-        </div>
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">用户名（可选）</label>
-          <Input v-model="form.username" placeholder="无认证留空" :disabled="!canWrite" />
-        </div>
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">密码（可选，保存后脱敏为 ***）</label>
-          <Input v-model="form.password" type="password" placeholder="保持 *** 不修改原密码" :disabled="!canWrite" />
-        </div>
-      </div>
-
-      <div>
-        <div class="mb-2 text-xs font-medium text-[hsl(var(--foreground))]">代理作用域（仅勾选的模块走代理）</div>
-        <div class="grid gap-2 sm:grid-cols-3">
-          <button
-            v-for="item in SCOPE_META"
-            :key="item.key"
-            type="button"
-            class="flex flex-col items-start rounded-xl border p-2.5 text-left transition cursor-pointer"
-            :class="form.scope.includes(item.key)
-              ? 'border-[hsl(var(--primary)/0.6)] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--foreground))]'
-              : 'border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.5)] text-[hsl(var(--muted-foreground))]'"
-            :disabled="!canWrite"
-            @click="toggleScope(item.key)"
-          >
-            <span class="text-xs font-semibold">{{ item.label }}</span>
-            <span class="mt-0.5 text-[11px] opacity-80">{{ item.desc }}</span>
-          </button>
-        </div>
-        <p class="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
-          Telegram 机器人、个人号 MTProto 监控与 Telegram 通知在开启上方「启用出站代理」后会自动复用此出口（支持通过下方直连白名单排除自建反代域名）。
-        </p>
-      </div>
-
-      <div class="grid gap-4 sm:grid-cols-3">
-        <div class="sm:col-span-2">
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">
-            直连白名单（NO_PROXY，每行或逗号分隔，自动保护内网 Emby / AI 网关）
-          </label>
-          <textarea
-            v-model="form.no_proxy_text"
-            rows="4"
-            :disabled="!canWrite"
-            class="w-full rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
-          />
-        </div>
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">请求超时（秒）</label>
-          <Input v-model.number="form.timeout_s" type="number" min="2" max="60" :disabled="!canWrite" />
-          <div class="mt-3 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] p-2.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-            <div class="flex items-center gap-1 font-medium text-[hsl(var(--foreground))]">
-              <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
-              安全校验
+      <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        <div class="space-y-4 xl:col-span-6">
+          <div class="flex items-start justify-between gap-4 rounded-xl bg-[hsl(var(--muted)/0.45)] p-3.5">
+            <div>
+              <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用出站代理</div>
+              <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+                仅用于解决外网连通性、地域限制与多账号风控隔离；302 视频流代理转发由自研 /dl2/ 独立处理。
+              </p>
             </div>
-            <p class="mt-1">已自动拦截云元数据 IP 与 Docker 敏感端口，密码加密落库且日志脱敏。</p>
+            <ToggleSwitch v-model="form.enabled" :disabled="!canWrite" />
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="sm:col-span-2">
+              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">代理地址（HTTP / SOCKS5）</label>
+              <Input
+                v-model="form.url"
+                placeholder="例如：http://192.168.9.123:7890 或 socks5://192.168.9.123:7891"
+                :disabled="!canWrite"
+              />
+            </div>
+            <div>
+              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">用户名（可选）</label>
+              <Input v-model="form.username" placeholder="无认证留空" :disabled="!canWrite" />
+            </div>
+            <div>
+              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">密码（可选，保存后脱敏为 ***）</label>
+              <Input v-model="form.password" type="password" placeholder="保持 *** 不修改原密码" :disabled="!canWrite" />
+            </div>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">请求超时（秒）</label>
+              <Input v-model.number="form.timeout_s" type="number" min="2" max="60" :disabled="!canWrite" />
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] p-2.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+              <div class="flex items-center gap-1 font-medium text-[hsl(var(--foreground))]">
+                <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
+                安全校验
+              </div>
+              <p class="mt-1">自动拦截云元数据 IP 与 Docker 敏感端口，密码加密落库且日志脱敏。</p>
+            </div>
+          </div>
+
+          <div
+            v-if="testResult"
+            class="rounded-xl border p-3 text-xs"
+            :class="testResult.ok
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'"
+          >
+            <div class="flex flex-wrap items-center gap-2 font-semibold">
+              <Globe class="h-3.5 w-3.5" />
+              <span>{{ testResult.message }}</span>
+              <span v-if="testResult.error_code" class="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px]">
+                {{ testResult.error_code }}
+              </span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div
-        v-if="testResult"
-        class="rounded-xl border p-3 text-xs"
-        :class="testResult.ok
-          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-          : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'"
-      >
-        <div class="flex flex-wrap items-center gap-2 font-semibold">
-          <Globe class="h-3.5 w-3.5" />
-          <span>{{ testResult.message }}</span>
-          <span v-if="testResult.error_code" class="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px]">
-            {{ testResult.error_code }}
-          </span>
+        <div class="space-y-4 xl:col-span-6">
+          <div>
+            <div class="mb-2 text-xs font-medium text-[hsl(var(--foreground))]">代理作用域（仅勾选的模块走代理）</div>
+            <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <button
+                v-for="item in SCOPE_META"
+                :key="item.key"
+                type="button"
+                class="flex flex-col items-start rounded-xl border p-2.5 text-left transition cursor-pointer"
+                :class="form.scope.includes(item.key)
+                  ? 'border-[hsl(var(--primary)/0.6)] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--foreground))]'
+                  : 'border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.5)] text-[hsl(var(--muted-foreground))]'"
+                :disabled="!canWrite"
+                @click="toggleScope(item.key)"
+              >
+                <span class="text-xs font-semibold">{{ item.label }}</span>
+                <span class="mt-0.5 text-[11px] opacity-80">{{ item.desc }}</span>
+              </button>
+            </div>
+            <p class="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+              Telegram 机器人、个人号 MTProto 监控与 Telegram 通知在开启「启用出站代理」后会自动复用此出口（支持下方直连白名单排除自建反代域名）。
+            </p>
+          </div>
+
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">
+              直连白名单（NO_PROXY，每行或逗号分隔，自动保护内网 Emby / AI 网关）
+            </label>
+            <textarea
+              v-model="form.no_proxy_text"
+              rows="4"
+              :disabled="!canWrite"
+              class="w-full rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
+            />
+          </div>
         </div>
       </div>
 

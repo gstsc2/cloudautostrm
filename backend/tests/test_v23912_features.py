@@ -180,8 +180,8 @@ def test_organize_records_aggregation_and_thorough_delete(db_session):
     assert len(prev["related_tasks"]) == 1
     assert prev["related_tasks"][0]["taskname"] == "后会友期"
 
-    # 4) 执行三档彻底清理（mock drive_trash 防止外部网络调用）
-    with patch("app.services.organize_records.drive_trash.trash_drive_files", return_value={"deleted_count": 2}):
+    # 4) 执行三档彻底清理（mock drive_trash 防止外部网络调用，字段对齐真实 trashed_count）
+    with patch("app.services.organize_records.drive_trash.trash_drive_files", return_value={"ok": True, "trashed_count": 2}):
         exec_res = organize_records.execute_thorough_delete(
             db_session,
             record_ids=rids,

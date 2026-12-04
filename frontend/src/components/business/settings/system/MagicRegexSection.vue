@@ -91,7 +91,7 @@ function testRegex() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-6">
+  <div class="w-full space-y-5">
     <div class="flex items-center justify-between">
       <div>
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">✨ 重命名规则</h2>

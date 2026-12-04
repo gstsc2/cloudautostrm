@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -13,20 +14,38 @@ import {
   AlertDialogAction,
   AlertDialogCancel,
 } from '@/components/ui/alert-dialog'
-import { Plus, FileCheck, RefreshCw, FolderSync, Zap, CheckCircle2 } from 'lucide-vue-next'
+import {
+  Plus,
+  FileCheck,
+  RefreshCw,
+  FolderSync,
+  Zap,
+  CheckCircle2,
+  FolderTree,
+  ChevronDown,
+  X,
+  HardDrive,
+  Cloud,
+  Server,
+} from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { useToast } from '@/composables/useToast'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
+import { useOpenListConfigQuery } from '@/hooks/queries/settings'
 import { useDeleteSyncTaskMutation, useUpdateSyncTaskMutation, useCancelSyncExecutionMutation } from '@/hooks/mutations/sync'
 import { fetchSyncExecutions, fetchSyncExecutionLatest } from '@/api/syncTasks'
 import type { SyncTaskItem } from '@/types/syncTasks'
 import SyncTaskCard from '@/components/business/sync/SyncTaskCard.vue'
 import CreateSyncSheet from '@/components/business/sync/CreateSyncSheet.vue'
 import SyncLogDialog from '@/components/business/sync/SyncLogDialog.vue'
+import OpenListSection from '@/components/business/settings/system/OpenListSection.vue'
 import { extractErrorMessage } from '@/lib/driveAuth'
 
+const route = useRoute()
+const router = useRouter()
 const { toast } = useToast()
 const { data: tasks, isLoading, refetch: refetchTasks } = useSyncTasksQuery()
+const { data: openlistCfg, refetch: refetchOpenListCfg } = useOpenListConfigQuery()
 const deleteMutation = useDeleteSyncTaskMutation()
 const updateMutation = useUpdateSyncTaskMutation()
 const cancelMutation = useCancelSyncExecutionMutation()
@@ -34,6 +53,32 @@ const cancelMutation = useCancelSyncExecutionMutation()
 const selectedTaskId = ref<number | null>(null)
 const sheetOpen = ref(false)
 const editingTask = ref<SyncTaskItem | null>(null)
+const matrixOpen = ref(false)
+const openlistModalOpen = ref(false)
+
+const openlistConfigured = computed(() => Boolean(openlistCfg.value?.url?.trim()))
+
+watch(
+  () => route.query.openlist,
+  (val) => {
+    if (String(val || '') === '1') {
+      openlistModalOpen.value = true
+      const nextQuery = { ...route.query }
+      delete nextQuery.openlist
+      void router.replace({ path: route.path, query: nextQuery })
+    }
+  },
+  { immediate: true },
+)
+
+function openOpenListModal() {
+  openlistModalOpen.value = true
+}
+
+function closeOpenListModal() {
+  openlistModalOpen.value = false
+  void refetchOpenListCfg()
+}
 
 // Stream log dialog state
 const streamLogVisible = ref(false)
@@ -271,10 +316,27 @@ function execStatusClass(status: string): string {
       :icon="RefreshCw"
     >
       <template #actions>
-        <Button size="sm" @click="openCreateSheet">
-          <Plus class="mr-1.5 h-4 w-4" />
-          新建同步任务
-        </Button>
+        <div class="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            class="gap-1.5"
+            title="配置 OpenList 地址与 Token（仅 OpenList 同步任务需要）"
+            @click="openOpenListModal"
+          >
+            <FolderTree class="h-3.5 w-3.5 text-sky-500" />
+            <span>OpenList 配置</span>
+            <span
+              class="h-2 w-2 rounded-full"
+              :class="openlistConfigured ? 'bg-emerald-500' : 'bg-amber-400'"
+              :title="openlistConfigured ? '已配置 OpenList 地址' : '未配置 OpenList'"
+            />
+          </Button>
+          <Button size="sm" @click="openCreateSheet">
+            <Plus class="mr-1.5 h-4 w-4" />
+            新建同步任务
+          </Button>
+        </div>
       </template>
     </PageHeader>
 
@@ -308,6 +370,75 @@ function execStatusClass(status: string): string {
               </span>
             </div>
             <div class="glass-tile__value">{{ enabledCount }}</div>
+          </div>
+        </div>
+
+        <!-- Collapsible Compatibility Matrix Card -->
+        <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+            @click="matrixOpen = !matrixOpen"
+          >
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <span class="font-semibold text-[hsl(var(--foreground))]">谁和谁能同步 · 互通支持矩阵</span>
+              <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                原生直传免 OpenList：115 / 天翼 189 / 移动 139
+              </span>
+              <span class="text-[hsl(var(--muted-foreground))]">
+                {{ matrixOpen ? '点击收起' : '点击展开完整组合说明' }}
+              </span>
+            </div>
+            <ChevronDown
+              class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform duration-200"
+              :class="{ 'rotate-180': matrixOpen }"
+            />
+          </button>
+
+          <div v-show="matrixOpen" class="border-t border-[hsl(var(--border)/0.75)] px-4 py-3.5">
+            <div class="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+              <div class="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-1.5">
+                <div class="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                  <Cloud class="h-3.5 w-3.5" />
+                  <span>原生网盘 → 网盘（免 OpenList）</span>
+                </div>
+                <p class="leading-relaxed text-[hsl(var(--foreground)/0.85)]">
+                  <strong>源盘</strong>：115 / 移动 139 / 天翼 189 / 夸克 / UC / 光鸭（流式边下边传，不占本地盘）。
+                </p>
+                <p class="leading-relaxed text-[hsl(var(--foreground)/0.85)]">
+                  <strong>目标盘</strong>：<strong>天翼 189 / 115 / 移动 139</strong>；原生支持完成后删源、<code>.iso</code> 假后缀、强制洗码与秒传。
+                </p>
+                <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  暂不支持原生直写夸克 / UC（如需写入请两端改走 OpenList）。
+                </p>
+              </div>
+
+              <div class="rounded-xl border border-sky-500/25 bg-sky-500/5 p-3 space-y-1.5">
+                <div class="flex items-center gap-1.5 font-semibold text-sky-700 dark:text-sky-300">
+                  <Server class="h-3.5 w-3.5" />
+                  <span>OpenList 互通（单向 / 双向）</span>
+                </div>
+                <p class="leading-relaxed text-[hsl(var(--foreground)/0.85)]">
+                  支持 <strong>OpenList ↔ OpenList</strong>（任意已挂载网盘互传，含夸克/UC/阿里/百度）与 <strong>本地 ↔ OpenList</strong>。
+                </p>
+                <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  注意：<strong>不能</strong>一端选原生网盘 + 一端选 OpenList 混搭；点击右上角「OpenList 配置」可随时填地址与 Token。
+                </p>
+              </div>
+
+              <div class="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3 space-y-1.5">
+                <div class="flex items-center gap-1.5 font-semibold text-violet-700 dark:text-violet-300">
+                  <HardDrive class="h-3.5 w-3.5" />
+                  <span>本地 ↔ 本地（单向 / 双向）</span>
+                </div>
+                <p class="leading-relaxed text-[hsl(var(--foreground)/0.85)]">
+                  支持 NAS 授权目录之间高速同步与增量清理。
+                </p>
+                <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  注意：<strong>本地 ↔ 原生网盘</strong>不支持直连，如需 NAS 本地与网盘互传，请将网盘端改选为 <strong>OpenList</strong>。
+                </p>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -428,7 +559,41 @@ function execStatusClass(status: string): string {
     </div>
 
     <!-- Create/Edit Sheet -->
-    <CreateSyncSheet :open="sheetOpen" :edit-task="editingTask" @close="handleSheetClose" />
+    <CreateSyncSheet
+      :open="sheetOpen"
+      :edit-task="editingTask"
+      :openlist-configured="openlistConfigured"
+      @close="handleSheetClose"
+      @open-openlist="openOpenListModal"
+    />
+
+    <!-- OpenList Config Modal (relocated from Settings) -->
+    <Teleport to="body">
+      <div
+        v-if="openlistModalOpen"
+        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        @click.self="closeOpenListModal"
+      >
+        <div class="relative w-full max-w-xl rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl">
+          <div class="mb-3 flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">OpenList 服务连接配置</h3>
+              <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                仅用于「OpenList ↔ OpenList」或「本地 ↔ OpenList」同步；原生网盘直传（115 / 天翼 / 移动 139）无需配置。
+              </p>
+            </div>
+            <button
+              type="button"
+              class="rounded-md p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+              @click="closeOpenListModal"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+          <OpenListSection />
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Sync Log Dialog -->
     <SyncLogDialog

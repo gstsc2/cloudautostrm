@@ -40,7 +40,7 @@ from app.services.sync_tasks import (
 from app.thirdparty.dl302_grpc_client import cancel_copy_task, get_copy_task, list_copy_task_items, submit_copy_task
 
 logger = logging.getLogger(__name__)
-_NATIVE_SYNC_DST_DRIVES = ("cloud189", "115")
+_NATIVE_SYNC_DST_DRIVES = ("cloud189", "115", "cloud139")
 _VIDEO_EXTS_SYNC = frozenset({
     ".mp4", ".mkv", ".avi", ".mov", ".ts", ".flv", ".wmv", ".webm",
     ".m4v", ".m2ts", ".rmvb", ".mpg", ".mpeg", ".vob", ".3gp",
@@ -346,16 +346,17 @@ class Dl302SyncExecutor:
                 persist_state=lambda: persist_execution_state(stats_payload=last_stats),
                 overwrite=strategy.overwrite,
             )
-            # D-37 / D-38: 网盘到网盘同步优先走纯 Python 原生跨盘引擎（支持目标 cloud189 / 115）；
-            # 不支持的目标盘明确抛出 SYNC_BACKEND_UNAVAILABLE (400)，彻底消除内置 Go dl302 移除后的 500 RuntimeError。
+            # D-37 / D-38 / v2.41.0: 网盘到网盘同步走纯 Python 原生跨盘引擎（支持目标 cloud189 / 115 / cloud139）；
+            # 不支持的目标盘或旧版遗留 local ↔ netdisk 任务明确抛出 SYNC_BACKEND_UNAVAILABLE (400)，
+            # 彻底消除内置 Go dl302 移除后的 500 RuntimeError。
             if source.type == "netdisk" and target.type == "netdisk":
                 if target.drive_type not in _NATIVE_SYNC_DST_DRIVES:
                     raise ApiError(
                         code="SYNC_BACKEND_UNAVAILABLE",
                         http_status=400,
                         message=(
-                            f"纯 Python 原生跨盘同步当前仅支持目标为天翼云盘（cloud189）或 115 网盘（115），"
-                            f"暂不支持同步写入 {target.drive_type or '未知'}（内置 Go dl302 已于 v2.33.0 移除）"
+                            f"纯 Python 原生跨盘同步当前支持目标为天翼云盘（cloud189）、115 网盘（115）与移动 139（cloud139），"
+                            f"暂不支持原生直写 {target.drive_type or '未知'}；如需写入夸克/UC 等其他网盘，请将两端改选为 OpenList"
                         ),
                     )
                 native_stats, native_items = self._run_native_netdisk_sync(
@@ -407,6 +408,16 @@ class Dl302SyncExecutor:
                 _release_lock()
                 self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
                 return execution
+
+            if "local" in (source.type, target.type) and "netdisk" in (source.type, target.type):
+                raise ApiError(
+                    code="SYNC_BACKEND_UNAVAILABLE",
+                    http_status=400,
+                    message=(
+                        "当前纯 Python 同步引擎暂不支持「本地 ↔ 原生网盘」直连同步（旧版内置 Go dl302 已移除）；"
+                        "如需本地与网盘互传，请将网盘端改选为「OpenList」并在跨盘同步页右上角配置 OpenList 地址"
+                    ),
+                )
 
             log.set_stage("submit")
             log.section("提交 dl302 复制任务")
@@ -657,9 +668,9 @@ class Dl302SyncExecutor:
         initial_stats: dict[str, Any],
         persist_execution_state: Any,
     ) -> tuple[dict[str, Any], list[Any]]:
-        """D-37 / v2.40.0: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115 + 删源/假后缀/强制洗码/仅重试失败项）。"""
+        """D-37 / v2.41.0: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115 / cloud139 + 删源/假后缀/强制洗码/仅重试失败项）。"""
         from types import SimpleNamespace
-        from app.services import cloud115_upload, cloud189_upload, drive_trash, library_migrate
+        from app.services import cloud115_upload, cloud139_upload, cloud189_upload, drive_trash, library_migrate
         from app.services.account_resolver import resolve_write_adapter
         from app.services.file_manager import invalidate_lsdir_cache_for_paths
 
@@ -836,6 +847,50 @@ class Dl302SyncExecutor:
                                 r.close()
                             except Exception as close_exc:
                                 logger.debug("native sync close 115 stream failed: %s", close_exc)
+                elif target.drive_type == "cloud139":
+                    open_resps_139: list[Any] = []
+                    cached_sha256 = ""
+                    if not apply_wash:
+                        try:
+                            from app.services import native_cas
+
+                            ch = native_cas.lookup_cached_hashes(
+                                int(getattr(src_row, "id", 0) or 0),
+                                full_src,
+                                fid,
+                                int(size or 0),
+                            )
+                            if ch is not None:
+                                cached_sha256 = str(getattr(ch, "sha256", "") or "")
+                        except Exception as hash_exc:
+                            logger.debug("native sync lookup cloud139 cached sha256 skipped: %s", hash_exc)
+
+                    def _reopen_139(_fp: str = full_src, _fid: str = fid, _pad: bytes = wash_pad):
+                        r = library_migrate._open_source_stream(src_row, src_adapter, full_path=_fp, fid=_fid)
+                        open_resps_139.append(r)
+                        chunks = r.iter_content(chunk_size=1024 * 1024)
+                        return _wrap_wash_stream(chunks, _pad) if _pad else chunks
+
+                    try:
+                        upload_size = int(size or 0) + len(wash_pad)
+                        cloud139_upload.upload_stream(
+                            dst_adapter,
+                            parent_folder_id=parent_fid,
+                            file_name=file_name,
+                            file_size=upload_size,
+                            stream=None,
+                            file_sha256=cached_sha256,
+                            stream_reopener=_reopen_139,
+                            overwrite=overwrite,
+                            cancel_event=cancel_event,
+                            progress_cb=_on_upload_progress,
+                        )
+                    finally:
+                        for r in open_resps_139:
+                            try:
+                                r.close()
+                            except Exception as close_exc:
+                                logger.debug("native sync close 139 stream failed: %s", close_exc)
                 else:
                     resp = library_migrate._open_source_stream(src_row, src_adapter, full_path=full_src, fid=fid)
                     try:
@@ -861,27 +916,48 @@ class Dl302SyncExecutor:
                 if apply_wash:
                     ok_msg_parts.append("已洗码")
                 if delete_source and source.account_id:
-                    try:
-                        with SessionLocal() as ddb:
-                            drive_trash.trash_drive_files(
-                                ddb,
-                                account_id=int(source.account_id),
-                                fids=[fid] if fid else None,
-                                paths=[full_src],
-                                dry_run=False,
-                                confirm=True,
-                                permanent=False,
-                                deleted_by="sync_task",
-                                reason="跨盘同步完成后自动清理源文件",
-                            )
-                            invalidate_lsdir_cache_for_paths(ddb, account_id=int(source.account_id), paths=[full_src])
-                            ddb.commit()
-                        stats["source_deleted_files"] = int(stats.get("source_deleted_files", 0)) + 1
-                        ok_msg_parts.append("已删源")
-                    except Exception as del_exc:
-                        logger.warning("native sync delete source failed path=%s err=%s", full_src, del_exc)
-                        log.line(f"[删源警告] {rel} 上传成功但删除源文件失败：{del_exc}")
-                        ok_msg_parts.append("删源失败")
+                    same_account = (
+                        (target.account_id and int(source.account_id) == int(target.account_id))
+                        or (
+                            source.account_name
+                            and target.account_name
+                            and str(source.account_name).strip() == str(target.account_name).strip()
+                            and str(source.drive_type or "").strip().lower() == str(target.drive_type or "").strip().lower()
+                        )
+                    )
+                    if same_account and library_migrate._clean(full_src) == library_migrate._clean(full_dst):
+                        log.line(f"[防自毁保护] {rel} 源与目标指向同账号同路径（{full_src}），已跳过删源")
+                        ok_msg_parts.append("防自毁跳过删源")
+                    else:
+                        try:
+                            with SessionLocal() as ddb:
+                                trash_res = drive_trash.trash_drive_files(
+                                    ddb,
+                                    account_id=int(source.account_id),
+                                    fids=[fid] if fid else None,
+                                    paths=[full_src],
+                                    dry_run=False,
+                                    confirm=True,
+                                    permanent=False,
+                                    deleted_by="sync_task",
+                                    reason="跨盘同步完成后自动清理源文件",
+                                )
+                                trashed_cnt = int((trash_res or {}).get("trashed_count") or 0)
+                                if trashed_cnt > 0:
+                                    invalidate_lsdir_cache_for_paths(ddb, account_id=int(source.account_id), paths=[full_src])
+                                    ddb.commit()
+                                    stats["source_deleted_files"] = int(stats.get("source_deleted_files", 0)) + 1
+                                    ok_msg_parts.append("已删源")
+                                else:
+                                    ddb.rollback()
+                                    raw_errs = (trash_res or {}).get("errors") or []
+                                    hint = "; ".join(str(x) for x in raw_errs[:2]) if raw_errs else "trashed_count=0"
+                                    log.line(f"[删源警告] {rel} 上传成功但源文件未移入回收站：{hint}")
+                                    ok_msg_parts.append("删源未命中")
+                        except Exception as del_exc:
+                            logger.warning("native sync delete source failed path=%s err=%s", full_src, del_exc)
+                            log.line(f"[删源警告] {rel} 上传成功但删除源文件失败：{del_exc}")
+                            ok_msg_parts.append("删源失败")
 
                 ok_msg = " · ".join(ok_msg_parts)
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
@@ -891,7 +967,11 @@ class Dl302SyncExecutor:
                 item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message=ok_msg))
                 _push_native_event(rel, "copied", size, size, ok_msg)
                 log.line(f"已同步: {rel} ({size} bytes) [{ok_msg}]")
-            except (cloud189_upload.Cloud189UploadCancelled, cloud115_upload.Cloud115UploadCancelled):
+            except (
+                cloud189_upload.Cloud189UploadCancelled,
+                cloud115_upload.Cloud115UploadCancelled,
+                cloud139_upload.Cloud139UploadCancelled,
+            ):
                 raise SyncCancelled(cancel_checker.message or "cancelled")
             except Exception as item_exc:
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1

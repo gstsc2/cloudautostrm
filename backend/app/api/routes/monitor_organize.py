@@ -1802,8 +1802,21 @@ def _resolve_plan_item_media_location(
     origin_path = str(item.origin_path or "").strip()
     is_local = str(getattr(source, "source_type", "account") or "account").strip().lower() in ("local", "offline")
     if is_local:
-        return item, source, origin_path, ""
-    return item, source, "", origin_path
+        if origin_path:
+            try:
+                validate_local_organize_path(origin_path, field_name="origin_path")
+            except ValueError as exc:
+                raise bad_request("VALIDATION_ERROR", f"本地视频路径不合法或超出白名单：{exc}") from exc
+        return item, source, None, None, origin_path, ""
+    acc_name = str(getattr(source, "account_name", "") or "").strip()
+    acc = (
+        db.execute(select(DriveAccount).where(DriveAccount.name == acc_name)).scalars().first()
+        if acc_name
+        else None
+    )
+    acc_id = int(acc.id) if acc is not None else None
+    drive_type = str(acc.drive_type or "").strip().lower() if acc is not None else None
+    return item, source, acc_id, drive_type, "", origin_path
 
 
 @router.post(
@@ -1816,14 +1829,14 @@ def probe_plan_item_header(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ) -> MediaHeaderProbeOut:
-    """v2.39.11: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。"""
+    """v2.39.11 / v2.41.0: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。"""
     _ = current
-    item, source, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+    item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
     res = media_probe.probe_video_header_metadata(
         db,
         local_path=local_path,
-        account_id=getattr(source, "account_id", None),
-        drive_type=getattr(source, "drive_type", None),
+        account_id=acc_id,
+        drive_type=drive_type,
         rel_path=cloud_rel_path,
         file_name=str(item.origin_name or ""),
     )
@@ -1841,15 +1854,15 @@ def vision_identify_plan_item(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ) -> VisionIdentifyOut:
-    """v2.39.11: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。"""
-    item, source, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+    """v2.39.11 / v2.41.0: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。"""
+    item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
     origin_p = str(item.origin_path or "").replace("\\", "/")
     parent_dir = origin_p.rsplit("/", 1)[0] if "/" in origin_p else ""
     res = media_probe.vision_identify_media(
         db,
         local_path=local_path,
-        account_id=getattr(source, "account_id", None),
-        drive_type=getattr(source, "drive_type", None),
+        account_id=acc_id,
+        drive_type=drive_type,
         rel_path=cloud_rel_path,
         file_name=str(item.origin_name or ""),
         parent_dir=parent_dir,

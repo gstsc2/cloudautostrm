@@ -33,8 +33,10 @@ from app.services.dl2_redirect import (
     get_dl2_playback_options,
     is_dl2_enabled,
     is_ip_intranet,
+    is_streaming_direct_link,
     normalize_dl2_path,
     probe_redirect_head_meta,
+    resolve_effective_quark_quality,
     resolve_for_redirect,
     resolve_for_redirect_in_fresh_session,
     schedule_next_episode_prewarm,
@@ -105,31 +107,12 @@ async def dl2_redirect_endpoint(
                     http_status=403,
                 )
 
-        raw_q = str(q or "").strip().lower()
-        if raw_q in {"original", "raw", "source"}:
-            eff_quality = ""
-        elif raw_q:
-            eff_quality = raw_q
-        elif drive_key in ("quark", "auto"):
-            quark_play_mode = str(playback_opts.get("quark_play_mode") or "").strip().lower()
-            if quark_play_mode not in {"all_streaming", "wan_streaming", "download"}:
-                quark_play_mode = "wan_streaming" if bool(playback_opts.get("quark_wan_streaming_enabled")) else "download"
-            if quark_play_mode == "all_streaming":
-                client_ip = get_client_ip(request)
-                if is_ip_intranet(client_ip, playback_opts.get("intranet_cidrs")):
-                    eff_quality = str(playback_opts.get("quark_lan_default_quality") or "4k").strip().lower()
-                else:
-                    eff_quality = str(playback_opts.get("quark_wan_default_quality") or "super").strip().lower()
-            elif quark_play_mode == "wan_streaming":
-                client_ip = get_client_ip(request)
-                if not is_ip_intranet(client_ip, playback_opts.get("intranet_cidrs")):
-                    eff_quality = str(playback_opts.get("quark_wan_default_quality") or "super").strip().lower()
-                else:
-                    eff_quality = ""
-            else:
-                eff_quality = ""
-        else:
-            eff_quality = ""
+        eff_quality = resolve_effective_quark_quality(
+            drive_key,
+            playback_opts,
+            client_ip=get_client_ip(request),
+            explicit_quality=q,
+        )
 
         cache_ttl = get_dl2_cache_ttl()
         ua = str(request.headers.get("user-agent") or "")
@@ -185,8 +168,7 @@ async def dl2_redirect_endpoint(
             )
         effective_mode = str(link.mode or "redirect")
         transport_reason = ""
-        is_m3u8_link = ".m3u8" in str(link.url or "").lower()
-        is_streaming_link = is_m3u8_link or str(link.api_source or "") == "tv_streaming"
+        is_streaming_link = is_streaming_direct_link(link)
         is_quark_target = drive_key == "quark" or "quark.cn" in urlsplit(str(link.url or "")).netloc.lower()
         raw_mode_override = str(mode or "").strip().lower()
         if raw_mode_override == "302":

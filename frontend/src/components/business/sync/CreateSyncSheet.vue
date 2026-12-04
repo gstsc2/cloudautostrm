@@ -15,14 +15,17 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 interface Props {
   open: boolean
   editTask?: SyncTaskItem | null
+  openlistConfigured?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   editTask: null,
+  openlistConfigured: true,
 })
 
 const emit = defineEmits<{
   close: []
+  'open-openlist': []
 }>()
 
 const { toast } = useToast()
@@ -32,6 +35,7 @@ const { data: accountsData } = useDriveAccountsQuery()
 const { data: dramaTasks } = useTasksQuery()
 
 const SUPPORTED_NETDISK_DRIVE_TYPES = ['115', 'cloud139', 'cloud189', 'uc', 'quark', 'guangya'] as const
+const NATIVE_SYNC_DST_DRIVES = ['cloud189', '115', 'cloud139'] as const
 
 const availableAccounts = computed(() =>
   (accountsData.value ?? [])
@@ -42,10 +46,10 @@ const availableAccounts = computed(() =>
 const isEditing = computed(() => !!props.editTask)
 const title = computed(() => (isEditing.value ? '编辑同步任务' : '新建同步任务'))
 
-// Form state
+// Form state (default to out-of-the-box netdisk -> netdisk)
 const name = ref('')
 const enabled = ref(true)
-const sourceType = ref<'local' | 'netdisk' | 'openlist'>('local')
+const sourceType = ref<'local' | 'netdisk' | 'openlist'>('netdisk')
 const sourceAccountId = ref<number | null>(null)
 const sourcePath = ref('/')
 const targetType = ref<'local' | 'netdisk' | 'openlist'>('netdisk')
@@ -71,10 +75,48 @@ const targetDriveType = computed(() => {
 })
 const showAutoWash = computed(() => targetDriveType.value === 'cloud139')
 
+const comboWarning = computed<{ level: 'warn' | 'info'; text: string; showOpenListAction?: boolean } | null>(() => {
+  const s = sourceType.value
+  const t = targetType.value
+  if ((s === 'netdisk' && t === 'openlist') || (s === 'openlist' && t === 'netdisk')) {
+    return {
+      level: 'warn',
+      text: '不支持「原生网盘」与「OpenList」混搭：请将两端都选为「网盘」（支持直写天翼 189 / 115 / 移动 139），或将两端都选为「OpenList」。',
+    }
+  }
+  if ((s === 'local' && t === 'netdisk') || (s === 'netdisk' && t === 'local')) {
+    return {
+      level: 'warn',
+      text: '不支持「本地 ↔ 原生网盘」直连同步：如需 NAS 本地与网盘互传，请将网盘端改选为「OpenList」并在同步页右上角配置 OpenList 地址。',
+      showOpenListAction: !props.openlistConfigured,
+    }
+  }
+  if (
+    s === 'netdisk' &&
+    t === 'netdisk' &&
+    targetDriveType.value &&
+    !(NATIVE_SYNC_DST_DRIVES as readonly string[]).includes(targetDriveType.value)
+  ) {
+    return {
+      level: 'warn',
+      text: `原生网盘直写当前支持天翼 189 / 115 / 移动 139，暂不支持直写 ${targetDriveType.value}；如需写入夸克 / UC 等其他网盘，请将源和目标两端都改为 OpenList 并指向挂载路径。`,
+      showOpenListAction: !props.openlistConfigured,
+    }
+  }
+  if ((s === 'openlist' || t === 'openlist') && !props.openlistConfigured) {
+    return {
+      level: 'info',
+      text: '当前尚未配置 OpenList 服务地址，选择 OpenList 路径前请先完成配置。',
+      showOpenListAction: true,
+    }
+  }
+  return null
+})
+
 function resetForm() {
   name.value = ''
   enabled.value = true
-  sourceType.value = 'local'
+  sourceType.value = 'netdisk'
   sourceAccountId.value = null
   sourcePath.value = '/'
   targetType.value = 'netdisk'
@@ -519,12 +561,26 @@ function closePicker() {
                     {{ acc.name }} ({{ acc.drive_type }})
                   </option>
                 </select>
-                <p
-                  v-if="targetType === 'netdisk' && targetDriveType && !['cloud189', '115'].includes(targetDriveType)"
-                  class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+              </div>
+
+              <div
+                v-if="comboWarning"
+                class="rounded-xl border px-3 py-2.5 text-xs leading-relaxed space-y-1.5"
+                :class="
+                  comboWarning.level === 'warn'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                    : 'border-sky-500/35 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+                "
+              >
+                <p>{{ comboWarning.text }}</p>
+                <button
+                  v-if="comboWarning.showOpenListAction"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md bg-[hsl(var(--card))] px-2.5 py-1 text-[11px] font-semibold text-[hsl(var(--primary))] shadow-xs hover:opacity-90 cursor-pointer"
+                  @click="emit('open-openlist')"
                 >
-                  说明：纯 Python 原生跨盘引擎已支持 139/夸克/UC/天翼/115 作为<strong>源盘</strong>，目前原生写入目标盘支持<strong>天翼云盘 (cloud189)</strong>与<strong>115 网盘</strong>；如需写入移动 139 等其它网盘，可将目标类型选为 <strong>OpenList</strong> 并指向对应挂载路径。
-                </p>
+                  立即配置 OpenList 地址 →
+                </button>
               </div>
 
               <div class="space-y-1.5">

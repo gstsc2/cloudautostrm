@@ -5,7 +5,6 @@ import {
   ArrowUpCircle,
   BookOpen,
   ChevronDown,
-  Command,
   ExternalLink,
   HelpCircle,
   LogOut,
@@ -164,11 +163,6 @@ function toggleUserMenu() {
 function openGuide() {
   closeAllMenus()
   startOnboarding()
-}
-
-function openCommandPalette() {
-  closeAllMenus()
-  window.dispatchEvent(new CustomEvent('cloudautostrm:open-command-palette'))
 }
 
 async function handleLogout() {
@@ -411,19 +405,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Global Ctrl+K Command Palette Quick Jump Trigger -->
-        <button
-          type="button"
-          class="cinema-ghost-ico gap-1.5 sm:w-auto sm:px-2.5"
-          title="功能快捷直达 (Ctrl+K)"
-          aria-label="功能快捷直达"
-          @click="openCommandPalette"
-        >
-          <Command :size="15" />
-          <kbd class="hidden font-mono text-[10.5px] text-[hsl(var(--muted-foreground))] min-[1280px]:inline">⌘K</kbd>
-        </button>
-
-        <!-- Top-bar MP v2 Style Shortcuts Popover (replaces large HomePage toolbox card) -->
+        <!-- Top-bar MP v2 Style Shortcuts Popover (replaces large HomePage toolbox card & hosts Ctrl+K entry) -->
         <HeaderShortcutsPopover v-if="canReadLogs" />
 
         <!-- Daylight Warm Alabaster ↔ Dark Cinema Noir Gold Toggle -->

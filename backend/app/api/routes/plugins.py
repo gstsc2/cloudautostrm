@@ -218,9 +218,14 @@ def get_plugin_market_catalog(
     return fetch_market_catalog(db, kind=kind)
 
 
-@router.post('/market/preview', dependencies=[Depends(require_permissions(PLUGIN_READ))])
-def post_plugin_market_preview(payload: MarketPreviewIn):
-    """v2.40.0: 安装前拉取插件源码并返回 AST 权限与安全审计摘要。"""
+@router.post('/market/preview', dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
+def post_plugin_market_preview(
+    payload: MarketPreviewIn,
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.40.0 / v2.41.0: 仅超管且受频控保护，安装前安全拉取公网插件源码并返回 AST 权限与安全审计摘要。"""
+    ensure_custom_plugin_upload_allowed(current)
+    check_upload_rate_limit(current.user.id, limit_per_min=20)
     return preview_market_item_code(
         kind=payload.kind,
         recipe_id=payload.recipe_id,

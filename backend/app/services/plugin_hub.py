@@ -15,29 +15,24 @@ import json
 import logging
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
-from app.core.net_safety import validate_outbound_url
+from app.core.net_safety import humanize_adapter_error, validate_outbound_url
 from app.extensions.runtime.plugin_loader import PluginLoader
 from app.extensions.runtime.sync_plugin_loader import SyncPluginLoader
 from app.models.system_config import SystemConfig
 from app.services.custom_plugins import (
     MAX_CUSTOM_PLUGIN_BYTES,
     PluginKind,
-    _CUSTOM_EXEC_POOL,
-    _scan_ast_security,
     candidate_plugin_class_names,
     is_custom_plugin_strict_ast_enabled,
-    load_custom_plugin_module,
-    resolve_plugin_class,
-    unload_custom_plugin_module,
+    scan_ast_security,
     validate_custom_plugin_source,
 )
 from app.services.monitor_organize.ai_provider import load_ai_config, post_openai_compatible
@@ -270,7 +265,12 @@ def _normalize_source_item(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
     for field_name, url_val in (("repo_url", repo_url), ("manifest_url", manifest_url), ("proxy_prefix", proxy_prefix)):
         if url_val:
             try:
-                validate_outbound_url(url_val)
+                validate_outbound_url(
+                    url_val,
+                    allow_private_networks=False,
+                    allow_loopback=False,
+                    resolve_dns=True,
+                )
             except ValueError as exc:
                 raise bad_request("PLUGIN_SOURCE_URL_INVALID", f"插件源 {field_name} 不合法：{exc}") from exc
     if not manifest_url:
@@ -422,7 +422,7 @@ def inspect_plugin_source(
         file_access = True
 
     if is_custom_plugin_strict_ast_enabled():
-        violations = _scan_ast_security(tree)
+        violations = scan_ast_security(tree)
 
     builtin_modules, builtin_keys = _builtin_inventory_for_kind(kind)
     meta = None
@@ -460,6 +460,91 @@ def _version_tuple(raw: str | None) -> tuple[int, ...]:
     return tuple(int(n) for n in nums[:4]) if nums else (0,)
 
 
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_MARKET_MANIFEST_BYTES = 512 * 1024  # 512 KB
+
+
+def _safe_fetch_text(
+    url: str,
+    *,
+    max_bytes: int = MAX_CUSTOM_PLUGIN_BYTES,
+    timeout: float = 15.0,
+    max_redirects: int = 3,
+) -> str:
+    """安全抓取公网文本内容：禁用自动跳转、逐跳 SSRF/DNS 校验、流式硬限体积与严格 UTF-8 解码。"""
+    current_url = str(url or "").strip()
+    headers = {"User-Agent": "cloudautostrm-plugin-hub/2.41"}
+
+    for hop in range(max_redirects + 1):
+        try:
+            validate_outbound_url(
+                current_url,
+                allow_private_networks=False,
+                allow_loopback=False,
+                resolve_dns=True,
+            )
+        except ValueError as exc:
+            raise bad_request("PLUGIN_SOURCE_URL_INVALID", f"插件下载地址不合法或命中安全拦截：{exc}") from exc
+
+        try:
+            resp = requests.get(
+                current_url,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+                headers=headers,
+            )
+        except requests.RequestException as exc:
+            raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"拉取远程内容失败：{humanize_adapter_error(exc)}") from exc
+
+        try:
+            if resp.status_code in _REDIRECT_STATUS_CODES:
+                location = str(resp.headers.get("Location") or "").strip()
+                if not location:
+                    raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"远程地址返回空重定向（HTTP {resp.status_code}）")
+                if hop >= max_redirects:
+                    raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"远程地址重定向超过 {max_redirects} 次上限")
+                current_url = urljoin(current_url, location)
+                continue
+
+            if resp.status_code != 200:
+                raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"拉取插件内容失败：HTTP {resp.status_code}")
+
+            raw_cl = resp.headers.get("Content-Length")
+            if raw_cl:
+                try:
+                    if int(raw_cl) > max_bytes:
+                        raise bad_request(
+                            "PLUGIN_FILE_TOO_LARGE",
+                            f"远程内容超过 {max_bytes // 1024} KB 安全上限",
+                        )
+                except ValueError as exc:
+                    logger.debug("ignore non-integer Content-Length %r: %s", raw_cl, exc)
+
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise bad_request(
+                        "PLUGIN_FILE_TOO_LARGE",
+                        f"远程内容超过 {max_bytes // 1024} KB 安全上限",
+                    )
+
+            try:
+                return bytes(buf).decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise bad_request(
+                    "PLUGIN_INVALID_ENCODING",
+                    "远程插件内容不是有效的 UTF-8 编码文本",
+                ) from exc
+        finally:
+            resp.close()
+
+    raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"远程地址重定向超过 {max_redirects} 次上限")
+
+
 def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, Any]:
     """汇总官方精选 + 已启用 GitHub 市场源插件清单，并与本地已装插件比对版本状态。"""
     installed_rows = list_plugins(db) if kind == "cas" else list_sync_plugins(db)
@@ -471,6 +556,12 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
         }
         for row in installed_rows
     }
+    sources = list_market_sources(db)
+    # 读完配置后立即释放只读事务，避免跨外网 I/O 持有数据库会话连接
+    try:
+        db.rollback()
+    except Exception as exc:
+        logger.debug("rollback read session before market fetch skipped: %s", exc)
 
     items: list[dict[str, Any]] = []
     source_errors: list[dict[str, str]] = []
@@ -508,7 +599,6 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
         })
 
     # 2. 用户自定义 GitHub 市场源
-    sources = list_market_sources(db)
     for src in sources:
         if not src.get("enabled"):
             continue
@@ -518,12 +608,8 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
             continue
         fetch_url = _apply_proxy_prefix(manifest_url, proxy_prefix)
         try:
-            validate_outbound_url(fetch_url)
-            resp = requests.get(fetch_url, timeout=12, headers={"User-Agent": "cloudautostrm-plugin-hub/2.40"})
-            if resp.status_code != 200:
-                source_errors.append({"source": src["name"], "error": f"HTTP {resp.status_code}"})
-                continue
-            payload = resp.json()
+            manifest_text = _safe_fetch_text(fetch_url, max_bytes=_MAX_MARKET_MANIFEST_BYTES, timeout=12.0)
+            payload = json.loads(manifest_text)
             raw_list = payload.get("plugins") if isinstance(payload, dict) else payload
             if not isinstance(raw_list, list):
                 source_errors.append({"source": src["name"], "error": "清单格式非数组或缺少 plugins 字段"})
@@ -568,7 +654,9 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
                 })
         except Exception as exc:
             logger.warning("fetch plugin market source %s failed: %s", src["name"], exc)
-            source_errors.append({"source": src["name"], "error": str(exc)[:200]})
+            err_detail = getattr(exc, "detail", None)
+            err_msg = err_detail.get("message") if isinstance(err_detail, dict) else str(exc)
+            source_errors.append({"source": src["name"], "error": str(err_msg)[:200]})
 
     return {
         "kind": kind,
@@ -593,7 +681,7 @@ def preview_market_item_code(
     source_url: str | None = None,
     filename: str | None = None,
 ) -> dict[str, Any]:
-    """拉取市场条目源码并做完整 AST 权限审计（安装前预览确认）。"""
+    """拉取市场条目源码并做完整 AST 权限审计（安装前预览确认；强制公网、禁 302 内网跳转、流式限 256 KB）。"""
     code = ""
     fname = str(filename or "").strip()
     if recipe_id:
@@ -604,17 +692,7 @@ def preview_market_item_code(
         fname = recipe["filename"]
     elif source_url:
         url = str(source_url).strip()
-        try:
-            validate_outbound_url(url)
-        except ValueError as exc:
-            raise bad_request("PLUGIN_SOURCE_URL_INVALID", f"插件下载地址不合法：{exc}") from exc
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "cloudautostrm-plugin-hub/2.40"})
-        if resp.status_code != 200:
-            raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"拉取插件源码失败：HTTP {resp.status_code}")
-        raw = resp.content
-        if len(raw) > MAX_CUSTOM_PLUGIN_BYTES:
-            raise bad_request("PLUGIN_FILE_TOO_LARGE", f"远程插件超过 {MAX_CUSTOM_PLUGIN_BYTES // 1024} KB 上限")
-        code = raw.decode("utf-8", errors="strict")
+        code = _safe_fetch_text(url, max_bytes=MAX_CUSTOM_PLUGIN_BYTES, timeout=15.0)
         if not fname:
             fname = Path(urlparse(url).path).name or "community_plugin.py"
     else:
@@ -662,40 +740,69 @@ def _extract_python_code(text: str) -> str:
 
 
 def _sandbox_dry_run_code(kind: PluginKind, filename: str, code: str) -> tuple[bool, str]:
-    """在临时文件中安全导入并实例化插件类（不写持久目录、不执行真实外网写操作）。"""
+    """纯静态 AST 结构与安全预检（严禁在主进程 exec_module / 实例化未审核的 LLM 源码）。"""
+    _ = kind
     stem = Path(filename).stem
-    probe_mod_name = f"_ai_probe_{stem}"
-    tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", prefix="cas_ai_", encoding="utf-8", delete=False) as tf:
-            tf.write(code)
-            tmp_path = Path(tf.name)
+        tree = ast.parse(code, filename=filename or "plugin.py")
+    except SyntaxError as exc:
+        return False, f"静态预检失败：Python 语法错误（第 {getattr(exc, 'lineno', '?')} 行）：{exc.msg}"
 
-        def _probe() -> str:
-            mod = load_custom_plugin_module(kind, probe_mod_name, tmp_path, force_reload=True)
-            cls = resolve_plugin_class(mod, stem)
-            if cls is None:
-                expected = " 或 ".join(candidate_plugin_class_names(stem))
-                raise ImportError(f"模块已导入但未找到主类 {expected}")
-            cfg = dict(getattr(cls, "default_config", None) or {})
-            inst = cls(**cfg)
-            hooks = [h for h in ("task_before", "run", "task_after") if callable(getattr(inst, h, None))]
-            if not hooks:
-                raise ValueError("实例缺少可调用的生命周期钩子（task_before / run / task_after）")
-            return f"沙箱实例化通过：{cls.__name__}（钩子：{', '.join(hooks)}）"
+    violations = scan_ast_security(tree)
+    if violations:
+        return False, f"安全策略拦截：{violations[0]}"
 
-        fut = _CUSTOM_EXEC_POOL.submit(_probe)
-        msg = fut.result(timeout=8.0)
-        return True, msg
-    except Exception as exc:
-        return False, f"沙箱干跑失败：{type(exc).__name__}: {exc}"
-    finally:
-        unload_custom_plugin_module(kind, probe_mod_name)
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception as exc:
-                logger.debug("cleanup ai plugin probe file failed: %s", exc)
+    # 检查模块顶层是否存在非安全副作用调用（仅允许定义/赋值/logging.getLogger/re.compile）
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Expr):
+            # 允许模块 docstring，禁止顶层表达式函数调用
+            if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
+                if isinstance(stmt.value, ast.Call):
+                    return False, f"静态预检失败：第 {stmt.lineno} 行存在顶层副作用函数调用，请移入类方法内"
+
+    expected_names = candidate_plugin_class_names(stem)
+    matched_cls: ast.ClassDef | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name in expected_names:
+            matched_cls = stmt
+            break
+    if matched_cls is None:
+        return False, f"静态预检失败：未找到顶层主类 {' 或 '.join(expected_names)}"
+
+    # 检查 default_config 字面量可解析性、__init__ 无必填参数约束与钩子方法
+    hooks: list[str] = []
+    init_node: ast.FunctionDef | None = None
+    for item in matched_cls.body:
+        if isinstance(item, ast.Assign):
+            for tgt in item.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "default_config":
+                    try:
+                        val = ast.literal_eval(item.value)
+                    except (ValueError, SyntaxError, TypeError):
+                        return False, "静态预检失败：default_config 必须为纯字面量字典"
+                    if not isinstance(val, dict):
+                        return False, "静态预检失败：default_config 必须为字典类型"
+        elif isinstance(item, ast.FunctionDef):
+            if item.name == "__init__":
+                init_node = item
+            elif item.name in ("task_before", "run", "task_after"):
+                hooks.append(item.name)
+
+    if not hooks:
+        return False, "静态预检失败：主类缺少生命周期钩子（task_before / run / task_after）"
+
+    if init_node is not None:
+        # 除 self 外不得有未提供默认值的必填位置参数（避免空配置实例化报错）
+        pos_args = list(init_node.args.posonlyargs) + list(init_node.args.args)
+        required_pos = max(0, len(pos_args) - 1 - len(init_node.args.defaults))
+        required_kwonly = sum(1 for d in init_node.args.kw_defaults if d is None)
+        if required_pos > 0 or required_kwonly > 0:
+            return False, "静态预检失败：__init__ 除 self 外不得包含无默认值的必填参数，请改用 **kwargs"
+
+    return (
+        True,
+        f"静态结构与安全预检通过：{matched_cls.name}（钩子：{', '.join(hooks)}；未在主进程执行未审源码，请人工审阅后再安装启用）",
+    )
 
 
 def generate_plugin_with_ai(
@@ -705,12 +812,17 @@ def generate_plugin_with_ai(
     kind: PluginKind = "cas",
     plugin_key: str | None = None,
 ) -> dict[str, Any]:
-    """根据用户自然语言需求生成合规 cloudautostrm 插件，自动 AST 审计 + 沙箱干跑 + 1 轮自修复。"""
+    """根据用户自然语言需求生成合规 cloudautostrm 插件，自动 AST 安全与结构预检 + 1 轮自修复（不主进程执行）。"""
     user_prompt = str(prompt or "").strip()
     if len(user_prompt) < 4:
         raise bad_request("AI_PLUGIN_PROMPT_TOO_SHORT", "请用一句话描述您希望插件完成的功能（至少 4 个字符）")
 
     cfg = load_ai_config(db)
+    # 读完 AI 配置后立即释放读事务，避免在 30~60s LLM 网络调用期间持有 DB 连接
+    try:
+        db.rollback()
+    except Exception as exc:
+        logger.debug("rollback read session before AI plugin generation skipped: %s", exc)
     if not cfg.base_url or not cfg.api_key or not cfg.model:
         raise bad_request(
             "AI_NOT_CONFIGURED",
@@ -723,15 +835,15 @@ def generate_plugin_with_ai(
 
     system_prompt = (
         "你是 cloudautostrm 的 Python 插件开发专家。请严格只输出一段完整的 ```python ... ``` 源码，不要输出额外解释。\n"
-        f"约束规范（必须全部满足，否则 AST 安全门禁会拦截）：\n"
+        f"约束规范（必须全部满足，否则 AST 安全白名单门禁会拦截）：\n"
         f"1. 文件名为 `{filename}`，顶层主类必须命名为 `class {camel}:`；\n"
         f"2. 类属性必须包含 `plugin_name = \"{stem}\"`、`plugin_version = \"1.0.0\"`、`is_active = False`；\n"
-        "3. `default_config` 为字典，每一项行尾写 `# 中文说明` 注释（供前端零代码渲染配置表单），密钥字段用 token/secret/password/key 命名；\n"
+        "3. `default_config` 为纯字面量字典，每一项行尾写 `# 中文说明` 注释（供前端零代码渲染配置表单），密钥字段用 token/secret/password/key 命名；\n"
         "4. `default_task_config = {\"enable\": True}`；\n"
         "5. `__init__(self, **kwargs)` 用 `kwargs.get(...)` 读取配置，并在必要配置非空时将 `self.is_active = True`；无配置实例化时不得报错也不得发网络请求；\n"
         "6. 至少实现 `def run(self, task, **kwargs):` 钩子（必须捕获网络异常写 `logger.warning`，并最终 `return task`）；\n"
-        "7. 严禁导入 subprocess/ctypes/importlib/pickle/pty/multiprocessing/socketserver/signal/webbrowser；严禁调用 eval/exec/compile/os.system/shutil.rmtree；\n"
-        "8. 仅使用 Python 标准库（logging/json/re/datetime/urllib）与 `requests`。"
+        "7. 仅允许导入白名单模块（logging/json/re/datetime/time/math/hashlib/hmac/urllib/requests/typing/dataclasses/collections/itertools/functools/base64），严禁导入 os/sys/builtins/app/asyncio/subprocess/pathlib/shutil 等；\n"
+        "8. 严禁使用双下划线属性及 eval/exec/compile/open/getattr/setattr/delattr/vars/globals/locals/type/__import__。"
     )
 
     kind_desc = "追剧转存后置插件（cas，task 含 taskname/savepath/shareurl/addition）" if kind == "cas" else "网盘同步后置插件（sync，task 含 name/addition）"

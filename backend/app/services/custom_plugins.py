@@ -39,8 +39,45 @@ MAX_CUSTOM_PLUGIN_BYTES = 256 * 1024  # 256 KB
 _MODULE_STEM_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 _LIFECYCLE_HOOKS = frozenset({"task_before", "run", "task_after"})
 
-# 静态 AST 安全扫描黑名单（CUSTOM_PLUGIN_STRICT_AST=1 默认启用）
+# 静态 AST 安全扫描白名单与禁令（CUSTOM_PLUGIN_STRICT_AST=1 默认启用）
+# 说明：静态 AST 扫描属于「防误操作与常见危险调用基础护栏」，不能替代操作系统级强隔离沙箱；
+#       自定义插件的安装与启用仍必须由超级管理员人工审阅源码后执行。
+_ALLOWED_IMPORTS = frozenset({
+    "__future__",
+    "logging",
+    "json",
+    "re",
+    "datetime",
+    "time",
+    "math",
+    "hashlib",
+    "hmac",
+    "urllib",
+    "requests",
+    "typing",
+    "dataclasses",
+    "collections",
+    "itertools",
+    "functools",
+    "base64",
+    "decimal",
+    "enum",
+    "uuid",
+    "html",
+    "string",
+    "copy",
+    "statistics",
+})
 _FORBIDDEN_IMPORTS = frozenset({
+    "app",
+    "builtins",
+    "os",
+    "sys",
+    "asyncio",
+    "posix",
+    "nt",
+    "shutil",
+    "pathlib",
     "subprocess",
     "pty",
     "ctypes",
@@ -53,19 +90,32 @@ _FORBIDDEN_IMPORTS = frozenset({
     "codeop",
     "pickle",
     "marshal",
+    "socket",
     "socketserver",
     "fcntl",
     "mmap",
     "webbrowser",
 })
-_FORBIDDEN_BUILTINS = frozenset({
+_FORBIDDEN_NAMES = frozenset({
     "eval",
     "exec",
     "compile",
     "__import__",
+    "__builtins__",
+    "__loader__",
+    "__spec__",
     "breakpoint",
     "input",
+    "getattr",
+    "setattr",
+    "delattr",
+    "vars",
+    "globals",
+    "locals",
+    "open",
+    "type",
 })
+_FORBIDDEN_BUILTINS = _FORBIDDEN_NAMES
 _FORBIDDEN_ATTR_CALLS: dict[str, frozenset[str]] = {
     "os": frozenset({
         "system", "popen", "fork", "forkpty", "kill", "killpg",
@@ -438,44 +488,78 @@ def _extract_class_str_attr(class_node: ast.ClassDef, attr_name: str) -> str | N
     return None
 
 
+def _is_infinite_while_test(test: ast.expr) -> bool:
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    return False
+
+
 def _scan_ast_security(tree: ast.AST) -> list[str]:
-    """静态 AST 安全扫描：拦截会破坏容器进程或执行任意系统命令的危险调用。"""
+    """静态 AST 安全扫描（导入白名单 + 禁止双下划线属性与反射内建）。
+
+    注意：AST 静态检查是防误操作与高危调用拦截的基础护栏，并非 OS 级强沙箱；
+    超管安装/启用自定义插件前仍须人工审阅源码并承担信任边界。
+    """
     violations: list[str] = []
     alias_to_mod: dict[str, str] = {}
 
-    # 1) 模块顶层禁止 while True 死循环（防止导入瞬间卡死主进程）
+    # 1) 模块顶层禁止任何 while 循环（含 while True / while 1，防导入卡死）
     if isinstance(tree, ast.Module):
         for stmt in tree.body:
-            if isinstance(stmt, ast.While) and isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
-                violations.append(f"第 {stmt.lineno} 行：禁止在模块顶层编写 while True 死循环")
+            if isinstance(stmt, ast.While):
+                violations.append(f"第 {stmt.lineno} 行：禁止在模块顶层编写 while 循环（防止加载阶段死循环/卡死）")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = str(alias.name or "").split(".", 1)[0]
+                full_name = str(alias.name or "").strip()
+                root = full_name.split(".", 1)[0]
                 as_name = alias.asname or root
                 alias_to_mod[as_name] = root
                 if root in _FORBIDDEN_IMPORTS:
-                    violations.append(f"第 {node.lineno} 行：禁止导入高危模块 `{root}`")
+                    violations.append(f"第 {node.lineno} 行：禁止导入高危或内部模块 `{full_name}`")
+                elif root not in _ALLOWED_IMPORTS:
+                    violations.append(
+                        f"第 {node.lineno} 行：模块 `{full_name}` 不在安全允许导入白名单内"
+                    )
         elif isinstance(node, ast.ImportFrom):
-            root = str(node.module or "").split(".", 1)[0]
+            if int(getattr(node, "level", 0) or 0) > 0:
+                violations.append(f"第 {node.lineno} 行：禁止使用相对导入")
+                continue
+            full_mod = str(node.module or "").strip()
+            root = full_mod.split(".", 1)[0]
             if root in _FORBIDDEN_IMPORTS:
-                violations.append(f"第 {node.lineno} 行：禁止从高危模块 `{root}` 导入")
+                violations.append(f"第 {node.lineno} 行：禁止从高危或内部模块 `{full_mod}` 导入")
+            elif root not in _ALLOWED_IMPORTS:
+                violations.append(
+                    f"第 {node.lineno} 行：模块 `{full_mod}` 不在安全允许导入白名单内"
+                )
             for alias in node.names:
+                if alias.name == "*":
+                    violations.append(f"第 {node.lineno} 行：禁止使用 `from {full_mod} import *`")
                 if root in _FORBIDDEN_ATTR_CALLS and alias.name in _FORBIDDEN_ATTR_CALLS[root]:
                     violations.append(f"第 {node.lineno} 行：禁止导入高危函数 `{root}.{alias.name}`")
         elif isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_DUNDER_ATTRS:
-                violations.append(f"第 {node.lineno} 行：禁止访问危险内部属性 `{node.attr}`")
+            if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _FORBIDDEN_DUNDER_ATTRS:
+                violations.append(f"第 {node.lineno} 行：禁止访问双下划线内部属性 `{node.attr}`")
+        elif isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_NAMES:
+                violations.append(f"第 {node.lineno} 行：禁止引用危险内建或反射标识符 `{node.id}`")
+        elif isinstance(node, ast.While):
+            if _is_infinite_while_test(node.test):
+                has_exit = any(isinstance(sub, (ast.Break, ast.Return, ast.Raise)) for sub in ast.walk(node))
+                if not has_exit:
+                    violations.append(f"第 {node.lineno} 行：检测到无退出条件的死循环 while，请补充退出条件或改用有界循环")
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_BUILTINS:
-                violations.append(f"第 {node.lineno} 行：禁止调用危险内建函数 `{node.func.id}()`")
-            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 base_mod = alias_to_mod.get(node.func.value.id, node.func.value.id)
                 if base_mod in _FORBIDDEN_ATTR_CALLS and node.func.attr in _FORBIDDEN_ATTR_CALLS[base_mod]:
                     violations.append(f"第 {node.lineno} 行：禁止调用高危系统接口 `{base_mod}.{node.func.attr}()`")
 
     return violations
+
+
+scan_ast_security = _scan_ast_security
 
 
 def validate_custom_plugin_source(

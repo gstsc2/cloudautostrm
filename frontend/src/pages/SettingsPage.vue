@@ -125,10 +125,35 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   },
   {
     id: 'dl302',
-    label: '302 直链 / 夸克防限速 / 多账号负载均衡',
+    label: '302 路由 / 多账号选路 / 播放加速与片头缓存',
     tabLabel: '播放与 302',
     section: 'dl302',
-    keywords: ['302', '直链', '夸克', 'tv', '播放', '转码', '负载均衡', 'token', 'cas', '反代'],
+    sub: 'routes',
+    keywords: ['302', '直链', '路由', '播放', '负载均衡', 'token', 'dl2', '加速', '片头缓存', 'lru', '预读', 'nginx'],
+  },
+  {
+    id: 'dl302_quark',
+    label: '夸克全场景转码 302 防限速策略',
+    tabLabel: '播放与 302',
+    section: 'dl302',
+    sub: 'quark',
+    keywords: ['夸克', 'quark', '转码', 'tv', '防限速', '原画', '302'],
+  },
+  {
+    id: 'dl302_cas',
+    label: '进阶引擎 · CAS 秒传管理',
+    tabLabel: '播放与 302',
+    section: 'dl302',
+    sub: 'cas',
+    keywords: ['cas', '秒传', '进阶', '迁移', '哈希缓存'],
+  },
+  {
+    id: 'dl302_proxy',
+    label: '进阶引擎 · 8097 播放器透明反代',
+    tabLabel: '播放与 302',
+    section: 'dl302',
+    sub: 'proxy',
+    keywords: ['反代', '8097', 'proxy', '进阶', '劫持', '播放器'],
   },
   {
     id: 'media_library',
@@ -193,11 +218,11 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   },
   {
     id: 'sys_network',
-    label: '网络代理与 OpenList 连接',
+    label: '出站网络代理',
     tabLabel: '系统与维护',
     section: 'system',
     sub: 'network',
-    keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络', 'openlist', 'alist', '挂载'],
+    keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络'],
   },
   {
     id: 'sys_cache',
@@ -222,6 +247,7 @@ const MOVED_SECTIONS: Record<string, string> = {
   subreq: '/subscriptions?tab=subreq',
   audit: '/logs?tab=audit',
   security: '/logs?tab=backup',
+  openlist: '/sync?openlist=1',
 }
 
 /** 兼容旧版 12 项 section URL 映射至新版 8 Tab */
@@ -231,7 +257,6 @@ const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
   ai: { section: 'engines', sub: 'ai' },
   resource_search: { section: 'engines', sub: 'search' },
   outbound_proxy: { section: 'system', sub: 'network' },
-  openlist: { section: 'system', sub: 'network' },
   cache: { section: 'system', sub: 'cache' },
   login_background: { section: 'system', sub: 'appearance' },
 }

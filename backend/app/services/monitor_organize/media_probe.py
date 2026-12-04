@@ -24,12 +24,18 @@ import struct
 import subprocess
 import tempfile
 from typing import Any
+from urllib.parse import urljoin
 
 import requests
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
-from app.core.net_safety import validate_outbound_url
+from app.core.net_safety import (
+    humanize_adapter_error,
+    scrub_sensitive_text,
+    validate_local_organize_path,
+    validate_outbound_url,
+)
 from app.services.media_discovery import tmdb_search
 from app.services.media_tags import detect_disguised_iso_ext
 from app.services.monitor_organize import ai_provider
@@ -173,12 +179,12 @@ def parse_embedded_title_from_bytes(data: bytes) -> tuple[str, str]:
 
 
 def _probe_title_with_cli(file_path: str) -> tuple[str, str]:
-    """优先调用容器内已装工具（mkvinfo / exiftool）读取内嵌标题，失败自动降级。"""
+    """优先调用容器内已装工具（mkvinfo / exiftool）读取内嵌标题，失败自动降级（加 `--` 防选项注入）。"""
     mkvinfo = shutil.which("mkvinfo")
     if mkvinfo:
         try:
             proc = subprocess.run(
-                [mkvinfo, "--output-charset", "UTF-8", file_path],
+                [mkvinfo, "--output-charset", "UTF-8", "--", file_path],
                 capture_output=True,
                 text=True,
                 timeout=6,
@@ -197,7 +203,7 @@ def _probe_title_with_cli(file_path: str) -> tuple[str, str]:
     if exiftool:
         try:
             proc = subprocess.run(
-                [exiftool, "-s3", "-Title", file_path],
+                [exiftool, "-s3", "-Title", "--", file_path],
                 capture_output=True,
                 text=True,
                 timeout=6,
@@ -240,9 +246,58 @@ def _resolve_cloud_stream_target(
     url = str(getattr(direct_link, "url", "") or "").strip()
     if not url:
         raise ValueError("未能解析到可用的网盘视频直链")
-    validate_outbound_url(url)
-    headers = dict(getattr(direct_link, "headers", None) or {})
+    validate_outbound_url(url, resolve_dns=True)
+    raw_headers = getattr(direct_link, "upstream_headers", None)
+    if raw_headers is None:
+        raw_headers = getattr(direct_link, "headers", None)
+    headers = dict(raw_headers or ())
     return url, headers
+
+
+def _safe_range_fetch_head(
+    url: str,
+    *,
+    headers: dict[str, str],
+    max_bytes: int = _HEADER_PROBE_BYTES,
+    timeout: float = 15.0,
+    max_redirects: int = 5,
+) -> tuple[bytes | None, str | None]:
+    """安全拉取视频前 max_bytes：禁盲目跳转、逐跳 SSRF 校验、try/finally 释放连接。"""
+    cur_url = str(url or "").strip()
+    req_headers = {**headers, "Range": f"bytes=0-{max_bytes - 1}"}
+    for hop in range(max_redirects + 1):
+        validate_outbound_url(cur_url, resolve_dns=True)
+        resp = requests.get(
+            cur_url,
+            headers=req_headers,
+            timeout=timeout,
+            stream=True,
+            allow_redirects=False,
+        )
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = str(resp.headers.get("Location") or "").strip()
+                if not loc:
+                    return None, f"网盘直链返回空重定向（HTTP {resp.status_code}）"
+                if hop >= max_redirects:
+                    return None, f"网盘直链重定向超过 {max_redirects} 次上限"
+                cur_url = urljoin(cur_url, loc)
+                continue
+            if resp.status_code not in (200, 206):
+                return None, f"网盘直链 Range 读取失败（HTTP {resp.status_code}）"
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= max_bytes:
+                    break
+            return b"".join(chunks)[:max_bytes], None
+        finally:
+            resp.close()
+    return None, f"网盘直链重定向超过 {max_redirects} 次上限"
 
 
 def probe_video_header_metadata(
@@ -259,6 +314,7 @@ def probe_video_header_metadata(
     temp_file: str | None = None
     try:
         if local_path and os.path.isfile(local_path):
+            validate_local_organize_path(local_path, field_name="local_path")
             with open(local_path, "rb") as fh:
                 data = fh.read(_HEADER_PROBE_BYTES)
             cli_title, cli_tool = _probe_title_with_cli(local_path)
@@ -279,21 +335,10 @@ def probe_video_header_metadata(
                 drive_type=drive_type,
                 rel_path=rel_path,
             )
-            req_headers = {**headers, "Range": f"bytes=0-{_HEADER_PROBE_BYTES - 1}"}
-            resp = requests.get(url, headers=req_headers, timeout=15, stream=True, allow_redirects=True)
-            if resp.status_code not in (200, 206):
-                return MediaHeaderProbeResult(ok=False, error=f"网盘直链 Range 读取失败（HTTP {resp.status_code}）")
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= _HEADER_PROBE_BYTES:
-                    break
-            resp.close()
-            data = b"".join(chunks)[:_HEADER_PROBE_BYTES]
+            fetched, fetch_err = _safe_range_fetch_head(url, headers=headers, max_bytes=_HEADER_PROBE_BYTES)
+            if fetch_err or fetched is None:
+                return MediaHeaderProbeResult(ok=False, error=fetch_err or "网盘直链 Range 读取失败")
+            data = fetched
             # 对云盘前 512KB 也尝试落临时文件给 mkvinfo/exiftool（用完立刻删除）
             if data and (shutil.which("mkvinfo") or shutil.which("exiftool")):
                 ext = os.path.splitext(file_name or rel_path)[1] or ".mkv"
@@ -325,8 +370,9 @@ def probe_video_header_metadata(
             tool_used="builtin_header_parser",
         )
     except Exception as exc:
-        logger.warning("probe_video_header_metadata failed path=%s err=%s", local_path or rel_path, exc)
-        return MediaHeaderProbeResult(ok=False, error=f"视频头嗅探失败：{exc}")
+        safe_err = scrub_sensitive_text(humanize_adapter_error(exc), max_len=200)
+        logger.warning("probe_video_header_metadata failed path=%s err=%s", local_path or rel_path, safe_err)
+        return MediaHeaderProbeResult(ok=False, error=f"视频头嗅探失败：{safe_err}")
     finally:
         if temp_file and os.path.exists(temp_file):
             try:
@@ -340,7 +386,7 @@ def _extract_video_frames_b64(
     *,
     headers: dict[str, str] | None = None,
 ) -> list[str]:
-    """用 ffmpeg 抽取 1~3 张 <=720p 的低体积 JPEG 帧并转为 base64 data URI（try/finally 必删临时目录）。"""
+    """用 ffmpeg 抽取 1~3 张 <=720p 的低体积 JPEG 帧并转为 base64 data URI（强制 protocol_whitelist + try/finally 清理）。"""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise bad_request(
@@ -348,8 +394,11 @@ def _extract_video_frames_b64(
             "当前运行环境未安装 ffmpeg，无法抽取视频关键帧（Docker 镜像默认已内置，请重建镜像或在宿主机安装 ffmpeg）",
         )
 
+    is_remote = input_source.startswith(("http://", "https://"))
+    proto_whitelist = "http,https,tcp,tls,crypto" if is_remote else "file"
+
     header_str = ""
-    if headers:
+    if headers and is_remote:
         lines = [f"{k}: {v}" for k, v in headers.items() if k and v and "\r" not in str(v) and "\n" not in str(v)]
         if lines:
             header_str = "\r\n".join(lines) + "\r\n"
@@ -359,8 +408,8 @@ def _extract_video_frames_b64(
     try:
         for idx, ts in enumerate(_VISION_FRAME_TIMESTAMPS):
             out_jpg = os.path.join(tmp_dir, f"frame_{idx}.jpg")
-            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
-            if header_str and input_source.startswith(("http://", "https://")):
+            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", proto_whitelist]
+            if header_str and is_remote:
                 cmd.extend(["-headers", header_str])
             cmd.extend(
                 [
@@ -383,15 +432,16 @@ def _extract_video_frames_b64(
                 logger.debug("ffmpeg frame extract timeout at ss=%s", ts)
                 continue
             if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 1024:
-                raw_jpg = open(out_jpg, "rb").read()
+                with open(out_jpg, "rb") as jf:
+                    raw_jpg = jf.read()
                 if len(raw_jpg) <= _VISION_MAX_FRAME_BYTES * 2:
                     b64 = base64.b64encode(raw_jpg).decode("ascii")
                     frames.append(f"data:image/jpeg;base64,{b64}")
         # 若片长较短（如 <15s）导致三点全空，退回 1 秒处抓 1 帧
         if not frames:
             out_jpg = os.path.join(tmp_dir, "frame_fallback.jpg")
-            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
-            if header_str and input_source.startswith(("http://", "https://")):
+            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", proto_whitelist]
+            if header_str and is_remote:
                 cmd.extend(["-headers", header_str])
             cmd.extend(["-ss", "1", "-i", input_source, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "6", out_jpg])
             try:
@@ -399,7 +449,8 @@ def _extract_video_frames_b64(
             except subprocess.TimeoutExpired:
                 logger.debug("ffmpeg fallback frame extract timeout")
             if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 1024:
-                raw_jpg = open(out_jpg, "rb").read()
+                with open(out_jpg, "rb") as jf:
+                    raw_jpg = jf.read()
                 frames.append(f"data:image/jpeg;base64,{base64.b64encode(raw_jpg).decode('ascii')}")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -440,6 +491,10 @@ def vision_identify_media(
     )
 
     if local_path and os.path.isfile(local_path):
+        try:
+            validate_local_organize_path(local_path, field_name="local_path")
+        except ValueError as exc:
+            raise bad_request("AI_VISION_FAILED", f"本地路径不合法或超出白名单：{exc}") from exc
         input_src = local_path
         req_headers: dict[str, str] = {}
     elif rel_path:
@@ -451,7 +506,8 @@ def vision_identify_media(
                 rel_path=rel_path,
             )
         except Exception as exc:
-            raise bad_request("AI_VISION_FAILED", f"无法获取视频流用于截帧：{exc}") from exc
+            safe_err = scrub_sensitive_text(humanize_adapter_error(exc), max_len=200)
+            raise bad_request("AI_VISION_FAILED", f"无法获取视频流用于截帧：{safe_err}") from exc
     else:
         raise bad_request("AI_VISION_FAILED", "缺少视频路径，无法执行 AI 看图识片")
 

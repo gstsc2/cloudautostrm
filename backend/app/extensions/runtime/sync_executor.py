@@ -97,6 +97,7 @@ class Strategy:
     openlist_copy_batch_size: int
     delete_source_after_sync: bool = False
     fake_ext: str = ""
+    force_wash_md5: bool = False
     only_paths: tuple[str, ...] = ()
 
 
@@ -476,6 +477,8 @@ class SyncExecutor:
 
         try:
             persist_execution_state(stats_payload=initial_stats)
+            if getattr(strategy, "force_wash_md5", False):
+                log.line("提示：当前本地/OpenList 同步引擎暂不支持强制洗码（force_wash_md5 仅在原生网盘→网盘流式同步中生效），本次将按原文件同步")
             cancel_checker.raise_if_cancelled()
             log.set_stage("scan")
             log.section("扫描文件")
@@ -985,6 +988,7 @@ class SyncExecutor:
             openlist_copy_batch_size=_i("openlist_copy_batch_size", 200, 1, 5000),
             delete_source_after_sync=_b("delete_source_after_sync", False),
             fake_ext=raw_fake_ext,
+            force_wash_md5=_b("force_wash_md5", False),
             only_paths=only_paths,
         )
 
@@ -1865,12 +1869,18 @@ class SyncExecutor:
                     )
                     del_msg: str | None = None
                     if st == "success" and getattr(strategy, "delete_source_after_sync", False) and a.get("one_way"):
-                        try:
-                            self._delete_at(src, src_rel)
-                            del_msg = "已删源"
-                        except Exception as del_exc:
-                            logger.warning("sync delete source failed src=%s err=%s", src_rel, del_exc)
-                            del_msg = f"同步成功但删源失败: {del_exc}"
+                        norm_src_fp = display_path(src, src_rel).rstrip("/")
+                        norm_dst_fp = display_path(dst, dst_rel).rstrip("/")
+                        if src.type == dst.type and norm_src_fp == norm_dst_fp:
+                            logger.warning("sync delete source blocked (same endpoint & path): %s", norm_src_fp)
+                            del_msg = "防自毁保护：源与目标路径相同，已跳过删源"
+                        else:
+                            try:
+                                self._delete_at(src, src_rel)
+                                del_msg = "已删源"
+                            except Exception as del_exc:
+                                logger.warning("sync delete source failed src=%s err=%s", src_rel, del_exc)
+                                del_msg = f"同步成功但删源失败: {del_exc}"
                     return {"action": "copy", "status": st, "path": path, "size": size, "message": del_msg}
                 except Exception as e:
                     msg = str(e).strip() or type(e).__name__

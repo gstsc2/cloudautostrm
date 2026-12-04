@@ -289,7 +289,7 @@ async function handleRe0Checkin() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-5">
+  <div class="w-full space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div>
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">🔎 资源搜索与 HDHive</h2>
@@ -335,7 +335,7 @@ async function handleRe0Checkin() {
       <Loader2 class="h-4 w-4 animate-spin" /> 加载中...
     </div>
 
-    <template v-else>
+    <div v-else class="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
       <!-- Net -->
       <SettingCard title="网络搜索 (net)" description="内置聚合网络资源搜索" :icon="Search">
         <template #actions>
@@ -741,6 +741,6 @@ async function handleRe0Checkin() {
           </Button>
         </template>
       </SettingCard>
-    </template>
+    </div>
   </div>
 </template>

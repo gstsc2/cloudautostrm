@@ -9,16 +9,28 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, require_permissions
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.services import file_manager, organize_records
+from app.services import audit, file_manager, media_sync_hooks, organize_records
 
 router = APIRouter()
+
+
+def _actor_username(user: CurrentUser) -> str:
+    inner = getattr(user, "user", None)
+    return str(getattr(inner, "username", "") or "")
+
+
+def _actor_user_id(user: CurrentUser) -> int | None:
+    inner = getattr(user, "user", None)
+    uid = getattr(inner, "id", None)
+    return int(uid) if uid is not None else None
 
 
 class RecordDeletePreviewIn(BaseModel):
@@ -146,6 +158,7 @@ def api_preview_record_delete(
 
 @router.post("/records/delete")
 def api_execute_record_delete(
+    request: Request,
     body: RecordDeleteExecuteIn,
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
@@ -155,9 +168,23 @@ def api_execute_record_delete(
         record_ids=body.record_ids,
         mode=body.mode,
         pause_related_tasks=body.pause_related_tasks,
-        deleted_by=str(getattr(user, "username", "") or ""),
+        deleted_by=_actor_username(user),
+        defer_media_sync=True,
+    )
+    pending_sync = res.pop("_media_sync_payload", None)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action=f"organize_hub.records.delete.{body.mode}",
+        target_type="organize_records",
+        target_id=",".join(body.record_ids[:5]),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
     )
     db.commit()
+    if isinstance(pending_sync, dict):
+        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
     return res
 
 
@@ -184,6 +211,7 @@ def api_preview_manual_organize(
 
 @router.post("/manual-organize/apply")
 def api_apply_manual_organize(
+    request: Request,
     body: ManualOrganizeIn,
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
@@ -191,9 +219,23 @@ def api_apply_manual_organize(
     res = organize_records.apply_manual_organize(
         db,
         body.model_dump(),
-        actor=str(getattr(user, "username", "") or ""),
+        actor=_actor_username(user),
+        defer_media_sync=True,
+    )
+    pending_sync = res.pop("_media_sync_payload", None)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.manual_organize.apply",
+        target_type=body.storage_kind,
+        target_id=str(body.account_id or body.account_name or "local"),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
     )
     db.commit()
+    if isinstance(pending_sync, dict):
+        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
     return res
 
 
@@ -244,9 +286,10 @@ def api_search_storage_files(
 
 @router.post("/files/mkdir")
 def api_mkdir_in_storage(
+    request: Request,
     body: FileMkdirIn,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
 ) -> dict[str, Any]:
     res = file_manager.mkdir_in_storage(
         db,
@@ -254,15 +297,26 @@ def api_mkdir_in_storage(
         parent_path=body.parent_path,
         name=body.name,
     )
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.files.mkdir",
+        target_type="storage",
+        target_id=f"{body.source_key}:{res.get('path') or body.name}"[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+    )
     db.commit()
     return res
 
 
 @router.post("/files/rename")
 def api_rename_in_storage(
+    request: Request,
     body: FileRenameIn,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
 ) -> dict[str, Any]:
     res = file_manager.rename_in_storage(
         db,
@@ -270,18 +324,43 @@ def api_rename_in_storage(
         path=body.path,
         fid=body.fid,
         new_name=body.new_name,
+        defer_media_sync=True,
+    )
+    pending_sync = res.pop("_media_sync_payload", None)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.files.rename",
+        target_type="storage",
+        target_id=f"{body.source_key}:{body.path}"[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
     )
     db.commit()
+    if isinstance(pending_sync, dict):
+        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
     return res
 
 
 @router.post("/files/evict-ghost")
 def api_evict_ghost(
+    request: Request,
     body: FileEvictGhostIn,
     db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
 ) -> dict[str, Any]:
     res = file_manager.evict_ghost_cache_entry(db, source_key=body.source_key, path=body.path)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.files.evict_ghost",
+        target_type="storage",
+        target_id=f"{body.source_key}:{body.path}"[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+    )
     db.commit()
     return res
 
@@ -302,6 +381,7 @@ def api_preview_storage_delete(
 
 @router.post("/files/delete")
 def api_execute_storage_delete(
+    request: Request,
     body: FileDeleteExecuteIn,
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
@@ -312,7 +392,21 @@ def api_execute_storage_delete(
         items=[it.model_dump() for it in body.items],
         mode=body.mode,
         pause_related_tasks=body.pause_related_tasks,
-        deleted_by=str(getattr(user, "username", "") or ""),
+        deleted_by=_actor_username(user),
+        defer_media_sync=True,
+    )
+    pending_sync = res.pop("_media_sync_payload", None)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action=f"organize_hub.files.delete.{body.mode}",
+        target_type="storage",
+        target_id=f"{body.source_key}:{len(body.items)}"[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
     )
     db.commit()
+    if isinstance(pending_sync, dict):
+        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
     return res

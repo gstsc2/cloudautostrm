@@ -558,6 +558,7 @@ def collect_library_existing_episodes(
             select(
                 MonitorFileRecord.dest_path,
                 MonitorFileRecord.identified_json,
+                MonitorFileRecord.plan_json,
                 MonitorFileRecord.name,
                 MonitorFileRecord.size,
                 MonitorFileRecord.processed_at,
@@ -567,12 +568,21 @@ def collect_library_existing_episodes(
             )
             .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
             .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
+            .order_by(MonitorFileRecord.id.desc())
             .limit(2000)
         ).all()
-        for dest_path, identified_json, rec_name, rec_size, rec_proc_at, rec_upd_at, src_type, src_acc_name in mrows:
+        for dest_path, identified_json, plan_json_raw, rec_name, rec_size, rec_proc_at, rec_upd_at, src_type, src_acc_name in mrows:
             tp = str(dest_path or "")
             src_type_s = str(src_type or "account").strip().lower()
-            src_acc_s = str(src_acc_name or "").strip()
+            plan_target_acc = ""
+            if plan_json_raw:
+                try:
+                    pj_obj = json.loads(plan_json_raw)
+                    if isinstance(pj_obj, dict):
+                        plan_target_acc = str(pj_obj.get("target_account_name") or pj_obj.get("target_account") or "").strip()
+                except (ValueError, TypeError):
+                    plan_target_acc = ""
+            src_acc_s = plan_target_acc or str(src_acc_name or "").strip()
 
             # 指定了目标账号集合时，不串读其他网盘账号的历史整理台账
             if target_acc_names and src_type_s == "account" and src_acc_s and src_acc_s not in target_acc_names:

@@ -1144,6 +1144,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             raise RuntimeError((payload or {}).get("desc") or (payload or {}).get("message") or f"hcy 接口错误: {code}")
         return (payload or {}).get("data") if isinstance(payload, dict) and "data" in payload else payload
 
+    def personal_kd_post(self, path: str, body: dict[str, Any], sign_catalog_id: str = "/") -> Any:
+        return self._personal_kd_post(path, body, sign_catalog_id)
+
     def _get_user_info(self) -> dict[str, Any]:
         if self._user_cache is not None:
             return dict(self._user_cache)

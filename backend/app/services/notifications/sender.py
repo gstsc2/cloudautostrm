@@ -292,10 +292,13 @@ def _eval_conditional_blocks(text: str, safe_ctx: dict[str, Any]) -> str:
     return out
 
 
-def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[str] | None = None) -> list[str]:
-    """F-093 + v2.39.13: 解析通知模板占位符（支持 {var} / {{ var }} / {% if var %}），返回未登记变量列表。"""
-    import string
+_SIMPLE_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ANY_BRACE_EXPR_RE = re.compile(r"\{([^{}]*)\}")
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+
+def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[str] | None = None) -> list[str]:
+    """F-093 / v2.41.0: 严格校验通知模板占位符（仅允许纯标识符 {var} / {{ var }} / {% if var %}，拒绝属性遍历与格式化注入）。"""
     text = str(tpl or "")
     if not text:
         return []
@@ -309,29 +312,40 @@ def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[s
     # 2. 剥离 {% if ... %} / {% endif %} 并转换 {{ var }} → {var}
     normalized = _IF_BLOCK_RE.sub(lambda m: m.group(2), text)
     normalized = _MUSTACHE_VAR_RE.sub(r"{\1}", normalized)
-    try:
-        for _literal, field_name, _fmt, _conv in string.Formatter().parse(normalized):
-            if not field_name:
-                continue
-            root_var = field_name.split(".", 1)[0].split("[", 1)[0].strip()
-            if root_var and root_var not in allowed and root_var not in unknown:
-                unknown.append(root_var)
-    except ValueError as exc:
-        logger.warning("通知模板占位符语法异常 tpl=%r err=%s", text[:120], exc)
+    # 3. 逐一检查所有 {...} 表达式：拒绝含 `.` / `[` / `!` / `:` 等格式化语法及未登记变量
+    for m in _ANY_BRACE_EXPR_RE.finditer(normalized):
+        raw_expr = m.group(1).strip()
+        if not raw_expr:
+            if "{}" not in unknown:
+                unknown.append("{}")
+            continue
+        if (
+            any(ch in raw_expr for ch in (".", "[", "]", "!", ":"))
+            or not _SAFE_IDENT_RE.match(raw_expr)
+        ):
+            if raw_expr not in unknown:
+                unknown.append(raw_expr)
+            continue
+        if raw_expr not in allowed and raw_expr not in unknown:
+            unknown.append(raw_expr)
     return unknown
 
 
 def _safe_render_template(tpl: str, safe_ctx: dict[str, Any]) -> str:
+    """纯字面量正则替换渲染（彻底废除 str.format，杜绝属性遍历与超宽填充内存 DoS）。"""
     text = str(tpl or "")
     if not text:
         return ""
     unknown = find_unknown_template_vars(text, allowed_vars=set(safe_ctx.keys()) | set(KNOWN_NOTIFY_TEMPLATE_VARS))
     if unknown:
-        logger.warning("F-093 通知模板包含未知变量 %s，已触发回退防原样输出 tpl=%r", unknown, text[:120])
+        logger.warning("F-093 通知模板包含非法或未知变量 %s，已触发回退防原样输出 tpl=%r", unknown, text[:120])
         return ""
     try:
         expanded = _eval_conditional_blocks(text, safe_ctx)
-        rendered = expanded.format(**safe_ctx)
+        rendered = _SIMPLE_VAR_RE.sub(
+            lambda m: "" if safe_ctx.get(m.group(1)) is None else str(safe_ctx.get(m.group(1), "")),
+            expanded,
+        )
         # 清理条件块折叠后留下的多余空行或首尾孤立分隔符
         cleaned_lines = [line.strip(" ·") for line in rendered.splitlines() if line.strip(" ·\t")]
         return "\n".join(cleaned_lines)

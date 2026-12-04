@@ -20,10 +20,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hmac
+import json
 import logging
+from pathlib import Path
+import re
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, or_, select
@@ -136,16 +138,126 @@ def _masked(cfg: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_GENERIC_SEASON_DIR_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,2}|specials?|sp|ova|oad|第[0-9一二三四五六七八九十百]+季|cd\d+|disc\s*\d+|part\s*\d+)$",
+    re.I,
+)
+
+
+def _norm_slash(raw: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    return text
+
+
+def _required_rel_suffix_no_ext(raw_path: str) -> str | None:
+    """提取至少 2 段（若父目录是 Season xx 等泛化目录则至少 3 段）的无后缀相对路径（小写）。"""
+    norm = _norm_slash(raw_path).strip("/")
+    segs = [s for s in norm.split("/") if s]
+    if len(segs) < 2:
+        return None
+    segs[-1] = Path(segs[-1]).stem
+    if not segs[-1]:
+        return None
+    if _GENERIC_SEASON_DIR_RE.match(segs[-2]):
+        if len(segs) < 3:
+            return None
+        return "/".join(s.lower() for s in segs[-3:])
+    return "/".join(s.lower() for s in segs[-2:])
+
+
 def _find_strm_for_name(root: Path, name: str) -> Path | None:
+    """按裸文件名查唯一 .strm（命中 >1 条存在跨作品歧义时返回 None）。"""
     if not name or "/" in name or "\\" in name:
         return None
+    hits: list[Path] = []
     try:
         for p in root.rglob("*.strm"):
             if p.is_file() and p.name == name:
-                return p
+                hits.append(p)
+                if len(hits) > 1:
+                    return None
     except OSError as exc:  # pragma: no cover
         logger.warning("按文件名查 .strm 失败 name=%s err=%s", name, exc)
-    return None
+        return None
+    return hits[0] if len(hits) == 1 else None
+
+
+def _find_strm_for_event(
+    root: Path,
+    *,
+    raw_path: str,
+    name: str,
+    path_mappings: list[dict[str, Any]] | None = None,
+) -> tuple[Path | None, str | None]:
+    """优先按 Emby Item.Path 多级相对路径定位 .strm；命中 >1 条一律触发歧义保护跳过。"""
+    resolved_root = root.resolve()
+
+    # 1) 优先尝试显式路径映射（emby_prefix -> local_prefix）
+    norm_raw = _norm_slash(raw_path)
+    if norm_raw and isinstance(path_mappings, list):
+        for m in path_mappings:
+            if not isinstance(m, dict):
+                continue
+            emby_pre = _norm_slash(str(m.get("emby_prefix") or "")).rstrip("/")
+            local_pre = _norm_slash(str(m.get("local_prefix") or "")).rstrip("/")
+            if not emby_pre or not local_pre:
+                continue
+            if norm_raw.startswith(emby_pre + "/") or norm_raw == emby_pre:
+                rel_tail = norm_raw[len(emby_pre) :].lstrip("/")
+                cand = (Path(local_pre) / rel_tail).resolve()
+                try:
+                    cand.relative_to(resolved_root)
+                except ValueError as exc:
+                    logger.debug("emby_webhook path mapping outside strm root %s: %s", cand, exc)
+                    continue
+                if cand.is_file() and cand.suffix.lower() == ".strm":
+                    return cand, None
+
+    # 2) 按 Item.Path 多级相对路径后缀匹配（作品目录/季/文件名.strm）
+    segs = [s for s in norm_raw.strip("/").split("/") if s] if norm_raw else []
+    if len(segs) >= 2 and segs[-1].lower().endswith(".strm"):
+        req_min = 3 if _GENERIC_SEASON_DIR_RE.match(segs[-2]) else 2
+        if len(segs) >= req_min:
+            target_suffix = "/".join(s.lower() for s in segs[-req_min:])
+            hits: list[Path] = []
+            try:
+                for p in root.rglob("*.strm"):
+                    if not p.is_file():
+                        continue
+                    try:
+                        rel_str = "/".join(p.relative_to(root).parts).lower()
+                    except ValueError as exc:
+                        logger.debug("emby_webhook relative_to skipped %s: %s", p, exc)
+                        continue
+                    if rel_str == target_suffix or rel_str.endswith("/" + target_suffix):
+                        hits.append(p)
+                        if len(hits) > 2:
+                            break
+            except OSError as exc:  # pragma: no cover
+                logger.warning("按多级路径查 .strm 失败 path=%s err=%s", raw_path, exc)
+            if len(hits) == 1:
+                return hits[0], None
+            if len(hits) > 1:
+                return None, f"路径后缀 {target_suffix} 命中多条 .strm（>{len(hits) - 1}），触发歧义保护已安全跳过"
+            return None, None
+
+    # 3) 仅当事件完全无父目录信息时才按裸名兜底，且命中 >1 条强制跳过
+    if name and "/" not in name and "\\" not in name:
+        hits = []
+        try:
+            for p in root.rglob("*.strm"):
+                if p.is_file() and p.name == name:
+                    hits.append(p)
+                    if len(hits) > 1:
+                        return None, f"全库命中多条同名 .strm（{name}），存在跨作品歧义，已安全跳过"
+        except OSError as exc:  # pragma: no cover
+            logger.warning("按文件名查 .strm 失败 name=%s err=%s", name, exc)
+            return None, None
+        return (hits[0], None) if len(hits) == 1 else (None, None)
+
+    return None, None
 
 
 def _work_dir_of(root: Path, strm_path: Path) -> Path:
@@ -163,10 +275,83 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[str, str] | None:
-    """用 lsdir 缓存把「分类/子类/作品」翻译成网盘绝对路径 + 账号名（防 SQL LIKE 通配符误匹配）。"""
+def _cleanup_matching_monitor_records(
+    db: Session,
+    *,
+    root: Path,
+    strm_path: Path | None,
+    raw_path: str,
+) -> int:
+    """按精确多级相对路径后缀清理 MonitorFileRecord，严禁对裸文件名执行宽泛 LIKE %stem%。"""
+    suffixes: set[str] = set()
+    if strm_path is not None:
+        try:
+            rel_s = "/".join(strm_path.relative_to(root).parts)
+            suf = _required_rel_suffix_no_ext(rel_s)
+            if suf:
+                suffixes.add(suf)
+        except ValueError as exc:
+            logger.debug("emby_webhook strm relative_to failed %s: %s", strm_path, exc)
+    if raw_path:
+        suf_raw = _required_rel_suffix_no_ext(raw_path)
+        if suf_raw:
+            suffixes.add(suf_raw)
+    if not suffixes:
+        return 0
+
+    def _path_matches_suffix(candidate_path: str | None) -> bool:
+        norm = _norm_slash(str(candidate_path or "")).strip("/")
+        if not norm:
+            return False
+        segs = [s for s in norm.split("/") if s]
+        if len(segs) < 2:
+            return False
+        segs[-1] = Path(segs[-1]).stem
+        cand_no_ext = "/".join(s.lower() for s in segs)
+        for suf in suffixes:
+            if cand_no_ext == suf or cand_no_ext.endswith("/" + suf):
+                return True
+        return False
+
+    # 用完整文件名 stem 先缩小候选举，再在 Python 侧严格校验多级目录后缀
+    last_stems = {s.rsplit("/", 1)[-1] for s in suffixes if "/" in s}
+    like_conds = []
+    for st in last_stems:
+        if st:
+            esc = _escape_like(st)
+            like_conds.append(MonitorFileRecord.dest_path.like(f"%{esc}%", escape="\\"))
+            like_conds.append(MonitorFileRecord.rel_path.like(f"%{esc}%", escape="\\"))
+            like_conds.append(MonitorFileRecord.plan_json.like(f"%{esc}%", escape="\\"))
+    if not like_conds:
+        return 0
+
+    candidates = db.execute(select(MonitorFileRecord).where(or_(*like_conds)).limit(500)).scalars().all()
+    matched_ids: list[int] = []
+    for rec in candidates:
+        hit = _path_matches_suffix(rec.dest_path) or _path_matches_suffix(rec.rel_path)
+        if not hit and rec.plan_json:
+            try:
+                pj = json.loads(rec.plan_json)
+                if isinstance(pj, dict):
+                    hit = _path_matches_suffix(pj.get("target_path")) or _path_matches_suffix(pj.get("dest_path"))
+            except (ValueError, TypeError):
+                hit = False
+        if hit:
+            matched_ids.append(int(rec.id))
+
+    if not matched_ids:
+        return 0
+    res_mfr = db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.id.in_(matched_ids)))
+    return int(res_mfr.rowcount or len(matched_ids))
+
+
+def _resolve_drive_path_checked(
+    db: Session,
+    work_rel_parts: tuple[str, ...],
+) -> tuple[str | None, str | None, str | None]:
+    """用 lsdir 缓存把「分类/子类/作品」翻译成唯一网盘绝对路径 + 账号名；跨账号/多路径命中 >1 条触发歧义保护。"""
     if not work_rel_parts:
-        return None
+        return None, None, None
     suffix = "/" + "/".join(work_rel_parts)
     escaped_suffix = _escape_like(suffix)
     rows = db.execute(
@@ -175,15 +360,34 @@ def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[s
             DriveAccountLsdirCache.is_dir.is_(True),
             DriveAccountLsdirCache.full_path.like("%" + escaped_suffix, escape="\\"),
         )
-        .limit(10)
+        .limit(20)
     ).scalars().all()
-    row = next((r for r in rows if str(r.full_path or "").endswith(suffix)), None)
-    if row is None:
-        return None
+
+    exact: dict[tuple[int, str], DriveAccountLsdirCache] = {}
+    for r in rows:
+        fp = str(r.full_path or "")
+        if fp == suffix or fp.endswith(suffix):
+            exact[(int(r.account_id), fp)] = r
+    if not exact:
+        return None, None, None
+    if len(exact) > 1:
+        return (
+            None,
+            None,
+            f"跨账号或多目录命中 {len(exact)} 条同名路径（{suffix}），触发歧义保护已安全跳过网盘删除",
+        )
+    row = next(iter(exact.values()))
     account = db.execute(select(DriveAccount).where(DriveAccount.id == int(row.account_id))).scalars().first()
     if account is None:
-        return None
-    return str(row.full_path), str(account.name)
+        return None, None, None
+    return str(row.full_path), str(account.name), None
+
+
+def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[str, str] | None:
+    drive_path, account_name, _ambig = _resolve_drive_path_checked(db, work_rel_parts)
+    if drive_path and account_name:
+        return drive_path, account_name
+    return None
 
 
 def _debounced(key: str, window: int) -> bool:
@@ -239,31 +443,41 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
     name = str(item.get("FileName") or (raw_path.rsplit("/", 1)[-1] if raw_path else "") or "").strip()
 
     cfg_strm = load_effective_strm_config(db)
-    root = Path(str(cfg_strm.get("strm_root_dir") or "/strm"))
+    root = Path(str(cfg.get("strm_root_override") or cfg_strm.get("strm_root_dir") or "/strm"))
 
-    strm_path = _find_strm_for_name(root, name) if name else None
+    strm_path, strm_ambig_reason = _find_strm_for_event(
+        root,
+        raw_path=raw_path,
+        name=name,
+        path_mappings=cfg.get("path_mappings") if isinstance(cfg.get("path_mappings"), list) else None,
+    )
     mode = str(cfg.get("mode") or "clean_cache_only").strip().lower()
     dry_run = bool(cfg.get("dry_run", True))
 
+    if strm_ambig_reason:
+        _record_last_event(event=event, action="skipped", detail=strm_ambig_reason)
+        return {
+            "ok": True,
+            "action": "skipped",
+            "mode": mode,
+            "reason": strm_ambig_reason,
+            "cleaned_scrape": 0,
+            "cleaned_records": 0,
+        }
+
     if strm_path is None:
-        # 文件已不在 → 绝不删网盘（安全护栏），但同步清理可能残留的刮削索引与历史台账
+        # 文件已不在 → 绝不删网盘（安全护栏），但按精确多级路径后缀同步清理残留刮削索引与历史台账
         cleaned_scrape = 0
         cleaned_records = 0
         if not dry_run:
             try:
                 cleaned_scrape = prune_dead_strm_scrape_items(db, strm_root=root)
-                stem = Path(name).stem if name else ""
-                if stem and len(stem) >= 2:
-                    esc = _escape_like(stem)
-                    res_mfr = db.execute(
-                        delete(MonitorFileRecord).where(
-                            or_(
-                                MonitorFileRecord.rel_path.like(f"%{esc}%", escape="\\"),
-                                MonitorFileRecord.plan_json.like(f"%{esc}%", escape="\\"),
-                            )
-                        )
-                    )
-                    cleaned_records = int(res_mfr.rowcount or 0)
+                cleaned_records = _cleanup_matching_monitor_records(
+                    db,
+                    root=root,
+                    strm_path=None,
+                    raw_path=raw_path,
+                )
                 if cleaned_scrape or cleaned_records:
                     db.commit()
             except Exception as exc:
@@ -308,18 +522,12 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
             except OSError as exc:
                 logger.debug("emby_webhook remove local strm failed: %s", exc)
             cleaned_scrape = prune_dead_strm_scrape_items(db, strm_root=root)
-            stem = strm_path.stem
-            if stem and len(stem) >= 2:
-                esc = _escape_like(stem)
-                res_mfr = db.execute(
-                    delete(MonitorFileRecord).where(
-                        or_(
-                            MonitorFileRecord.rel_path.like(f"%{esc}%", escape="\\"),
-                            MonitorFileRecord.plan_json.like(f"%{esc}%", escape="\\"),
-                        )
-                    )
-                )
-                cleaned_records = int(res_mfr.rowcount or 0)
+            cleaned_records = _cleanup_matching_monitor_records(
+                db,
+                root=root,
+                strm_path=strm_path,
+                raw_path=raw_path,
+            )
             db.commit()
         msg = (
             f"Emby 删除仅清本地同步（{'预演' if dry_run else '已执行'}）：{strm_path.name}，"
@@ -337,8 +545,16 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
             "message": msg,
         }
 
-    resolved = _resolve_drive_path(db, work_rel_parts)
-    if resolved is None:
+    drive_path, account_name, ambig_reason = _resolve_drive_path_checked(db, work_rel_parts)
+    if ambig_reason:
+        _record_last_event(event=event, action="skipped", detail=ambig_reason)
+        return {
+            "ok": True,
+            "action": "skipped",
+            "mode": mode,
+            "reason": ambig_reason,
+        }
+    if not drive_path or not account_name:
         reason = f"缓存里找不到网盘路径（{'/'.join(work_rel_parts)}），请先刷新 lsdir 缓存"
         _record_last_event(event=event, action="skipped", detail=reason)
         return {
@@ -346,7 +562,6 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
             "action": "skipped",
             "reason": reason,
         }
-    drive_path, account_name = resolved
 
     if _debounced(drive_path, int(cfg.get("debounce_seconds") or 0)):
         return {"ok": True, "action": "debounced", "reason": f"{drive_path} 在去抖窗口内已处理过", "work_path": drive_path}

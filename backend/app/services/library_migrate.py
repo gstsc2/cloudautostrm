@@ -33,7 +33,7 @@ from app.db.session import SessionLocal
 from app.models.drive_account import DriveAccount
 from app.models.media_post import ExternalMediaTarget
 from app.models.operation_log import OperationLog
-from app.services import cloud115_upload, cloud189_upload
+from app.services import cloud115_upload, cloud139_upload, cloud189_upload
 from app.services.account_resolver import resolve_write_adapter
 from app.services.dl302_settings import extract_dl302_cache_base_paths
 from app.services.dl302_strm import _DRIVE_TYPE_ROUTE_MAP, _iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
@@ -50,7 +50,7 @@ DL2_DRIVE_SEGMENTS = {
     "cloud189": "189",
     "115": "115",
 }
-NATIVE_SUPPORTED_DST_DRIVES = ("cloud189", "115")
+NATIVE_SUPPORTED_DST_DRIVES = ("cloud189", "115", "cloud139")
 VALID_BACKENDS = {"native", "dl302"}
 _NATIVE_LOCK = threading.Lock()
 _NATIVE_CANCEL_EVENTS: dict[int, threading.Event] = {}
@@ -694,6 +694,15 @@ def _run_native_migrate_job(
                                 src_row, src_adapter, full_path=_fp, fid=_fid, start=s, end=e
                             ),
                         )
+                    elif dst_drive_type == "cloud139" and cached_hashes.sha256:
+                        r_res = cloud139_upload.rapid_upload_file(
+                            dst_adapter,
+                            parent_folder_id=parent_fid,
+                            file_name=file_name,
+                            file_size=cached_hashes.size or size,
+                            file_sha256=cached_hashes.sha256,
+                            overwrite=overwrite,
+                        )
                     else:
                         r_res = {"matched": False}
                     if r_res.get("matched"):
@@ -737,6 +746,33 @@ def _run_native_migrate_job(
                                 r.close()
                             except Exception as close_exc:
                                 logger.debug("migrate close 115 source stream failed: %s", close_exc)
+                elif dst_drive_type == "cloud139":
+                    open_responses_139: list[requests.Response] = []
+
+                    def _reopen_stream_139(_fp: str = full_src, _fid: str = fid):
+                        r = _open_source_stream(src_row, src_adapter, full_path=_fp, fid=_fid)
+                        open_responses_139.append(r)
+                        return r.iter_content(chunk_size=1024 * 1024)
+
+                    try:
+                        cloud139_upload.upload_stream(
+                            dst_adapter,
+                            parent_folder_id=parent_fid,
+                            file_name=file_name,
+                            file_size=int(size or 0),
+                            stream=None,
+                            file_sha256=str(getattr(cached_hashes, "sha256", "") or ""),
+                            stream_reopener=_reopen_stream_139,
+                            overwrite=overwrite,
+                            cancel_event=cancel_event,
+                            progress_cb=_on_progress,
+                        )
+                    finally:
+                        for r in open_responses_139:
+                            try:
+                                r.close()
+                            except Exception as close_exc:
+                                logger.debug("migrate close 139 source stream failed: %s", close_exc)
                 else:
                     resp = _open_source_stream(src_row, src_adapter, full_path=full_src, fid=fid)
                     try:
@@ -779,7 +815,11 @@ def _run_native_migrate_job(
         detail["stage"] = "done"
         summary = f"自研搬运完成：{done_items}/{total_items} 个文件，{done_bytes_base / 1024**3:.2f} GiB"
         _update_job(db, job_id, status="success", detail=detail, summary=summary, finished=True)
-    except (cloud189_upload.Cloud189UploadCancelled, cloud115_upload.Cloud115UploadCancelled):
+    except (
+        cloud189_upload.Cloud189UploadCancelled,
+        cloud115_upload.Cloud115UploadCancelled,
+        cloud139_upload.Cloud139UploadCancelled,
+    ):
         row = db.get(OperationLog, job_id)
         if row is not None and str(row.status or "") != "cancelled":
             detail = _job_detail(row)
@@ -858,7 +898,7 @@ def submit(
         if dst_drive_type not in NATIVE_SUPPORTED_DST_DRIVES and not same_account_can_move:
             raise bad_request(
                 "MIGRATE_BACKEND_UNSUPPORTED",
-                f"native 自研跨盘搬运当前仅支持目标为天翼云盘（cloud189）、115 网盘（115）或同账号内整理，当前目标为 {dst_drive_type or '未知'}",
+                f"native 自研跨盘搬运当前支持目标为天翼云盘（cloud189）、115 网盘（115）、移动 139（cloud139）或同账号内整理，当前目标为 {dst_drive_type or '未知'}",
             )
 
     files_for_native: list[dict[str, Any]] = []

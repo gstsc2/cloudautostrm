@@ -5,6 +5,39 @@
 
 ---
 
+## [v2.41.0] - 2026-12-04（安全审计 4 Blocker + 6 Major 全面闭环 + 移动 139 原生流式上传器 + 跨盘同步互通矩阵/OpenList 收拢/防呆 + 顶栏图标精简，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `438` 路由零破坏；`swallow_baseline.json` 由 `218` 永久下锁至 `174`）。
+>
+> **一、安全与核心缺陷全面闭环（`v2.40.1` 审计 4 Blocker + 6 Major 清零）**：
+> 1. **[Blocker-1] AI 生插件禁主进程执行 + AST 模块白名单**：[custom_plugins.py](./backend/app/services/custom_plugins.py) 将 `_scan_ast_security()` 改为严格允许导入白名单，明确禁止 `app.*`/`builtins`/`os`/`sys`/`asyncio`/`posix`/`nt`/`shutil`/`pathlib`，拦截全部双下划线属性、危险反射内建（`__builtins__`/`__import__`/`getattr`/`setattr`/`delattr`/`vars`/`globals`/`locals`/`open`/`type`）与无退出条件死循环；[plugin_hub.py](./backend/app/services/plugin_hub.py) `_sandbox_dry_run_code()` 改为纯静态 AST 结构与安全预检，严禁在主 FastAPI 进程自动执行未审 LLM 源码；
+> 2. **[Blocker-2] 插件市场防 SSRF / OOM / 低权越权**：[routes/plugins.py](./backend/app/api/routes/plugins.py) 将 `POST /api/plugins/market/preview` 升级为 `PLUGIN_WRITE` + 超管校验 + 频控；[plugin_hub.py](./backend/app/services/plugin_hub.py) 封装 `_safe_fetch_text()`（`allow_redirects=False` 手动最多跟 3 跳并逐跳复验 `validate_outbound_url(..., allow_private_networks=False, allow_loopback=False, resolve_dns=True)`、`stream=True` 硬限体积、`UnicodeDecodeError` 转 400 `PLUGIN_INVALID_ENCODING`、读配置后释放只读会话不跨长外网 I/O）；
+> 3. **[Blocker-3] 四层媒体异步同步修复 + 事务后置**：[media_sync_hooks.py](./backend/app/services/media_sync_hooks.py) 修正 `max_concurrency=1` 并从 dict 快照提取 `job_id`、改用 `session_scope(bind=bind, auto_commit=False)`、提交异常记 warning 并返回 `ok=False`（消除生产 100% 死代码伪绿）；[routes/organize_hub.py](./backend/app/api/routes/organize_hub.py) 将全部 `sync_after_storage_mutation()` 移至 `db.commit()` 之后触发；
+> 4. **[Blocker-4] 三档删剧与 Emby 删除 Webhook 防跨作品/全库误删**：[organize_records.py](./backend/app/services/organize_records.py) `_find_matching_strm_files()` 改为多级相对路径后缀（`Season xx` 目录强制 ≥3 段 `作品/季/文件`）与 `.strm` 解码 URL 精确核对，严禁凭裸 `stem` 误删其他作品；[emby_webhook.py](./backend/app/services/emby_webhook.py) 优先按 `Item.Path` 映射与多级后缀定位 `.strm`，命中 >1 条 `.strm` 或跨账号命中 >1 条网盘目录一律触发歧义保护安全跳过，并彻底废除 `LIKE %stem%` 宽泛清表；
+> 5. **[Major-1] 全 8 网盘视频头嗅探与 AI 看图识片修复 + CLI/ffmpeg 安全**：[routes/monitor_organize.py](./backend/app/api/routes/monitor_organize.py) 通过 `source.account_name` 查 `DriveAccount` 传入真实 `account_id`/`drive_type` 并复验本地白名单；[media_probe.py](./backend/app/services/monitor_organize/media_probe.py) 改读 `DirectLink.upstream_headers`、`mkvinfo`/`exiftool` 补 `--`、`ffmpeg` 强制 `-protocol_whitelist`（远端 `http,https,tcp,tls,crypto` / 本地 `file`）、Range 拉头逐跳 SSRF 校验与异常脱敏；
+> 6. **[Major-2] 删盘真实计数 + 审计留痕 + 本地安全边界**：[file_manager.py](./backend/app/services/file_manager.py) 与 [organize_records.py](./backend/app/services/organize_records.py) 改读 `trashed_count`（彻底杜绝 `or len(paths)` 伪绿）、按 `source_id` 隔离删台账、单层刷新消失目录递归清子孙缓存、LIKE 通配符转义、`_LAST_CLOUD_SEARCH_AT` 加锁上限、本地 rename 拦截 `root` 与覆盖、本地 delete 软链仅 `unlink` 不穿透 `rmtree`；[routes/organize_hub.py](./backend/app/api/routes/organize_hub.py) 修正 `user.user.username` 并为全部写/删路由补齐 `audit.write_audit_log()`；
+> 7. **[Major-3~6] 通知模板 / 8097 反代 / 跨账号台账 / 同步删源防自毁**：[notifications/sender.py](./backend/app/services/notifications/sender.py) 废除 `str.format()` 改为纯正则字面量替换彻底堵死属性遍历与超宽填充 DoS；[dl2_redirect.py](./backend/app/services/dl2_redirect.py) 抽出 `resolve_effective_quark_quality` / `is_streaming_direct_link` 同步至 [dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py)；[library_episode_dedup.py](./backend/app/services/library_episode_dedup.py) 补 `ORDER BY id DESC` 且 [emby_drift.py](./backend/app/services/emby_drift.py) 保护跨账号已入库台账；[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 与 [sync_executor.py](./backend/app/extensions/runtime/sync_executor.py) 增加同账号同路径删源防自毁护栏、核验 `trashed_count > 0` 并对不支持的 `force_wash_md5` 明确日志提示。
+>
+> **二、跨盘/本地同步方案 B：移动 139 原生流式上传器 + 互通矩阵 + OpenList 收拢 + 防呆（第 19 项）**：
+> 1. **移动 139 原生流式上传器**：新增 [cloud139_upload.py](./backend/app/services/cloud139_upload.py)（严格对齐 OpenList `139` `personal_new` 协议：`/hcy/file/create` 分片规划 `<=30 GiB` 100 MiB / `>30 GiB` 512 MiB 与秒传判定 → `SpooledTemporaryFile` 有界内存流式 `PUT` + 403 `RequestExpired` 自动 `/hcy/file/getUploadUrl` 续签 + 实时进度/取消 → `/hcy/file/complete` 合并），在 [sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 与 [library_migrate.py](./backend/app/services/library_migrate.py) 全面开放 `115 / 夸克 / UC / 天翼 / 光鸭 → 移动 139` 免 OpenList 原生直传（支持删源 / `.iso` 假后缀 / 强制洗码）；[sync_tasks.py](./backend/app/services/sync_tasks.py) 与执行器对 `local ↔ netdisk` 返回清晰 `400 SYNC_BACKEND_UNAVAILABLE`；
+> 2. **互通支持矩阵 + OpenList 配置收拢 + 抽屉防呆**：[SyncPage.vue](./frontend/src/pages/SyncPage.vue) 新增可折叠「谁和谁能同步 · 互通支持矩阵」白卡与右上角带状态圆点的 `OpenList 配置` 弹窗；[NetworkAndConnectionsSection.vue](./frontend/src/components/business/settings/system/NetworkAndConnectionsSection.vue) 与 [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 移除孤立 OpenList 面板并平滑重定向至 `/sync?openlist=1`；[CreateSyncSheet.vue](./frontend/src/components/business/sync/CreateSyncSheet.vue) 默认改为 `netdisk → netdisk` 并提供实时组合防呆提示与一键配置 OpenList 入口。
+>
+> **三、顶栏图标冲突精简 & 系统设置全宽 12 栅格分栏合理化**：
+> - [Header.vue](./frontend/src/components/layout/Header.vue) 移除独立的 `⌘ ⌘K` 按钮（保留全站 `Ctrl+K` / `⌘K` 快捷键），在 [HeaderShortcutsPopover.vue](./frontend/src/components/layout/HeaderShortcutsPopover.vue) 底部内置「`⌘K 搜索全部功能与设置 →`」，顶栏右侧收敛为极简 4 项；
+> - **系统设置全宽合理分栏**：彻底清理 [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue)、[ResourceSearchSection.vue](./frontend/src/components/business/settings/system/ResourceSearchSection.vue)、[TmdbSection.vue](./frontend/src/components/business/settings/system/TmdbSection.vue)、[AiConfigSection.vue](./frontend/src/components/business/monitor/AiConfigSection.vue)、[OutboundProxySection.vue](./frontend/src/components/business/settings/system/OutboundProxySection.vue)、[LoginBackgroundSection.vue](./frontend/src/components/business/settings/system/LoginBackgroundSection.vue) 与 [MagicRegexSection.vue](./frontend/src/components/business/settings/system/MagicRegexSection.vue) 遗留的窄居中列（`max-w-3xl`/`4xl`/`5xl`），全面升级为 `1440px` 全宽 12 栅格 / 双列平衡分布；其中「播放与 302」重构为统一顶栏 + 4 分区（`302 路由与加速` 左 7 网盘开关与播放加速 + 右 5 多账号选路与 Token 健康表、`夸克转码策略` 左 7 播放模式 + 右 5 取链与传输、`CAS 秒传 [进阶]` 全宽 3 列、`播放器反代 [进阶]` 左 7 目标 + 右 5 全局 CIDR），大幅压缩垂直滚动并彻底消除底部进阶引擎不可见与宽屏大留白。
+>
+> **四、验证基线**：新增 [test_v2410_security_and_cloud139.py](./backend/tests/test_v2410_security_and_cloud139.py) 全覆盖 4 Blocker + 6 Major + 移动 139 分片/流式洗码/续签与端点防呆；10 套定向 pytest 全部 `68/68` 通过，5 道静态门禁 0 报错（`SWALLOW_BASELINE_OK baseline=174 current=174 new=0`、`CROSS_MODULE_CALLS_OK issues=0`、`ARCHITECTURE_BOUNDS_OK totals=0`、`ERROR_CATALOG_OK missing=0`、`F823_F821_STATIC_CHECK_OK`），`corepack pnpm build` 0 报错。
+
+---
+
+## [v2.40.2] - 2026-12-04（修复设置页「进阶引擎（CAS 秒传 / 播放器反代）」展开位置错位导致不可见的 Bug，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `438` 路由零变更）。
+>
+> 1. **修复「播放与 302 策略 → 进阶引擎（CAS 秒传 / 播放器反代）」展开看不见内容**：[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 原将 `CAS 管理` 与 `反代设置` 两个面板排在 `302 设置与播放加速` 区块上方，导致滚动到底部点击折叠面板后内容在屏幕上方 1000px 处展开、底部看起来空白；现移至「进阶引擎」折叠栏正下方并限定仅在 `dl302` 子 Tab 激活时显示（切到「播放质量 / 播放遥测」时自动收起不串页）。
+
+---
+
 ## [v2.40.1] - 2026-12-04（跨盘同步弹窗结构化运行摘要条 + 片名纠正左侧白卡边框 + 首页自定义按钮暖金激活态与层级修复 + 顶栏移除冗余日志图标，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `438` 路由零变更）。

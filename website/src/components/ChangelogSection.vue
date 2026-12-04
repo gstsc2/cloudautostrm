@@ -6,6 +6,24 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.41.0',
+    tag: '安全审计 4+6 闭环 · 移动 139 原生流式上传 · 全宽 12 栅格设置',
+    title: '安全审计 4 Blocker + 6 Major 全面闭环 + 移动 139 原生流式上传器 + 跨盘同步互通矩阵/OpenList 收拢/防呆 + 顶栏与系统设置全宽 12 栅格分栏合理化（零新迁移）',
+    highlights: [
+      '4 Blocker + 6 Major 安全与缺陷清零：AI 生插件禁主进程自动执行并收敛为严格 AST 导入白名单；插件市场预览升为 PLUGIN_WRITE + 超管 + SSRF 逐跳阻断 + OOM 体积硬限；media_sync_hooks 修复并发/事务后置；三档删剧与 Emby Webhook 废除宽泛 LIKE/stem 匹配，改多级路径+URL 精确校验与歧义保护；修复全 8 盘头嗅探/AI 看图与 ffmpeg 白名单、真实 trashed_count 与删源防自毁、通知废除 str.format 堵死遍历 DoS',
+      '移动 139 原生流式上传器 & 同步矩阵防呆：新增 cloud139_upload.py 对齐 OpenList 139 personal_new 协议（分片规划/Spooled 流式 PUT/403 续签/合并），开放 115/夸克/UC/天翼/光鸭 → 移动 139 免 OpenList 直传（支持删源/.iso/洗码）；SyncPage 新增「互通支持矩阵」白卡与右上角 OpenList 弹窗，CreateSyncSheet 默认网盘↔网盘并实时组合防呆',
+      '顶栏精简 & 系统设置 12 栅格分栏：Header 收敛冗余 ⌘K 按钮至「捷径」浮层底部；Dl302Section/ResourceSearch/Tmdb/AiConfig/OutboundProxy/LoginBackground/MagicRegex 升级 1440px 全宽双栏分栏；68/68 定向回归与 5 道门禁全绿，swallow_baseline 下锁至 174',
+    ],
+  },
+  {
+    version: 'v2.40.2',
+    tag: '修复设置页「进阶引擎（CAS / 反代）」折叠展开位置错位',
+    title: '修复设置页「播放与 302 策略 → 进阶引擎（CAS 秒传 / 播放器反代）」展开位置错位导致不可见的 Bug（零新迁移）',
+    highlights: [
+      'Dl302Section.vue 将 CAS 管理与反代设置面板移至「进阶引擎」折叠栏正下方并限定仅在 dl302 子 Tab 激活时显示，切页签自动收起不串页',
+    ],
+  },
+  {
     version: 'v2.40.1',
     tag: '同步运行结构化摘要条 · 白卡边框与暖金按钮 · 顶栏精简',
     title: '跨盘同步弹窗结构化运行摘要条 + 片名纠正左侧白卡边框 + 首页自定义按钮暖金激活态与层级修复 + 顶栏移除冗余日志图标（零新迁移）',
@@ -441,7 +459,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.40.1）
+                更新记录（最新 v2.41.0）
               </h2>
             </div>
             <button

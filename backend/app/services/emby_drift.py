@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -277,22 +278,30 @@ def reconcile_emby_drift(db: Session, *, action: str = "refresh_emby", trigger: 
         acc_map = {str(a.name or "").strip(): int(a.id) for a in db.execute(select(DriveAccount)).scalars().all()}
         cache_aids = set(int(x) for x in db.execute(select(DriveAccountLsdirCache.account_id).distinct()).scalars().all())
         cached_paths: dict[int, set[str]] = {aid: set() for aid in cache_aids}
+        all_cached_paths: set[str] = set()
         if cache_aids:
             for r_aid, r_fp in db.execute(
                 select(DriveAccountLsdirCache.account_id, DriveAccountLsdirCache.full_path).where(
                     DriveAccountLsdirCache.is_dir.is_(False)
                 )
             ).all():
-                norm = "/" + str(r_fp or "").replace("\\", "/").strip("/")
-                cached_paths.setdefault(int(r_aid), set()).add(norm.lower())
+                norm = ("/" + str(r_fp or "").replace("\\", "/").strip("/")).lower()
+                cached_paths.setdefault(int(r_aid), set()).add(norm)
+                all_cached_paths.add(norm)
 
         stale_mfr_ids: list[int] = []
         mrows = db.execute(
-            select(MonitorFileRecord.id, MonitorFileRecord.dest_path, MonitorSource.source_type, MonitorSource.account_name)
+            select(
+                MonitorFileRecord.id,
+                MonitorFileRecord.dest_path,
+                MonitorFileRecord.plan_json,
+                MonitorSource.source_type,
+                MonitorSource.account_name,
+            )
             .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
             .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
         ).all()
-        for mid, dp, stype, aname in mrows:
+        for mid, dp, pjson, stype, aname in mrows:
             tp = str(dp or "").strip()
             if not tp:
                 continue
@@ -300,10 +309,21 @@ def reconcile_emby_drift(db: Session, *, action: str = "refresh_emby", trigger: 
                 if not Path(tp).is_file():
                     stale_mfr_ids.append(int(mid))
             else:
-                aid = acc_map.get(str(aname or "").strip())
+                # 优先取 plan_json 中记录的实际目标账号，避免跨账号整理时误按源账号缓存删掉有效台账
+                target_acc_name = ""
+                if pjson:
+                    try:
+                        pj = json.loads(pjson)
+                        if isinstance(pj, dict):
+                            target_acc_name = str(pj.get("target_account_name") or pj.get("target_account") or "").strip()
+                    except (ValueError, TypeError):
+                        target_acc_name = ""
+                eff_acc_name = target_acc_name or str(aname or "").strip()
+                aid = acc_map.get(eff_acc_name) if eff_acc_name else None
                 if aid is not None and aid in cache_aids:
                     norm = ("/" + tp.replace("\\", "/").strip("/")).lower()
-                    if norm not in cached_paths.get(aid, set()):
+                    # 若在目标/源账号缓存中不存在，但仍在其他任意已缓存账号中存在（跨账号落盘），保护不误删
+                    if norm not in cached_paths.get(aid, set()) and norm not in all_cached_paths:
                         stale_mfr_ids.append(int(mid))
 
         pruned_mfr = 0

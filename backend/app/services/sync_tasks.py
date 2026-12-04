@@ -138,7 +138,12 @@ def _validate_endpoint(db: Session, tp: str, path: str, account_id: Any = None, 
 def _validate_endpoint_combo(source_type: str, target_type: str) -> None:
     kinds = {str(source_type or ""), str(target_type or "")}
     if "netdisk" in kinds and "openlist" in kinds:
-        raise bad_request("SYNC_ENDPOINT_COMBO_INVALID", "暂不支持网盘与 OpenList 混合同步")
+        raise bad_request("SYNC_ENDPOINT_COMBO_INVALID", "暂不支持网盘与 OpenList 混合同步，请将两端统一为「网盘→网盘」或「OpenList↔OpenList」")
+    if "local" in kinds and "netdisk" in kinds:
+        raise bad_request(
+            "SYNC_BACKEND_UNAVAILABLE",
+            "暂不支持「本地 ↔ 原生网盘」直连同步；如需本地与网盘互传，请将网盘端改选为「OpenList」并在同步页右上角配置 OpenList 地址",
+        )
 
 
 def list_sync_tasks(db: Session) -> list[SyncTask]:

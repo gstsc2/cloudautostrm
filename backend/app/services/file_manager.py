@@ -7,6 +7,7 @@ import fnmatch
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -33,9 +34,15 @@ from app.services.organize_records import invalidate_lsdir_cache_for_paths
 
 logger = logging.getLogger(__name__)
 
-# 云端实时搜索冷却（防频繁触发网盘风控/验证码）：同账号 5 秒冷却
+# 云端实时搜索冷却（防频繁触发网盘风控/验证码）：同账号 5 秒冷却，带线程锁与容量上限
 _CLOUD_SEARCH_COOLDOWN_SEC = 5.0
+_CLOUD_SEARCH_LOCK = threading.RLock()
 _LAST_CLOUD_SEARCH_AT: dict[int, float] = {}
+_MAX_CLOUD_SEARCH_ENTRIES = 512
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _to_utc_iso(dt: datetime | None) -> str | None:
@@ -219,11 +226,12 @@ def _browse_local_dir(root_path: str, req_path: str) -> dict[str, Any]:
 def _cache_rows_for_dir(db: Session, account_id: int, dir_path: str) -> tuple[list[dict[str, Any]], datetime | None]:
     norm = _norm_cloud_path(dir_path)
     prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+    escaped_prefix = _escape_like(prefix)
     rows = (
         db.execute(
             select(DriveAccountLsdirCache).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.full_path.like(prefix + "%"),
+                DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
             )
         )
         .scalars()
@@ -272,12 +280,13 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
     now = datetime.now(timezone.utc)
     prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
 
-    # 先清理该层旧的直接子项缓存（不误删深层已缓存子树，仅把本层已消失的幽灵剔除）
+    # 先清理该层旧的直接子项缓存（不误删深层已缓存子树，仅把本层已消失的幽灵及其子孙剔除）
+    escaped_prefix = _escape_like(prefix)
     existing_rows = (
         db.execute(
             select(DriveAccountLsdirCache).where(
                 DriveAccountLsdirCache.account_id == int(acc.id),
-                DriveAccountLsdirCache.full_path.like(prefix + "%"),
+                DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
             )
         )
         .scalars()
@@ -338,10 +347,15 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
             }
         )
 
-    # 剔除本层已在云端消失的幽灵行
+    # 剔除本层已在云端消失的幽灵行；若消失项是目录则递归清理其全部子孙缓存
+    stale_dir_paths: list[str] = []
     for stale_path, stale_row in direct_by_path.items():
         if stale_path not in live_paths:
+            if bool(stale_row.is_dir):
+                stale_dir_paths.append(stale_path)
             db.delete(stale_row)
+    if stale_dir_paths:
+        invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=stale_dir_paths)
     db.flush()
 
     items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
@@ -451,11 +465,20 @@ def search_storage_files(
         if len(query.replace("*", "").replace("?", "")) < 2:
             raise bad_request("VALIDATION_ERROR", "云端实时搜索至少需要输入 2 个有效字符，避免触发网盘风控")
         now_mono = time.monotonic()
-        last_t = _LAST_CLOUD_SEARCH_AT.get(int(acc.id), 0.0)
-        if now_mono - last_t < _CLOUD_SEARCH_COOLDOWN_SEC:
-            wait_s = int(_CLOUD_SEARCH_COOLDOWN_SEC - (now_mono - last_t)) + 1
-            raise bad_request("FILE_MANAGER_SEARCH_COOLDOWN", f"云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）")
-        _LAST_CLOUD_SEARCH_AT[int(acc.id)] = now_mono
+        with _CLOUD_SEARCH_LOCK:
+            last_t = _LAST_CLOUD_SEARCH_AT.get(int(acc.id), 0.0)
+            if now_mono - last_t < _CLOUD_SEARCH_COOLDOWN_SEC:
+                wait_s = int(_CLOUD_SEARCH_COOLDOWN_SEC - (now_mono - last_t)) + 1
+                raise bad_request("FILE_MANAGER_SEARCH_COOLDOWN", f"云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）")
+            _LAST_CLOUD_SEARCH_AT[int(acc.id)] = now_mono
+            if len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
+                cutoff = now_mono - max(_CLOUD_SEARCH_COOLDOWN_SEC * 12, 300.0)
+                for k, ts in list(_LAST_CLOUD_SEARCH_AT.items()):
+                    if ts < cutoff:
+                        _LAST_CLOUD_SEARCH_AT.pop(k, None)
+                while len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
+                    oldest_k = min(_LAST_CLOUD_SEARCH_AT, key=_LAST_CLOUD_SEARCH_AT.get)  # type: ignore[arg-type]
+                    _LAST_CLOUD_SEARCH_AT.pop(oldest_k, None)
 
         adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
         search_fn = getattr(adapter, "search_files", None) or getattr(adapter, "search", None)
@@ -487,9 +510,10 @@ def search_storage_files(
 
     # 默认 0 风险：在本地 lsdir_cache 毫秒检索
     prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+    escaped_prefix = _escape_like(prefix)
     stmt = select(DriveAccountLsdirCache).where(
         DriveAccountLsdirCache.account_id == int(acc.id),
-        DriveAccountLsdirCache.full_path.like(prefix + "%"),
+        DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
     )
     rows = db.execute(stmt).scalars().all()
     cache_hits: list[dict[str, Any]] = []
@@ -559,6 +583,7 @@ def rename_in_storage(
     path: str,
     fid: str = "",
     new_name: str,
+    defer_media_sync: bool = False,
 ) -> dict[str, Any]:
     clean_name = str(new_name or "").strip().strip("/\\")
     if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
@@ -566,15 +591,23 @@ def rename_in_storage(
     src = _resolve_source(db, source_key)
     if src["storage_kind"] == "local":
         root = Path(src["root_path"]).resolve()
-        target = Path(path).resolve()
+        raw_target = Path(path)
+        target = raw_target.resolve()
         try:
             target.relative_to(root)
+            raw_target.parent.resolve().relative_to(root)
         except ValueError as exc:
             raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "路径超出授权本地媒体目录") from exc
-        if not target.exists():
+        if target == root:
+            raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "禁止重命名授权根目录本身")
+        if not raw_target.exists() and not raw_target.is_symlink():
             raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "文件或目录不存在")
-        dst = target.with_name(clean_name)
-        target.rename(dst)
+        dst = raw_target.with_name(clean_name)
+        if dst == raw_target:
+            return {"ok": True, "path": str(dst)}
+        if dst.exists() or dst.is_symlink():
+            raise bad_request("VALIDATION_ERROR", f"目标名称已存在，禁止覆盖：{clean_name}")
+        raw_target.rename(dst)
         return {"ok": True, "path": str(dst)}
 
     acc = db.get(DriveAccount, int(src["account_id"]))
@@ -592,17 +625,21 @@ def rename_in_storage(
     parent = norm.rsplit("/", 1)[0] or "/"
     new_path = f"/{clean_name}" if parent == "/" else f"{parent}/{clean_name}"
     invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm, new_path])
-    sync_after_storage_mutation(
-        db,
-        storage_kind="cloud",
-        account_id=acc_id,
-        touched_paths=[norm, new_path],
-        trigger="file_manager.rename",
-        rebuild_strm=True,
-        refresh_media=True,
-    )
+    pending_sync = {
+        "storage_kind": "cloud",
+        "account_id": acc_id,
+        "touched_paths": [norm, new_path],
+        "trigger": "file_manager.rename",
+        "rebuild_strm": True,
+        "refresh_media": True,
+    }
+    if not defer_media_sync:
+        sync_after_storage_mutation(db, **pending_sync)
     db.flush()
-    return {"ok": True, "path": new_path}
+    out: dict[str, Any] = {"ok": True, "path": new_path}
+    if defer_media_sync:
+        out["_media_sync_payload"] = pending_sync
+    return out
 
 
 def evict_ghost_cache_entry(db: Session, *, source_key: str, path: str) -> dict[str, Any]:
@@ -623,7 +660,7 @@ def preview_storage_delete(
     mode: str = "record_and_media",
 ) -> dict[str, Any]:
     """文件管理多选删除影响面预览（复用三档彻底清理语义）。"""
-    from app.services.organize_records import _find_matching_strm_files, _find_related_drama_tasks
+    from app.services.organize_records import find_matching_strm_files, find_related_drama_tasks
 
     src = _resolve_source(db, source_key)
     if not items:
@@ -642,6 +679,10 @@ def preview_storage_delete(
                 "title": Path(name).stem,
                 "target_name": name,
                 "origin_name": name,
+                "target_path": p,
+                "origin_path": p,
+                "is_dir": bool(it.get("is_dir")),
+                "account_id": src.get("account_id"),
                 "tmdb_id": None,
                 "source_kind": "file",
                 "task_id": None,
@@ -652,8 +693,8 @@ def preview_storage_delete(
         else:
             local_targets.append(p)
 
-    strm_hits = _find_matching_strm_files(db, pseudo_rows) if mode == "thorough" else []
-    related_tasks = _find_related_drama_tasks(db, pseudo_rows) if mode == "thorough" else []
+    strm_hits = find_matching_strm_files(db, pseudo_rows) if mode == "thorough" else []
+    related_tasks = find_related_drama_tasks(db, pseudo_rows) if mode == "thorough" else []
     warnings: list[str] = []
     if mode == "record_and_media":
         warnings.append("将删除所选云盘/本地文件或目录，并立即清理对应缓存防止幽灵项残留。")
@@ -685,11 +726,12 @@ def execute_storage_delete(
     mode: str = "record_and_media",
     pause_related_tasks: bool = True,
     deleted_by: str = "",
+    defer_media_sync: bool = False,
 ) -> dict[str, Any]:
     """执行文件管理多选删除（支持云盘回收站/本地删除 + 立即清缓存 + 可选连根清 STRM 与暂停追剧）。"""
     import shutil
     from app.services import drive_trash, operation_logs
-    from app.services.organize_records import _find_matching_strm_files, _find_related_drama_tasks
+    from app.services.organize_records import find_matching_strm_files, find_related_drama_tasks
 
     if mode not in ("record_only", "record_and_media", "thorough"):
         raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
@@ -709,6 +751,10 @@ def execute_storage_delete(
             "title": Path(str(it.get("name") or "")).stem,
             "target_name": str(it.get("name") or ""),
             "origin_name": str(it.get("name") or ""),
+            "target_path": str(it.get("path") or ""),
+            "origin_path": str(it.get("path") or ""),
+            "is_dir": bool(it.get("is_dir")),
+            "account_id": src.get("account_id"),
             "tmdb_id": None,
             "source_kind": "file",
             "task_id": None,
@@ -724,7 +770,14 @@ def execute_storage_delete(
                 if not p_raw:
                     continue
                 try:
-                    target = Path(p_raw).resolve()
+                    raw_target = Path(p_raw)
+                    # 先校验父目录在授权根内；软链仅 unlink 软链本身，绝不穿透 rmtree 目标目录
+                    raw_target.parent.resolve().relative_to(root)
+                    if raw_target.is_symlink():
+                        raw_target.unlink()
+                        deleted_local += 1
+                        continue
+                    target = raw_target.resolve()
                     target.relative_to(root)
                     if target == root:
                         raise ValueError("禁止删除授权根目录本身")
@@ -740,6 +793,7 @@ def execute_storage_delete(
             acc_id = int(src["account_id"])
             fids = [str(it.get("fid") or "") for it in items if str(it.get("fid") or "").strip()]
             paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
+            trashed_now = 0
             try:
                 trash_res = drive_trash.trash_drive_files(
                     db,
@@ -752,17 +806,23 @@ def execute_storage_delete(
                     deleted_by=deleted_by,
                     reason=f"文件管理删除({mode})",
                 )
-                deleted_cloud += int(trash_res.get("deleted_count") or len(paths))
+                trashed_now = int((trash_res or {}).get("trashed_count") or 0)
+                deleted_cloud += trashed_now
+                if not bool((trash_res or {}).get("ok", True)) or (paths and trashed_now == 0):
+                    raw_errs = (trash_res or {}).get("errors") or []
+                    err_hint = "; ".join(str(x) for x in raw_errs[:3]) if raw_errs else "云端未命中或移入回收站返回 0"
+                    errors.append(f"删除云盘项未成功：{err_hint}")
             except Exception as exc:
                 errors.append(f"删除云盘项失败：{exc}")
-            cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
+            if trashed_now > 0:
+                cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
     elif src["storage_kind"] == "cloud" and src.get("account_id"):
         # record_only 在文件管理里等价于仅清过期缓存
         paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
         cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=int(src["account_id"]), paths=paths)
 
     if mode == "thorough":
-        for sp in _find_matching_strm_files(db, pseudo_rows):
+        for sp in find_matching_strm_files(db, pseudo_rows):
             try:
                 if sp.is_file():
                     sp.unlink()
@@ -774,7 +834,7 @@ def execute_storage_delete(
             except OSError as exc:
                 errors.append(f"清理 STRM 失败 {sp}: {exc}")
         if pause_related_tasks:
-            for task in _find_related_drama_tasks(db, pseudo_rows):
+            for task in find_related_drama_tasks(db, pseudo_rows):
                 if task.enabled:
                     task.enabled = False
                     paused_tasks.append(str(task.taskname))
@@ -792,17 +852,19 @@ def execute_storage_delete(
         detail={"errors": errors, "paused_tasks": paused_tasks},
     )
     db.flush()
+    pending_sync: dict[str, Any] | None = None
     if deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0:
-        sync_after_storage_mutation(
-            db,
-            storage_kind=str(src.get("storage_kind") or "local"),
-            account_id=int(src["account_id"]) if src.get("account_id") else None,
-            touched_paths=[str(it.get("path") or "") for it in items],
-            trigger=f"file_manager.delete_{mode}",
-            rebuild_strm=(src.get("storage_kind") == "cloud"),
-            refresh_media=True,
-        )
-    return {
+        pending_sync = {
+            "storage_kind": str(src.get("storage_kind") or "local"),
+            "account_id": int(src["account_id"]) if src.get("account_id") else None,
+            "touched_paths": [str(it.get("path") or "") for it in items],
+            "trigger": f"file_manager.delete_{mode}",
+            "rebuild_strm": (src.get("storage_kind") == "cloud"),
+            "refresh_media": True,
+        }
+        if not defer_media_sync:
+            sync_after_storage_mutation(db, **pending_sync)
+    out: dict[str, Any] = {
         "ok": len(errors) == 0,
         "mode": mode,
         "deleted_records": 0,
@@ -813,3 +875,6 @@ def execute_storage_delete(
         "paused_tasks": paused_tasks,
         "errors": errors,
     }
+    if defer_media_sync and pending_sync is not None:
+        out["_media_sync_payload"] = pending_sync
+    return out

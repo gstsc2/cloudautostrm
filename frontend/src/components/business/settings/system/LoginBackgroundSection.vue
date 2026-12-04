@@ -179,7 +179,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-6">
+  <div class="w-full space-y-5">
     <SettingCard
       title="🖼️ 登录页外观与全局背景"
       description="自定义登录页全屏背景图；默认自动展示豆瓣热门影视海报（经站内缓存代理加载，离线时自动回退纯色光晕）"
@@ -190,6 +190,8 @@ onMounted(() => {
       </div>
 
       <template v-else>
+        <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
+        <div class="space-y-4 xl:col-span-7">
         <!-- 模式选择 -->
         <div class="space-y-2">
           <div class="text-xs font-semibold text-[hsl(var(--foreground))]">背景来源模式</div>
@@ -286,8 +288,10 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- 实时缩略预览 -->
-        <div class="space-y-2">
+        </div>
+
+        <!-- 实时缩略预览（右侧常驻并排预览） -->
+        <div class="space-y-2 xl:col-span-5">
           <div class="flex items-center justify-between">
             <span class="text-xs font-semibold text-[hsl(var(--foreground))]">登录页实时效果预览</span>
             <Button
@@ -301,7 +305,7 @@ onMounted(() => {
               <ChevronRight class="ml-1 h-3.5 w-3.5" />
             </Button>
           </div>
-          <div class="relative flex h-48 items-center justify-center overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-gradient-to-br from-slate-900 via-slate-800 to-zinc-900">
+          <div class="relative flex h-64 items-center justify-center overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-gradient-to-br from-slate-900 via-slate-800 to-zinc-900">
             <img
               v-if="activePreviewItem"
               :src="activePreviewItem.url"
@@ -342,6 +346,7 @@ onMounted(() => {
           <p v-if="previewNotice && form.mode === 'douban'" class="text-[11px] text-amber-600 dark:text-amber-400">
             {{ previewNotice }}
           </p>
+        </div>
         </div>
       </template>
 

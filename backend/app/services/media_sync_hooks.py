@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.db.session import SessionLocal
+from app.db.session import session_scope
 from app.models.strm_scrape import StrmScrapeItem
 from app.services.background_jobs import background_job_manager
 from app.services.dl302_strm import load_effective_strm_config, maybe_auto_generate_dl302_strm
@@ -131,14 +131,20 @@ def sync_after_storage_mutation(
     rebuild_strm: bool = True,
     refresh_media: bool = True,
     run_sync: bool = False,
+    allow_in_pytest: bool = False,
 ) -> dict[str, Any]:
-    """存储变更后（重命名/移动/删除/直入媒体库）统一联动 STRM、刮削索引与 Emby 刷库。"""
+    """存储变更后（重命名/移动/删除/直入媒体库）统一联动 STRM、刮削索引与 Emby 刷库。
+
+    注意：调用方应在主事务 `db.commit()` 完成后再触发本函数，避免后台线程读到未提交快照或撞 SQLite 写锁。
+    """
     clean_paths = [str(p or "").strip() for p in (touched_paths or []) if str(p or "").strip()]
 
     # 先在当前会话轻量清理失效刮削索引，确保立即刷新刮削页不残留死条
     pruned_now = 0
     try:
         pruned_now = prune_dead_strm_scrape_items(db)
+        if pruned_now > 0 and not run_sync:
+            db.commit()
     except Exception as exc:
         logger.debug("sync_after_storage_mutation inline prune skipped: %s", exc)
 
@@ -155,12 +161,14 @@ def sync_after_storage_mutation(
         res["scrape_pruned"] = int(res.get("scrape_pruned") or 0) + pruned_now
         return res
 
-    # 单测环境默认不启后台异步线程访问外部网络，避免干扰隔离内存库
-    if os.getenv("PYTEST_CURRENT_TEST"):
+    # 单测环境默认不启后台异步线程访问外部网络，避免干扰隔离内存库（测试真实 submit 分支时传 allow_in_pytest=True）
+    if os.getenv("PYTEST_CURRENT_TEST") and not allow_in_pytest:
         return {"ok": True, "queued": False, "scrape_pruned": pruned_now, "trigger": trigger}
 
+    bind = db.get_bind()
+
     def _job(_ctx: Any) -> dict[str, Any]:
-        with SessionLocal() as wdb:
+        with session_scope(bind=bind, auto_commit=False) as wdb:
             return _run_sync_pipeline(
                 wdb,
                 storage_kind=storage_kind,
@@ -172,16 +180,22 @@ def sync_after_storage_mutation(
             )
 
     try:
-        job_id = background_job_manager.submit(
-            namespace="media_sync_hook",
+        snap = background_job_manager.submit(
+            "media_sync_hook",
+            _job,
             name=f"媒体状态同步:{trigger}",
-            fn=_job,
-            max_concurrent=1,
+            max_concurrency=1,
         )
+        job_id = str((snap or {}).get("job_id") or "")
         return {"ok": True, "queued": True, "job_id": job_id, "scrape_pruned": pruned_now}
     except Exception as exc:
-        logger.debug("sync_after_storage_mutation submit skipped (%s): %s", trigger, exc)
-        return {"ok": True, "queued": False, "scrape_pruned": pruned_now}
+        logger.warning("sync_after_storage_mutation submit failed (%s): %s", trigger, exc)
+        return {
+            "ok": False,
+            "queued": False,
+            "error": str(exc)[:200],
+            "scrape_pruned": pruned_now,
+        }
 
 
 __all__ = [

@@ -2642,6 +2642,44 @@ _QUARK_BOUNDED_REDIRECT_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB：夸克 CDN 实�
 _SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$", re.IGNORECASE)
 
 
+def resolve_effective_quark_quality(
+    drive_key: str,
+    playback_opts: dict[str, Any],
+    *,
+    client_ip: str | None = None,
+    explicit_quality: str | None = None,
+    force_wan: bool = False,
+) -> str:
+    """统一推导夸克画质/转码模式参数，供 `/dl2/` 路由与 8097 透明反代共用（零漂移）。"""
+    raw_q = str(explicit_quality or "").strip().lower()
+    if raw_q in {"original", "raw", "source"}:
+        return ""
+    if raw_q:
+        return raw_q
+    if str(drive_key or "").strip().lower() not in ("quark", "auto"):
+        return ""
+    quark_play_mode = str(playback_opts.get("quark_play_mode") or "").strip().lower()
+    if quark_play_mode not in {"all_streaming", "wan_streaming", "download"}:
+        quark_play_mode = "wan_streaming" if bool(playback_opts.get("quark_wan_streaming_enabled")) else "download"
+    in_intranet = False if force_wan else is_ip_intranet(client_ip, playback_opts.get("intranet_cidrs"))
+    if quark_play_mode == "all_streaming":
+        if in_intranet:
+            return str(playback_opts.get("quark_lan_default_quality") or "4k").strip().lower()
+        return str(playback_opts.get("quark_wan_default_quality") or "super").strip().lower()
+    if quark_play_mode == "wan_streaming":
+        if not in_intranet:
+            return str(playback_opts.get("quark_wan_default_quality") or "super").strip().lower()
+        return ""
+    return ""
+
+
+def is_streaming_direct_link(link: Any) -> bool:
+    """判断直链是否为转码流（.m3u8 或夸克 TV 4K MP4 `tv_streaming`）。"""
+    url_low = str(getattr(link, "url", "") or "").lower()
+    api_src = str(getattr(link, "api_source", "") or "").strip().lower()
+    return (".m3u8" in url_low) or (api_src == "tv_streaming")
+
+
 def should_force_quark_windowed_proxy(
     range_header: str | None,
     *,

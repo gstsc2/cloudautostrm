@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -180,6 +181,7 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "record_id": f"plan:{item.id}",
                 "raw_id": int(item.id),
                 "source_kind": "monitor",
+                "source_id": src_id,
                 "source_label": "监控整理",
                 "task_id": int(task.id) if task is not None else None,
                 "task_name": str(task.name) if task is not None else "",
@@ -431,22 +433,135 @@ def _find_related_drama_tasks(db: Session, records: list[dict[str, Any]]) -> lis
     return matched
 
 
+_GENERIC_PARENT_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,2}|specials?|sp|ova|oad|第[0-9一二三四五六七八九十百]+季|cd\d+|disc\s*\d+|part\s*\d+)$",
+    re.I,
+)
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _path_segments_no_ext(raw_path: str) -> list[str]:
+    norm = str(raw_path or "").strip().replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return []
+    parts[-1] = Path(parts[-1]).stem
+    return [p for p in parts if p]
+
+
+def _extract_strm_decoded_path(strm_file: Path) -> str:
+    """读取 .strm 目标 URL 并解码为规范化路径（用于精确比对，防跨作品误删）。"""
+    try:
+        raw = strm_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        if not raw:
+            return ""
+        url = raw[0].strip()
+        if not url:
+            return ""
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https"):
+            qs = parse_qs(parsed.query)
+            for key in ("path", "file_path", "target_path", "p"):
+                vals = qs.get(key)
+                if vals and vals[0]:
+                    return _norm_path(unquote(vals[0]))
+            p_dec = unquote(parsed.path or "")
+            return _norm_path(p_dec)
+        return _norm_path(unquote(url))
+    except OSError as exc:
+        logger.debug("read strm target failed %s: %s", strm_file, exc)
+        return ""
+
+
+def _build_required_suffix(segs: list[str]) -> str | None:
+    """从规范路径段提取至少 2 段（若父目录是 Season xx 等泛化目录则至少 3 段）的小写后缀。"""
+    if len(segs) < 2:
+        return None
+    parent = segs[-2].strip()
+    if _GENERIC_PARENT_RE.match(parent):
+        if len(segs) < 3:
+            return None
+        return "/".join(s.lower() for s in segs[-3:])
+    return "/".join(s.lower() for s in segs[-2:])
+
+
 def _find_matching_strm_files(db: Session, records: list[dict[str, Any]]) -> list[Path]:
+    """按多级相对路径后缀（作品目录/季/文件名）或 .strm 解码目标 URL 精确匹配，严禁仅凭裸 stem 全库删。"""
     strm_root = resolve_strm_root_dir(db)
     if not str(strm_root) or not strm_root.exists():
         return []
-    stems = {
-        Path(str(r.get("target_name") or r.get("origin_name") or "")).stem.lower()
-        for r in records
-        if (r.get("target_name") or r.get("origin_name"))
-    }
-    stems.discard("")
-    if not stems:
+
+    exact_full_paths: set[str] = set()
+    exact_dir_prefixes: set[str] = set()
+    multi_seg_suffixes: set[str] = set()
+    dir_seg_suffixes: set[str] = set()
+
+    for r in records:
+        is_dir = bool(r.get("is_dir"))
+        for raw_p in (r.get("target_path"), r.get("origin_path")):
+            norm = _norm_path(raw_p)
+            if not norm or norm == "/":
+                continue
+            norm_low = norm.lower()
+            if is_dir:
+                exact_dir_prefixes.add(norm_low.rstrip("/") + "/")
+                dir_segs = [s.lower() for s in norm.strip("/").split("/") if s]
+                if len(dir_segs) >= 2:
+                    dir_seg_suffixes.add("/".join(dir_segs[-2:]))
+                elif len(dir_segs) == 1 and not _GENERIC_PARENT_RE.match(dir_segs[0]) and len(dir_segs[0]) >= 3:
+                    dir_seg_suffixes.add(dir_segs[0])
+            else:
+                exact_full_paths.add(norm_low)
+                # 也去掉扩展名后保存一份无后缀路径，便于兼容 .strm URL 路径比对
+                no_ext_segs = _path_segments_no_ext(norm)
+                if no_ext_segs:
+                    req_suf = _build_required_suffix(no_ext_segs)
+                    if req_suf:
+                        multi_seg_suffixes.add(req_suf)
+
+    if not (exact_full_paths or exact_dir_prefixes or multi_seg_suffixes or dir_seg_suffixes):
         return []
+
     hits: list[Path] = []
     try:
         for p in strm_root.rglob("*.strm"):
-            if p.stem.lower() in stems:
+            matched = False
+            try:
+                rel_parts = list(p.relative_to(strm_root).parts)
+            except ValueError:
+                rel_parts = []
+
+            if rel_parts:
+                rel_no_ext = "/".join([*rel_parts[:-1], Path(rel_parts[-1]).stem]).lower()
+                rel_dir_path = "/".join(rel_parts[:-1]).lower()
+                for suf in multi_seg_suffixes:
+                    if rel_no_ext == suf or rel_no_ext.endswith("/" + suf):
+                        matched = True
+                        break
+                if not matched and dir_seg_suffixes and rel_dir_path:
+                    padded = f"/{rel_dir_path}/"
+                    for dsuf in dir_seg_suffixes:
+                        if f"/{dsuf}/" in padded:
+                            matched = True
+                            break
+
+            if not matched and (exact_full_paths or exact_dir_prefixes):
+                decoded = _extract_strm_decoded_path(p).lower()
+                if decoded:
+                    for ep in exact_full_paths:
+                        if decoded == ep or decoded.endswith(ep):
+                            matched = True
+                            break
+                    if not matched:
+                        for dp in exact_dir_prefixes:
+                            if dp in decoded or decoded.startswith(dp):
+                                matched = True
+                                break
+
+            if matched:
                 hits.append(p)
                 if len(hits) >= 200:
                     break
@@ -455,8 +570,12 @@ def _find_matching_strm_files(db: Session, records: list[dict[str, Any]]) -> lis
     return hits
 
 
+find_matching_strm_files = _find_matching_strm_files
+find_related_drama_tasks = _find_related_drama_tasks
+
+
 def invalidate_lsdir_cache_for_paths(db: Session, *, account_id: int | None, paths: list[str]) -> int:
-    """站内写操作（删/移/改名）后当场定向清理对应目录与文件缓存，杜绝幽灵记录。"""
+    """站内写操作（删/移/改名）后当场定向清理对应目录与文件缓存，杜绝幽灵记录（转义 LIKE 通配符）。"""
     if not account_id or not paths:
         return 0
     deleted_total = 0
@@ -464,12 +583,12 @@ def invalidate_lsdir_cache_for_paths(db: Session, *, account_id: int | None, pat
         norm = _norm_path(raw)
         if not norm or norm == "/":
             continue
-        prefix = norm.rstrip("/") + "/"
+        escaped_prefix = _escape_like(norm.rstrip("/") + "/")
         res = db.execute(
             delete(DriveAccountLsdirCache).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
                 (DriveAccountLsdirCache.full_path == norm)
-                | (DriveAccountLsdirCache.full_path.like(prefix + "%")),
+                | (DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")),
             )
         )
         deleted_total += int(res.rowcount or 0)
@@ -535,6 +654,7 @@ def execute_thorough_delete(
     mode: str = "record_only",
     pause_related_tasks: bool = True,
     deleted_by: str = "",
+    defer_media_sync: bool = False,
 ) -> dict[str, Any]:
     """执行三档删除（record_only / record_and_media / thorough）。"""
     if mode not in ("record_only", "record_and_media", "thorough"):
@@ -564,7 +684,7 @@ def execute_thorough_delete(
                     try:
                         validate_local_organize_path(target_p, field_name="target_path")
                         p_obj = Path(target_p)
-                        if p_obj.is_file():
+                        if p_obj.is_symlink() or p_obj.is_file():
                             p_obj.unlink()
                             deleted_local += 1
                     except Exception as exc:
@@ -573,6 +693,7 @@ def execute_thorough_delete(
         for acc_id, acc_rows in by_account.items():
             fids = [str(r["fid"]) for r in acc_rows if r.get("fid")]
             paths = [str(r["target_path"] or r["origin_path"]) for r in acc_rows if (r.get("target_path") or r.get("origin_path"))]
+            trashed_now = 0
             try:
                 trash_res = drive_trash.trash_drive_files(
                     db,
@@ -585,11 +706,17 @@ def execute_thorough_delete(
                     deleted_by=deleted_by,
                     reason=f"整理记录删除({mode})",
                 )
-                deleted_cloud += int(trash_res.get("deleted_count") or len(paths))
+                trashed_now = int((trash_res or {}).get("trashed_count") or 0)
+                deleted_cloud += trashed_now
+                if not bool((trash_res or {}).get("ok", True)) or (paths and trashed_now == 0):
+                    raw_errs = (trash_res or {}).get("errors") or []
+                    err_hint = "; ".join(str(x) for x in raw_errs[:3]) if raw_errs else "云端未命中或移入回收站返回 0"
+                    errors.append(f"删除云盘文件未成功(账号#{acc_id}): {err_hint}")
             except Exception as exc:
                 errors.append(f"删除云盘文件失败(账号#{acc_id}): {exc}")
-            # 无论是否已不存在，立即清理对应 lsdir_cache 防幽灵
-            cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
+            # 仅在确实删成（或明确需要清理）时剔除对应 lsdir_cache，避免删盘失败仍误清正常缓存
+            if trashed_now > 0:
+                cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
 
     # 2) 第 3 档：清理本地 .strm / .nfo / 海报并可选暂停关联追剧任务
     if mode == "thorough":
@@ -612,18 +739,35 @@ def execute_thorough_delete(
                     task.enabled = False
                     paused_tasks.append(str(task.taskname))
 
-    # 3) 删除数据库记录行（同步清理对应 MonitorFileRecord，避免历史 applied 台账导致追剧预演误跳过）
+    # 3) 删除数据库记录行（同步按 source_id 隔离清理对应 MonitorFileRecord，避免跨账号同名误清台账）
     plan_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "monitor"]
     drama_file_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "drama"]
     if plan_ids:
         res1 = db.execute(delete(MonitorOrganizePlanItem).where(MonitorOrganizePlanItem.id.in_(plan_ids)))
         deleted_records += int(res1.rowcount or 0)
-        plan_fids = [str(r["fid"]) for r in rows if r["source_kind"] == "monitor" and r.get("fid")]
-        plan_dests = [str(r["target_path"]) for r in rows if r["source_kind"] == "monitor" and r.get("target_path")]
-        if plan_fids:
-            db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.fid.in_(plan_fids)))
-        if plan_dests:
-            db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.dest_path.in_(plan_dests)))
+        by_src: dict[int | None, tuple[list[str], list[str]]] = {}
+        for r in rows:
+            if r["source_kind"] != "monitor":
+                continue
+            sid = int(r["source_id"]) if r.get("source_id") is not None else None
+            bucket = by_src.setdefault(sid, ([], []))
+            if r.get("fid"):
+                bucket[0].append(str(r["fid"]))
+            if r.get("target_path"):
+                bucket[1].append(str(r["target_path"]))
+        for sid, (fids_s, dests_s) in by_src.items():
+            if fids_s:
+                conds = [MonitorFileRecord.fid.in_(fids_s)]
+                if sid is not None:
+                    conds.append(MonitorFileRecord.source_id == sid)
+                db.execute(delete(MonitorFileRecord).where(*conds))
+            if dests_s and sid is not None:
+                db.execute(
+                    delete(MonitorFileRecord).where(
+                        MonitorFileRecord.source_id == sid,
+                        MonitorFileRecord.dest_path.in_(dests_s),
+                    )
+                )
     if drama_file_ids:
         res2 = db.execute(delete(TaskExecutionFile).where(TaskExecutionFile.id.in_(drama_file_ids)))
         deleted_records += int(res2.rowcount or 0)
@@ -651,20 +795,22 @@ def execute_thorough_delete(
     )
     db.flush()
 
+    pending_sync: dict[str, Any] | None = None
     if mode in ("record_and_media", "thorough") and (deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0):
         touched = [str(r.get("target_path") or r.get("origin_path") or "") for r in rows]
         cloud_acc_ids = {int(r["account_id"]) for r in rows if r.get("storage_kind") == "cloud" and r.get("account_id")}
-        sync_after_storage_mutation(
-            db,
-            storage_kind="cloud" if cloud_acc_ids else "local",
-            account_id=next(iter(cloud_acc_ids), None),
-            touched_paths=touched,
-            trigger=f"organize_records.delete_{mode}",
-            rebuild_strm=bool(cloud_acc_ids),
-            refresh_media=True,
-        )
+        pending_sync = {
+            "storage_kind": "cloud" if cloud_acc_ids else "local",
+            "account_id": next(iter(cloud_acc_ids), None),
+            "touched_paths": touched,
+            "trigger": f"organize_records.delete_{mode}",
+            "rebuild_strm": bool(cloud_acc_ids),
+            "refresh_media": True,
+        }
+        if not defer_media_sync:
+            sync_after_storage_mutation(db, **pending_sync)
 
-    return {
+    out: dict[str, Any] = {
         "ok": len(errors) == 0,
         "mode": mode,
         "deleted_records": deleted_records,
@@ -675,6 +821,9 @@ def execute_thorough_delete(
         "paused_tasks": paused_tasks,
         "errors": errors,
     }
+    if defer_media_sync and pending_sync is not None:
+        out["_media_sync_payload"] = pending_sync
+    return out
 
 
 def _apply_episode_offset_expr(episode: int | None, expr: str | None) -> int | None:
@@ -823,7 +972,13 @@ def preview_manual_organize(db: Session, payload: dict[str, Any]) -> dict[str, A
     return _compute_manual_organize_plan(db, payload)
 
 
-def apply_manual_organize(db: Session, payload: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+def apply_manual_organize(
+    db: Session,
+    payload: dict[str, Any],
+    *,
+    actor: str = "",
+    defer_media_sync: bool = False,
+) -> dict[str, Any]:
     """执行全站统一「手动整理」（支持云端移动/改名+缓存清理，以及本地移动/硬链/软链/复制）。"""
     plan_res = _compute_manual_organize_plan(db, payload)
     storage_kind = plan_res["storage_kind"]
@@ -931,19 +1086,21 @@ def apply_manual_organize(db: Session, payload: dict[str, Any], *, actor: str = 
     if storage_kind == "cloud" and resolved_acc_id and touched_cloud_paths:
         invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_cloud_paths)
 
+    pending_sync: dict[str, Any] | None = None
     if succeeded > 0:
         all_touched = touched_cloud_paths if storage_kind == "cloud" else [
             str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"
         ]
-        sync_after_storage_mutation(
-            db,
-            storage_kind=storage_kind,
-            account_id=resolved_acc_id,
-            touched_paths=all_touched,
-            trigger="organize_records.manual_organize",
-            rebuild_strm=(storage_kind == "cloud"),
-            refresh_media=True,
-        )
+        pending_sync = {
+            "storage_kind": storage_kind,
+            "account_id": resolved_acc_id,
+            "touched_paths": all_touched,
+            "trigger": "organize_records.manual_organize",
+            "rebuild_strm": (storage_kind == "cloud"),
+            "refresh_media": True,
+        }
+        if not defer_media_sync:
+            sync_after_storage_mutation(db, **pending_sync)
 
     operation_logs.write_operation_log(
         db,
@@ -958,7 +1115,7 @@ def apply_manual_organize(db: Session, payload: dict[str, Any], *, actor: str = 
         detail={"actor": actor, "succeeded": succeeded, "skipped": skipped, "failed": failed},
     )
     db.flush()
-    return {
+    out: dict[str, Any] = {
         "ok": failed == 0,
         "storage_kind": storage_kind,
         "action": action,
@@ -967,6 +1124,9 @@ def apply_manual_organize(db: Session, payload: dict[str, Any], *, actor: str = 
         "failed": failed,
         "results": results,
     }
+    if defer_media_sync and pending_sync is not None:
+        out["_media_sync_payload"] = pending_sync
+    return out
 
 
 def build_library_status_index(db: Session) -> dict[str, Any]:

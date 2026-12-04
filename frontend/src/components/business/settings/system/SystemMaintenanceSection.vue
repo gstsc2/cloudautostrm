@@ -48,7 +48,7 @@ function selectSub(tab: SystemTab) {
       <div>
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">系统与维护</h2>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          管理网络代理与 OpenList 连接、目录缓存/数据库维护及登录页外观主题
+          管理网络出站代理、目录缓存/数据库维护及登录页外观主题
         </p>
       </div>
 
