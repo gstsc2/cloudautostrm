@@ -253,4 +253,15 @@ export async function runAllDramaTasks() {
   return data
 }
 
+export async function batchDramaTasksAction(action: 'enable' | 'pause' | 'delete', taskIds: number[]) {
+  const { data } = await http.post<{
+    ok: boolean
+    action: string
+    ok_ids: number[]
+    failed: Array<{ id: number; error: string }>
+    total: number
+  }>('/tasks/batch', { action, task_ids: taskIds }, { headers: { 'X-Silent-Toast': '1' } })
+  return data
+}
+
 export { fetchTaskSuggestions } from '@/api/resourceSearch'

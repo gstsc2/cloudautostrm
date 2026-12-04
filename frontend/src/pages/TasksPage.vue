@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
-import { cloneTask } from '@/api/tasks'
+import { batchDramaTasksAction, cloneTask, updateTask } from '@/api/tasks'
 import { createItemTemplate, fetchDramaProgressSummary, type DramaProgressSummaryResult } from '@/api/opsCenter'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -19,14 +19,16 @@ import {
 } from '@/components/ui/alert-dialog'
 import {
   Plus, Search, Film, Play, Wrench, Square, Camera,
-  HardDrive, User, HelpCircle, X, CalendarCheck, Save, Magnet, LayoutGrid, List,
+  HardDrive, User, HelpCircle, X, CalendarCheck, Save, Magnet, LayoutGrid, List, CheckSquare, Trash2, Power,
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
 import TaskListRow from '@/components/business/drama/TaskListRow.vue'
+import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
 import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection.vue'
 import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import type { TaskSuggestionItem } from '@/types/resourceSearch'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tasks'
@@ -105,6 +107,133 @@ function setViewMode(mode: 'card' | 'list') {
   }
 }
 
+const TASKS_SORT_MODE_KEY = 'cloudautostrm_tasks_sort_mode_v1'
+type TaskSortMode = 'recent' | 'broken_first' | 'name' | 'created'
+function readInitialSortMode(): TaskSortMode {
+  try {
+    const v = localStorage.getItem(TASKS_SORT_MODE_KEY) as TaskSortMode | null
+    if (v && ['recent', 'broken_first', 'name', 'created'].includes(v)) return v
+  } catch {
+    // ignore
+  }
+  return 'recent'
+}
+const sortMode = ref<TaskSortMode>(readInitialSortMode())
+function setSortMode(mode: TaskSortMode) {
+  sortMode.value = mode
+  try {
+    localStorage.setItem(TASKS_SORT_MODE_KEY, mode)
+  } catch {
+    // ignore
+  }
+}
+
+// v2.39.13: 批量管理多选模式（默认关闭，平时零勾选框干扰；Esc 退出，Shift 区间连选）
+const batchMode = ref(false)
+const selectedTaskIds = ref<number[]>([])
+const lastSelectAnchorId = ref<number | null>(null)
+const batchBusy = ref(false)
+const batchDeleteDialogOpen = ref(false)
+const selectedTaskSet = computed(() => new Set(selectedTaskIds.value))
+
+// v2.39.13: 失效任务一键重搜换链弹窗状态
+const replaceLinkDialogOpen = ref(false)
+const replaceLinkTarget = ref<TaskItem | null>(null)
+
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) {
+    selectedTaskIds.value = []
+    lastSelectAnchorId.value = null
+  }
+}
+
+function handleToggleSelectTask(task: TaskItem, ev?: MouseEvent) {
+  const flat = filteredTasks.value
+  const next = new Set(selectedTaskIds.value)
+  if (ev?.shiftKey && lastSelectAnchorId.value !== null) {
+    const aIdx = flat.findIndex((t) => t.id === lastSelectAnchorId.value)
+    const bIdx = flat.findIndex((t) => t.id === task.id)
+    if (aIdx >= 0 && bIdx >= 0) {
+      const [s, e] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx]
+      for (let i = s; i <= e; i++) next.add(flat[i].id)
+      selectedTaskIds.value = Array.from(next)
+      return
+    }
+  }
+  if (next.has(task.id)) next.delete(task.id)
+  else next.add(task.id)
+  lastSelectAnchorId.value = task.id
+  selectedTaskIds.value = Array.from(next)
+}
+
+function selectAllFilteredTasks() {
+  const ids = filteredTasks.value.map((t) => t.id)
+  const allSel = ids.length > 0 && ids.every((id) => selectedTaskSet.value.has(id))
+  selectedTaskIds.value = allSel ? [] : ids
+}
+
+function selectTasksByPreset(preset: 'ended' | 'disabled' | 'broken') {
+  selectedTaskIds.value = filteredTasks.value
+    .filter((t) => {
+      if (preset === 'ended') return getTaskCategory(t) === 'ended'
+      if (preset === 'disabled') return !t.enabled
+      return Boolean(t.shareurl_ban)
+    })
+    .map((t) => t.id)
+}
+
+async function executeBatchTasks(action: 'enable' | 'pause' | 'delete') {
+  if (!selectedTaskIds.value.length || batchBusy.value) return
+  batchBusy.value = true
+  try {
+    const res = await batchDramaTasksAction(action, selectedTaskIds.value)
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    const failedIds = (res.failed || []).map((f) => f.id)
+    const labelMap = { enable: '启用', pause: '暂停', delete: '删除' }
+    if (failedIds.length === 0) {
+      toast.success(`批量${labelMap[action]}成功：共 ${res.ok_ids.length} 个任务`)
+      selectedTaskIds.value = []
+      if (action === 'delete') batchDeleteDialogOpen.value = false
+    } else {
+      toast.info(`批量${labelMap[action]}完成：成功 ${res.ok_ids.length} 个，失败 ${failedIds.length} 个（已保留失败项勾选方便重试）`)
+      selectedTaskIds.value = failedIds
+      batchDeleteDialogOpen.value = false
+    }
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '批量操作失败')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+function handleOpenReplaceLink(task: TaskItem) {
+  replaceLinkTarget.value = task
+  replaceLinkDialogOpen.value = true
+}
+
+async function handleSelectReplacementLink(item: TaskSuggestionItem) {
+  const target = replaceLinkTarget.value
+  if (!target || !item.shareurl) return
+  try {
+    await updateTask(target.id, { shareurl: item.shareurl })
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    toast.success(`已为「${target.taskname}」替换为新分享链接（保留原保存目录与追更进度）`)
+    replaceLinkDialogOpen.value = false
+    replaceLinkTarget.value = null
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '替换分享链接失败')
+  }
+}
+
+function handleTasksKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && batchMode.value && !batchDeleteDialogOpen.value && !replaceLinkDialogOpen.value) {
+    batchMode.value = false
+    selectedTaskIds.value = []
+    lastSelectAnchorId.value = null
+  }
+}
+
 async function loadDramaProgress() {
   try {
     dramaProgress.value = await fetchDramaProgressSummary()
@@ -113,7 +242,14 @@ async function loadDramaProgress() {
   }
 }
 
-onMounted(() => void loadDramaProgress())
+onMounted(() => {
+  void loadDramaProgress()
+  window.addEventListener('keydown', handleTasksKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleTasksKeydown)
+})
 
 // Delete confirm state
 const deleteDialogOpen = ref(false)
@@ -265,7 +401,23 @@ const filteredTasks = computed(() => {
       || (selectedAccountName.value === UNASSIGNED_ACCOUNT ? !resolved.accountName : resolved.accountName === selectedAccountName.value)
     return matchesKeyword && matchesDriveType && matchesAccount
   })
-  return filtered.sort((a, b) => CATEGORY_ORDER[getTaskCategory(a)] - CATEGORY_ORDER[getTaskCategory(b)])
+  const lastActivityTs = (t: TaskItem) => {
+    const execTs = t.executions?.[0]?.started_at ? Date.parse(t.executions[0].started_at) : 0
+    const updTs = (t as any).updated_at ? Date.parse((t as any).updated_at) : 0
+    return Math.max(Number.isFinite(execTs) ? execTs : 0, Number.isFinite(updTs) ? updTs : 0, t.id)
+  }
+  return filtered.sort((a, b) => {
+    if (sortMode.value === 'broken_first') {
+      const ba = a.shareurl_ban ? 0 : 1
+      const bb = b.shareurl_ban ? 0 : 1
+      if (ba !== bb) return ba - bb
+    }
+    const catDiff = CATEGORY_ORDER[getTaskCategory(a)] - CATEGORY_ORDER[getTaskCategory(b)]
+    if (catDiff !== 0) return catDiff
+    if (sortMode.value === 'name') return a.taskname.localeCompare(b.taskname, 'zh-CN')
+    if (sortMode.value === 'created') return b.id - a.id
+    return lastActivityTs(b) - lastActivityTs(a)
+  })
 })
 
 function clearFilters() {
@@ -608,7 +760,28 @@ async function handleSaveTemplate(task: TaskItem) {
         >
           <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度快照
         </Button>
-        <div class="ml-auto flex items-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center gap-2">
+          <select
+            :value="sortMode"
+            class="h-8 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+            title="切换追剧任务排序方式（自动记忆）"
+            @change="setSortMode(($event.target as HTMLSelectElement).value as TaskSortMode)"
+          >
+            <option value="recent">最近更新优先</option>
+            <option value="broken_first">失效链接置顶</option>
+            <option value="created">创建时间最新</option>
+            <option value="name">名称 A-Z</option>
+          </select>
+          <Button
+            v-if="canWriteTask"
+            size="sm"
+            :variant="batchMode ? 'default' : 'outline'"
+            class="rounded-full"
+            @click="toggleBatchMode"
+          >
+            <CheckSquare class="mr-1 h-3.5 w-3.5" />
+            {{ batchMode ? '退出批量' : '批量管理' }}
+          </Button>
           <Button v-if="hasActiveFilters" size="sm" variant="ghost" class="rounded-full" @click="clearFilters">
             清空筛选
           </Button>
@@ -866,6 +1039,10 @@ async function handleSaveTemplate(task: TaskItem) {
               :key="task.id"
               :task="task"
               :account="getTaskAccount(task)"
+              :batch-mode="batchMode"
+              :selected="selectedTaskSet.has(task.id)"
+              @toggle-select="handleToggleSelectTask"
+              @replace-link="handleOpenReplaceLink"
               @run-once="handleRunOnceTask"
               @edit="handleEdit"
               @clone="handleCloneTask"
@@ -888,6 +1065,10 @@ async function handleSaveTemplate(task: TaskItem) {
                 :key="task.id"
                 :task="task"
                 :account="getTaskAccount(task)"
+                :batch-mode="batchMode"
+                :selected="selectedTaskSet.has(task.id)"
+                @toggle-select="handleToggleSelectTask"
+                @replace-link="handleOpenReplaceLink"
                 @run-once="handleRunOnceTask"
                 @edit="handleEdit"
                 @clone="handleCloneTask"
@@ -904,6 +1085,65 @@ async function handleSaveTemplate(task: TaskItem) {
     </div>
 
     <DramaTaskLauncher :launcher="launcher" />
+
+    <!-- v2.39.13: 批量管理悬浮操作条（Shift 连选 / 按状态快选 / 批量启停删） -->
+    <div
+      v-if="batchMode"
+      class="fixed bottom-20 left-1/2 z-40 flex max-w-[95vw] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.96)] px-4 py-2.5 shadow-xl backdrop-blur-md text-xs md:bottom-6 md:rounded-full"
+    >
+      <span class="font-semibold text-[hsl(var(--foreground))]">已选 {{ selectedTaskIds.length }} 项</span>
+      <button type="button" class="rounded-full border border-[hsl(var(--border))] px-2.5 py-1 hover:bg-[hsl(var(--accent))] cursor-pointer" @click="selectAllFilteredTasks">全选当前</button>
+      <button type="button" class="rounded-full border border-[hsl(var(--border))] px-2.5 py-1 hover:bg-[hsl(var(--accent))] cursor-pointer" @click="selectTasksByPreset('ended')">选已完结</button>
+      <button type="button" class="rounded-full border border-[hsl(var(--border))] px-2.5 py-1 hover:bg-[hsl(var(--accent))] cursor-pointer" @click="selectTasksByPreset('disabled')">选已禁用</button>
+      <button type="button" class="rounded-full border border-rose-500/35 px-2.5 py-1 text-rose-500 hover:bg-rose-500/10 cursor-pointer" @click="selectTasksByPreset('broken')">选链接失效</button>
+      <span class="hidden h-4 w-px bg-[hsl(var(--border))] sm:inline-block" />
+      <Button size="sm" variant="outline" class="h-7 rounded-full text-xs" :disabled="!selectedTaskIds.length || batchBusy" @click="executeBatchTasks('enable')">
+        <Power class="mr-1 h-3 w-3 text-emerald-500" />
+        批量启用
+      </Button>
+      <Button size="sm" variant="outline" class="h-7 rounded-full text-xs" :disabled="!selectedTaskIds.length || batchBusy" @click="executeBatchTasks('pause')">
+        <Square class="mr-1 h-3 w-3" />
+        批量暂停
+      </Button>
+      <Button size="sm" variant="destructive" class="h-7 rounded-full text-xs" :disabled="!selectedTaskIds.length || batchBusy" @click="batchDeleteDialogOpen = true">
+        <Trash2 class="mr-1 h-3 w-3" />
+        批量删除 ({{ selectedTaskIds.length }})
+      </Button>
+      <button type="button" class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer" title="退出批量模式 (Esc)" @click="toggleBatchMode">
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!-- v2.39.13: 失效链接一键重搜换链弹窗 -->
+    <ResourceSearchDialog
+      v-model:visible="replaceLinkDialogOpen"
+      :initial-query="replaceLinkTarget?.taskname || ''"
+      @select="handleSelectReplacementLink"
+    />
+
+    <!-- Batch Delete Confirm Dialog -->
+    <AlertDialog :open="batchDeleteDialogOpen" @update:open="batchDeleteDialogOpen = $event">
+      <AlertDialogContent class="rounded-[1.15rem] border-[hsl(var(--border))] bg-[hsl(var(--background))] sm:rounded-[1.15rem]">
+        <AlertDialogHeader>
+          <AlertDialogTitle>确认批量删除 {{ selectedTaskIds.length }} 个追剧任务</AlertDialogTitle>
+          <AlertDialogDescription>
+            将删除选中的 {{ selectedTaskIds.length }} 个追剧任务配置（保留网盘已转存文件；如需同时删除媒体文件请前往「整理记录」使用三档彻底清理）。
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <div class="max-h-40 overflow-y-auto rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-2.5 text-xs space-y-1">
+          <div v-for="t in filteredTasks.filter((x) => selectedTaskSet.has(x.id))" :key="t.id" class="flex items-center justify-between gap-2">
+            <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ t.taskname }}</span>
+            <span class="shrink-0 text-[11px] text-[hsl(var(--muted-foreground))]">{{ t.savepath || '-' }}</span>
+          </div>
+        </div>
+        <AlertDialogFooter>
+          <AlertDialogCancel class="rounded-full" @click="batchDeleteDialogOpen = false">取消</AlertDialogCancel>
+          <AlertDialogAction class="rounded-full bg-red-600 hover:bg-red-700" :disabled="batchBusy" @click="executeBatchTasks('delete')">
+            {{ batchBusy ? '删除中...' : `确认删除 (${selectedTaskIds.length})` }}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
 
     <!-- Delete Confirm Dialog -->
     <AlertDialog :open="deleteDialogOpen" @update:open="deleteDialogOpen = $event">

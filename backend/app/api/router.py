@@ -29,6 +29,7 @@ from app.api.routes import (
     offline_tasks,
     openlist_settings,
     operation_logs,
+    organize_hub,
     outbound,
     overview,
     permissions,
@@ -95,6 +96,7 @@ api_router.include_router(hdhive.router, prefix="/hdhive", tags=["hdhive"])
 api_router.include_router(subreq.router, prefix="/subreq", tags=["subreq"])
 api_router.include_router(execution_logs_v2.router, prefix="/infra", tags=["infra"])
 api_router.include_router(monitor_organize.router, prefix="/monitor-organize", tags=["monitor-organize"])
+api_router.include_router(organize_hub.router, prefix="/organize-hub", tags=["organize-hub"])
 api_router.include_router(workflows.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(operation_logs.router, prefix="/operation-logs", tags=["operation-logs"])
 api_router.include_router(outbound.router, prefix="/outbound", tags=["outbound"])
@@ -109,3 +111,7 @@ api_router.include_router(push.router, prefix="/push", tags=["push"])
 api_router.include_router(dl2.stats_router, prefix="/dl2", tags=["dl2"])
 api_router.include_router(ai_agent.router, prefix="/ai-agent", tags=["ai-agent"])
 api_router.include_router(telegram.router, prefix="/telegram", tags=["telegram"])
+
+from app.services.selfcheck.checks import register_smoke_router_provider as _register_smoke_router_provider  # noqa: E402
+
+_register_smoke_router_provider(lambda: api_router)

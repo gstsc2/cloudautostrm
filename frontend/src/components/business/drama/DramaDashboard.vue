@@ -10,6 +10,9 @@ import {
   AlertTriangle,
 } from 'lucide-vue-next'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
+import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
+import { fetchOrganizeRecords } from '@/api/organizeHub'
+import type { OrganizeRecordItem } from '@/types/organizeHub'
 import { useHomeDashboardData } from '@/composables/useHomeDashboardData'
 import { useToast } from '@/composables/useToast'
 import { formatBytes, formatPercent } from '@/lib/capacity'
@@ -31,8 +34,77 @@ const router = useRouter()
 const { toast } = useToast()
 const dash = useHomeDashboardData()
 
+const recentOrganizeItems = ref<OrganizeRecordItem[]>([])
+const organizeCounts = ref({ all: 0, needs_confirm: 0, failed: 0, today: 0 })
+const quickOrganizeOpen = ref(false)
+const quickOrganizeCtx = ref<ManualOrganizeContext | null>(null)
+
+async function loadRecentOrganize() {
+  try {
+    const res = await fetchOrganizeRecords({ page: 1, page_size: 16, group_by: 'item' })
+    recentOrganizeItems.value = res.items || []
+    organizeCounts.value = {
+      all: res.counts?.all || 0,
+      needs_confirm: res.counts?.needs_confirm || 0,
+      failed: res.counts?.failed || 0,
+      today: res.counts?.today || 0,
+    }
+  } catch {
+    // 非阻断
+  }
+}
+
+function openQuickOrganize(rec: OrganizeRecordItem) {
+  quickOrganizeCtx.value = {
+    storage_kind: rec.storage_kind,
+    storage_label: rec.storage_label,
+    account_id: rec.account_id,
+    account_name: rec.account_name,
+    target_root: rec.target_dir,
+    media_type: rec.media_type,
+    title: rec.title,
+    year: rec.year,
+    season: rec.season,
+    episode: rec.episode,
+    tmdb_id: rec.tmdb_id,
+    category: rec.category,
+    plan_item_id: rec.source_kind === 'monitor' ? rec.raw_id : null,
+    items: [
+      {
+        path: rec.target_path || rec.origin_path,
+        origin_path: rec.origin_path || rec.target_path,
+        name: rec.target_name || rec.origin_name,
+        origin_name: rec.origin_name,
+        fid: rec.fid,
+        record_id: rec.record_id,
+      },
+    ],
+  }
+  quickOrganizeOpen.value = true
+}
+
+const pinnedOrganizeAlerts = computed(() =>
+  recentOrganizeItems.value
+    .filter((r) => r.status === 'failed' || r.status === 'needs_confirm')
+    .slice(0, 2),
+)
+
+const visibleRecentOrganize = computed(() => {
+  const limit = props.size === 'S' ? 3 : props.size === 'L' ? 8 : 5
+  const pinnedIds = new Set(pinnedOrganizeAlerts.value.map((x) => x.record_id))
+  const list = recentOrganizeItems.value.filter((r) => {
+    if (actFilter.value === 'ok') return r.status === 'success'
+    if (actFilter.value === 'fail') return r.status === 'failed' || r.status === 'needs_confirm'
+    return !pinnedIds.has(r.record_id)
+  })
+  return list.slice(0, limit)
+})
+
 onMounted(() => {
   dash.ensureLoaded()
+  if (props.section === 'activity' || props.section === 'both') {
+    void loadRecentOrganize()
+  }
 })
 
 // ── Activity Timeline (Real Task Executions + Recent Failures) ──
@@ -161,12 +233,6 @@ const visibleActivityRows = computed(() => {
   return base.slice(0, limit)
 })
 
-const avgDurationText = computed(() => {
-  const avg = dash.dramaOverview.value?.summary?.avg_duration_s
-  if (avg == null || !Number.isFinite(Number(avg))) return ''
-  return `近 ${dash.dramaDays.value} 天平均耗时 ${Number(avg).toFixed(1)}s`
-})
-
 // ── Storage Distribution (macOS Segmented Bar + 2x2 Per-Drive Cards) ──
 const DRIVE_SEGMENT_COLORS: Record<string, string> = {
   quark: '#c9963b',
@@ -275,10 +341,11 @@ async function handleRefreshStorage() {
             <Zap class="h-3.5 w-3.5" />
           </span>
           <div>
-            <div class="text-[15px] font-semibold tracking-[-0.02em] text-[hsl(var(--foreground))]">最近转存动态</div>
+            <div class="text-[15px] font-semibold tracking-[-0.02em] text-[hsl(var(--foreground))]">近期整理与入库</div>
             <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
-              {{ dash.dramaOverview.value?.scheduler?.enabled ? '定时调度运行中' : '手动触发模式' }}
-              <template v-if="avgDurationText"> · {{ avgDurationText }}</template>
+              追剧转存与监控整理合并流
+              <template v-if="organizeCounts.today > 0"> · 今日入库 {{ organizeCounts.today }} 条</template>
+              <template v-else-if="organizeCounts.all > 0"> · 累计 {{ organizeCounts.all }} 条</template>
             </div>
           </div>
         </div>
@@ -312,8 +379,87 @@ async function handleRefreshStorage() {
         </div>
       </div>
 
-      <!-- Vertical Apple Timeline -->
-      <div v-if="visibleActivityRows.length" class="relative my-2 flex flex-col gap-0.5">
+      <!-- v2.39.13: 失败 / 待确认自动置顶提醒（最多 2 条 + 一键去处理） -->
+      <div v-if="actFilter === 'all' && pinnedOrganizeAlerts.length" class="mt-2.5 space-y-1.5">
+        <div
+          v-for="alert in pinnedOrganizeAlerts"
+          :key="`pin-${alert.record_id}`"
+          class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+          :class="
+            alert.status === 'needs_confirm'
+              ? 'border-rose-500/30 bg-rose-500/8 text-rose-700 dark:text-rose-300'
+              : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+          "
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+            <div class="min-w-0">
+              <div class="truncate font-semibold">
+                [{{ alert.status === 'needs_confirm' ? '待确认' : '失败' }}] {{ alert.title }}
+              </div>
+              <div class="truncate text-[11px] opacity-85">{{ alert.reason || alert.origin_name }}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 rounded-full bg-[hsl(var(--card))] px-2.5 py-1 text-[11px] font-semibold text-[hsl(var(--foreground))] shadow-2xs hover:bg-[hsl(var(--accent))] cursor-pointer"
+            @click="openQuickOrganize(alert)"
+          >
+            去处理
+          </button>
+        </div>
+      </div>
+
+      <!-- 统一整理与入库流（有整理记录时优先展示，点击单条直接弹窗重整） -->
+      <div v-if="visibleRecentOrganize.length" class="relative my-2 flex flex-col gap-0.5">
+        <div class="pointer-events-none absolute top-4 bottom-4 left-[10px] w-[1.5px] bg-[var(--apple-hairline)]" />
+        <div
+          v-for="rec in visibleRecentOrganize"
+          :key="rec.record_id"
+          class="relative flex items-center justify-between gap-2.5 rounded-[13px] py-1.5 pr-2 pl-6 transition hover:bg-[var(--apple-recessed)] cursor-pointer"
+          @click="openQuickOrganize(rec)"
+        >
+          <span
+            class="absolute top-1/2 left-[6.5px] h-2 w-2 -translate-y-1/2 rounded-full border border-[hsl(var(--card))]"
+            :class="rec.status === 'success' ? 'bg-emerald-500' : rec.status === 'needs_confirm' ? 'bg-rose-500' : 'bg-amber-500'"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-1.5">
+              <span class="truncate text-[13px] font-semibold text-[hsl(var(--foreground))]">{{ rec.title }}</span>
+              <span
+                v-if="rec.season != null && rec.episode != null"
+                class="shrink-0 rounded-full bg-[var(--apple-recessed)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[hsl(var(--primary))]"
+              >
+                S{{ String(rec.season).padStart(2, '0') }}E{{ String(rec.episode).padStart(2, '0') }}
+              </span>
+              <span class="shrink-0 rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                {{ rec.storage_label }}
+              </span>
+            </div>
+            <div class="mt-0.5 truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+              {{ rec.target_path || rec.origin_path || rec.origin_name }}
+            </div>
+          </div>
+          <div class="flex shrink-0 flex-col items-end gap-0.5 text-right">
+            <span
+              class="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+              :class="
+                rec.status === 'success'
+                  ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                  : rec.status === 'needs_confirm'
+                    ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              "
+            >
+              {{ rec.status === 'success' ? '已入库' : rec.status === 'needs_confirm' ? '待确认' : '失败' }}
+            </span>
+            <span class="text-[11px] tabular-nums text-[hsl(var(--muted-foreground)/0.75)]">{{ relativeTimeText(rec.created_at) }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Fallback: Vertical Apple Timeline -->
+      <div v-else-if="visibleActivityRows.length" class="relative my-2 flex flex-col gap-0.5">
         <div class="pointer-events-none absolute top-4 bottom-4 left-[10px] w-[1.5px] bg-[var(--apple-hairline)]" />
         <div
           v-for="row in visibleActivityRows"
@@ -365,14 +511,16 @@ async function handleRefreshStorage() {
         <span>失败 <strong class="text-rose-500">{{ dash.dramaOverview.value?.summary?.execution_failed ?? 0 }}</strong></span>
       </div>
       <div class="flex items-center gap-3">
-        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/logs')">
-          运行日志 <ArrowRight class="h-3 w-3" />
+        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/organize/records')">
+          查看全部整理 <ArrowRight class="h-3 w-3" />
         </button>
-        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/tasks')">
-          全部任务 <ArrowRight class="h-3 w-3" />
+        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/settings?section=monitor_tasks')">
+          目录监控 <ArrowRight class="h-3 w-3" />
         </button>
       </div>
     </div>
+
+    <ManualOrganizeDrawer v-model:open="quickOrganizeOpen" :context="quickOrganizeCtx" @applied="loadRecentOrganize" />
   </div>
 
   <!-- Storage Distribution Panel (macOS Storage Style) -->

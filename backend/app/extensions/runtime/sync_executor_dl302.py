@@ -41,6 +41,58 @@ from app.thirdparty.dl302_grpc_client import cancel_copy_task, get_copy_task, li
 
 logger = logging.getLogger(__name__)
 _NATIVE_SYNC_DST_DRIVES = ("cloud189", "115")
+_VIDEO_EXTS_SYNC = frozenset({
+    ".mp4", ".mkv", ".avi", ".mov", ".ts", ".flv", ".wmv", ".webm",
+    ".m4v", ".m2ts", ".rmvb", ".mpg", ".mpeg", ".vob", ".3gp",
+})
+
+
+def _normalize_fake_ext(raw: str | None) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if not s.startswith("."):
+        s = "." + s
+    if len(s) > 12 or "/" in s or "\\" in s or ".." in s:
+        return ""
+    return s
+
+
+def _is_video_filename(name: str) -> bool:
+    _, ext = posixpath.splitext(str(name or "").lower())
+    return ext in _VIDEO_EXTS_SYNC
+
+
+def _apply_fake_ext(name: str, fake_ext: str) -> str:
+    ext = _normalize_fake_ext(fake_ext)
+    if not ext or not _is_video_filename(name):
+        return name
+    if name.lower().endswith(ext):
+        return name
+    return f"{name}{ext}"
+
+
+def _wrap_wash_stream(chunks, pad_bytes: bytes):
+    """在视频流尾部追加无害随机填充字节，彻底改写 MD5/SHA1 绕开网盘秒传哈希屏蔽。"""
+    for chunk in chunks:
+        if chunk:
+            yield chunk
+    if pad_bytes:
+        yield pad_bytes
+
+
+def _match_only_paths(rel: str, full_dst: str, only_paths: tuple[str, ...]) -> bool:
+    if not only_paths:
+        return True
+    norm_rel = str(rel or "").strip("/")
+    norm_dst = str(full_dst or "").strip("/")
+    for target in only_paths:
+        cand = str(target or "").strip("/")
+        if not cand:
+            continue
+        if cand == norm_rel or cand == norm_dst or norm_dst.endswith("/" + cand) or cand.endswith("/" + norm_rel):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +111,10 @@ class Dl302Strategy:
     force_refresh: bool
     concurrency: int
     auto_wash: bool = True
+    delete_source_after_sync: bool = False
+    fake_ext: str = ""
+    force_wash_md5: bool = False
+    only_paths: tuple[str, ...] = ()
 
 
 class SyncCancelled(Exception):
@@ -307,6 +363,7 @@ class Dl302SyncExecutor:
                     source=source,
                     target=target,
                     strategy=strategy,
+                    task_mode=str(getattr(task, "mode", "one_way") or "one_way"),
                     log=log,
                     cancel_checker=cancel_checker,
                     initial_stats=initial_stats,
@@ -594,20 +651,32 @@ class Dl302SyncExecutor:
         source: Dl302Endpoint,
         target: Dl302Endpoint,
         strategy: Dl302Strategy,
+        task_mode: str = "one_way",
         log: ExecutionLog,
         cancel_checker: _CancelChecker,
         initial_stats: dict[str, Any],
         persist_execution_state: Any,
     ) -> tuple[dict[str, Any], list[Any]]:
-        """D-37: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115，零 Go dl302 依赖）。"""
+        """D-37 / v2.40.0: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115 + 删源/假后缀/强制洗码/仅重试失败项）。"""
         from types import SimpleNamespace
-        from app.services import cloud115_upload, cloud189_upload, library_migrate
+        from app.services import cloud115_upload, cloud189_upload, drive_trash, library_migrate
         from app.services.account_resolver import resolve_write_adapter
+        from app.services.file_manager import invalidate_lsdir_cache_for_paths
 
         log.set_stage("copying")
         log.section("纯 Python 原生跨盘同步")
         log.line(f"源端: drive={source.drive_type} account={source.account_name} path={source.path}")
         log.line(f"目标端: drive={target.drive_type} account={target.account_name} path={target.path}")
+        fake_ext = _normalize_fake_ext(strategy.fake_ext)
+        force_wash = bool(strategy.force_wash_md5)
+        delete_source = bool(strategy.delete_source_after_sync) and str(task_mode or "one_way") == "one_way"
+        only_paths = tuple(strategy.only_paths or ())
+        if fake_ext:
+            log.line(f"已启用防和谐假后缀：视频文件目标名追加 {fake_ext}")
+        if force_wash:
+            log.line("已启用强制洗码：视频文件上传尾部追加 32B 随机填充改写 MD5/SHA1")
+        if delete_source:
+            log.line("已启用同步后删源：单文件确认上传成功后移入源网盘回收站（跳过/失败不删）")
 
         with SessionLocal() as rdb:
             # D-45: 必须在退出 SessionLocal（以及 resolve_write_adapter 内部 commit）前快照成纯对象，
@@ -619,9 +688,20 @@ class Dl302SyncExecutor:
         src_root = library_migrate._clean(source.path)
         dst_root = library_migrate._clean(target.path)
         files, total_bytes = library_migrate._collect(src_adapter, src_root)
+        if only_paths:
+            filtered = []
+            for it in files:
+                r = str(it.get("rel") or "").strip("/")
+                fd = library_migrate._clean(f"{dst_root}/{r}")
+                if _match_only_paths(r, fd, only_paths):
+                    filtered.append(it)
+            files = filtered
+            total_bytes = sum(int(it.get("size") or 0) for it in files)
+            log.line(f"仅重试指定失败项：命中 {len(files)} 个文件")
         stats = dict(initial_stats)
         stats["total_files"] = len(files)
         stats["total_bytes"] = int(total_bytes)
+        stats["source_deleted_files"] = 0
         stats["recent_events"] = list(stats.get("recent_events") or [])
         persist_execution_state(stats_payload=stats, message=f"native:{len(files)} files")
         self._emit_progress(log, stats)
@@ -666,16 +746,25 @@ class Dl302SyncExecutor:
             size = int(item.get("size") or 0)
             fid = str(item.get("fid") or "")
             full_src = library_migrate._clean(f"{src_root}/{rel}")
-            full_dst = library_migrate._clean(f"{dst_root}/{rel}")
-            dst_dir = library_migrate._parent(full_dst)
-            file_name = full_dst.rsplit("/", 1)[-1]
+            raw_full_dst = library_migrate._clean(f"{dst_root}/{rel}")
+            dst_dir = library_migrate._parent(raw_full_dst)
+            orig_file_name = raw_full_dst.rsplit("/", 1)[-1]
+            file_name = _apply_fake_ext(orig_file_name, fake_ext)
+            full_dst = library_migrate._clean(f"{dst_dir}/{file_name}")
+            apply_wash = force_wash and _is_video_filename(orig_file_name)
+            wash_pad = (b"\x00" * 16 + os.urandom(16)) if apply_wash else b""
 
             _push_native_event(rel, "running", size, 0, "开始同步")
             try:
                 parent_fid = library_migrate._ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
                 if not overwrite:
                     existing = library_migrate._list_entries(dst_adapter, dst_dir)
-                    if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
+                    if any(
+                        (not e["is_dir"])
+                        and e["name"] == file_name
+                        and (not size or e["size"] == size or (apply_wash and abs(int(e["size"]) - size) <= 64))
+                        for e in existing
+                    ):
                         stats["done_files"] = int(stats.get("done_files", 0)) + 1
                         stats["skipped_files"] = int(stats.get("skipped_files", 0)) + 1
                         done_bytes_base += size
@@ -694,38 +783,48 @@ class Dl302SyncExecutor:
                     open_resps: list[Any] = []
                     cached_sha1 = ""
                     cached_pre_sha1 = ""
-                    try:
-                        from app.services import native_cas
+                    if not apply_wash:
+                        try:
+                            from app.services import native_cas
 
-                        ch = native_cas.lookup_cached_hashes(
-                            int(getattr(src_row, "id", 0) or 0),
-                            full_src,
-                            fid,
-                            int(size or 0),
-                        )
-                        if ch is not None:
-                            cached_sha1 = str(getattr(ch, "sha1", "") or "")
-                            cached_pre_sha1 = str(getattr(ch, "pre_sha1", "") or "")
-                    except Exception as hash_exc:
-                        logger.debug("native sync lookup cached hashes skipped: %s", hash_exc)
+                            ch = native_cas.lookup_cached_hashes(
+                                int(getattr(src_row, "id", 0) or 0),
+                                full_src,
+                                fid,
+                                int(size or 0),
+                            )
+                            if ch is not None:
+                                cached_sha1 = str(getattr(ch, "sha1", "") or "")
+                                cached_pre_sha1 = str(getattr(ch, "pre_sha1", "") or "")
+                        except Exception as hash_exc:
+                            logger.debug("native sync lookup cached hashes skipped: %s", hash_exc)
 
-                    def _reopen(_fp: str = full_src, _fid: str = fid):
+                    def _reopen(_fp: str = full_src, _fid: str = fid, _pad: bytes = wash_pad):
                         r = library_migrate._open_source_stream(src_row, src_adapter, full_path=_fp, fid=_fid)
                         open_resps.append(r)
-                        return r.iter_content(chunk_size=1024 * 1024)
+                        chunks = r.iter_content(chunk_size=1024 * 1024)
+                        return _wrap_wash_stream(chunks, _pad) if _pad else chunks
 
                     try:
-                        # D-47: 延迟打开源流（stream=None），先做 115 预检或已知 SHA1 init_upload，失败不白下源流
+                        # D-47: 延迟打开源流（stream=None），先做 115 预检或已知 SHA1 init_upload，失败不白下源流；
+                        # 开启强制洗码时跳过历史秒传哈希并追加 32B 随机尾字节。
+                        upload_size = int(size or 0) + len(wash_pad)
                         cloud115_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
-                            file_size=int(size or 0),
+                            file_size=upload_size,
                             stream=None,
                             file_sha1=cached_sha1,
                             pre_sha1=cached_pre_sha1,
-                            sign_range_reader=lambda s, e, _fp=full_src, _fid=fid: library_migrate._read_source_range(
-                                src_row, src_adapter, full_path=_fp, fid=_fid, start=s, end=e
+                            sign_range_reader=(
+                                None
+                                if apply_wash
+                                else (
+                                    lambda s, e, _fp=full_src, _fid=fid: library_migrate._read_source_range(
+                                        src_row, src_adapter, full_path=_fp, fid=_fid, start=s, end=e
+                                    )
+                                )
                             ),
                             stream_reopener=_reopen,
                             cancel_event=cancel_event,
@@ -741,12 +840,14 @@ class Dl302SyncExecutor:
                     resp = library_migrate._open_source_stream(src_row, src_adapter, full_path=full_src, fid=fid)
                     try:
                         content_len = int(resp.headers.get("Content-Length") or size or 0)
+                        base_chunks = resp.iter_content(chunk_size=1024 * 1024)
+                        stream_iter = _wrap_wash_stream(base_chunks, wash_pad) if wash_pad else base_chunks
                         cloud189_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
-                            file_size=content_len or size,
-                            stream=resp.iter_content(chunk_size=1024 * 1024),
+                            file_size=(content_len or size) + len(wash_pad),
+                            stream=stream_iter,
                             overwrite=overwrite,
                             cancel_event=cancel_event,
                             progress_cb=_on_upload_progress,
@@ -754,13 +855,42 @@ class Dl302SyncExecutor:
                     finally:
                         resp.close()
 
+                ok_msg_parts = ["ok"]
+                if file_name != orig_file_name:
+                    ok_msg_parts.append(f"假后缀:{file_name}")
+                if apply_wash:
+                    ok_msg_parts.append("已洗码")
+                if delete_source and source.account_id:
+                    try:
+                        with SessionLocal() as ddb:
+                            drive_trash.trash_drive_files(
+                                ddb,
+                                account_id=int(source.account_id),
+                                fids=[fid] if fid else None,
+                                paths=[full_src],
+                                dry_run=False,
+                                confirm=True,
+                                permanent=False,
+                                deleted_by="sync_task",
+                                reason="跨盘同步完成后自动清理源文件",
+                            )
+                            invalidate_lsdir_cache_for_paths(ddb, account_id=int(source.account_id), paths=[full_src])
+                            ddb.commit()
+                        stats["source_deleted_files"] = int(stats.get("source_deleted_files", 0)) + 1
+                        ok_msg_parts.append("已删源")
+                    except Exception as del_exc:
+                        logger.warning("native sync delete source failed path=%s err=%s", full_src, del_exc)
+                        log.line(f"[删源警告] {rel} 上传成功但删除源文件失败：{del_exc}")
+                        ok_msg_parts.append("删源失败")
+
+                ok_msg = " · ".join(ok_msg_parts)
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
                 stats["copied_files"] = int(stats.get("copied_files", 0)) + 1
                 done_bytes_base += size
                 stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
-                item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message="ok"))
-                _push_native_event(rel, "copied", size, size, "ok")
-                log.line(f"已同步: {rel} ({size} bytes)")
+                item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message=ok_msg))
+                _push_native_event(rel, "copied", size, size, ok_msg)
+                log.line(f"已同步: {rel} ({size} bytes) [{ok_msg}]")
             except (cloud189_upload.Cloud189UploadCancelled, cloud115_upload.Cloud115UploadCancelled):
                 raise SyncCancelled(cancel_checker.message or "cancelled")
             except Exception as item_exc:
@@ -843,11 +973,21 @@ class Dl302SyncExecutor:
                 base = {}
         if override:
             base = {**base, **override}
+        raw_only = base.get("only_paths")
+        only_paths = (
+            tuple(str(p).strip() for p in raw_only if str(p or "").strip())
+            if isinstance(raw_only, list)
+            else ()
+        )
         return Dl302Strategy(
             overwrite=bool(base.get("overwrite", False)),
             force_refresh=bool(base.get("force_refresh", False)),
             concurrency=max(1, min(32, int(base.get("concurrency", 4) or 4))),
             auto_wash=bool(base.get("auto_wash", True)),
+            delete_source_after_sync=bool(base.get("delete_source_after_sync", False)),
+            fake_ext=_normalize_fake_ext(base.get("fake_ext")),
+            force_wash_md5=bool(base.get("force_wash_md5", False)),
+            only_paths=only_paths,
         )
 
     def _refresh_netdisk_endpoints_if_needed(
@@ -1163,6 +1303,7 @@ class Dl302SyncExecutor:
             "failed_files": int(stats.get("failed_files") or 0),
             "total_bytes": int(stats.get("total_bytes") or 0),
             "done_bytes": int(stats.get("done_bytes") or 0),
+            "source_deleted_files": int(stats.get("source_deleted_files") or 0),
         }
         if event is not None:
             payload["event"] = dict(event)

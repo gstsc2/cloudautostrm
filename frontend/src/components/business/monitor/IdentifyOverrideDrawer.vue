@@ -1,14 +1,28 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
-import { Check, Loader2, Search, Sparkles, X } from 'lucide-vue-next'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { AlertTriangle, Check, Eye, FileSearch, Loader2, Search, Sparkles, X } from 'lucide-vue-next'
 
-import { identifyOverridePlanItem, testIdentify } from '@/api/monitorOrganize'
+import {
+  fetchAIConfig,
+  identifyOverridePlanItem,
+  probePlanItemHeader,
+  testIdentify,
+  visionIdentifyPlanItem,
+} from '@/api/monitorOrganize'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Sheet } from '@/components/ui/sheet'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
-import type { IdentifyCandidate, IdentifyTestResult, OrganizePlanItem } from '@/types/monitorOrganize'
+import type {
+  AIConfigItem,
+  IdentifyCandidate,
+  IdentifyTestResult,
+  MediaHeaderProbeResult,
+  OrganizePlanItem,
+  VisionIdentifyResult,
+} from '@/types/monitorOrganize'
 
 const props = defineProps<{
   open: boolean
@@ -20,6 +34,7 @@ const emit = defineEmits<{
   saved: [item: OrganizePlanItem]
 }>()
 
+const router = useRouter()
 const { toast } = useToast()
 
 const form = reactive({
@@ -29,12 +44,31 @@ const form = reactive({
   season: '' as string | number,
   episode: '' as string | number,
   tmdb_id: '' as string | number,
+  save_as_identify_word: false,
+  identify_word_pattern: '',
+  archive_unindexed_as_is: false,
 })
 
 const searching = ref(false)
+const probing = ref(false)
+const visionLoading = ref(false)
 const saving = ref(false)
 const searchResult = ref<IdentifyTestResult | null>(null)
+const probeResult = ref<MediaHeaderProbeResult | null>(null)
+const visionResult = ref<VisionIdentifyResult | null>(null)
+const visionErrorMsg = ref('')
+const aiConfig = ref<AIConfigItem | null>(null)
 const candidates = ref<IdentifyCandidate[]>([])
+
+const isTextOnlyVision = computed(() => aiConfig.value?.vision_capable === 'unsupported')
+
+function defaultPatternFromItem(item: OrganizePlanItem | null): string {
+  if (!item) return ''
+  const p = String(item.origin_path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  const segs = p.split('/').filter(Boolean)
+  if (segs.length >= 2) return segs[segs.length - 2]
+  return String(item.origin_name || '').replace(/\.[^.]+$/, '')
+}
 
 watch(
   () => [props.open, props.item] as const,
@@ -46,8 +80,19 @@ watch(
     form.season = item.season ?? (form.media_type === 'tv' ? 1 : '')
     form.episode = item.episode ?? ''
     form.tmdb_id = item.tmdb_id ?? ''
+    form.save_as_identify_word = false
+    form.identify_word_pattern = defaultPatternFromItem(item)
+    form.archive_unindexed_as_is = false
     searchResult.value = null
+    probeResult.value = null
+    visionResult.value = null
+    visionErrorMsg.value = ''
     candidates.value = []
+    if (!aiConfig.value) {
+      fetchAIConfig()
+        .then((cfg) => { aiConfig.value = cfg })
+        .catch(() => { /* ignore */ })
+    }
   },
   { immediate: true },
 )
@@ -86,7 +131,10 @@ function applyCandidate(c: IdentifyCandidate) {
   const mt = candidateMediaType(c)
   form.media_type = mt
   const tid = candidateId(c)
-  if (tid !== null) form.tmdb_id = tid
+  if (tid !== null) {
+    form.tmdb_id = tid
+    form.archive_unindexed_as_is = false
+  }
   if (mt === 'tv' && form.season === '') {
     form.season = 1
   }
@@ -141,6 +189,63 @@ async function handleReidentify() {
   }
 }
 
+async function handleProbeHeader() {
+  if (!props.item) return
+  probing.value = true
+  probeResult.value = null
+  try {
+    const res = await probePlanItemHeader(props.item.id)
+    probeResult.value = res
+    if (res.embedded_title) {
+      form.title = res.embedded_title
+      toast.success(`文件头嗅探命中内嵌片名：${res.embedded_title}`)
+    } else if (res.disguised_ext) {
+      toast.info(`检测到伪装 .iso，真实容器为 ${res.disguised_ext}（未发现内嵌片名）`)
+    } else if (res.ok) {
+      toast.info('已探测前 512KB，视频未写入内嵌片名，可点击「AI 看图识片」进一步识别')
+    } else {
+      toast.error(res.error || '文件头探测失败')
+    }
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '文件头探测失败'))
+  } finally {
+    probing.value = false
+  }
+}
+
+async function handleVisionIdentify() {
+  if (!props.item) return
+  visionLoading.value = true
+  visionErrorMsg.value = ''
+  visionResult.value = null
+  try {
+    const res = await visionIdentifyPlanItem(props.item.id)
+    visionResult.value = res
+    if (res.title) form.title = res.title
+    if (res.year) form.year = res.year
+    if (res.media_type === 'movie' || res.media_type === 'tv') {
+      form.media_type = res.media_type
+    }
+    if (res.media_type === 'tv') {
+      if (res.season !== null && res.season !== undefined) form.season = res.season
+      if (res.episode !== null && res.episode !== undefined) form.episode = res.episode
+    }
+    if (Array.isArray(res.candidates) && res.candidates.length) {
+      candidates.value = res.candidates
+    }
+    toast.success(res.title ? `AI 看图识别出「${res.title}」，请核对下方 TMDB 候选` : 'AI 看图完成，请核对结果')
+  } catch (error: any) {
+    const msg = extractErrorMessage(error, 'AI 看图识片失败')
+    visionErrorMsg.value = msg
+    if (error?.response?.data?.code === 'AI_VISION_NOT_SUPPORTED' && aiConfig.value) {
+      aiConfig.value.vision_capable = 'unsupported'
+    }
+    toast.error(msg)
+  } finally {
+    visionLoading.value = false
+  }
+}
+
 async function handleSave() {
   if (!props.item) return
   const title = form.title.trim()
@@ -153,13 +258,17 @@ async function handleSave() {
     const updated = await identifyOverridePlanItem(props.item.id, {
       title,
       year: toOptInt(form.year) ?? null,
-      tmdb_id: toOptInt(form.tmdb_id) ?? null,
+      tmdb_id: form.archive_unindexed_as_is ? null : (toOptInt(form.tmdb_id) ?? null),
       media_type: form.media_type,
       season: form.media_type === 'tv' ? toOptInt(form.season) ?? null : null,
       episode: form.media_type === 'tv' ? toOptInt(form.episode) ?? null : null,
+      save_as_identify_word: Boolean(form.save_as_identify_word && !form.archive_unindexed_as_is && toOptInt(form.tmdb_id)),
+      identify_word_pattern: form.save_as_identify_word ? form.identify_word_pattern.trim() || null : null,
+      archive_unindexed_as_is: Boolean(form.archive_unindexed_as_is),
     })
     const target = [updated.target_dir, updated.target_name].filter(Boolean).join('/')
-    toast.success(target ? `已纠正并重算目标：${target}` : '人工识别纠正已保存')
+    const extraTip = form.save_as_identify_word && toOptInt(form.tmdb_id) ? '（已同步写入全局片名纠正规则）' : ''
+    toast.success((target ? `已纠正并重算目标：${target}` : '人工识别纠正已保存') + extraTip)
     emit('saved', updated)
     emit('close')
   } catch (error) {
@@ -168,10 +277,15 @@ async function handleSave() {
     saving.value = false
   }
 }
+
+function goAiSettings() {
+  emit('close')
+  void router.push('/settings?section=ai')
+}
 </script>
 
 <template>
-  <Sheet :open="open" :on-close="() => emit('close')" side="right" width-class="w-full max-w-[480px]">
+  <Sheet :open="open" :on-close="() => emit('close')" side="right" width-class="w-full max-w-[520px]">
     <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
       <div class="min-w-0">
         <div class="flex items-center gap-1.5 text-sm font-semibold text-[hsl(var(--foreground))]">
@@ -193,6 +307,73 @@ async function handleSave() {
         class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
       >
         待确认原因：{{ item.reason }}
+      </div>
+
+      <!-- 深度辅助识别工具条：文件头 512KB 嗅探（0 Token）+ 按需 AI 看图识片 -->
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-3 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[11px] font-medium text-[hsl(var(--foreground))]">无规则文件辅助识片（仅手动点击触发）</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="outline" class="h-7 px-2.5 text-[11px]" :disabled="probing" @click="handleProbeHeader">
+              <Loader2 v-if="probing" class="mr-1 h-3 w-3 animate-spin" />
+              <FileSearch v-else class="mr-1 h-3 w-3" />
+              探测文件头
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 px-2.5 text-[11px]"
+              :disabled="visionLoading || isTextOnlyVision"
+              :title="isTextOnlyVision ? '当前模型仅支持文本，请先前往设置配置支持视觉的模型' : '抽取 2~3 帧关键画面由视觉大模型识别片名并自动检索 TMDB'"
+              @click="handleVisionIdentify"
+            >
+              <Loader2 v-if="visionLoading" class="mr-1 h-3 w-3 animate-spin" />
+              <Eye v-else class="mr-1 h-3 w-3 text-[hsl(var(--primary))]" />
+              AI 看图识片
+            </Button>
+          </div>
+        </div>
+
+        <div
+          v-if="isTextOnlyVision"
+          class="flex items-start justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+        >
+          <span class="flex items-start gap-1.5">
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>当前 AI 模型「{{ aiConfig?.effective_vision_model || aiConfig?.model }}」仅支持文本、不支持看图。</span>
+          </span>
+          <button type="button" class="shrink-0 font-medium underline" @click="goAiSettings">去配置视觉模型</button>
+        </div>
+
+        <div
+          v-if="visionErrorMsg && !isTextOnlyVision"
+          class="rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+        >
+          {{ visionErrorMsg }}
+        </div>
+
+        <div
+          v-if="probeResult?.ok"
+          class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]"
+        >
+          文件头探测（{{ Math.round(probeResult.bytes_read / 1024) }} KB · {{ probeResult.tool_used }}）：
+          <strong v-if="probeResult.embedded_title" class="text-[hsl(var(--foreground))]">内嵌标题「{{ probeResult.embedded_title }}」</strong>
+          <span v-else>未发现内嵌标题</span>
+          <span v-if="probeResult.disguised_ext" class="ml-1.5 text-amber-600 dark:text-amber-400">· 疑似伪装 ISO（真实 {{ probeResult.disguised_ext }}）</span>
+        </div>
+
+        <div
+          v-if="visionResult"
+          class="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200 space-y-0.5"
+        >
+          <div>
+            <strong>AI 看图结果（{{ visionResult.model_used }} · {{ visionResult.frames_used }} 帧）：</strong>
+            {{ visionResult.title || '未辨认出片名' }}
+            <span v-if="visionResult.year">({{ visionResult.year }})</span>
+            · 置信度 {{ Math.round((visionResult.confidence || 0) * 100) }}%
+          </div>
+          <div v-if="visionResult.reason" class="opacity-90">依据：{{ visionResult.reason }}</div>
+        </div>
       </div>
 
       <div class="grid gap-3 sm:grid-cols-2">
@@ -229,7 +410,7 @@ async function handleSave() {
 
         <label class="block sm:col-span-2">
           <span class="text-[hsl(var(--muted-foreground))]">TMDB ID（可选，点击下方候选自动回填）</span>
-          <Input v-model="form.tmdb_id" type="number" placeholder="如 197067" class="mt-1" />
+          <Input v-model="form.tmdb_id" type="number" placeholder="如 197067" :disabled="form.archive_unindexed_as_is" class="mt-1" />
         </label>
       </div>
 
@@ -295,14 +476,52 @@ async function handleSave() {
       >
         检索完成：{{ searchResult.reason || '无候选命中，可直接手动保存当前标题与类型' }}
       </div>
+
+      <!-- 沉淀片名纠正规则 & TMDB 未收录原名归档 -->
+      <div class="space-y-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-3">
+        <label class="flex items-start gap-2 cursor-pointer">
+          <input
+            v-model="form.save_as_identify_word"
+            type="checkbox"
+            :disabled="!toOptInt(form.tmdb_id) || form.archive_unindexed_as_is"
+            class="mt-0.5 h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="font-medium text-[hsl(var(--foreground))]">同时存为全局「片名纠正」规则</div>
+            <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              记住下方目录/关键词直绑当前 TMDB ID，以后同系列新集自动秒认，不再消耗 AI 也不再弹待确认。
+            </p>
+            <Input
+              v-if="form.save_as_identify_word"
+              v-model="form.identify_word_pattern"
+              placeholder="匹配关键词（默认父目录名，如 厚毁/油期-）"
+              class="mt-1.5 h-8 text-xs"
+            />
+          </div>
+        </label>
+
+        <label class="flex items-start gap-2 cursor-pointer pt-1 border-t border-[hsl(var(--border)/0.6)]">
+          <input
+            v-model="form.archive_unindexed_as_is"
+            type="checkbox"
+            class="mt-0.5 h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="font-medium text-[hsl(var(--foreground))]">TMDB 未收录，按原名规范集号归档</div>
+            <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              适合短剧、演唱会、自制节目等 TMDB 查不到的内容，跳过 TMDB 绑定直接按上方标题与季集归档。
+            </p>
+          </div>
+        </label>
+      </div>
     </div>
 
     <footer class="flex items-center justify-end gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
-      <Button size="sm" variant="outline" @click="emit('close')">取消</Button>
-      <Button size="sm" :disabled="saving || !form.title.trim()" @click="handleSave">
+      <Button size="sm" variant="outline" :disabled="saving" @click="emit('close')">取消</Button>
+      <Button size="sm" :disabled="saving" @click="handleSave">
         <Loader2 v-if="saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
         <Check v-else class="mr-1.5 h-3.5 w-3.5" />
-        保存纠正
+        确认保存
       </Button>
     </footer>
   </Sheet>

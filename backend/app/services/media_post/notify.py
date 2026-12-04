@@ -141,25 +141,136 @@ def notify_run(
     post_summary: dict[str, Any] | None = None,
     log: list[str] | None = None,
 ) -> dict[str, Any]:
-    """发一条整理完成通知。返回 `{ok, sent, title, skipped, message}`。"""
-    del items  # 通知只依赖统计，items 仅为统一签名保留
+    """发一条整理完成通知（v2.39.13：空转静默门禁 + 对标 MP v2 富文本影视变量）。"""
+    items_list = list(items or [])
+    run_status = str(getattr(run, "status", "") or "").strip().lower() if run is not None else ""
+    stats = _load_stats(run)
+    applied_cnt = int(stats.get("applied") or 0)
+    skipped_cnt = int(stats.get("skipped") or 0)
+    redundant_cnt = int(stats.get("redundant_moved") or stats.get("redundant") or 0)
+    failed_cnt = int(stats.get("failed") or 0)
+    confirm_cnt = int(stats.get("needs_confirm") or 0)
+
+    applied_items = [it for it in items_list if str(getattr(it, "status", "") or "").lower() == "applied"]
+    err_items = [
+        it for it in items_list if str(getattr(it, "status", "") or "").lower() in ("failed", "needs_confirm")
+    ]
+    eff_applied = max(applied_cnt, len(applied_items))
+    eff_errors = max(failed_cnt + confirm_cnt, len(err_items))
+
+    # 空转静默门禁：0 变动且 0 异常时不发送通知，避免定时轮询每 10 分钟刷屏
+    if (
+        run is not None
+        and eff_applied == 0
+        and redundant_cnt == 0
+        and eff_errors == 0
+        and run_status not in ("failed", "partial")
+    ):
+        if log is not None:
+            log.append("通知跳过：本次整理无新增入库变动且无异常")
+        return {"ok": True, "sent": 0, "title": "", "skipped": "no_changes", "message": "无新增变动，已跳过空通知"}
+
     try:
         title, content = build_message(task=task, run=run, post_summary=post_summary)
     except Exception as exc:  # 构造正文失败也不能炸
         logger.warning("构造整理通知正文失败：%s", exc, exc_info=True)
         title, content = TITLE_TEMPLATE.format(name="整理任务"), f"构造通知正文失败：{exc}"
 
-    run_status = str(getattr(run, "status", "") or "").strip().lower() if run is not None else ""
-    stats = _load_stats(run)
     task_name = str(getattr(task, "name", "") or "整理任务").strip()
     event_key = "organize_failed" if run_status == "failed" else "organize_done"
+
+    # 从明细提炼 MP v2 级影视元数据变量（单部直出片名季集，多部汇总作品清单）
+    works_map: dict[str, list[Any]] = {}
+    for it in applied_items:
+        wt = str(getattr(it, "title", "") or getattr(it, "origin_name", "") or "").strip()
+        wy = getattr(it, "year", None)
+        wkey = f"{wt} ({wy})" if (wt and wy) else (wt or "未知作品")
+        works_map.setdefault(wkey, []).append(it)
+
+    first_item = applied_items[0] if applied_items else (items_list[0] if items_list else None)
+    if len(works_map) == 1:
+        title_year = next(iter(works_map.keys()))
+        eps = sorted(
+            {
+                (int(getattr(it, "season", 0) or 0), int(getattr(it, "episode", 0) or 0))
+                for it in applied_items
+                if getattr(it, "episode", None) is not None
+            }
+        )
+        if len(eps) == 1:
+            season_episode = f"S{eps[0][0]:02d}E{eps[0][1]:02d}"
+        elif len(eps) > 1 and eps[0][0] == eps[-1][0]:
+            season_episode = f"S{eps[0][0]:02d}E{eps[0][1]:02d}-E{eps[-1][1]:02d}"
+        else:
+            season_episode = ""
+        works_summary = ""
+    elif len(works_map) > 1:
+        title_year = f"{task_name}（{len(works_map)} 部作品）"
+        season_episode = ""
+        works_summary = "、".join(f"《{k}》×{len(v)}" for k, v in list(works_map.items())[:5])
+        if len(works_map) > 5:
+            works_summary += f" 等 {len(works_map)} 部"
+    else:
+        title_year = task_name
+        season_episode = ""
+        works_summary = ""
+
+    mt_raw = str(getattr(first_item, "media_type", "") or "").lower() if first_item is not None else ""
+    media_type_label = "电影" if mt_raw == "movie" else ("剧集" if mt_raw == "tv" else "")
+    category = str(getattr(first_item, "category", "") or "").strip() if first_item is not None else ""
+    quality = ""
+    if first_item is not None:
+        try:
+            from app.services.media_tags import extract_media_tags
+
+            mtags = extract_media_tags(str(getattr(first_item, "origin_name", "") or ""))
+            quality = " ".join(
+                p for p in (mtags.get("resolution"), mtags.get("hdr"), mtags.get("video_codec")) if p
+            )
+        except Exception as exc:
+            logger.debug("提取整理通知画质标签跳过: %s", exc)
+            quality = ""
+
+    post_parts: list[str] = []
+    if isinstance(post_summary, dict):
+        for step_key, _lbl in _POST_ROW_LABELS:
+            ln = _post_line(step_key, post_summary.get(step_key))
+            if ln:
+                post_parts.append(ln)
+    err_names = [
+        str(getattr(it, "origin_name", "") or getattr(it, "title", "") or "")
+        for it in err_items[:3]
+    ]
+    err_msg = "、".join(n for n in err_names if n)
+    if len(err_items) > 3:
+        err_msg += f" 等 {len(err_items)} 个"
+
+    src_obj = getattr(task, "source", None) if task is not None else None
+    storage_label = (
+        "本地目录"
+        if str(getattr(src_obj, "source_type", "") or "").lower() in ("local", "offline")
+        else (str(getattr(src_obj, "account_name", "") or "").strip() or "云盘")
+    )
+
     ctx = {
         "task_name": task_name,
+        "title_year": title_year,
+        "season_episode": season_episode,
+        "media_type_label": media_type_label,
+        "type": media_type_label,
+        "category": category,
+        "quality": quality,
+        "resource_term": quality,
+        "storage_label": storage_label,
+        "works_summary": works_summary,
+        "post_summary": "；".join(post_parts),
+        "err_msg": err_msg,
         "status": run_status or "success",
-        "applied": int(stats.get("applied") or 0),
-        "skipped": int(stats.get("skipped") or 0),
-        "redundant": int(stats.get("redundant_moved") or stats.get("redundant") or 0),
-        "count": int(stats.get("applied") or 0),
+        "applied": eff_applied,
+        "file_count": eff_applied,
+        "skipped": skipped_cnt,
+        "redundant": redundant_cnt,
+        "count": eff_applied,
         "reason": str(getattr(run, "message", "") or content or ""),
     }
     try:

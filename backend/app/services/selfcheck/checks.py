@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -25,6 +25,14 @@ from app.models.task import Task
 logger = logging.getLogger(__name__)
 
 _BACKEND_DIR = Path(__file__).resolve().parents[3]
+
+_SMOKE_ROUTER_PROVIDER: Callable[[], Any] | None = None
+
+
+def register_smoke_router_provider(provider: Callable[[], Any]) -> None:
+    """由路由层 / 应用入口注册 api_router 提供器，消除服务层反向导入 app.api.*。"""
+    global _SMOKE_ROUTER_PROVIDER
+    _SMOKE_ROUTER_PROVIDER = provider
 
 _SKIP_SMOKE_PREFIXES = (
     "/api/selfcheck/",
@@ -222,15 +230,26 @@ def check_api_openapi_smoke(db: Session, *, remaining_s: float = 45.0) -> dict[s
         # 使用独立的路由拷贝或临时覆盖避免污染并发真实请求
         from fastapi import FastAPI
         from fastapi.exceptions import RequestValidationError
-        from app.api.router import api_router
         from app.core.errors import ApiError
         from app.core.exception_handlers import api_error_handler, http_error_handler, validation_error_handler
+
+        api_router_obj = _SMOKE_ROUTER_PROVIDER() if _SMOKE_ROUTER_PROVIDER is not None else None
+        if api_router_obj is None:
+            return _make_result(
+                group="api",
+                name="api.openapi_get_smoke",
+                title="OpenAPI 全量 GET 只读冒烟",
+                status="skip",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                message="未注册 API 路由提供器，已跳过 OpenAPI GET 冒烟",
+                evidence={"tested": 0, "skipped": len(get_paths), "reason": "router_provider_unregistered"},
+            )
 
         smoke_app = FastAPI()
         smoke_app.add_exception_handler(ApiError, api_error_handler)
         smoke_app.add_exception_handler(RequestValidationError, validation_error_handler)
         smoke_app.add_exception_handler(Exception, http_error_handler)
-        smoke_app.include_router(api_router, prefix="/api")
+        smoke_app.include_router(api_router_obj, prefix="/api")
 
         def _override_db():
             yield db

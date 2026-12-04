@@ -44,6 +44,155 @@ DEFAULT_MAX_TOKENS = 400
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
+# v2.39.11: 单次整理运行级 AI 熔断器（连续失败 >= 3 次即在本轮跳过后续 AI 调用，不影响规则/TMDB 正常入库）
+_AI_CIRCUIT_THRESHOLD = 3
+_AI_CONSECUTIVE_FAILURES = 0
+_AI_CIRCUIT_OPEN = False
+
+# 1x1 透明 PNG（67 字节）用于主动探测视觉模型是否真正支持 image_url 输入
+_TINY_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+# 已知主流纯文本模型前缀（静态快速预判，最终仍以真实网关探针/返回为准）
+_KNOWN_TEXT_ONLY_MODEL_TOKENS = (
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-r1",
+    "deepseek-v3",
+    "qwen-turbo",
+    "qwen-plus",
+    "qwen-max",
+    "qwen2.5-72b-instruct",
+    "qwen2.5-32b-instruct",
+    "qwen3-32b",
+    "qwen3-235b",
+    "glm-4-air",
+    "glm-4-flash",
+    "kimi-k2",
+    "moonshot-v1",
+)
+
+_VISION_UNSUPPORTED_ERR_MARKERS = (
+    "image_url",
+    "does not support image",
+    "doesn't support image",
+    "not support vision",
+    "does not support vision",
+    "multimodal",
+    "unsupported content type",
+    "invalid content type",
+    "expected a string",
+    "cannot read image",
+    "vision is not",
+    "not a vision model",
+    "不支持图片",
+    "不支持图像",
+    "不支持视觉",
+)
+
+_VISION_REFUSAL_TEXT_MARKERS = (
+    "无法查看图片",
+    "不能查看图片",
+    "无法识别图片",
+    "不支持看图",
+    "看不到图片",
+    "cannot view images",
+    "can't view images",
+    "unable to view images",
+    "do not have the ability to view images",
+    "don't have the ability to view images",
+    "cannot see images",
+    "i am a text-only",
+)
+
+
+def reset_ai_circuit_breaker() -> None:
+    """每轮整理任务开始时重置 AI 熔断计数。"""
+    global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
+    _AI_CONSECUTIVE_FAILURES = 0
+    _AI_CIRCUIT_OPEN = False
+
+
+def is_ai_circuit_open() -> bool:
+    return _AI_CIRCUIT_OPEN
+
+
+def _record_ai_result(ok: bool) -> None:
+    global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
+    if ok:
+        _AI_CONSECUTIVE_FAILURES = 0
+        _AI_CIRCUIT_OPEN = False
+        return
+    _AI_CONSECUTIVE_FAILURES += 1
+    if _AI_CONSECUTIVE_FAILURES >= _AI_CIRCUIT_THRESHOLD and not _AI_CIRCUIT_OPEN:
+        _AI_CIRCUIT_OPEN = True
+        logger.warning("AI 兜底连续失败 %d 次，已触发本轮熔断（规则与 TMDB 识别继续不受影响）", _AI_CONSECUTIVE_FAILURES)
+
+
+def is_known_text_only_model(model: str | None) -> bool:
+    low = str(model or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in ("vl", "vision", "4o", "4.1", "gemini", "claude-3", "claude-4", "gpt-5", "qvq", "glm-4v")):
+        return False
+    return any(tok in low for tok in _KNOWN_TEXT_ONLY_MODEL_TOKENS)
+
+
+def is_vision_unsupported_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(m in low for m in _VISION_UNSUPPORTED_ERR_MARKERS)
+
+
+def is_vision_refusal_reply(reply_text: str) -> bool:
+    low = str(reply_text or "").lower()
+    return any(m in low for m in _VISION_REFUSAL_TEXT_MARKERS)
+
+
+def probe_vision_capability(config: AIConfig) -> tuple[str, str]:
+    """向视觉模型发送 1x1 PNG 轻量探针，返回 (vision_capable, note)。"""
+    target_model = config.effective_vision_model
+    if not target_model or not config.api_key:
+        return "unknown", ""
+    try:
+        base_url = validate_base_url(config.base_url)
+    except ValueError as exc:
+        logger.debug("vision probe skipped invalid base_url: %s", exc)
+        return "unknown", ""
+
+    probe_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": '这是一张 1x1 测试图。如果你能接收图像输入，请仅回复 JSON {"vision":true}'},
+                {"type": "image_url", "image_url": {"url": _TINY_PNG_DATA_URI}},
+            ],
+        }
+    ]
+    body, err, meta = post_openai_compatible(
+        base_url=base_url,
+        api_key=config.api_key,
+        model=target_model,
+        messages=probe_messages,
+        timeout=min(float(config.timeout or 15.0), 15.0),
+        temperature=0.0,
+        max_tokens=24,
+        use_response_format=False,
+    )
+    if body is None:
+        status_code = meta.get("status_code")
+        if status_code in (400, 422) or is_vision_unsupported_error(err):
+            return "unsupported", f"模型 {target_model} 仅支持文本（不支持看图：{err[:80]}）"
+        if is_known_text_only_model(target_model):
+            return "unsupported", f"模型 {target_model} 为纯文本模型，不支持看图"
+        return "unknown", f"视觉能力探测未完成（{err[:80]}）"
+
+    reply = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    if is_vision_refusal_reply(reply):
+        return "unsupported", f"模型 {target_model} 明确声明无法识别图像"
+    return "supported", f"模型 {target_model} 支持看图识片"
+
 
 def normalize_base_url(raw: str | None) -> str:
     """规范化 OpenAI 兼容网关地址：去掉尾斜杠，并容忍用户误贴 `/chat/completions`、`/responses` 或 `/messages` 后缀。"""
@@ -127,6 +276,8 @@ class AIConfig:
     max_candidates: int = DEFAULT_MAX_CANDIDATES
     extra_prompt: str = ""
     provider_preset: str = DEFAULT_PROVIDER_PRESET
+    vision_model: str = ""
+    vision_capable: str = "unknown"  # "unknown" | "supported" | "unsupported"
     source: str = "default"  # "db" | "env" | "default"
     api_key_source: str = "none"  # "db" | "env" | "none"
     updated_at: str | None = None
@@ -137,6 +288,10 @@ class AIConfig:
         """能不能真调：开关打开 + 三个必填项齐全。"""
         return bool(self.enabled and self.base_url and self.model and self.api_key)
 
+    @property
+    def effective_vision_model(self) -> str:
+        return (self.vision_model or "").strip() or (self.model or "").strip()
+
     def describe(self) -> dict[str, Any]:
         """给前端/日志看的配置摘要（**不要**回显明文 api_key）。"""
         return {
@@ -146,6 +301,9 @@ class AIConfig:
             "provider_preset": self.provider_preset,
             "base_url": self.base_url,
             "model": self.model,
+            "vision_model": self.vision_model,
+            "effective_vision_model": self.effective_vision_model,
+            "vision_capable": self.vision_capable,
             "has_api_key": bool(self.api_key),
             "api_key_masked": mask_api_key(self.api_key),
             "api_key_source": self.api_key_source,
@@ -273,7 +431,8 @@ def _read_db_raw(db: Session) -> dict[str, Any] | None:
             continue
         try:
             data = json.loads(row.config_json)
-        except Exception:
+        except Exception as exc:
+            logger.debug("ai_provider config json parse skipped: %s", exc)
             continue
         if isinstance(data, dict) and data:
             return data
@@ -303,6 +462,10 @@ def load_ai_config(db: Session | None = None) -> AIConfig:
 
     base_url = normalize_base_url(str(raw.get("base_url") if "base_url" in raw else env_cfg.base_url))
     model = str(raw.get("model") if "model" in raw else env_cfg.model).strip()
+    vision_model = str(raw.get("vision_model") or "").strip()
+    vision_capable = str(raw.get("vision_capable") or "unknown").strip().lower()
+    if vision_capable not in ("unknown", "supported", "unsupported"):
+        vision_capable = "unknown"
     preset = str(raw.get("provider_preset") or DEFAULT_PROVIDER_PRESET).strip() or DEFAULT_PROVIDER_PRESET
     extra_prompt = str(raw.get("extra_prompt") or "").strip()
 
@@ -310,6 +473,8 @@ def load_ai_config(db: Session | None = None) -> AIConfig:
         enabled=_as_bool(raw.get("enabled")) if "enabled" in raw else env_cfg.enabled,
         base_url=base_url or DEFAULT_BASE_URL,
         model=model or DEFAULT_MODEL,
+        vision_model=vision_model,
+        vision_capable=vision_capable,
         api_key=api_key,
         timeout=_as_float(raw.get("timeout", env_cfg.timeout), env_cfg.timeout, low=5.0, high=300.0),
         min_confidence=_as_float(
@@ -373,7 +538,19 @@ def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | No
     if "base_url" in payload and payload["base_url"] is not None:
         raw["base_url"] = validate_base_url(str(payload["base_url"]))
     if "model" in payload and payload["model"] is not None:
-        raw["model"] = str(payload["model"]).strip() or DEFAULT_MODEL
+        new_model = str(payload["model"]).strip() or DEFAULT_MODEL
+        if new_model != str(raw.get("model") or "").strip():
+            raw["vision_capable"] = "unknown"
+        raw["model"] = new_model
+    if "vision_model" in payload and payload["vision_model"] is not None:
+        new_vm = str(payload["vision_model"]).strip()
+        if new_vm != str(raw.get("vision_model") or "").strip():
+            raw["vision_capable"] = "unknown"
+        raw["vision_model"] = new_vm
+    if "vision_capable" in payload and payload["vision_capable"] is not None:
+        vc = str(payload["vision_capable"]).strip().lower()
+        if vc in ("unknown", "supported", "unsupported"):
+            raw["vision_capable"] = vc
     if "timeout" in payload and payload["timeout"] is not None:
         raw["timeout"] = _as_float(payload["timeout"], DEFAULT_TIMEOUT, low=5.0, high=300.0)
     if "min_confidence" in payload and payload["min_confidence"] is not None:
@@ -412,7 +589,8 @@ def _extract_json(text: str) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(match.group(0))
-    except Exception:
+    except Exception as exc:
+        logger.debug("ai_provider extract json parse failed: %s", exc)
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -1118,9 +1296,9 @@ def chat_json(
     temperature: float = 0.0,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any] | None:
-    """调 OpenAI 兼容接口拿一个 JSON 对象；任何异常都返回 None（不抛）。"""
+    """调 OpenAI 兼容接口拿一个 JSON 对象；任何异常都返回 None（不抛），并接入单轮熔断。"""
     cfg = config or load_ai_config()
-    if not cfg.available:
+    if not cfg.available or is_ai_circuit_open():
         return None
 
     body, err, _meta = post_openai_compatible(
@@ -1134,6 +1312,7 @@ def chat_json(
         use_response_format=True,
     )
     if body is None:
+        _record_ai_result(False)
         logger.warning("AI %s（降级继续）", err)
         return None
 
@@ -1143,13 +1322,14 @@ def chat_json(
         logger.warning("AI 响应解析失败（降级继续）：%s", exc)
         return None
 
+    _record_ai_result(True)
     parsed = _extract_json(str(content))
     if parsed is None:
         logger.warning("AI 未返回合法 JSON（降级继续）：%s", str(content)[:200])
     return parsed
 
 
-def test_ai_connection(config: AIConfig) -> dict[str, Any]:
+def test_ai_connection(config: AIConfig, *, probe_vision: bool = False) -> dict[str, Any]:
     """主动测试 AI 接口连通性与 JSON 输出能力（不受 enabled 开关限制，失败也返回 ok=False 结构）。"""
     model = (config.model or "").strip()
     api_key = (config.api_key or "").strip()
@@ -1212,13 +1392,22 @@ def test_ai_connection(config: AIConfig) -> dict[str, Any]:
         if meta.get("api_mode") == "responses"
         else ("，已自动适配 /messages 接口" if meta.get("api_mode") == "anthropic_messages" else "")
     )
+    if probe_vision:
+        vision_capable, vision_note = probe_vision_capability(config)
+    else:
+        vision_capable = "unsupported" if is_known_text_only_model(config.effective_vision_model) else config.vision_capable
+        vision_note = ""
+    vision_suffix = f"；{vision_note}" if vision_note else ""
     return {
         "ok": True,
         "latency_ms": latency_ms,
         "model": actual_model,
+        "vision_model": config.effective_vision_model,
+        "vision_capable": vision_capable,
+        "vision_note": vision_note,
         "sample": content[:120],
         "error": None,
-        "message": f"连接成功（耗时 {latency_ms} ms，模型 {actual_model}{mode_note}）",
+        "message": f"连接成功（耗时 {latency_ms} ms，模型 {actual_model}{mode_note}{vision_suffix}）",
         "raw_reply": content[:120],
         "parsed": parsed,
     }
@@ -1276,14 +1465,15 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
     return {"ok": True, "models": models, "error": None, "message": f"已拉取 {len(models)} 个可用模型"}
 
 
-SYSTEM_PROMPT = """你是影视文件名识别助手。用户会给你一个网盘里的视频文件名（可能还有目录路径）和 TMDB 候选列表。
+SYSTEM_PROMPT = """你是影视文件名识别助手。用户会给你一个网盘里的视频文件名（可能还有目录路径、同目录兄弟文件）和 TMDB 候选列表。
 你的任务：判断它属于哪部作品，并从候选中挑出正确的 tmdb_id。
 规则：
 1) 忽略字幕组/压制组名前缀（[xxx]、【xxx】）、清晰度/编码/音轨/HDR 等标记、发布组后缀（-NTb）。
-2) 综艺：识别「第N期 / 第YYYYMMDD期」，输出 kind="show"，episode=期数（YYYYMMDD 原样填）。
-3) 剧集：识别 SxxExx / 第N集；若是整季合集（只有 Sxx 或 COMPLETE 而无集号），kind="season_pack"，season=Sxx，episode=null。
+2) 综艺：识别「第N期 / 第YYYYMMDD期 / MM.DD上/下 / 抢鲜版 / 剧透版」，输出 kind="show"，episode=期数（YYYYMMDD 原样填）。
+3) 剧集：识别 SxxExx / 第N集 / 纯数字集号；若是整季合集（只有 Sxx 或 COMPLETE 而无集号），kind="season_pack"，season=Sxx，episode=null。
 4) 中文名和英文名混在一起时，取能对上候选的那个；简称要展开成候选里的正名。
-5) 若候选中没有匹配的，tmdb_id=null，并在 reason 说明。
+5) 中文网盘防和谐谐音/插符号反推：若目录名或文件名是防和谐谐音、拆段目录或夹杂斜杠/横杠（特别是带「去符号合并为完整谐音词：XXX」提示时，例如「厚毁/油期-」合并为「厚毁油期」→真实综艺名「后会友期」、「庆-鱼-年」→「庆余年」、「疯神」→「封神」），务必结合全部字音整体反推真实中文影视正名填入 title，绝不可只看末尾半段乱猜！若 TMDB 候选为空或没有真正对得上的作品，请保留你反推的真实中文正名且 tmdb_id=null（系统会自动拿你的 title 二次检索 TMDB），严禁硬凑无关候选或编造 tmdb_id。
+6) 若候选中没有匹配的，tmdb_id=null，并在 reason 说明。
 只输出一个 JSON 对象，不要 markdown、不要解释。字段：
 {"kind":"movie|episode|season_pack|show|unknown","title":"正名","tmdb_id":"字符串或null","season":null,"episode":null,"year":null,"confidence":0.0,"reason":"一句话"}"""
 
@@ -1423,9 +1613,15 @@ __all__ = [
     "chat_json",
     "fetch_ai_models",
     "identify_with_ai",
+    "is_ai_circuit_open",
+    "is_known_text_only_model",
+    "is_vision_refusal_reply",
+    "is_vision_unsupported_error",
     "load_ai_config",
     "mask_api_key",
     "normalize_base_url",
+    "probe_vision_capability",
+    "reset_ai_circuit_breaker",
     "save_ai_config",
     "test_ai_connection",
     "validate_base_url",

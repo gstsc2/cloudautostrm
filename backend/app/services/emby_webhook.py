@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hmac
 import logging
 import threading
@@ -25,14 +26,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.models.monitor_file_record import MonitorFileRecord
+from app.models.strm_scrape import StrmScrapeItem
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
 from app.services.library_delete import delete_work
+from app.services.media_sync_hooks import prune_dead_strm_scrape_items
 from app.services.system_settings import get_or_create_system_config
 
 logger = logging.getLogger(__name__)
@@ -41,15 +45,29 @@ CONFIG_KEY = "emby_webhook"
 DEFAULT_DEBOUNCE_SECONDS = 600
 _DEBOUNCE_LOCK = threading.Lock()
 _LAST_SEEN: dict[str, float] = {}
+_LAST_EVENT: dict[str, Any] | None = None
+_VALID_MODES = {"clean_cache_only", "trash_drive"}
 
 
 def _defaults() -> dict[str, Any]:
     return {
         "enabled": False,
         "token": "",
+        "mode": "clean_cache_only",
         "library_ids": [],
         "debounce_seconds": DEFAULT_DEBOUNCE_SECONDS,
         "dry_run": True,
+    }
+
+
+def _record_last_event(*, event: str, action: str, detail: str, work_path: str = "") -> None:
+    global _LAST_EVENT
+    _LAST_EVENT = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "event": str(event or ""),
+        "action": str(action or ""),
+        "detail": str(detail or "")[:300],
+        "work_path": str(work_path or ""),
     }
 
 
@@ -60,13 +78,22 @@ def get_emby_webhook_config(db: Session) -> dict[str, Any]:
         import json
 
         payload = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
-    except Exception:
+    except Exception as exc:
+        logger.debug("emby_webhook config parse failed: %s", exc)
         payload = {}
     cfg = _defaults()
     cfg.update({k: payload.get(k, cfg[k]) for k in cfg})
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["dry_run"] = bool(cfg.get("dry_run", True))
     cfg["token"] = str(cfg.get("token") or "")
+    raw_mode = str(payload.get("mode") or "").strip().lower()
+    if raw_mode in _VALID_MODES:
+        cfg["mode"] = raw_mode
+    elif payload and "mode" not in payload and payload.get("enabled"):
+        # 向后兼容旧版已启用配置
+        cfg["mode"] = "trash_drive"
+    else:
+        cfg["mode"] = "clean_cache_only"
     ids = cfg.get("library_ids") or []
     cfg["library_ids"] = [str(x) for x in ids if str(x or "").strip()]
     try:
@@ -81,12 +108,14 @@ def update_emby_webhook_config(db: Session, payload: dict[str, Any]) -> dict[str
 
     item = get_or_create_system_config(db, config_key=CONFIG_KEY)
     cfg = get_emby_webhook_config(db)
-    for key in ("enabled", "token", "library_ids", "debounce_seconds", "dry_run"):
+    for key in ("enabled", "token", "mode", "library_ids", "debounce_seconds", "dry_run"):
         if key in (payload or {}):
             cfg[key] = payload[key]
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["dry_run"] = bool(cfg.get("dry_run"))
     cfg["token"] = str(cfg.get("token") or "").strip()
+    mode_val = str(cfg.get("mode") or "clean_cache_only").strip().lower()
+    cfg["mode"] = mode_val if mode_val in _VALID_MODES else "clean_cache_only"
     cfg["library_ids"] = [str(x).strip() for x in (cfg.get("library_ids") or []) if str(x or "").strip()]
     try:
         cfg["debounce_seconds"] = max(0, int(cfg.get("debounce_seconds") or DEFAULT_DEBOUNCE_SECONDS))
@@ -103,6 +132,7 @@ def _masked(cfg: dict[str, Any]) -> dict[str, Any]:
     token = out.get("token") or ""
     out["token_configured"] = bool(token)
     out["token"] = ("*" * 8 + token[-4:]) if len(token) > 4 else ("*" * 8 if token else "")
+    out["last_event"] = _LAST_EVENT
     return out
 
 
@@ -212,12 +242,41 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
     root = Path(str(cfg_strm.get("strm_root_dir") or "/strm"))
 
     strm_path = _find_strm_for_name(root, name) if name else None
+    mode = str(cfg.get("mode") or "clean_cache_only").strip().lower()
+    dry_run = bool(cfg.get("dry_run", True))
+
     if strm_path is None:
-        # 文件已不在 → 这是我们自己 prune 掉 .strm 后 Emby 的跟进事件，绝不能删网盘
+        # 文件已不在 → 绝不删网盘（安全护栏），但同步清理可能残留的刮削索引与历史台账
+        cleaned_scrape = 0
+        cleaned_records = 0
+        if not dry_run:
+            try:
+                cleaned_scrape = prune_dead_strm_scrape_items(db, strm_root=root)
+                stem = Path(name).stem if name else ""
+                if stem and len(stem) >= 2:
+                    esc = _escape_like(stem)
+                    res_mfr = db.execute(
+                        delete(MonitorFileRecord).where(
+                            or_(
+                                MonitorFileRecord.rel_path.like(f"%{esc}%", escape="\\"),
+                                MonitorFileRecord.plan_json.like(f"%{esc}%", escape="\\"),
+                            )
+                        )
+                    )
+                    cleaned_records = int(res_mfr.rowcount or 0)
+                if cleaned_scrape or cleaned_records:
+                    db.commit()
+            except Exception as exc:
+                logger.debug("emby_webhook cleanup missing strm records failed: %s", exc)
+        reason = f"本地已无 {name or '(缺少文件名)'} 对应 .strm（安全跳过网盘删除；清理失效索引 {cleaned_scrape} / 台账 {cleaned_records}）"
+        _record_last_event(event=event, action="skipped", detail=reason)
         return {
             "ok": True,
             "action": "skipped",
-            "reason": f"本地已无 {name or '(缺少文件名)'} 对应的 .strm（判定为自身清库引起），跳过",
+            "mode": mode,
+            "reason": reason,
+            "cleaned_scrape": cleaned_scrape,
+            "cleaned_records": cleaned_records,
         }
 
     work_dir = _work_dir_of(root, strm_path)
@@ -226,14 +285,66 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
     except ValueError:
         work_rel_parts = ()
     if len(work_rel_parts) < 2:
-        return {"ok": True, "action": "skipped", "reason": f"作品目录层级过浅，跳过：{work_dir}"}
+        reason = f"作品目录层级过浅，跳过：{work_dir}"
+        _record_last_event(event=event, action="skipped", detail=reason)
+        return {"ok": True, "action": "skipped", "reason": reason}
+
+    # 模式 1（安全推荐）：clean_cache_only — 仅清理本地 .strm/刮削索引/历史整理台账，不动网盘原文件
+    if mode == "clean_cache_only":
+        if _debounced(f"cache:{work_dir}", int(cfg.get("debounce_seconds") or 0)):
+            return {"ok": True, "action": "debounced", "reason": f"{work_dir.name} 在去抖窗口内已处理过"}
+        removed_strm = 0
+        cleaned_scrape = 0
+        cleaned_records = 0
+        if not dry_run:
+            try:
+                if strm_path.is_file():
+                    strm_path.unlink()
+                    removed_strm = 1
+                for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
+                    side = strm_path.with_name(strm_path.stem + suf)
+                    if side.is_file():
+                        side.unlink()
+            except OSError as exc:
+                logger.debug("emby_webhook remove local strm failed: %s", exc)
+            cleaned_scrape = prune_dead_strm_scrape_items(db, strm_root=root)
+            stem = strm_path.stem
+            if stem and len(stem) >= 2:
+                esc = _escape_like(stem)
+                res_mfr = db.execute(
+                    delete(MonitorFileRecord).where(
+                        or_(
+                            MonitorFileRecord.rel_path.like(f"%{esc}%", escape="\\"),
+                            MonitorFileRecord.plan_json.like(f"%{esc}%", escape="\\"),
+                        )
+                    )
+                )
+                cleaned_records = int(res_mfr.rowcount or 0)
+            db.commit()
+        msg = (
+            f"Emby 删除仅清本地同步（{'预演' if dry_run else '已执行'}）：{strm_path.name}，"
+            f"清 STRM {removed_strm} / 索引 {cleaned_scrape} / 台账 {cleaned_records}（未动网盘）"
+        )
+        _record_last_event(event=event, action="cleaned_local", detail=msg, work_path=str(work_dir))
+        return {
+            "ok": True,
+            "action": "cleaned_local",
+            "mode": mode,
+            "dry_run": dry_run,
+            "removed_strm": removed_strm,
+            "cleaned_scrape": cleaned_scrape,
+            "cleaned_records": cleaned_records,
+            "message": msg,
+        }
 
     resolved = _resolve_drive_path(db, work_rel_parts)
     if resolved is None:
+        reason = f"缓存里找不到网盘路径（{'/'.join(work_rel_parts)}），请先刷新 lsdir 缓存"
+        _record_last_event(event=event, action="skipped", detail=reason)
         return {
             "ok": True,
             "action": "skipped",
-            "reason": f"缓存里找不到网盘路径（{'/'.join(work_rel_parts)}），请先刷新 lsdir 缓存",
+            "reason": reason,
         }
     drive_path, account_name = resolved
 
@@ -245,7 +356,7 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
             db,
             work_path=drive_path,
             account_name=account_name,
-            dry_run=bool(cfg.get("dry_run", True)),
+            dry_run=dry_run,
             permanent=False,  # 硬性红线：webhook 永不做永久删除
             refresh_emby=True,
             deleted_by="emby_webhook",
@@ -267,12 +378,20 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
             error_message=str(exc)[:1000],
         )
         db.commit()
+        _record_last_event(event=event, action="failed", detail=str(exc)[:200], work_path=drive_path)
         return {"ok": False, "action": "failed", "reason": str(exc)[:300], "work_path": drive_path}
 
+    _record_last_event(
+        event=event,
+        action="deleted",
+        detail=str(result.get("message") or f"已移入网盘回收站：{work_dir.name}"),
+        work_path=drive_path,
+    )
     return {
         "ok": True,
         "action": "deleted",
-        "dry_run": bool(cfg.get("dry_run", True)),
+        "mode": mode,
+        "dry_run": dry_run,
         "work_path": drive_path,
         "account": account_name,
         "message": result.get("message"),

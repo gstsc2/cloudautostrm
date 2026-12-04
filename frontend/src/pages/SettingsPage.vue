@@ -2,129 +2,246 @@
 import { computed, ref, watch, markRaw, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  Puzzle,
   Bell,
-  Database,
-  Clapperboard,
-  Bot,
-  Wand2,
+  FileSearch,
+  FolderCog,
+  Globe,
+  Puzzle,
   Search,
-  Network,
   Settings,
-  Image as ImageIcon,
+  SlidersHorizontal,
+  Sparkles,
+  Wand2,
   X,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
-import PluginsSection from '@/components/business/settings/PluginsSection.vue'
-import NotificationsSection from '@/components/business/settings/NotificationsSection.vue'
-import CacheSection from '@/components/business/settings/CacheSection.vue'
-import TmdbSection from '@/components/business/settings/system/TmdbSection.vue'
-import AiConfigSection from '@/components/business/monitor/AiConfigSection.vue'
+import MonitorTasksSettingsSection from '@/components/business/settings/system/MonitorTasksSettingsSection.vue'
 import TransferAndRenameSection from '@/components/business/settings/system/TransferAndRenameSection.vue'
-import ResourceSearchSection from '@/components/business/settings/system/ResourceSearchSection.vue'
-import NetworkAndConnectionsSection from '@/components/business/settings/system/NetworkAndConnectionsSection.vue'
-import LoginBackgroundSection from '@/components/business/settings/system/LoginBackgroundSection.vue'
+import Dl302PolicySettingsSection from '@/components/business/settings/system/Dl302PolicySettingsSection.vue'
+import MediaLibrarySettingsSection from '@/components/business/settings/system/MediaLibrarySettingsSection.vue'
+import NotifyAndChannelsSection from '@/components/business/settings/system/NotifyAndChannelsSection.vue'
+import SearchAndAiEnginesSection from '@/components/business/settings/system/SearchAndAiEnginesSection.vue'
+import PluginsSection from '@/components/business/settings/PluginsSection.vue'
+import SystemMaintenanceSection from '@/components/business/settings/system/SystemMaintenanceSection.vue'
 
-type SettingsCategory = {
+type SettingsTab = {
   key: string
-  group: string
   label: string
-  keywords: string[]
   icon: Component
   component: Component
 }
 
-const categories: SettingsCategory[] = [
-  // 1. 识别与规则
+type SearchShortcut = {
+  id: string
+  label: string
+  tabLabel: string
+  section: string
+  sub?: string
+  channel?: string
+  keywords: string[]
+}
+
+const TABS: SettingsTab[] = [
   {
-    key: 'tmdb',
-    group: '识别与规则',
-    label: 'TMDB 设置',
-    keywords: ['tmdb', 'api', 'key', '模板', '刮削', '语言'],
-    icon: markRaw(Clapperboard),
-    component: markRaw(TmdbSection),
-  },
-  {
-    key: 'ai',
-    group: '识别与规则',
-    label: 'AI 识别配置',
-    keywords: ['ai', 'llm', 'opencode', 'deepseek', 'openai', '模型', '兜底'],
-    icon: markRaw(Bot),
-    component: markRaw(AiConfigSection),
+    key: 'monitor_tasks',
+    label: '目录与监控',
+    icon: markRaw(FolderCog),
+    component: markRaw(MonitorTasksSettingsSection),
   },
   {
     key: 'magic_regex',
-    group: '识别与规则',
-    label: '重命名正则规则',
-    keywords: ['正则', '魔法', '重命名', 'regex', '规则', '命名'],
+    label: '识别与命名',
     icon: markRaw(Wand2),
     component: markRaw(TransferAndRenameSection),
   },
-  // 2. 通知与搜索
+  {
+    key: 'dl302',
+    label: '播放与 302',
+    icon: markRaw(Globe),
+    component: markRaw(Dl302PolicySettingsSection),
+  },
+  {
+    key: 'media_library',
+    label: '媒体库与刮削',
+    icon: markRaw(FileSearch),
+    component: markRaw(MediaLibrarySettingsSection),
+  },
   {
     key: 'notifications',
-    group: '通知与搜索',
-    label: '通知与企微应用',
-    keywords: ['通知', '企微', '企业微信', '菜单', '飞书', 'telegram', 'bark', '推送', '模板', 'webpush'],
+    label: '通知与交互',
     icon: markRaw(Bell),
-    component: markRaw(NotificationsSection),
+    component: markRaw(NotifyAndChannelsSection),
   },
   {
-    key: 'resource_search',
-    group: '通知与搜索',
-    label: '资源搜索与 HDHive',
-    keywords: ['搜索', '聚影', 're0', 'hdhive', '盘搜', '签到', 'search'],
-    icon: markRaw(Search),
-    component: markRaw(ResourceSearchSection),
-  },
-  // 3. 网络与系统
-  {
-    key: 'outbound_proxy',
-    group: '网络与系统',
-    label: '网络与连接',
-    keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络', 'openlist', 'alist', '挂载'],
-    icon: markRaw(Network),
-    component: markRaw(NetworkAndConnectionsSection),
+    key: 'engines',
+    label: '搜索与 AI 引擎',
+    icon: markRaw(Sparkles),
+    component: markRaw(SearchAndAiEnginesSection),
   },
   {
     key: 'plugins',
-    group: '网络与系统',
-    label: '插件管理',
-    keywords: ['插件', 'plugin', '扩展', '自定义'],
+    label: '插件扩展',
     icon: markRaw(Puzzle),
     component: markRaw(PluginsSection),
   },
   {
-    key: 'cache',
-    group: '网络与系统',
-    label: '缓存与维护',
-    keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护', 'vacuum'],
-    icon: markRaw(Database),
-    component: markRaw(CacheSection),
-  },
-  {
-    key: 'login_background',
-    group: '网络与系统',
-    label: '登录页外观',
-    keywords: ['登录', '背景', '壁纸', '外观', '豆瓣', '模糊'],
-    icon: markRaw(ImageIcon),
-    component: markRaw(LoginBackgroundSection),
+    key: 'system',
+    label: '系统与维护',
+    icon: markRaw(SlidersHorizontal),
+    component: markRaw(SystemMaintenanceSection),
   },
 ]
 
-const GROUP_ORDER = ['识别与规则', '通知与搜索', '网络与系统'] as const
+const SEARCH_SHORTCUTS: SearchShortcut[] = [
+  {
+    id: 'monitor_tasks',
+    label: '监控目录与整理任务',
+    tabLabel: '目录与监控',
+    section: 'monitor_tasks',
+    keywords: ['目录', '监控', '整理', '存储', '网盘', '路径', '目标库'],
+  },
+  {
+    id: 'monitor_rules',
+    label: '影视分类规则',
+    tabLabel: '目录与监控',
+    section: 'monitor_tasks',
+    sub: 'rules',
+    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', 'category'],
+  },
+  {
+    id: 'monitor_sources',
+    label: '底层监控源管理',
+    tabLabel: '目录与监控',
+    section: 'monitor_tasks',
+    sub: 'sources',
+    keywords: ['监控源', '独立监控源', '轮询', 'source'],
+  },
+  {
+    id: 'magic_regex',
+    label: '全站片名纠正 / 命名模板 / 综艺策略',
+    tabLabel: '识别与命名',
+    section: 'magic_regex',
+    keywords: ['识别', '命名', '正则', '魔法', '纠正', '词表', '试认', '综艺', '槽位', '特别篇', 'regex'],
+  },
+  {
+    id: 'dl302',
+    label: '302 直链 / 夸克防限速 / 多账号负载均衡',
+    tabLabel: '播放与 302',
+    section: 'dl302',
+    keywords: ['302', '直链', '夸克', 'tv', '播放', '转码', '负载均衡', 'token', 'cas', '反代'],
+  },
+  {
+    id: 'media_library',
+    label: 'Emby / Plex / 飞牛 / NFO 刮削',
+    tabLabel: '媒体库与刮削',
+    section: 'media_library',
+    keywords: ['媒体库', 'emby', 'plex', '飞牛', 'nfo', '刮削', '海报', '周报', '健康'],
+  },
+  {
+    id: 'notify_channels',
+    label: '推送渠道与企业微信双向 AI',
+    tabLabel: '通知与交互',
+    section: 'notifications',
+    keywords: ['通知', '企微', '企业微信', '菜单', '飞书', 'bark', '推送', 'webhook'],
+  },
+  {
+    id: 'notify_telegram',
+    label: 'Telegram 机器人与群组监控',
+    tabLabel: '通知与交互',
+    section: 'notifications',
+    channel: 'telegram',
+    keywords: ['telegram', 'tg', '电报', '机器人', '群组', '频道', '捕获'],
+  },
+  {
+    id: 'notify_templates',
+    label: '通知模板与夜间免打扰',
+    tabLabel: '通知与交互',
+    section: 'notifications',
+    sub: 'templates',
+    keywords: ['模板', '免打扰', '静默', '聚合', 'webpush', '浏览器推送', '追剧更新', '整理入库'],
+  },
+  {
+    id: 'engine_tmdb',
+    label: 'TMDB API Key 与元数据设置',
+    tabLabel: '搜索与 AI 引擎',
+    section: 'engines',
+    sub: 'tmdb',
+    keywords: ['tmdb', 'api', 'key', '语言', '刮削'],
+  },
+  {
+    id: 'engine_ai',
+    label: 'AI 识别大模型与看图识片',
+    tabLabel: '搜索与 AI 引擎',
+    section: 'engines',
+    sub: 'ai',
+    keywords: ['ai', 'llm', 'deepseek', 'openai', 'gemini', '模型', '兜底', '看图'],
+  },
+  {
+    id: 'engine_search',
+    label: '资源搜索源与 HDHive 签到',
+    tabLabel: '搜索与 AI 引擎',
+    section: 'engines',
+    sub: 'search',
+    keywords: ['搜索', '聚影', 're0', 'hdhive', '盘搜', '签到', 'search'],
+  },
+  {
+    id: 'plugins',
+    label: '插件管理与自定义扩展',
+    tabLabel: '插件扩展',
+    section: 'plugins',
+    keywords: ['插件', 'plugin', '扩展', '自定义'],
+  },
+  {
+    id: 'sys_network',
+    label: '网络代理与 OpenList 连接',
+    tabLabel: '系统与维护',
+    section: 'system',
+    sub: 'network',
+    keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络', 'openlist', 'alist', '挂载'],
+  },
+  {
+    id: 'sys_cache',
+    label: '目录缓存与数据库维护',
+    tabLabel: '系统与维护',
+    section: 'system',
+    sub: 'cache',
+    keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护', 'vacuum'],
+  },
+  {
+    id: 'sys_appearance',
+    label: '登录页壁纸与外观',
+    tabLabel: '系统与维护',
+    section: 'system',
+    sub: 'appearance',
+    keywords: ['登录', '背景', '壁纸', '外观', '豆瓣', '模糊'],
+  },
+]
 
 /** 已迁出设置页的分区：旧书签 /settings?section=xxx 自动跳转到新的唯一入口 */
 const MOVED_SECTIONS: Record<string, string> = {
-  subreq: '/tools/subscriptions-hub?tab=subreq',
+  subreq: '/subscriptions?tab=subreq',
   audit: '/logs?tab=audit',
   security: '/logs?tab=backup',
 }
 
+/** 兼容旧版 12 项 section URL 映射至新版 8 Tab */
+const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
+  transfer: { section: 'magic_regex' },
+  tmdb: { section: 'engines', sub: 'tmdb' },
+  ai: { section: 'engines', sub: 'ai' },
+  resource_search: { section: 'engines', sub: 'search' },
+  outbound_proxy: { section: 'system', sub: 'network' },
+  openlist: { section: 'system', sub: 'network' },
+  cache: { section: 'system', sub: 'cache' },
+  login_background: { section: 'system', sub: 'appearance' },
+}
+
 const route = useRoute()
 const router = useRouter()
-const validKeys = categories.map((c) => c.key)
-const filterText = ref('')
+const validKeys = new Set(TABS.map((t) => t.key))
+
+const searchQuery = ref('')
+const searchOpen = ref(false)
 
 function redirectMovedSection(value: unknown): boolean {
   const target = MOVED_SECTIONS[String(value || '')]
@@ -133,19 +250,31 @@ function redirectMovedSection(value: unknown): boolean {
   return true
 }
 
-function resolveKey(value: unknown): string {
+function resolveTabKey(value: unknown): string {
   const key = String(value || '')
-  if (key === 'transfer') return 'magic_regex'
-  if (key === 'openlist') return 'outbound_proxy'
-  return validKeys.includes(key) ? key : 'tmdb'
+  if (LEGACY_SECTION_MAP[key]) return LEGACY_SECTION_MAP[key].section
+  return validKeys.has(key) ? key : 'monitor_tasks'
 }
 
 redirectMovedSection(route.query.section)
-const activeKey = ref(resolveKey(route.query.section))
+const activeKey = ref(resolveTabKey(route.query.section))
 
-function selectSection(key: string) {
+function selectTab(key: string) {
   activeKey.value = key
-  void router.replace({ path: route.path, query: { ...route.query, section: key, sub: undefined } })
+  void router.replace({
+    path: route.path,
+    query: { section: key },
+  })
+}
+
+function jumpToShortcut(item: SearchShortcut) {
+  activeKey.value = item.section
+  searchQuery.value = ''
+  searchOpen.value = false
+  const query: Record<string, string> = { section: item.section }
+  if (item.sub) query.sub = item.sub
+  if (item.channel) query.channel = item.channel
+  void router.replace({ path: route.path, query })
 }
 
 watch(
@@ -153,189 +282,118 @@ watch(
   (value) => {
     if (redirectMovedSection(value)) return
     const key = String(value || '')
-    if (key === 'transfer') activeKey.value = 'magic_regex'
-    else if (key === 'openlist') activeKey.value = 'outbound_proxy'
-    else if (validKeys.includes(key)) activeKey.value = key
+    if (!key) return
+    if (LEGACY_SECTION_MAP[key]) {
+      activeKey.value = LEGACY_SECTION_MAP[key].section
+    } else if (validKeys.has(key)) {
+      activeKey.value = key
+    }
   },
 )
 
-const filteredCategories = computed(() => {
-  const q = filterText.value.trim().toLowerCase()
-  if (!q) return categories
-  return categories.filter((c) => {
-    const hay = `${c.label} ${c.group} ${c.key} ${c.keywords.join(' ')}`.toLowerCase()
+const activeTab = computed(() => TABS.find((t) => t.key === activeKey.value) || TABS[0])
+
+const matchedShortcuts = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return SEARCH_SHORTCUTS.slice(0, 8)
+  return SEARCH_SHORTCUTS.filter((item) => {
+    const hay = `${item.label} ${item.tabLabel} ${item.keywords.join(' ')}`.toLowerCase()
     return hay.includes(q)
   })
 })
-
-const groupedCategories = computed(() => {
-  const list = filteredCategories.value
-  return GROUP_ORDER
-    .map((groupName) => ({
-      name: groupName,
-      items: list.filter((c) => c.group === groupName),
-    }))
-    .filter((g) => g.items.length > 0)
-})
-
-const activeCategory = computed(() => categories.find((c) => c.key === activeKey.value) || categories[0])
-
-const activeGroup = computed<string>(() => activeCategory.value?.group || GROUP_ORDER[0])
-
-const activeGroupItems = computed(() => categories.filter((c) => c.group === activeGroup.value))
-
-function selectGroup(groupName: string) {
-  if (activeGroup.value === groupName) return
-  const firstItem = categories.find((c) => c.group === groupName)
-  if (firstItem) selectSection(firstItem.key)
-}
 </script>
 
 <template>
   <div class="flex h-full flex-col">
     <PageHeader
       title="系统设置"
-      subtitle="按「识别与规则 / 通知与搜索 / 网络与系统」3 大分组管理全局配置（审计与安全凭据已统一收口至「运维与日志」）"
+      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理目录监控、识别命名、302 播放、媒体库、通知与系统运维"
       :icon="Settings"
     />
 
-    <!-- Mobile: search + two-level group/section segmented tabs -->
-    <div class="space-y-2.5 border-b border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.65)] px-4 py-2.5 md:hidden">
-      <div class="relative">
-        <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-        <input
-          v-model="filterText"
-          type="text"
-          placeholder="搜索设置项（如 TMDB、企微、代理、缓存）..."
-          class="h-8 w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-8 pr-7 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:border-[hsl(var(--primary))] focus:outline-none"
-        />
-        <button
-          v-if="filterText"
-          type="button"
-          class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
-          @click="filterText = ''"
+    <!-- Preset A：MP v2 风格顶部横排 8 Tab + 右侧「搜设置项」直达搜索（悬浮白卡强化视觉层级） -->
+    <div class="sticky top-0 z-20 bg-[hsl(var(--background)/0.86)] backdrop-blur-md">
+      <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2 sm:px-6">
+        <div class="flex flex-col gap-2.5 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+        <!-- 横排 8 Tab（移动端与窄屏自动横向流畅滚动） -->
+        <nav
+          class="flex items-center gap-1 overflow-x-auto pb-0.5 lg:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          aria-label="系统设置分区"
         >
-          <X class="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      <!-- 搜索态：按分组呈现匹配结果 -->
-      <div v-if="filterText.trim()" class="space-y-2">
-        <div v-for="grp in groupedCategories" :key="grp.name" class="space-y-1">
-          <div class="px-0.5 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
-            {{ grp.name }}
-          </div>
-          <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="cat in grp.items"
-              :key="cat.key"
-              type="button"
-              class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-all"
-              :class="activeKey === cat.key
-                ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
-                : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'"
-              @click="selectSection(cat.key)"
-            >
-              <component :is="cat.icon" class="h-3.5 w-3.5" />
-              {{ cat.label }}
-            </button>
-          </div>
-        </div>
-        <div v-if="!groupedCategories.length" class="py-1 text-center text-xs text-[hsl(var(--muted-foreground))]">
-          未找到匹配的设置项
-        </div>
-      </div>
-
-      <!-- 常态：与网页端一致的两级分类（一级 3 大分组分段栏 + 二级当前分组子项） -->
-      <template v-else>
-        <div class="grid grid-cols-3 gap-1 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.55)] p-1">
           <button
-            v-for="grpName in GROUP_ORDER"
-            :key="grpName"
+            v-for="tab in TABS"
+            :key="tab.key"
             type="button"
-            class="rounded-lg px-2 py-1.5 text-xs font-medium transition-all"
-            :class="activeGroup === grpName
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-sm'
-              : 'text-[hsl(var(--muted-foreground))]'"
-            @click="selectGroup(grpName)"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium whitespace-nowrap transition-all cursor-pointer"
+            :class="
+              activeKey === tab.key
+                ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold shadow-sm'
+                : 'text-[hsl(var(--foreground)/0.78)] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectTab(tab.key)"
           >
-            {{ grpName }}
+            <component :is="tab.icon" class="h-4 w-4 shrink-0" />
+            <span>{{ tab.label }}</span>
           </button>
-        </div>
-        <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        </nav>
+
+        <!-- 右侧直达搜索框 -->
+        <div class="relative w-full shrink-0 lg:w-60">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="搜设置项（TMDB/企微/代理...）"
+            class="h-8.5 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-8 pr-7 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:border-[hsl(var(--primary))] focus:outline-none"
+            @focus="searchOpen = true"
+            @keydown.escape="searchOpen = false"
+          />
           <button
-            v-for="cat in activeGroupItems"
-            :key="cat.key"
+            v-if="searchQuery"
             type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-all"
-            :class="activeKey === cat.key
-              ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
-              : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))]'"
-            @click="selectSection(cat.key)"
+            class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            @click="searchQuery = ''"
           >
-            <component :is="cat.icon" class="h-3.5 w-3.5" />
-            {{ cat.label }}
+            <X class="h-3.5 w-3.5" />
           </button>
-        </div>
-      </template>
-    </div>
 
-    <!-- Content area (aligned with 1440px Swiss Editorial grid) -->
-    <div class="mx-auto flex w-full max-w-[1440px] flex-1 gap-6 overflow-hidden px-4 py-6 sm:px-6">
-      <!-- Desktop: Editorial sticky grouped sub-nav card with live search -->
-      <aside class="hidden w-[240px] shrink-0 overflow-y-auto md:block">
-        <div class="glass-card sticky top-0 space-y-3 p-2.5">
-          <div class="relative">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-            <input
-              v-model="filterText"
-              type="text"
-              placeholder="搜索设置项..."
-              class="h-8 w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.8)] pl-8 pr-7 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:border-[hsl(var(--primary))] focus:outline-none"
-            />
-            <button
-              v-if="filterText"
-              type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-              @click="filterText = ''"
-            >
-              <X class="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <nav v-if="groupedCategories.length" class="space-y-3">
-            <div v-for="grp in groupedCategories" :key="grp.name" class="space-y-1">
-              <div class="px-2.5 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
-                {{ grp.name }}
-              </div>
+          <div
+            v-if="searchOpen"
+            class="fixed inset-0 z-20"
+            @click="searchOpen = false"
+          />
+          <div
+            v-if="searchOpen"
+            class="absolute right-0 top-10 z-30 max-h-80 w-full min-w-[260px] overflow-y-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1.5 shadow-xl"
+          >
+            <div v-if="matchedShortcuts.length" class="space-y-0.5">
               <button
-                v-for="cat in grp.items"
-                :key="cat.key"
+                v-for="item in matchedShortcuts"
+                :key="item.id"
                 type="button"
-                class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-all cursor-pointer"
-                :class="activeKey === cat.key
-                  ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold'
-                  : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'"
-                @click="selectSection(cat.key)"
+                class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition hover:bg-[hsl(var(--accent))] cursor-pointer"
+                @click="jumpToShortcut(item)"
               >
-                <component :is="cat.icon" class="h-4 w-4 shrink-0" />
-                <span class="truncate">{{ cat.label }}</span>
+                <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.label }}</span>
+                <span class="shrink-0 rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                  {{ item.tabLabel }}
+                </span>
               </button>
             </div>
-          </nav>
-
-          <div v-else class="py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
-            无匹配设置项
+            <div v-else class="py-5 text-center text-xs text-[hsl(var(--muted-foreground))]">
+              未找到匹配的设置项
+            </div>
           </div>
         </div>
-      </aside>
-
-      <!-- Right content -->
-      <main class="min-w-0 flex-1 overflow-y-auto">
-        <div class="mx-auto max-w-5xl">
-          <component :is="activeCategory.component" />
         </div>
-      </main>
+      </div>
     </div>
+
+    <!-- 100% 全宽设置内容区 -->
+    <main class="min-w-0 flex-1 overflow-y-auto">
+      <div class="mx-auto w-full max-w-[1440px] px-4 py-5 sm:px-6">
+        <component :is="activeTab.component" />
+      </div>
+    </main>
   </div>
 </template>

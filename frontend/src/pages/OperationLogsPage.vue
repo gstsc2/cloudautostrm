@@ -69,6 +69,7 @@ import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
 import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
 import AuditLogSection from '@/components/business/settings/AuditLogSection.vue'
 import CredentialsHealthCard from '@/components/business/settings/CredentialsHealthCard.vue'
+import Dl302Section from '@/components/business/settings/Dl302Section.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE, USER_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
@@ -83,7 +84,7 @@ const { toast } = useToast()
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canWriteUser = computed(() => auth.permissions.includes(USER_WRITE))
 
-type OpsTab = 'logs' | 'scheduler' | 'probes' | 'backup'
+type OpsTab = 'logs' | 'playback' | 'scheduler' | 'probes' | 'backup'
 type LogsSubTab = 'ops' | 'audit'
 type SchedulerSubTab = 'calendar' | 'quota'
 const activeTab = ref<OpsTab>('logs')
@@ -92,6 +93,7 @@ const schedulerSubTab = ref<SchedulerSubTab>('calendar')
 
 const TABS: Array<{ key: OpsTab; label: string; icon: Component }> = [
   { key: 'logs', label: '日志中心', icon: ScrollText },
+  { key: 'playback', label: '播放记录', icon: PlayCircle },
   { key: 'scheduler', label: '调度管理', icon: CalendarClock },
   { key: 'probes', label: '系统探针', icon: Activity },
   { key: 'backup', label: '备份与安全', icon: Archive },
@@ -658,7 +660,7 @@ function applyRouteQueryFilters() {
     } else if (t === 'scheduler') {
       activeTab.value = 'scheduler'
       schedulerSubTab.value = String(q.sub || '') === 'quota' ? 'quota' : 'calendar'
-    } else if (t === 'probes' || t === 'backup') {
+    } else if (t === 'playback' || t === 'probes' || t === 'backup') {
       activeTab.value = t
     }
   }
@@ -746,6 +748,11 @@ onBeforeUnmount(() => {
     </PageHeader>
 
     <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6 space-y-6">
+      <!-- ================= Tab: 播放记录与质量分析（原「播放与 302 → 播放分析」归位） ================= -->
+      <div v-if="activeTab === 'playback'">
+        <Dl302Section mode="analytics" />
+      </div>
+
       <!-- ================= Tab 1: 日志中心（运行日志 + 审计日志） ================= -->
       <div v-if="activeTab === 'logs'" class="space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-2">

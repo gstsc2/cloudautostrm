@@ -17,11 +17,10 @@ import re
 import uuid
 from typing import Any, Iterable
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import validate_safe_regex
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +39,35 @@ _RE_EXPLICIT_TMDB = re.compile(
     re.I,
 )
 _RE_PARENT_SEASON = re.compile(
-    r"^(?:season[\s._\-]*(\d{1,2})|s(\d{1,2})|第\s*(\d{1,2})\s*季|specials?)$",
+    r"^(?:season[\s._\-]*(\d{1,2})|s(\d{1,2})|第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*季|specials?)$",
+    re.I,
+)
+_RE_EMBEDDED_PARENT_SEASON = re.compile(
+    r"(?:^|[\s._\-/])(?:season[\s._\-]*(\d{1,2})|(?<![A-Za-z0-9])s(\d{1,2})(?![Ee\d])|第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*季)(?=$|[\s._\-/])",
     re.I,
 )
 _RE_PARENT_YEAR = re.compile(r"[\(（\[【\s._\-]((?:19|20)\d{2})(?:[\)）\]】\s._\-]|$)")
+_CN_SEASON_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _parse_cn_or_int_season(raw: str | None) -> int | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total = 0
+    cur = 0
+    for ch in s:
+        if ch == "十":
+            total += (cur or 1) * 10
+            cur = 0
+        elif ch in _CN_SEASON_DIGITS:
+            cur = _CN_SEASON_DIGITS[ch]
+        else:
+            return None
+    total += cur
+    return total if total > 0 else None
 
 
 @dataclass(slots=True)
@@ -87,7 +111,7 @@ def extract_explicit_tmdb_tag(file_name: str = "", parent_dir: str = "") -> tupl
 
 
 def extract_parent_season_year(parent_dir: str = "", directory_title: str = "") -> tuple[int | None, int | None]:
-    """从多级父目录（如 `/宝珠 (2026)/Season 1`）中提取季号与发行年份。"""
+    """从多级父目录（如 `/宝珠 (2026)/Season 1`、`/庆余年 第二季`）中提取季号与发行年份。"""
     season_found: int | None = None
     year_found: int | None = None
     for raw in (parent_dir, directory_title):
@@ -102,9 +126,12 @@ def extract_parent_season_year(parent_dir: str = "", directory_title: str = "") 
                         season_found = 0
                     else:
                         g = ms.group(1) or ms.group(2) or ms.group(3)
-                        if g is not None:
-                            season_found = int(g)
+                        season_found = _parse_cn_or_int_season(g)
                     continue
+                ms_emb = _RE_EMBEDDED_PARENT_SEASON.search(seg)
+                if ms_emb:
+                    g = ms_emb.group(1) or ms_emb.group(2) or ms_emb.group(3)
+                    season_found = _parse_cn_or_int_season(g)
             if year_found is None:
                 my = _RE_PARENT_YEAR.search(f" {seg} ")
                 if my:
@@ -200,38 +227,23 @@ def normalize_global_identify_words(raw: Any) -> list[dict[str, Any]]:
 
 
 def get_global_identify_words(db: Session | None) -> list[dict[str, Any]]:
-    """读取全部全局自定义识别词。"""
+    """读取全部全局自定义识别词（统一走 system_config_store）。"""
     if db is None:
         return []
     try:
-        row = (
-            db.execute(select(SystemConfig).where(SystemConfig.config_key == GLOBAL_IDENTIFY_WORDS_KEY))
-            .scalars()
-            .first()
-        )
+        raw = read_config_raw(db, GLOBAL_IDENTIFY_WORDS_KEY)
     except Exception as exc:
         logger.debug("load global_identify_words failed: %s", exc)
         return []
-    if row is None or not row.config_json:
+    if not raw:
         return []
-    return normalize_global_identify_words(row.config_json)
+    return normalize_global_identify_words(raw)
 
 
 def save_global_identify_words(db: Session, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """校验并持久化全局自定义识别词至 SystemConfig。"""
+    """校验并持久化全局自定义识别词至 SystemConfig（统一走 system_config_store）。"""
     normalized = normalize_global_identify_words(rules)
-    payload = json.dumps(normalized, ensure_ascii=False)
-    row = (
-        db.execute(select(SystemConfig).where(SystemConfig.config_key == GLOBAL_IDENTIFY_WORDS_KEY))
-        .scalars()
-        .first()
-    )
-    if row is None:
-        row = SystemConfig(config_key=GLOBAL_IDENTIFY_WORDS_KEY, config_json=payload)
-        db.add(row)
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, GLOBAL_IDENTIFY_WORDS_KEY, normalized, commit=False)
     return normalized
 
 

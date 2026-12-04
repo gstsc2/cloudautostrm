@@ -29,26 +29,11 @@ _RE_SHORT_DATE_PREFIX = re.compile(r"^\s*(0?[1-9]|1[0-2])[.-](0?[1-9]|[12]\d|3[0
 _RE_VARIETY_PART = re.compile(
     r"(?:[\(（\[【]\s*([上中下])\s*[\)）\]】]|(?:期|集|\d{4,8})[\s._\-]*([上中下])(?![\u4e00-\u9fff]*海)|([上中下])\s*[集期篇])"
 )
-_VARIETY_VERSION_TAGS = (
-    "加更版",
-    "纯享版",
-    "沉浸版",
-    "未删减版",
-    "无删减版",
-    "未删减",
-    "无删减",
-    "抢鲜版",
-    "抢先版",
-    "陪看版",
-    "加长版",
-    "会员版",
-    "超前版",
-    "直拍版",
-    "加更",
-    "纯享",
-    "直拍",
+from app.services.monitor_organize.episode_seq import (
+    SHARED_VARIETY_VERSION_TAGS as _SHARED_VARIETY_VERSION_TAGS,
 )
 _VARIETY_SPECIAL_TAGS = ("先导片", "超前企划", "超前营业", "先导", "番外篇", "番外", "特别篇", "特辑")
+_VARIETY_VERSION_TAGS = tuple(t for t in _SHARED_VARIETY_VERSION_TAGS if t not in _VARIETY_SPECIAL_TAGS)
 _VARIETY_PROMO_JUNK = ("预告", "花絮", "彩蛋", "幕后", "片花", "抢先看", "精彩看点")
 
 
@@ -501,7 +486,8 @@ def _pick_leading_episode(base: str) -> int | None:
         return None
     try:
         ep = int(m.group(1))
-    except Exception:
+    except Exception as exc:
+        logger.debug("guessit int episode parse skipped: %s", exc)
         return None
     if ep <= 0 or ep > _MAX_EPISODE_NUMBER:
         return None
@@ -530,8 +516,8 @@ def _load_strict_known_ep_patterns() -> list[str]:
                         out.append(s)
                 if out:
                     return out
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("guessit fallback parse skipped: %s", exc)
 
     parts: list[str] = []
     for p in re.split(r"(?:\r?\n|;;)+", raw):
@@ -573,7 +559,8 @@ def _pick_known_episode_strict_detail(base: str) -> tuple[int | None, str | None
             continue
         try:
             ep = int(m.group(1))
-        except Exception:
+        except Exception as exc:
+            logger.debug("guessit strict episode parse skipped: %s", exc)
             continue
         if ep <= 0 or ep > _MAX_EPISODE_NUMBER:
             continue
@@ -634,7 +621,8 @@ def _pick_latest_season(tv_seasons: list[dict] | None) -> tuple[int, int] | None
 def _pick_year(value: object) -> int | None:
     try:
         y = int(value) if value is not None else 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("guessit year parse skipped: %s", exc)
         return None
     if y < 1900 or y > 2100:
         return None
@@ -765,6 +753,7 @@ def guessit_episode_target(
     variety_episode_mode: str | None = None,
     variety_extra_policy: str | None = None,
     variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
+    global_identify_rules: list[dict[str, Any]] | None = None,
     trace_tag: str | None = None,
 ) -> str | None:
     origin = str(file_name or "").strip()
@@ -776,6 +765,22 @@ def guessit_episode_target(
     if ext.lower() not in _VIDEO_EXTS:
         _trace(trace_tag, f"skip: non-video ext={ext.lower()!r}")
         return None
+
+    # v2.39.11: 追剧转存与监控整理共享全站「片名纠正」规则（屏蔽词/替换词/集号偏移/指定季号）
+    ep_offset = 0
+    bound_season: int | None = None
+    if global_identify_rules:
+        from app.services.monitor_organize.identify_words import apply_global_identify_words
+
+        words_outcome = apply_global_identify_words(file_name=base, rules=global_identify_rules)
+        if words_outcome.file_name and words_outcome.file_name.strip():
+            base = words_outcome.file_name.strip()
+        ep_offset = int(words_outcome.episode_offset or 0)
+        if words_outcome.bound_season is not None:
+            try:
+                bound_season = int(words_outcome.bound_season)
+            except (TypeError, ValueError) as exc:
+                logger.debug("guessit bound_season parse skipped: %s", exc)
 
     # v2.38.3: 前置中文/综艺信号解析（播出日期 air_date → TMDB 真实 SxxEyy / 期数 / 中文集号 / 多版本防覆盖）
     signals, variety_match = _resolve_variety_or_cn_episode(
@@ -861,6 +866,11 @@ def guessit_episode_target(
                     return None
                 season = 1
                 _trace(trace_tag, "season missing -> default season=1")
+
+    if bound_season is not None and bound_season >= 0:
+        season = bound_season
+    if ep_offset and episode is not None and episode > 0:
+        episode = max(1, int(episode) + int(ep_offset))
 
     if season is None or episode is None or season < 0 or episode <= 0:
         _trace(trace_tag, "skip: invalid resolved season/episode")
@@ -971,6 +981,9 @@ def guessit_episode_target(
     if ext and not target.lower().endswith(ext.lower()):
         target = f"{target}{ext}"
     target = target.strip(". ")
+    from app.services.monitor_organize.naming import truncate_filename_utf8
+
+    target = truncate_filename_utf8(target)
     _trace(trace_tag, f"done target={target!r}")
     return target
 
@@ -1175,6 +1188,7 @@ def guessit_media_target(
     variety_episode_mode: str | None = None,
     variety_extra_policy: str | None = None,
     variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
+    global_identify_rules: list[dict[str, Any]] | None = None,
     trace_tag: str | None = None,
 ) -> str | None:
     mt = str(media_type or "").strip().lower()
@@ -1190,6 +1204,7 @@ def guessit_media_target(
             variety_episode_mode=variety_episode_mode,
             variety_extra_policy=variety_extra_policy,
             variety_extra_keywords=variety_extra_keywords,
+            global_identify_rules=global_identify_rules,
             trace_tag=trace_tag,
         )
 
@@ -1202,6 +1217,13 @@ def guessit_media_target(
     if ext.lower() not in _VIDEO_EXTS:
         _trace(trace_tag, f"skip(movie): non-video ext={ext.lower()!r}")
         return None
+
+    if global_identify_rules:
+        from app.services.monitor_organize.identify_words import apply_global_identify_words
+
+        words_outcome = apply_global_identify_words(file_name=base, rules=global_identify_rules)
+        if words_outcome.file_name and words_outcome.file_name.strip():
+            base = words_outcome.file_name.strip()
 
     sanitized = sanitize_for_guessit(base)
     _trace(trace_tag, f"sanitize(movie) base={base!r} -> sanitized={sanitized!r}")
@@ -1264,3 +1286,104 @@ def guessit_media_target(
     target = target.strip(". ")
     _trace(trace_tag, f"done(movie) target={target!r}")
     return target
+
+
+def resolve_drama_ai_fallback_target(
+    filename: str,
+    *,
+    media_type: str | None = None,
+    tmdb_id: int | None = None,
+    tmdb_title: str | None = None,
+    tmdb_year: int | None = None,
+    parent_dir: str = "",
+    tv_rename_template: str | None = None,
+    movie_rename_template: str | None = None,
+    sibling_names: list[str] | None = None,
+    circuit_state: dict[str, int] | None = None,
+) -> str | None:
+    """v2.40.0: 追剧任务可选 AI 识别兜底（仅当规则与 guessit 均无法提取有效季/集号时调用全局大模型，含 3 次失败熔断）。"""
+    state = circuit_state if circuit_state is not None else {}
+    if int(state.get("failures") or 0) >= 3:
+        return None
+    title = str(tmdb_title or "").strip()
+    if not filename or not title:
+        return None
+    try:
+        from app.db.session import SessionLocal
+        from app.services.monitor_organize import ai_provider
+
+        with SessionLocal() as db:
+            cfg = ai_provider.load_ai_config(db)
+            if not cfg.enabled or not cfg.api_key:
+                state["failures"] = 3
+                return None
+            candidates = []
+            if tmdb_id and int(tmdb_id) > 0:
+                candidates.append(
+                    {
+                        "tmdb_id": int(tmdb_id),
+                        "media_type": "movie" if str(media_type or "").lower() == "movie" else "tv",
+                        "title": title,
+                        "year": tmdb_year,
+                    }
+                )
+            ai_res = ai_provider.identify_with_ai(
+                config=cfg,
+                file_name=filename,
+                parent_dir=parent_dir or title,
+                candidates=candidates,
+                sibling_names=(sibling_names or [])[:8],
+            )
+    except Exception as exc:
+        state["failures"] = int(state.get("failures") or 0) + 1
+        logger.debug("drama AI fallback failed (%s): %s", filename, exc)
+        return None
+
+    if not ai_res:
+        state["failures"] = int(state.get("failures") or 0) + 1
+        return None
+
+    state["failures"] = 0
+    mt = "movie" if str(media_type or ai_res.get("media_type") or "").lower() == "movie" else "tv"
+    ext = os.path.splitext(filename)[1] or ""
+    if mt == "movie":
+        tpl = str(movie_rename_template or "").strip() or "{title}.{year}{ext}"
+        yr = str(tmdb_year or ai_res.get("year") or "").strip()
+        rendered = _SafeDict({"title": title, "title_dot": _dot_title(title), "year": yr, "ext": ext})
+        try:
+            out = tpl.format_map(rendered)
+            out = re.sub(r"\.{2,}", ".", out).strip(".")
+            return out if out else None
+        except Exception as exc:
+            logger.debug("drama AI fallback movie format failed: %s", exc)
+            return f"{title}.{yr}{ext}" if yr else f"{title}{ext}"
+
+    ep_raw = ai_res.get("episode")
+    sn_raw = ai_res.get("season") or 1
+    try:
+        ep = int(ep_raw)
+        sn = max(0, int(sn_raw))
+    except (TypeError, ValueError) as exc:
+        logger.debug("drama AI fallback invalid episode/season ep=%r sn=%r err=%s", ep_raw, sn_raw, exc)
+        return None
+    if ep <= 0:
+        return None
+    tpl = str(tv_rename_template or "").strip() or "{title}.S{season}E{episode}{ext}"
+    rendered = _SafeDict(
+        {
+            "title": title,
+            "title_dot": _dot_title(title),
+            "year": str(tmdb_year or ""),
+            "season": f"{sn:02d}",
+            "episode": f"{ep:02d}",
+            "season_episode": f"S{sn:02d}E{ep:02d}",
+            "ext": ext,
+        }
+    )
+    try:
+        out = tpl.format_map(rendered)
+        out = re.sub(r"\.{2,}", ".", out).strip(".")
+        return out if out else f"{title}.S{sn:02d}E{ep:02d}{ext}"
+    except Exception as exc:
+        logger.debug("drama AI fallback tv format failed: %s", exc)
+        return f"{title}.S{sn:02d}E{ep:02d}{ext}"

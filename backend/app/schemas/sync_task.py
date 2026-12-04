@@ -27,6 +27,14 @@ class SyncStrategy(BaseModel):
     openlist_copy_batch_size: int = Field(default=200, ge=1, le=5000)
     # 自动洗码：仅当目标网盘为移动云盘(cloud139)时生效。上传后检测文件是否被和谐，
     auto_wash: bool = True
+    # v2.40.0: 同步成功后安全删除源网盘/源本地文件（仅单向同步生效，跳过/失败/取消绝不删源）
+    delete_source_after_sync: bool = False
+    # v2.40.0: 防和谐假后缀（如 ".iso"，仅对视频文件在目标端追加，如 Movie.mkv -> Movie.mkv.iso）
+    fake_ext: str = Field(default="", max_length=16)
+    # v2.40.0: 强制洗码（上传视频文件时在尾部追加 32 字节无害随机填充，彻底改写 MD5/SHA1 绕开哈希和谐）
+    force_wash_md5: bool = False
+    # v2.40.0: 仅重试指定相对路径列表（由「一键重试失败文件」传入）
+    only_paths: list[str] | None = None
 
 
 class SyncTaskBase(BaseModel):
@@ -83,6 +91,7 @@ class SyncTaskOut(BaseModel):
     addition: dict[str, Any] = Field(default_factory=dict)
     is_running: bool = False
     running_execution_id: int | None = None
+    latest_execution: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
 

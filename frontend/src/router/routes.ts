@@ -19,13 +19,29 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '影视发现', permission: TASK_READ },
       },
       {
+        path: 'organize/records',
+        name: 'OrganizeRecords',
+        component: () => import('@/pages/OrganizeRecordsPage.vue'),
+        meta: { title: '整理记录', permission: TASK_READ },
+      },
+      {
+        path: 'organize/files',
+        name: 'FileManager',
+        component: () => import('@/pages/FileManagerPage.vue'),
+        meta: { title: '文件管理', permission: TASK_READ },
+      },
+      {
+        path: 'organize-hub',
+        redirect: '/organize/files',
+      },
+      {
         path: 'workflows',
         name: 'workflows',
         component: () => import('@/pages/WorkflowsPage.vue'),
         meta: { title: '工作流编排', permission: TASK_READ },
       },
       {
-        // v2.39.0: 调度日历已并入「运维与日志 → 调度日历」Tab，旧书签自动跳转
+        // v2.39.0: 调度日历已并入「运维与日志 → 调度管理」Tab，旧书签自动跳转
         path: 'scheduler',
         name: 'scheduler',
         redirect: (to) => ({ path: '/logs', query: { ...to.query, tab: 'calendar' } }),
@@ -37,10 +53,10 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: 'AI 智能体助手', permission: TASK_READ },
       },
       {
+        // v2.39.13: Telegram 渠道配置归入「系统设置 → 通知与交互」，旧书签自动平滑跳转
         path: 'telegram',
         name: 'telegram',
-        component: () => import('@/pages/TelegramPage.vue'),
-        meta: { title: 'Telegram 监控', permission: TASK_READ },
+        redirect: (to) => ({ path: '/settings', query: { ...to.query, section: 'notifications', channel: 'telegram' } }),
       },
       {
         path: 'tasks',
@@ -49,10 +65,28 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '追剧任务', permission: TASK_READ },
       },
       {
+        // v2.39.12: 监控整理按场景分流到整理记录 / 文件管理 / 系统设置，旧书签零破坏
         path: 'tasks/monitor-organize',
         name: 'MonitorOrganize',
-        component: () => import('@/pages/MonitorOrganizePage.vue'),
-        meta: { title: '监控整理', permission: TASK_READ },
+        redirect: (to) => {
+          const tab = String(to.query.tab || '')
+          if (tab === 'repair' || tab === 'redundant') {
+            return { path: '/organize/files', query: { ...to.query, tab } }
+          }
+          if (tab === 'identify') {
+            return { path: '/settings', query: { section: 'magic_regex' } }
+          }
+          if (tab === 'ai') {
+            return { path: '/settings', query: { section: 'ai' } }
+          }
+          if (tab === 'tasks' || tab === 'rules' || tab === 'sources' || tab === 'templates') {
+            return { path: '/settings', query: { section: 'monitor_tasks', sub: tab } }
+          }
+          if (tab === 'board') {
+            return { path: '/organize/records', query: { status: 'needs_confirm' } }
+          }
+          return { path: '/organize/records' }
+        },
       },
       {
         path: 'drama',
@@ -71,33 +105,56 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '网盘账号', permission: DRIVE_ACCOUNT_READ },
       },
       {
-        // 库内重整独立页已并入「监控整理 → 库内重整」Tab，旧书签自动跳转
-        path: 'tools/library-repair',
-        redirect: (to) => ({ path: '/tasks/monitor-organize', query: { ...to.query, tab: 'repair' } }),
+        path: 'drives/strm',
+        name: 'StrmSync',
+        component: () => import('@/pages/StrmSyncPage.vue'),
+        meta: { title: 'STRM 同步' },
       },
       {
+        // 库内重整独立页已并入「文件管理 → 批量重整」，旧书签自动跳转
+        path: 'tools/library-repair',
+        redirect: (to) => ({ path: '/organize/files', query: { ...to.query, tab: 'repair' } }),
+      },
+      {
+        // v2.39.12: 媒体库与刮削已归入「系统设置 → 媒体库与刮削」，旧书签自动跳转
         path: 'tools/media-targets',
         name: 'MediaTargets',
-        component: () => import('@/pages/MediaTargetsPage.vue'),
-        meta: { title: '媒体库与刮削', permission: TASK_READ },
+        redirect: (to) => ({
+          path: '/settings',
+          query: { section: 'media_library', sub: String(to.query.tab || 'scrape') },
+        }),
       },
       {
-        // v2.39.0: NFO 刮削已并入「媒体库与刮削 → NFO 刮削」Tab，旧书签自动跳转
+        // v2.39.0/v2.39.12: NFO 刮削自动跳转到媒体库与刮削
         path: 'tools/strm-scrape',
         name: 'StrmScrape',
-        redirect: (to) => ({ path: '/tools/media-targets', query: { ...to.query, tab: 'scrape' } }),
+        redirect: () => ({ path: '/settings', query: { section: 'media_library', sub: 'scrape' } }),
       },
       {
-        path: 'tools/subscriptions-hub',
+        path: 'subscriptions',
         name: 'SubscriptionsHub',
         component: () => import('@/pages/SubscriptionsHubPage.vue'),
-        meta: { title: '订阅中心', permission: TASK_READ },
+        meta: { title: '自动订阅', permission: TASK_READ },
       },
       {
+        // v2.39.13: 旧订阅中心路径平滑跳转至「自动订阅」
+        path: 'tools/subscriptions-hub',
+        redirect: (to) => ({ path: '/subscriptions', query: { ...to.query } }),
+      },
+      {
+        // v2.39.12: 播放与 302 撤销独立一级侧栏，三路平滑重定向
         path: 'dl302',
         name: 'dl302',
-        component: () => import('@/pages/Dl302Page.vue'),
-        meta: { title: '302 代理' },
+        redirect: (to) => {
+          const tab = String(to.query.tab || '')
+          if (tab === 'telemetry' || tab === 'sessions' || tab === 'quality' || tab === 'analytics') {
+            return { path: '/logs', query: { tab: 'playback', sub: tab === 'analytics' ? 'telemetry' : tab } }
+          }
+          if (tab === 'dl302' || tab === 'cas' || tab === 'proxy' || tab === 'advanced') {
+            return { path: '/settings', query: { section: 'dl302', sub: tab === 'advanced' ? String(to.query.sub || 'cas') : tab } }
+          }
+          return { path: '/drives/strm', query: to.query.sub ? { sub: String(to.query.sub) } : {} }
+        },
       },
       {
         path: 'settings',

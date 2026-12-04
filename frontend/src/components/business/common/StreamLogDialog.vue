@@ -227,13 +227,13 @@ const progressPercent = computed(() => {
           <!-- Log Content -->
           <div
             ref="logContainerRef"
-            class="flex-1 overflow-y-auto bg-[hsl(var(--foreground))] p-4 font-mono text-sm leading-6 text-[hsl(var(--background))]"
+            class="flex-1 overflow-y-auto bg-[#0d1117] px-4 py-3.5 font-mono text-[12.5px] leading-6 text-slate-200 selection:bg-sky-500/35"
           >
             <div
               v-if="logs.length === 0"
-              class="flex h-full items-center justify-center opacity-50"
+              class="flex h-full items-center justify-center text-slate-500"
             >
-              {{ status === 'connecting' ? '正在连接...' : '暂无日志' }}
+              {{ status === 'connecting' ? '正在建立日志流连接...' : '暂无日志输出' }}
             </div>
             <div
               v-for="(line, idx) in logs"

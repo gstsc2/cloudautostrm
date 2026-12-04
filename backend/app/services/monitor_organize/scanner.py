@@ -36,6 +36,7 @@ INCOMPLETE_SUFFIXES: tuple[str, ...] = (
     ".bt.td", ".xltd", ".aria2", ".cfg", ".torrent", ".bc!", ".___",
 )
 OFFLINE_BT_IGNORE_DIRS: frozenset[str] = frozenset({"sample", "samples", "extras", "featurettes"})
+BLURAY_DVD_DISC_DIRS: frozenset[str] = frozenset({"bdmv", "video_ts", "certificate"})
 OFFLINE_BT_IGNORE_TOKENS: tuple[str, ...] = ("sample", "readme", "广告", ".exe", ".url", ".lnk")
 
 # 安全阀：避免一次扫描把网盘或本地根拖爆（F-088：目录上限支持 MONITOR_MAX_WALK_DIRS 配置）
@@ -138,7 +139,8 @@ def _get_size(payload: dict[str, Any]) -> int:
             continue
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("scanner size int coerce skipped for %r: %s", value, exc)
             continue
     return 0
 
@@ -210,12 +212,20 @@ def walk_videos(
             errors.append(message)
             continue
 
+        # v2.39.11 真蓝光/DVD 原盘目录保护：若当前目录下存在 BDMV 或 VIDEO_TS，整棵原盘目录跳过，严禁拆散内部 00001.m2ts/.vob
+        child_dir_names = {_get_name(c).strip().lower() for c in children if _is_dir(c) and _get_name(c).strip()}
+        if child_dir_names & {"bdmv", "video_ts"}:
+            logger.info("检测到蓝光/DVD 原盘结构目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", rel_dir or "/")
+            continue
+
         for item in children:
             name = _get_name(item).strip()
             if not name:
                 continue
             if _is_dir(item):
                 if not recursive:
+                    continue
+                if name.lower() in BLURAY_DVD_DISC_DIRS:
                     continue
                 if offline_mode and name.lower() in OFFLINE_BT_IGNORE_DIRS:
                     continue
@@ -266,7 +276,8 @@ def _now() -> datetime:
 def _mtime_text(path: str) -> str:
     try:
         return datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-    except OSError:
+    except OSError as exc:
+        logger.debug("scanner stat mtime skipped for %s: %s", path, exc)
         return ""
 
 

@@ -43,6 +43,11 @@ import {
   Copy,
   GitCompareArrows,
   Wrench,
+  ChevronDown,
+  Sparkles,
+  CheckCircle2,
+  AlertTriangle,
+  Info,
 } from 'lucide-vue-next'
 import ThreeWayReconcileCard from './ThreeWayReconcileCard.vue'
 import StrmDirectoryPreviewCard from './StrmDirectoryPreviewCard.vue'
@@ -116,10 +121,21 @@ import PlaybackTelemetryTab from '@/components/business/playback/PlaybackTelemet
 import { useLongJob } from '@/composables/useLongJob'
 import type { DL302Config, DL302CASTask, DL302SkippedAccount, DL302SupportedAccount, DL302SupportedDriver, DL302StrmGenerateResult, ProxyTarget } from '@/types/dl302'
 
+const props = withDefaults(
+  defineProps<{
+    mode?: 'full' | 'strm' | 'policy' | 'analytics'
+  }>(),
+  { mode: 'full' },
+)
+
 const router = useRouter()
 const { toast } = useToast()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
+
+const showQuarkCompareTable = ref(false)
+const showAdvancedAccordion = ref(false)
+const policyAdvancedTab = ref<'cas' | 'proxy'>('cas')
 
 type Dl302TabKey = 'strm' | 'dl302' | 'telemetry' | 'sessions' | 'quality' | 'cas' | 'proxy'
 type PrimaryTabKey = 'strm' | 'dl302' | 'analytics' | 'advanced'
@@ -338,10 +354,29 @@ function handleTabSelect(key: Dl302TabKey) {
   else if (key === 'cas') loadCasEngine()
 }
 
-/** 支持 /dl302?tab=xxx 深链（同时兼容旧 7 Tab 键名与新 4 主 Tab + sub 参数） */
+/** 支持 /dl302?tab=xxx 深链及 v2.39.12 三路归位模式（strm / policy / analytics） */
 function applyRouteTab(val: unknown) {
   const key = String(val || '')
   const sub = String(route.query.sub || '')
+  if (props.mode === 'strm') {
+    activeTab.value = 'strm'
+    if (STRM_SUB_KEYS.includes(sub)) selectStrmSubTab(sub as StrmSubTabKey)
+    return
+  }
+  if (props.mode === 'analytics') {
+    const target = sub === 'sessions' || sub === 'quality' || sub === 'telemetry' ? sub : lastAnalyticsSub.value
+    handleTabSelect(target)
+    return
+  }
+  if (props.mode === 'policy') {
+    handleTabSelect('dl302')
+    if (sub === 'cas' || sub === 'proxy') {
+      showAdvancedAccordion.value = true
+      policyAdvancedTab.value = sub
+      if (sub === 'cas') void loadCasEngine()
+    }
+    return
+  }
   if (key === 'analytics') {
     const target = sub === 'sessions' || sub === 'quality' || sub === 'telemetry' ? sub : lastAnalyticsSub.value
     handleTabSelect(target)
@@ -355,6 +390,183 @@ function applyRouteTab(val: unknown) {
   if (DL302_TAB_KEYS.includes(key) && key !== activeTab.value) handleTabSelect(key as Dl302TabKey)
 }
 watch(() => [route.query.tab, route.query.sub], ([t]) => applyRouteTab(t))
+
+// ---------------- v2.39.12: 夸克播放策略 3 大板块场景与优缺点 + 一键预设 + 组合体检 ----------------
+type QuarkPresetKey = 'lan_remux' | 'anti_limit_302' | 'multi_wan_smooth'
+
+const QUARK_PRESETS: ReadonlyArray<{
+  key: QuarkPresetKey
+  title: string
+  badge: string
+  desc: string
+}> = [
+  {
+    key: 'lan_remux',
+    title: '家庭内网看 4K 原盘',
+    badge: '画质无损',
+    desc: '内网走原画保杜比/原盘音轨，外网自动切超清转码 302 省上行带宽',
+  },
+  {
+    key: 'anti_limit_302',
+    title: '防下载限速全转码 302',
+    badge: '最省心推荐',
+    desc: '内外网全走夸克云端转码真 302，零下载额度消耗、不占 NAS 带宽',
+  },
+  {
+    key: 'multi_wan_smooth',
+    title: '多人外网兼顾流畅',
+    badge: '抗并发稳播',
+    desc: '优先转码流降码率，降级走网页窗口反代避开单号 TV 异地多 IP 风控',
+  },
+]
+
+const QUARK_PLAY_MODE_GUIDES: Record<
+  'all_streaming' | 'wan_streaming' | 'download',
+  {
+    title: string
+    tags: { text: string; tone: 'emerald' | 'sky' | 'amber' }[]
+    scenario: string
+    pros: string
+    cons: string
+  }
+> = {
+  all_streaming: {
+    title: '全场景转码 302（推荐）',
+    tags: [
+      { text: '省下载额度', tone: 'emerald' },
+      { text: '不占 NAS 带宽', tone: 'sky' },
+    ],
+    scenario: '日常看剧/综艺/动漫，追求起播快、不被夸克下载额度限速，且不想消耗 NAS 上行流量。',
+    pros: '内外网统一走夸克 TV method=streaming 真 307/302 直连，几乎不扣下载流量配额、不经 NAS 中转。',
+    cons: '非原盘封装（部分杜比视界/无损全景声/多音轨/外挂内封字幕可能被云端转码精简）；极少数刚上传新片或 .iso 无转码流需靠下方兜底策略。',
+  },
+  wan_streaming: {
+    title: '仅外网转码 302',
+    tags: [
+      { text: '内网杜比原盘', tone: 'emerald' },
+      { text: '外网真 302', tone: 'sky' },
+    ],
+    scenario: '在家电视/Apple TV 用 Infuse/Kodi 看 4K REMUX 原盘，出门手机/平板外网追剧兼顾省流量。',
+    pros: '内网（命中下方内网 CIDR）走原画流保留完整音轨字幕，外网自动切云端转码 302 避免卡顿与 NAS 上行打满。',
+    cons: '内网播放原画仍计入夸克下载通道额度（重度刷大体积原盘可能触发官方限速），需正确填写内网网段 CIDR。',
+  },
+  download: {
+    title: '原画下载（传统）',
+    tags: [
+      { text: '杜比/原盘无损', tone: 'emerald' },
+      { text: '会耗下载额度', tone: 'amber' },
+    ],
+    scenario: '极致画质党、家庭影音室高码率原盘/全景声，或云端尚未转码的蓝光 ISO/特殊封装资源。',
+    pros: '100% 原始文件比特流，完整保留杜比视界、DTS-HD/TrueHD、多音轨与内封特效字幕。',
+    cons: '消耗夸克下载通道流量额度（超额后易限速）；若回退到网页接口反代，会占用 NAS 出口带宽。',
+  },
+}
+
+const QUARK_API_GUIDES: Record<
+  'auto' | 'tv' | 'web',
+  { title: string; scenario: string; pros: string; cons: string }
+> = {
+  auto: {
+    title: '自动（TV 优先 · 推荐）',
+    scenario: '绝大多数单人/家庭用户通用首选。',
+    pros: '账号已绑定 TV 扫码凭据时优先走 TV 接口拿免 Referer 高速直链，未绑或失效时自动平滑回退网页接口不中断。',
+    cons: '多地多人共享同一个夸克账号并发看原画时，TV 接口可能触发官方设备/IP 并发风控。',
+  },
+  tv: {
+    title: '仅 TV API',
+    scenario: '已完成夸克 TV 扫码授权，希望严格走 307 直连、彻底杜绝任何流量走 NAS 网页反代。',
+    pros: '链接不强绑网页 Referer，播放器 307 直连成功率高、基本不占 NAS 带宽。',
+    cons: '若账号 TV 凭据过期或未扫码则直接报错无回退；夸克官方对单账号 TV 端异地多 IP 并发更敏感，多人共享建议配多账号负载均衡。',
+  },
+  web: {
+    title: '仅网页反代',
+    scenario: '未扫 TV 码（仅有网页 Cookie），或多人多地共享同一账号希望绕开 TV 端并发风控。',
+    pros: '仅需普通网页 Cookie，多端通过 NAS 统一出口访问，规避单号异地多 IP 触发 TV 设备风控。',
+    cons: '夸克网页直链强制校验 Cookie 与 Referer，必须经 NAS 流式反代转发，会消耗 NAS 本地上下行带宽。',
+  },
+}
+
+const QUARK_TRANSPORT_GUIDES: Record<
+  'auto' | 'proxy' | 'redirect',
+  { title: string; scenario: string; pros: string; cons: string }
+> = {
+  auto: {
+    title: '自动（推荐）',
+    scenario: '默认最佳实践：智能区分接口特性与客户端兼容性。',
+    pros: 'TV 直链自动 307 零中转，网页直链自动走 Range 窗口反代注入 Cookie/Referer + 片头缓存加速首帧。',
+    cons: '不同账号类型行为略有差异（可在下方「播放记录」一眼看到实际命中的是 302 还是反代）。',
+  },
+  proxy: {
+    title: '强制窗口反代',
+    scenario: '播放器较挑剔（电视内置播放器/旧版 Kodi/浏览器网页播放），或多人异地共享需统一收口到 NAS 出口 IP。',
+    pros: '兼容几乎全部播放器，支持片头片尾内存快缓与 Seek 加速，所有请求从 NAS 单 IP 发出减少多地风控。',
+    cons: '视频流全程经过 NAS 转发，受 NAS 带宽与 CPU 约束，高码率 4K 多路并发时对带宽要求较高。',
+  },
+  redirect: {
+    title: '强制 307 直链',
+    scenario: '确定使用 TV API 且播放器支持 307 跳转（Infuse / VidHub / 爆米花 / MPV），希望 NAS 带宽占用绝对为 0。',
+    pros: 'NAS 仅返回几百字节 307 跳转头，完全不中转媒体流，带宽零开销。',
+    cons: '若上方取链接口落到网页接口，外部播放器因缺失夸克 Cookie/Referer 极易直接 403 播不了。',
+  },
+}
+
+function applyQuarkPreset(key: QuarkPresetKey) {
+  if (!canWrite.value) return
+  if (key === 'lan_remux') {
+    form.quark_play_mode = 'wan_streaming'
+    form.quark_wan_streaming_enabled = true
+    form.quark_wan_default_quality = 'super'
+    form.quark_streaming_fallback = 'fallback_raw'
+    form.quark_download_api = 'auto'
+    form.quark_intranet_transport = 'auto'
+  } else if (key === 'anti_limit_302') {
+    form.quark_play_mode = 'all_streaming'
+    form.quark_wan_streaming_enabled = true
+    form.quark_lan_default_quality = '4k'
+    form.quark_wan_default_quality = 'super'
+    form.quark_streaming_fallback = 'fallback_raw'
+    form.quark_download_api = 'auto'
+    form.quark_intranet_transport = 'auto'
+  } else {
+    form.quark_play_mode = 'all_streaming'
+    form.quark_wan_streaming_enabled = true
+    form.quark_lan_default_quality = 'super'
+    form.quark_wan_default_quality = 'high'
+    form.quark_streaming_fallback = 'fallback_raw'
+    form.quark_download_api = 'web'
+    form.quark_intranet_transport = 'proxy'
+  }
+  toast.success('已套用场景预设，点击底部「保存 302 策略」即可生效')
+}
+
+const quarkComboDiagnostics = computed<Array<{ level: 'warn' | 'info' | 'ok'; text: string }>>(() => {
+  const tips: Array<{ level: 'warn' | 'info' | 'ok'; text: string }> = []
+  if (form.quark_play_mode !== 'download' && form.quark_streaming_fallback === 'strict') {
+    tips.push({
+      level: 'warn',
+      text: '当前开启「严格仅转码」：若遇 .iso 蓝光原盘或刚转存尚未完成云端转码的新片将直接拒绝播放（确保零下载额度消耗）；追求全格式可播建议选「自动降级原画」。',
+    })
+  }
+  if (form.quark_download_api === 'web' && form.quark_intranet_transport === 'redirect') {
+    tips.push({
+      level: 'warn',
+      text: '组合冲突预警：「仅网页反代」+「强制 307 直链」会让播放器直连需要 Cookie/Referer 的网页链，极易报 403 播放失败！建议将传输策略改为「自动」或「强制窗口反代」。',
+    })
+  }
+  if (form.quark_download_api === 'tv') {
+    tips.push({
+      level: 'info',
+      text: '并发边界提醒：夸克 TV 接口同一账号在多地不同 IP 同时播放可能触发官方并发/设备风控；多人异地共享建议开启上方多账号负载均衡，或将取链改「自动/仅网页反代」。',
+    })
+  }
+  if (tips.length === 0) {
+    tips.push({
+      level: 'ok',
+      text: '当前组合健康无冲突：兼顾播放稳定性与防限速体验，别忘了点击下方保存按钮生效。',
+    })
+  }
+  return tips
+})
 
 const loading = ref(false)
 const drivers = ref<DL302SupportedDriver[]>([])
@@ -1241,8 +1453,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="mx-auto max-w-5xl">
-    <!-- Header -->
-    <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+    <!-- Header（仅 full 独立页展示；三路归位时由宿主页面提供精简头） -->
+    <div v-if="props.mode === 'full'" class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-xl font-bold text-[hsl(var(--foreground))]">🌐 302 代理</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">DL302 直连 / 反代、CAS 秒传与 STRM 生成</p>
@@ -1253,8 +1465,8 @@ onBeforeUnmount(() => {
       </Button>
     </div>
 
-    <!-- 4 主 Tab（高频置顶：STRM 运维 / 302 直链 / 播放分析 / 进阶工具） -->
-    <div class="mb-4 flex overflow-x-auto overscroll-x-contain">
+    <!-- 4 主 Tab（仅 full 模式显示） -->
+    <div v-if="props.mode === 'full'" class="mb-4 flex overflow-x-auto overscroll-x-contain">
       <div class="mp-tabs">
         <button
           v-for="tab in PRIMARY_TABS"
@@ -1270,27 +1482,33 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 播放分析二级切换 -->
-    <div v-if="activePrimaryTab === 'analytics'" class="mb-5 flex flex-wrap items-center gap-2">
-      <button
-        v-for="sub in ANALYTICS_SUB_TABS"
-        :key="sub.key"
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
-        :class="
-          activeTab === sub.key
-            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
-            : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
-        "
-        @click="handleTabSelect(sub.key)"
-      >
-        <component :is="sub.icon" class="h-3.5 w-3.5" />
-        {{ sub.label }}
-      </button>
+    <!-- 播放分析二级切换（full 或 analytics 模式） -->
+    <div v-if="activePrimaryTab === 'analytics' && (props.mode === 'full' || props.mode === 'analytics')" class="mb-5 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-for="sub in ANALYTICS_SUB_TABS"
+          :key="sub.key"
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+          :class="
+            activeTab === sub.key
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
+              : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="handleTabSelect(sub.key)"
+        >
+          <component :is="sub.icon" class="h-3.5 w-3.5" />
+          {{ sub.label }}
+        </button>
+      </div>
+      <Button v-if="props.mode === 'analytics'" variant="outline" size="sm" :disabled="loading" @click="loadPage">
+        <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+        刷新
+      </Button>
     </div>
 
-    <!-- 进阶工具二级切换（CAS / 反代） -->
-    <div v-if="activePrimaryTab === 'advanced'" class="mb-5 flex flex-wrap items-center gap-2">
+    <!-- 进阶工具二级切换（仅 full 模式） -->
+    <div v-if="props.mode === 'full' && activePrimaryTab === 'advanced'" class="mb-5 flex flex-wrap items-center gap-2">
       <button
         v-for="sub in ADVANCED_SUB_TABS"
         :key="sub.key"
@@ -1344,7 +1562,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ================= CAS 管理 ================= -->
-      <div v-show="activeTab === 'cas'" class="space-y-6">
+      <div v-show="activeTab === 'cas' || (props.mode === 'policy' && showAdvancedAccordion && policyAdvancedTab === 'cas')" class="mt-4 space-y-6">
         <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-semibold text-emerald-700 dark:text-emerald-300">
@@ -1575,7 +1793,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ================= 反代设置 ================= -->
-      <div v-show="activeTab === 'proxy'" class="max-w-3xl space-y-4">
+      <div v-show="activeTab === 'proxy' || (props.mode === 'policy' && showAdvancedAccordion && policyAdvancedTab === 'proxy')" class="mt-4 max-w-3xl space-y-4">
         <!-- 多目标反代列表 -->
         <SettingCard title="反代目标" description="配置多个反代目标，每个系统独立端口和处理方式" :icon="Server">
           <template #actions>
@@ -1803,45 +2021,162 @@ onBeforeUnmount(() => {
               <ToggleSwitch v-model="form.auto_balance" :disabled="!canWrite" />
             </div>
 
-            <!-- 夸克全场景转码 302 + TV API 提速策略 -->
-            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-3.5">
-              <div class="text-sm font-medium text-[hsl(var(--foreground))]">夸克播放策略（全场景转码 302 防限速 / TV API）</div>
+            <!-- 夸克全场景转码 302 + TV API 提速策略（v2.39.12 三板块场景与优缺点 + 3 场景一键预设 + 实时组合体检） -->
+            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="text-sm font-semibold text-[hsl(var(--foreground))]">夸克播放策略（全场景转码 302 防限速 / TV API）</div>
+                  <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    按使用场景一键套用，或分别微调下方 3 大板块参数；每个选项均附适用场景与优缺点说明。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                  @click="showQuarkCompareTable = !showQuarkCompareTable"
+                >
+                  <BookOpen class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                  <span>{{ showQuarkCompareTable ? '收起完整对比表' : '三模式完整对比表' }}</span>
+                  <ChevronDown class="h-3.5 w-3.5 transition-transform" :class="showQuarkCompareTable ? 'rotate-180' : ''" />
+                </button>
+              </div>
 
-              <!-- 夸克播放模式三档 -->
+              <!-- 3 场景一键预设卡片 -->
               <div class="space-y-1.5">
-                <label class="block text-xs font-medium text-[hsl(var(--foreground))]">夸克播放模式（推荐「全场景转码 302」绕开下载额度限速）</label>
-                <div class="mp-tabs flex w-full">
+                <div class="flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                  <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                  <span>一键按场景配置（点击自动填充下方 3 项，保存后生效）</span>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-3">
                   <button
+                    v-for="preset in QUARK_PRESETS"
+                    :key="preset.key"
                     type="button"
-                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                    :class="form.quark_play_mode === 'all_streaming' ? 'mp-tab--active' : ''"
                     :disabled="!canWrite"
-                    @click="form.quark_play_mode = 'all_streaming'; form.quark_wan_streaming_enabled = true"
+                    class="flex flex-col items-start gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-2.5 text-left transition hover:border-[hsl(var(--primary)/0.6)] hover:bg-[hsl(var(--primary)/0.06)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                    @click="applyQuarkPreset(preset.key)"
                   >
-                    全场景转码 302（推荐）
-                  </button>
-                  <button
-                    type="button"
-                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                    :class="form.quark_play_mode === 'wan_streaming' ? 'mp-tab--active' : ''"
-                    :disabled="!canWrite"
-                    @click="form.quark_play_mode = 'wan_streaming'; form.quark_wan_streaming_enabled = true"
-                  >
-                    仅外网转码 302
-                  </button>
-                  <button
-                    type="button"
-                    class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                    :class="form.quark_play_mode === 'download' ? 'mp-tab--active' : ''"
-                    :disabled="!canWrite"
-                    @click="form.quark_play_mode = 'download'; form.quark_wan_streaming_enabled = false"
-                  >
-                    原画下载（传统）
+                    <div class="flex w-full items-center justify-between gap-1">
+                      <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ preset.title }}</span>
+                      <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
+                        {{ preset.badge }}
+                      </span>
+                    </div>
+                    <p class="text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ preset.desc }}</p>
                   </button>
                 </div>
-                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  夸克下载通道存在流量额度限制（超额后严重限速）；切换<strong>全场景转码 302</strong> 后，内网与外网统一走夸克 TV <code>method=streaming</code> 真 307/302 直连（含 4K MP4 亦不再回落反代），不占 NAS 带宽且不消耗下载额度；单次播放仍可用 <code>?q=4k|super|high|low|raw</code> 临时覆写。
-                </p>
+              </div>
+
+              <!-- 实时组合体检提示 -->
+              <div class="space-y-1.5">
+                <div
+                  v-for="(diag, idx) in quarkComboDiagnostics"
+                  :key="idx"
+                  class="flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed"
+                  :class="
+                    diag.level === 'warn'
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      : diag.level === 'info'
+                        ? 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  "
+                >
+                  <AlertTriangle v-if="diag.level === 'warn'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <Info v-else-if="diag.level === 'info'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <CheckCircle2 v-else class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{{ diag.text }}</span>
+                </div>
+              </div>
+
+              <!-- 折叠三模式优缺点总表 + 并发风控边界 -->
+              <div v-if="showQuarkCompareTable" class="overflow-x-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-2.5 text-[11px]">
+                <table class="w-full min-w-[540px] border-collapse text-left">
+                  <thead>
+                    <tr class="border-b border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))]">
+                      <th class="py-1.5 pr-2 font-medium">模式</th>
+                      <th class="px-2 py-1.5 font-medium">下载额度</th>
+                      <th class="px-2 py-1.5 font-medium">NAS 带宽</th>
+                      <th class="px-2 py-1.5 font-medium">画质/音轨</th>
+                      <th class="pl-2 py-1.5 font-medium">最适合谁</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[hsl(var(--border)/0.5)]">
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-emerald-600 dark:text-emerald-400">全场景转码 302</td>
+                      <td class="px-2 py-1.5">几乎零消耗</td>
+                      <td class="px-2 py-1.5">零占用（真 302）</td>
+                      <td class="px-2 py-1.5">4K/超清转码流（部分原盘音轨精简）</td>
+                      <td class="pl-2 py-1.5">日常追剧/综艺/防限速首选</td>
+                    </tr>
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-sky-600 dark:text-sky-400">仅外网转码 302</td>
+                      <td class="px-2 py-1.5">仅内网原画消耗</td>
+                      <td class="px-2 py-1.5">外网零占用</td>
+                      <td class="px-2 py-1.5">内网原盘无损 / 外网流畅转码</td>
+                      <td class="pl-2 py-1.5">家看 4K 原盘 + 外出手机追剧</td>
+                    </tr>
+                    <tr>
+                      <td class="py-1.5 pr-2 font-semibold text-amber-600 dark:text-amber-400">原画下载（传统）</td>
+                      <td class="px-2 py-1.5">全额消耗（易限速）</td>
+                      <td class="px-2 py-1.5">网页反代占带宽</td>
+                      <td class="px-2 py-1.5">100% 原始比特流 / 杜比全景声</td>
+                      <td class="pl-2 py-1.5">影音室极致画质 / .iso 原盘</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div class="mt-2 rounded-md bg-[hsl(var(--background)/0.75)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <strong>夸克并发与异地风控边界：</strong>单账号 TV 接口通常适合个人/家庭同宽带使用；若多人多地异地同时播放，夸克官方可能触发并发数或风控校验，推荐搭配「多账号负载均衡」或将降级接口切为「仅网页反代」统一由 NAS 出口转发。
+                </div>
+              </div>
+
+              <!-- 板块 1：夸克播放模式三档 -->
+              <div class="space-y-2">
+                <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">① 夸克播放模式（控制是否走云端转码 302）</label>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <button
+                    v-for="modeKey in (['all_streaming', 'wan_streaming', 'download'] as const)"
+                    :key="modeKey"
+                    type="button"
+                    :disabled="!canWrite"
+                    class="flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition cursor-pointer disabled:cursor-not-allowed"
+                    :class="
+                      form.quark_play_mode === modeKey
+                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
+                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] hover:bg-[hsl(var(--muted)/0.5)]'
+                    "
+                    @click="
+                      form.quark_play_mode = modeKey;
+                      form.quark_wan_streaming_enabled = modeKey !== 'download'
+                    "
+                  >
+                    <span class="text-xs font-semibold text-[hsl(var(--foreground))]">
+                      {{ QUARK_PLAY_MODE_GUIDES[modeKey].title }}
+                    </span>
+                    <div class="flex flex-wrap gap-1">
+                      <span
+                        v-for="tag in QUARK_PLAY_MODE_GUIDES[modeKey].tags"
+                        :key="tag.text"
+                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                        :class="
+                          tag.tone === 'emerald'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : tag.tone === 'sky'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        "
+                      >
+                        {{ tag.text }}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+                <!-- 当前选中模式的场景与优缺点卡片 -->
+                <div class="rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.3)] p-2.5 text-[11.5px] leading-relaxed space-y-1">
+                  <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].scenario }}</span></div>
+                  <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].pros }}</span></div>
+                  <div><strong class="text-amber-600 dark:text-amber-400">缺点/注意：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_PLAY_MODE_GUIDES[form.quark_play_mode].cons }}</span></div>
+                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">单次播放仍可在 URL 末尾追加 <code>?q=4k|super|high|low|raw</code> 临时强制切换画质。</div>
+                </div>
               </div>
 
               <!-- 转码画质与无转码流兜底策略 -->
@@ -1888,29 +2223,34 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 传统下载/降级原画时的底层接口与传输策略 -->
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">原画下载/降级取链接口</label>
+              <!-- 板块 2 & 板块 3：原画下载/降级取链接口 + 原画下载传输策略（均附当前选项的场景与优缺点卡片） -->
+              <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
+                  <label class="block text-xs font-semibold text-[hsl(var(--foreground))]">② 原画下载 / 降级取链接口</label>
                   <div class="mp-tabs flex w-full">
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'auto'">自动（TV 优先）</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'tv' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'tv'">仅 TV API</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_download_api === 'web' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_download_api = 'web'">仅网页反代</button>
                   </div>
-                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    仅在原画模式或无转码流降级时使用；账号有 TV 凭据时优先 TV 链接，否则回退网页反代。
-                  </p>
+                  <div class="space-y-1 text-[11px] leading-relaxed">
+                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].scenario }}</span></div>
+                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].pros }}</span></div>
+                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_API_GUIDES[form.quark_download_api].cons }}</span></div>
+                  </div>
                 </div>
-                <div>
-                  <span class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">原画下载传输策略</span>
+
+                <div class="space-y-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.18)] p-3">
+                  <span class="block text-xs font-semibold text-[hsl(var(--foreground))]">③ 原画下载传输策略</span>
                   <div class="mp-tabs flex w-full">
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'auto' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'auto'">自动（推荐）</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'proxy' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'proxy'">强制窗口反代</button>
                     <button type="button" class="mp-tab flex-1 justify-center py-1.5 text-xs" :class="form.quark_intranet_transport === 'redirect' ? 'mp-tab--active' : ''" :disabled="!canWrite" @click="form.quark_intranet_transport = 'redirect'">强制 307 直链</button>
                   </div>
-                  <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    仅作用于原画下载流（<code>tv_streaming</code> 转码直链一律真 307/302 直连，绝不回落反代）。
-                  </p>
+                  <div class="space-y-1 text-[11px] leading-relaxed">
+                    <div><strong class="text-[hsl(var(--foreground))]">适用场景：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].scenario }}</span></div>
+                    <div><strong class="text-emerald-600 dark:text-emerald-400">优点：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].pros }}</span></div>
+                    <div><strong class="text-amber-600 dark:text-amber-400">缺点/边界：</strong><span class="text-[hsl(var(--muted-foreground))]">{{ QUARK_TRANSPORT_GUIDES[form.quark_intranet_transport].cons }}</span></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2159,6 +2499,49 @@ onBeforeUnmount(() => {
             <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
           </template>
         </SettingCard>
+
+        <!-- v2.39.12: policy 模式下将低频 CAS 秒传与播放器反代折叠至底部「进阶引擎」 -->
+        <div v-if="props.mode === 'policy'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-[hsl(var(--accent)/0.5)] cursor-pointer"
+            @click="
+              showAdvancedAccordion = !showAdvancedAccordion;
+              if (showAdvancedAccordion && policyAdvancedTab === 'cas') void loadCasEngine()
+            "
+          >
+            <div class="flex items-center gap-2">
+              <Wrench class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+              <div>
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">进阶引擎（CAS 秒传 / 播放器反代）</div>
+                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">普通 STRM + 302 播放无需配置，仅旧版 CAS 迁移或 8097 透明反代按需展开</div>
+              </div>
+            </div>
+            <ChevronDown class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform" :class="showAdvancedAccordion ? 'rotate-180' : ''" />
+          </button>
+          <div v-if="showAdvancedAccordion" class="border-t border-[hsl(var(--border))] px-4 py-3 space-y-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-for="sub in ADVANCED_SUB_TABS"
+                :key="sub.key"
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer"
+                :class="
+                  policyAdvancedTab === sub.key
+                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] text-[hsl(var(--muted-foreground))]'
+                "
+                @click="
+                  policyAdvancedTab = sub.key;
+                  if (sub.key === 'cas') void loadCasEngine()
+                "
+              >
+                <component :is="sub.icon" class="h-3.5 w-3.5" />
+                <span>{{ sub.label }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- ================= STRM 运维（F-057b 首屏整合卡片） ================= -->

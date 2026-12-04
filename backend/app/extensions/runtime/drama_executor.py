@@ -1135,10 +1135,30 @@ class DramaTaskExecutor:
                             variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
                             variety_extra_policy=v_extra_pol or None,
                             variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+                            global_identify_rules=self.task_data.get("global_identify_rules") if isinstance(self.task_data.get("global_identify_rules"), list) else None,
                             trace_tag="drama_plan",
                         )
+                        if not target and bool((self.task_data.get("extra") or {}).get("ai_fallback_enabled")):
+                            from app.extensions.runtime.guessit_fallback import resolve_drama_ai_fallback_target
+
+                            ai_circuit = self.task_data.setdefault("_drama_ai_circuit", {"failures": 0})
+                            target = resolve_drama_ai_fallback_target(
+                                origin_name,
+                                media_type=tmdb_media_type,
+                                tmdb_id=self.task_data.get("tmdb_id"),
+                                tmdb_title=tmdb_series_title,
+                                tmdb_year=tmdb_year,
+                                parent_dir=str(self.task_data.get("taskname") or ""),
+                                tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
+                                movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
+                                sibling_names=[_get_name(x) for x in share_files[:8] if _get_name(x)],
+                                circuit_state=ai_circuit,
+                            )
+                            if target:
+                                self._line(f"AI 兜底识别: {origin_name} → {target}")
                         file_name_re = target or mr.sub(pattern, replace, origin_name)
-                    except Exception:
+                    except Exception as exc:
+                        logger.debug("drama guessit/AI target skipped %s: %s", origin_name, exc)
                         file_name_re = mr.sub(pattern, replace, origin_name)
                 else:
                     file_name_re = mr.sub(pattern, replace, origin_name)

@@ -61,7 +61,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && ok=0 \
     && for mirror in "${APK_MIRROR}" mirrors.tuna.tsinghua.edu.cn mirrors.aliyun.com dl-cdn.alpinelinux.org; do \
          sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
-         && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix && ok=1 && break || true; \
+         && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg && ok=1 && break || true; \
        done \
     && rm -f /etc/apk/repositories.orig \
     && [ "$ok" -eq 1 ] \

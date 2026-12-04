@@ -100,6 +100,10 @@ class OrganizePlanConfig:
     templates: Any
     identify_rules: Any
     magic_regex_map: dict[str, dict[str, str]] = field(default_factory=dict)
+    is_local_source: bool = False
+    tv_special_policy: str = "season00"
+    allow_hdr_variants_coexist: bool = False
+    restore_disguised_iso: bool = False
 
 
 @dataclass
@@ -154,7 +158,9 @@ def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] 
     同时当同一非结构目录下 ≥50%（且至少 2 个）文件高置信度命中同一个剧集/综艺 TMDB ID 时，
     同目录下因无片名而未命中或类型为 None 的衍生文件（如 `加更版.mp4`、`纯享_03.mkv`）自动继承该作品。
     """
-    # v2.39.10 防线 3：同目录多数投票继承（先补全同目录缺失 media_type / title / tmdb_id 的衍生文件）
+    # v2.39.10 防线 3 + v2.39.11 合集免疫 & ≥70% 高置信投票门槛
+    from app.services.monitor_organize.identify_normalizers import is_no_vote_collection_dir
+
     dir_buckets: dict[str, list[dict[str, Any]]] = {}
     for entry in prepared:
         ov = entry.get("override")
@@ -165,7 +171,11 @@ def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] 
         if not parent_rel:
             continue
         parent_leaf = parent_rel.rsplit("/", 1)[-1]
-        if not parent_leaf or identify.is_structural_or_library_dir(parent_leaf):
+        if (
+            not parent_leaf
+            or identify.is_structural_or_library_dir(parent_leaf)
+            or is_no_vote_collection_dir(parent_leaf)
+        ):
             continue
         dir_buckets.setdefault(parent_rel.lower(), []).append(entry)
 
@@ -182,7 +192,8 @@ def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] 
         if not votes:
             continue
         (win_mt, win_tid), win_entries = max(votes.items(), key=lambda kv: len(kv[1]))
-        if len(win_entries) < 2 or (len(win_entries) * 2 < len(d_members)):
+        # 严格 ≥2/3 高置信投票门槛（且至少 2 个文件；拦截 50% 杂盘目录如 2/4，放行 2/3 或 3/4 同剧衍生文件）
+        if len(win_entries) < 2 or (len(win_entries) * 3 < len(d_members) * 2):
             continue
         donor = win_entries[0]
         d_state = donor.get("state") or {}
@@ -375,7 +386,9 @@ def resolve_tv_episode_number(
     is_slot_episode = False
 
     if locked_ov is None or getattr(locked_ov, "episode", None) is None:
-        has_variety_sig = episode_seq.has_variety_slot_signal(state)
+        # 电视剧/动漫独立特别篇（OVA/SP/番外/前传/总集篇/半集）严禁误用综艺 4 位槽位号
+        is_non_variety_special = bool(state.get("is_special")) and not bool(state.get("is_variety"))
+        has_variety_sig = (not is_non_variety_special) and episode_seq.has_variety_slot_signal(state)
         if variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_SLOT and has_variety_sig:
             slot_sn = season_value if season_value is not None else 1
             slot_bucket = used_slots.setdefault((str(entry.get("work_key") or ""), slot_sn), set())
@@ -527,7 +540,13 @@ def _build_name_plan_for_entry(
         tags.append(f"第{period_no}期")
     if payload is not None:
         tags.extend(identify.suffix_tags(payload))
-    return naming.build_name_plan(
+    if config.allow_hdr_variants_coexist:
+        from app.services.media_tags import hdr_bucket_for_coexist
+
+        hdr_tag = hdr_bucket_for_coexist(rec_name)
+        if hdr_tag and hdr_tag not in tags:
+            tags.append(hdr_tag)
+    plan = naming.build_name_plan(
         media_type=media_type,
         title=str(state["title"]),
         year=to_int(state.get("year")),
@@ -546,6 +565,31 @@ def _build_name_plan_for_entry(
         origin_name=rec_name,
         magic_regex_map=config.magic_regex_map,
     )
+    # v2.39.11: 支持 Emby 原生合集跨集命名 S01E01-E02 及电影双盘 - cd1
+    if plan is not None and not state.get("needs_confirm"):
+        ep_range = str(state.get("episode_range") or "").strip()
+        if media_type == "tv" and ep_range and "-" in ep_range and season_value is not None:
+            r_parts = ep_range.split("-", 1)
+            if r_parts[0].isdigit() and r_parts[1].isdigit():
+                ep_s, ep_e = int(r_parts[0]), int(r_parts[1])
+                old_se = f"S{int(season_value):02d}E{ep_s:02d}"
+                new_se = f"S{int(season_value):02d}E{ep_s:02d}-E{ep_e:02d}"
+                if old_se in plan.file_name and new_se not in plan.file_name:
+                    plan = naming.NamePlan(
+                        folder_name=plan.folder_name,
+                        season_folder=plan.season_folder,
+                        file_name=naming.truncate_filename_utf8(plan.file_name.replace(old_se, new_se, 1)),
+                    )
+        elif media_type == "movie" and part_value.upper().startswith(("CD", "DISC", "PART")):
+            disc_tag = part_value.lower()
+            base_f, ext_f = os.path.splitext(plan.file_name)
+            if f"- {disc_tag}" not in base_f.lower():
+                plan = naming.NamePlan(
+                    folder_name=plan.folder_name,
+                    season_folder=plan.season_folder,
+                    file_name=naming.truncate_filename_utf8(f"{base_f} - {disc_tag}{ext_f}"),
+                )
+    return plan
 
 
 def _build_single_decision(
@@ -599,6 +643,25 @@ def _build_single_decision(
         variety_extra_keywords=config.variety_extra_keywords,
         season_value=season_value,
     )
+
+    # v2.39.11: 电视剧/动漫独立特别篇（OVA/OAD/SP/番外/前传/总集篇/半集）策略（season00 / same_season / exclude）
+    if (
+        not variety_extra_excluded_reason
+        and locked_ov is None
+        and media_type == "tv"
+        and bool(state.get("is_special"))
+        and not bool(state.get("is_variety"))
+    ):
+        sp_pol = str(config.tv_special_policy or "season00").strip().lower()
+        if sp_pol == "exclude":
+            variety_extra_excluded_reason = f"剧集/动漫特别篇按策略排除不入库（{state.get('special_tag') or 'Special'}）"
+        elif sp_pol == "same_season":
+            orig_sn = to_int(state.get("original_season"))
+            season_value = orig_sn if (orig_sn is not None and orig_sn > 0) else 1
+            state["season"] = season_value
+        else:
+            season_value = 0
+            state["season"] = 0
 
     is_slot_episode = False
     if media_type == "tv" and not state.get("is_pack"):
@@ -778,6 +841,9 @@ def _prepare_single_record(
     )
     effective_fallback = config.root_title or config.fallback_title
     ov_media_type = getattr(locked_ov, "media_type", None) if locked_ov is not None else None
+    local_nfo_dir = ""
+    if config.is_local_source and config.source_dir_path:
+        local_nfo_dir = os.path.join(config.source_dir_path, parent_rel) if parent_rel else config.source_dir_path
     try:
         payload = identify_fn(
             file_name=rec_name,
@@ -789,6 +855,7 @@ def _prepare_single_record(
             use_tmdb=bool(config.use_tmdb),
             ai_enabled=bool(config.ai_enabled),
             sibling_names=sibling_names,
+            local_nfo_dir=local_nfo_dir,
         )
     except TypeError:
         payload = identify_fn(

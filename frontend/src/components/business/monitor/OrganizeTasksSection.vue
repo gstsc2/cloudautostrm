@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { BookmarkPlus, Copy, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+import { BookmarkPlus, ChevronDown, ChevronUp, Copy, FolderOpen, History, ListChecks, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
 
 import { createItemTemplate } from '@/api/opsCenter'
 
@@ -16,7 +16,6 @@ import {
   fetchOrganizeTasks,
   planOrganizeTask,
   scanMonitorSource,
-  updateEpisodeMode,
   updateMonitorSource,
   updateOrganizeTask,
 } from '@/api/monitorOrganize'
@@ -107,23 +106,11 @@ const VARIETY_EPISODE_MODE_OPTIONS: { value: '' | VarietyEpisodeMode; label: str
   { value: 'per_period', label: '每期同号 (per_period)' },
 ]
 
-const GLOBAL_EPISODE_MODE_OPTIONS: { value: VarietyEpisodeMode; label: string }[] = [
-  { value: 'slot', label: 'Emby 槽位编号 (slot · 推荐综艺)' },
-  { value: 'per_file', label: '每文件顺延 (per_file)' },
-  { value: 'per_period', label: '每期同号 (per_period · 默认)' },
-]
-
 const VARIETY_EXTRA_POLICY_OPTIONS: { value: '' | VarietyExtraPolicy; label: string }[] = [
   { value: '', label: '继承全局策略' },
   { value: 'same_season', label: '同季保留（按集号/槽位留在当季）' },
   { value: 'season00', label: '独立归入 Season 00（特别篇 S00E...）' },
   { value: 'exclude', label: '排除跳过（加更/花絮不入库）' },
-]
-
-const GLOBAL_EXTRA_POLICY_OPTIONS: { value: VarietyExtraPolicy; label: string }[] = [
-  { value: 'same_season', label: '同季保留 (same_season · 默认)' },
-  { value: 'season00', label: '归入 Season 00 特别篇 (season00)' },
-  { value: 'exclude', label: '排除跳过不入库 (exclude)' },
 ]
 
 function parseExtraKeywords(raw: string): string[] {
@@ -165,11 +152,6 @@ const VARIETY_MODE_DETAIL_MAP: Record<
 }
 
 const globalEpisodeMode = ref<VarietyEpisodeMode>('per_period')
-const globalEpisodeModeDesc = ref('')
-const globalExtraPolicy = ref<VarietyExtraPolicy>('same_season')
-const globalExtraPolicyDesc = ref('')
-const globalExtraKeywordsText = ref('')
-const savingEpisodeMode = ref(false)
 
 const selectedTaskVarietyModeDetail = computed(() => {
   const chosen = taskDialog.form.variety_episode_mode
@@ -311,6 +293,20 @@ async function handleScanTaskSource(row: OrganizeTaskItem) {
 
 /** 原地重命名不改目录：目标库 / 目录布局 / 目录模板 / 清理空目录 全部置灰 */
 const isRename = computed(() => taskDialog.form.action_type === 'rename')
+const showOrganizeNamingOverride = ref(false)
+const hasOrganizeNamingOverride = computed(() =>
+  Boolean(
+    taskDialog.form.variety_episode_mode
+    || taskDialog.form.variety_extra_policy
+    || taskDialog.form.variety_extra_keywords_text.trim()
+    || taskDialog.form.movie_dir_template.trim()
+    || taskDialog.form.tv_dir_template.trim()
+    || taskDialog.form.season_folder_template.trim()
+    || taskDialog.form.movie_rename_template.trim()
+    || taskDialog.form.tv_rename_template.trim()
+    || taskDialog.form.words_replace.trim(),
+  ),
+)
 
 const runDrawer = reactive({
   visible: false,
@@ -323,10 +319,40 @@ function sourceName(sourceId: number) {
   return sources.value.find((item) => item.id === sourceId)?.name || `#${sourceId}`
 }
 
+const taskStorageFilter = ref<string>('all')
+
+const storageFilterOptions = computed(() => {
+  const opts: { key: string; label: string }[] = [{ key: 'all', label: '全部存储' }]
+  let hasLocal = false
+  const accountNames = new Set<string>()
+  for (const row of tasks.value) {
+    const src = sourceById(row.source_id)
+    if (!src) continue
+    if (src.source_type === 'local') hasLocal = true
+    else if (src.account_name) accountNames.add(src.account_name)
+  }
+  for (const acc of availableDriveAccounts.value) {
+    if (acc.name) accountNames.add(acc.name)
+  }
+  if (hasLocal) opts.push({ key: '__LOCAL__', label: '本地目录' })
+  for (const name of accountNames) {
+    opts.push({ key: name, label: name })
+  }
+  return opts
+})
+
 const filteredTasks = computed(() => {
   const keyword = taskKeyword.value.trim().toLowerCase()
   return tasks.value.filter((row) => {
     if (taskModeFilter.value !== 'all' && row.mode !== taskModeFilter.value) return false
+    if (taskStorageFilter.value !== 'all') {
+      const src = sourceById(row.source_id)
+      if (taskStorageFilter.value === '__LOCAL__') {
+        if (!src || src.source_type !== 'local') return false
+      } else {
+        if (!src || src.source_type === 'local' || src.account_name !== taskStorageFilter.value) return false
+      }
+    }
     if (!keyword) return true
     return [row.name, row.target_root, sourceName(row.source_id)].some((item) =>
       String(item || '').toLowerCase().includes(keyword),
@@ -407,6 +433,7 @@ function openTaskDialog(row?: OrganizeTaskItem) {
     : ''
   taskDialog.form.words_replace = row?.words_replace || ''
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
+  showOrganizeNamingOverride.value = hasOrganizeNamingOverride.value
   taskDialog.visible = true
 }
 
@@ -559,17 +586,46 @@ async function handleSaveOrganizeTemplate(row: OrganizeTaskItem) {
   }
 }
 
+// v2.39.13: MP v2 图 2 风格多列可折叠目录卡片展开态集合（默认前 2 张展开，其余折叠）
+const expandedCardIds = ref<Set<number>>(new Set())
+function isCardExpanded(id: number, idx: number): boolean {
+  if (expandedCardIds.value.size === 0 && idx < 2) return true
+  return expandedCardIds.value.has(id)
+}
+function toggleCardExpanded(id: number, _idx: number) {
+  const next = new Set(expandedCardIds.value)
+  if (next.size === 0) {
+    filteredTasks.value.slice(0, 2).forEach((t) => next.add(t.id))
+  }
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  if (next.size === 0) next.add(-1) // 占位标记表示用户显式全部折叠
+  expandedCardIds.value = next
+}
+
 function handleDeleteTask(row: OrganizeTaskItem) {
+  const srcId = row.source_id
+  const refCount = tasks.value.filter((t) => t.source_id === srcId && t.id !== row.id).length
+  const orphanNote = srcId && refCount === 0
+    ? '该目录对应的底层监控源无其他任务引用，将自动一并清理以防孤立后台轮询。'
+    : '该任务的历史运行记录会一并删除。'
   confirm.ask({
-    title: '删除整理任务',
-    description: `确认删除整理任务「${row.name}」？该任务的历史运行记录会一并删除。`,
+    title: '删除监控与整理目录',
+    description: `确认删除「${row.name}」？${orphanNote}`,
     confirmText: '删除',
     tone: 'danger',
     onConfirm: async () => {
       try {
         await deleteOrganizeTask(row.id)
-        toast.success('整理任务已删除')
-        await loadTasks()
+        if (srcId && refCount === 0) {
+          try {
+            await deleteMonitorSource(srcId)
+          } catch {
+            // 忽略已被级联删除
+          }
+        }
+        toast.success('目录配置已删除')
+        await Promise.all([loadSources(), loadTasks()])
       } catch (error) {
         toast.error(extractErrorMessage(error, '删除整理任务失败'))
       }
@@ -632,271 +688,277 @@ async function loadEpisodeMode() {
   try {
     const res = await fetchEpisodeMode()
     globalEpisodeMode.value = res.mode
-    globalEpisodeModeDesc.value = res.description || ''
-    if (res.extra_policy) globalExtraPolicy.value = res.extra_policy
-    globalExtraPolicyDesc.value = res.extra_policy_description || ''
-    globalExtraKeywordsText.value = Array.isArray(res.extra_keywords) ? res.extra_keywords.join(',') : ''
   } catch {
     // 非阻断
-  }
-}
-
-async function handleGlobalEpisodeModeChange(mode: VarietyEpisodeMode) {
-  if (!canWrite.value || savingEpisodeMode.value) return
-  savingEpisodeMode.value = true
-  try {
-    const res = await updateEpisodeMode({ mode })
-    globalEpisodeMode.value = res.mode
-    globalEpisodeModeDesc.value = res.description || ''
-    toast.success(`全局综艺集号策略已切换为 ${res.mode}`)
-  } catch (error) {
-    toast.error(extractErrorMessage(error, '保存全局综艺集号策略失败'))
-  } finally {
-    savingEpisodeMode.value = false
-  }
-}
-
-async function handleGlobalExtraPolicyChange(extraPolicy: VarietyExtraPolicy) {
-  if (!canWrite.value || savingEpisodeMode.value) return
-  savingEpisodeMode.value = true
-  try {
-    const res = await updateEpisodeMode({
-      extra_policy: extraPolicy,
-      extra_keywords: parseExtraKeywords(globalExtraKeywordsText.value),
-    })
-    if (res.extra_policy) globalExtraPolicy.value = res.extra_policy
-    globalExtraPolicyDesc.value = res.extra_policy_description || ''
-    toast.success(`全局综艺加更处理策略已切换为 ${res.extra_policy || extraPolicy}`)
-  } catch (error) {
-    toast.error(extractErrorMessage(error, '保存全局综艺加更处理策略失败'))
-  } finally {
-    savingEpisodeMode.value = false
   }
 }
 
 onMounted(async () => {
   await Promise.all([loadSources(), loadTasks(), loadEpisodeMode()])
 })
+
+function openCreateWithPreset(preset: {
+  source_type: MonitorSourceType
+  account_name?: string
+  dir_path: string
+  name?: string
+}) {
+  openTaskDialog()
+  taskDialog.sourceForm.source_type = preset.source_type
+  if (preset.source_type === 'local') {
+    taskDialog.sourceForm.account_name = ''
+  } else if (preset.account_name) {
+    taskDialog.sourceForm.account_name = preset.account_name
+  }
+  taskDialog.sourceForm.dir_path = preset.dir_path || '/'
+  if (!taskDialog.form.name && preset.name) {
+    taskDialog.form.name = preset.name
+  }
+}
+
+defineExpose({
+  openCreateWithPreset,
+  setStorageFilter(key: string) {
+    taskStorageFilter.value = key || 'all'
+  },
+})
 </script>
 
 <template>
   <div class="space-y-4">
-    <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
-      <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
-      「监控与整理」已将<strong>监控源与整理任务合二为一</strong>，新建任务即可直接填写监控目录、轮询周期与目标整理规则（仍支持复用已有监控源；高级批量源管理收于右上角「规则与工具 → 监控源管理」）。已入库旧目录修复/存量综艺重编请切到<strong>「库内重整」</strong>。
-    </div>
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <!-- 顶部轻量工具条（告别冗余灰框说明与重复的综艺策略条） -->
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-        <div class="relative w-full sm:w-72">
+        <div class="relative w-full sm:w-64">
           <Search
-            class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
+            class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
           />
-          <Input v-model="taskKeyword" class="pl-9" placeholder="搜索名称 / 目标目录 / 监控源" />
+          <Input v-model="taskKeyword" class="h-9 rounded-xl pl-9 text-xs" placeholder="搜目录别名 / 源路径 / 目标目录" />
         </div>
-        <select v-model="taskModeFilter" class="h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm sm:w-36">
+        <select v-model="taskModeFilter" class="h-9 w-full rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs sm:w-32">
           <option value="all">全部模式</option>
           <option value="dry_run">试运行</option>
           <option value="apply">直接执行</option>
         </select>
+        <div
+          v-if="storageFilterOptions.length > 2"
+          class="flex flex-wrap items-center gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1"
+        >
+          <button
+            v-for="opt in storageFilterOptions"
+            :key="opt.key"
+            type="button"
+            class="rounded-lg px-2.5 py-1 text-xs font-medium transition cursor-pointer"
+            :class="
+              taskStorageFilter === opt.key
+                ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-2xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="taskStorageFilter = opt.key"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" :disabled="tasksLoading" @click="loadTasks">
-          <RefreshCw class="mr-1 h-4 w-4" :class="tasksLoading ? 'animate-spin' : ''" />
+        <Button variant="outline" size="sm" class="h-9 rounded-xl text-xs" :disabled="tasksLoading" @click="loadTasks">
+          <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="tasksLoading ? 'animate-spin' : ''" />
           刷新
         </Button>
-        <Button size="sm" :disabled="!canWrite" @click="openTaskDialog()">
-          <Plus class="mr-1 h-4 w-4" />
-          新建整理任务
+        <Button size="sm" class="h-9 rounded-xl text-xs" :disabled="!canWrite" @click="openTaskDialog()">
+          <Plus class="mr-1.5 h-3.5 w-3.5" />
+          新建监控目录
         </Button>
       </div>
     </div>
 
-    <!-- 全局综艺集号与加更策略（slot / per_file / per_period + same_season / season00 / exclude） -->
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs">
-      <div class="min-w-0 space-y-0.5">
-        <div class="font-medium text-[hsl(var(--foreground))]">全局综艺集号与加更/特辑策略</div>
-        <p class="text-[hsl(var(--muted-foreground))]">
-          {{ globalEpisodeModeDesc || '控制未单独指定策略的整理任务如何给同期的上/下、抢先版、加更版分配集号；普通电视剧零影响。' }}
-        </p>
-        <p v-if="globalExtraPolicyDesc" class="text-[11px] text-[hsl(var(--muted-foreground))]">
-          加更策略：{{ globalExtraPolicyDesc }}
-        </p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <select
-          :value="globalEpisodeMode"
-          :disabled="!canWrite || savingEpisodeMode"
-          class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
-          @change="(e) => handleGlobalEpisodeModeChange((e.target as HTMLSelectElement).value as VarietyEpisodeMode)"
-        >
-          <option v-for="opt in GLOBAL_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ opt.label }}
-          </option>
-        </select>
-        <select
-          :value="globalExtraPolicy"
-          :disabled="!canWrite || savingEpisodeMode"
-          class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
-          @change="(e) => handleGlobalExtraPolicyChange((e.target as HTMLSelectElement).value as VarietyExtraPolicy)"
-        >
-          <option v-for="opt in GLOBAL_EXTRA_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ opt.label }}
-          </option>
-        </select>
-        <Loader2 v-if="savingEpisodeMode" class="h-3.5 w-3.5 animate-spin text-[hsl(var(--muted-foreground))]" />
-      </div>
+    <!-- v2.39.13: MP v2 图 2 同款「多列可折叠监控目录卡片网格」（3~4 列并排，零横向滚动条） -->
+    <div v-if="tasksLoading && !tasks.length" class="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+      <Skeleton v-for="index in 3" :key="index" class="h-52 rounded-2xl" />
     </div>
-
-    <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-      <div v-if="tasksLoading && !tasks.length" class="space-y-2 p-4">
-        <Skeleton v-for="index in 4" :key="index" class="h-9 w-full" />
-      </div>
-      <div v-else-if="!filteredTasks.length" class="px-4 py-14 text-center">
-        <ListChecks class="mx-auto h-8 w-8 text-[hsl(var(--muted-foreground))]" />
-        <p class="mt-3 text-sm text-[hsl(var(--muted-foreground))]">
-          {{ tasks.length ? '没有匹配的整理任务' : '还没有整理任务，点「新建整理任务」开始' }}
-        </p>
-      </div>
-      <div v-else class="overflow-x-auto">
-        <table class="mp-table-lg w-full text-sm">
-          <thead class="bg-[hsl(var(--muted))]/60 text-xs uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
-            <tr>
-              <th class="px-3 py-2.5 text-left font-medium">ID</th>
-              <th class="px-3 py-2.5 text-left font-medium">名称</th>
-              <th class="px-3 py-2.5 text-left font-medium">监控源</th>
-              <th class="px-3 py-2.5 text-left font-medium">目标根目录</th>
-              <th class="px-3 py-2.5 text-left font-medium">模式</th>
-              <th class="px-3 py-2.5 text-left font-medium">动作</th>
-              <th class="px-3 py-2.5 text-left font-medium">媒体类型</th>
-              <th class="px-3 py-2.5 text-left font-medium">季/期标签</th>
-              <th class="px-3 py-2.5 text-left font-medium">启用</th>
-              <th class="px-3 py-2.5 text-left font-medium">最近运行</th>
-              <th class="px-3 py-2.5 text-right font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="row in filteredTasks"
-              :key="row.id"
-              class="border-t border-[hsl(var(--border))] transition-colors hover:bg-[hsl(var(--muted))]/30"
-            >
-              <td class="px-3 py-2.5 text-[hsl(var(--muted-foreground))]">{{ row.id }}</td>
-              <td class="max-w-[200px] truncate px-3 py-2.5 font-medium" :title="row.name">{{ row.name }}</td>
-              <td class="max-w-[240px] px-3 py-2.5">
-                <template v-if="sourceById(row.source_id)">
-                  <div class="flex items-center gap-1.5 min-w-0">
-                    <span
-                      class="pill shrink-0 text-[10px]"
-                      :class="sourceById(row.source_id)?.source_type === 'local' ? 'pill--teal' : 'pill--muted'"
-                    >
-                      {{ sourceTypeLabel(sourceById(row.source_id)) }}
-                    </span>
-                    <span class="truncate text-xs font-medium" :title="sourceById(row.source_id)?.account_name || sourceName(row.source_id)">
-                      {{ sourceById(row.source_id)?.source_type === 'local' ? '容器本地' : (sourceById(row.source_id)?.account_name || sourceName(row.source_id)) }}
-                    </span>
-                    <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">
-                      · {{ pollText(sourceById(row.source_id)?.poll_seconds || 0) }}
-                    </span>
-                  </div>
-                  <div
-                    class="mt-0.5 truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
-                    :title="sourceById(row.source_id)?.dir_path"
-                  >
-                    {{ sourceById(row.source_id)?.dir_path }}
-                  </div>
-                </template>
-                <span v-else class="truncate text-xs">{{ sourceName(row.source_id) }}</span>
-              </td>
-              <td class="max-w-[260px] truncate px-3 py-2.5 font-mono text-xs" :title="row.target_root">
-                <span v-if="row.action_type === 'rename'" class="font-sans text-[hsl(var(--muted-foreground))]">
-                  原地重命名（不改目录）
+    <div
+      v-else-if="!filteredTasks.length"
+      class="rounded-2xl border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--card)/0.6)] px-4 py-14 text-center"
+    >
+      <ListChecks class="mx-auto h-8 w-8 text-[hsl(var(--muted-foreground)/0.6)]" />
+      <p class="mt-3 text-sm font-medium text-[hsl(var(--foreground))]">
+        {{ tasks.length ? '没有匹配的监控目录' : '还没有配置监控与整理目录' }}
+      </p>
+      <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+        点击右上角「新建监控目录」，即可一站配置监控源目录、轮询周期与自动整理目标库
+      </p>
+    </div>
+    <div v-else class="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+      <article
+        v-for="(row, idx) in filteredTasks"
+        :key="row.id"
+        class="flex flex-col justify-between rounded-2xl border bg-[hsl(var(--card))] p-4 shadow-2xs transition hover:border-[hsl(var(--primary)/0.4)] hover:shadow-sm"
+        :class="row.enabled ? 'border-[hsl(var(--border))]' : 'border-[hsl(var(--border)/0.65)] opacity-75'"
+      >
+        <div>
+          <!-- 卡片顶部：别名 + 启用开关 + 折叠按钮 -->
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <FolderOpen class="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
+                <h3 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]" :title="row.name">
+                  {{ row.name }}
+                </h3>
+              </div>
+              <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                <span class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 font-medium text-[hsl(var(--foreground))]">
+                  {{ sourceById(row.source_id)?.source_type === 'local' ? '本地目录' : (sourceById(row.source_id)?.account_name || sourceTypeLabel(sourceById(row.source_id))) }}
                 </span>
-                <template v-else>{{ row.target_root || '—' }}</template>
-              </td>
-              <td class="px-3 py-2.5">
-                <span class="pill" :class="row.mode === 'apply' ? 'pill--warning' : 'pill--info'">
+                <span class="rounded-full px-2 py-0.5 font-medium" :class="row.mode === 'apply' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'">
                   {{ modeText(row.mode) }}
                 </span>
-              </td>
-              <td class="px-3 py-2.5">
-                <span class="pill" :class="row.action_type === 'rename' ? 'pill--accent' : 'pill--muted'">
-                  {{ actionTypeText(row.action_type) }}
+                <span v-if="sourceById(row.source_id)?.poll_seconds">
+                  每 {{ pollText(sourceById(row.source_id)?.poll_seconds || 0) }}
                 </span>
-              </td>
-              <td class="px-3 py-2.5">{{ mediaTypeText(row.media_type) }}</td>
-              <td class="px-3 py-2.5">{{ row.period_tag ? '开' : '关' }}</td>
-              <td class="px-3 py-2.5">
-                <ToggleSwitch
-                  :model-value="row.enabled"
-                  :disabled="!canWrite"
-                  @update:model-value="(value: boolean) => toggleTask(row, value)"
-                />
-              </td>
-              <td class="px-3 py-2.5">
-                <div class="text-xs">{{ formatTime(row.last_run_at) }}</div>
-                <span v-if="row.last_error" class="pill pill--danger mt-1" :title="row.last_error">
-                  <TriangleAlert class="h-3 w-3" />
-                  上次失败
-                </span>
-              </td>
-              <td class="px-3 py-2.5">
-                <div class="flex items-center justify-end gap-1">
-                  <Button variant="ghost" size="sm" :disabled="!canWrite" @click="openTaskDialog(row)">
-                    <Pencil class="mr-1 h-3.5 w-3.5" />
-                    编辑
-                  </Button>
-                  <Button variant="ghost" size="sm" :disabled="!canRun" title="立即扫描该任务的监控源目录" @click="handleScanTaskSource(row)">
-                    <Radar class="mr-1 h-3.5 w-3.5" />
-                    扫描
-                  </Button>
-                  <Button variant="ghost" size="sm" :disabled="!canRun" @click="handlePlan(row)">
-                    <Play class="mr-1 h-3.5 w-3.5" />
-                    生成计划
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    class="text-[hsl(35_92%_45%)]"
-                    :disabled="!canRun || row.mode !== 'apply'"
-                    :title="row.mode !== 'apply' ? '需要先把任务模式改成「直接执行」' : ''"
-                    @click="handleApply(row)"
-                  >
-                    <Zap class="mr-1 h-3.5 w-3.5" />
-                    执行
-                  </Button>
-                  <Button variant="ghost" size="sm" @click="openRunDrawer(row)">
-                    <History class="mr-1 h-3.5 w-3.5" />
-                    运行记录
-                  </Button>
-                  <Button variant="ghost" size="sm" :disabled="!canWrite" title="克隆整理任务" @click="handleCloneTask(row)">
-                    <Copy class="mr-1 h-3.5 w-3.5" />
-                    克隆
-                  </Button>
-                  <Button variant="ghost" size="sm" :disabled="!canWrite" title="另存为套装模板" @click="handleSaveOrganizeTemplate(row)">
-                    <BookmarkPlus class="mr-1 h-3.5 w-3.5" />
-                    另存为模板
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    class="text-[hsl(var(--destructive))]"
-                    :disabled="!canWrite"
-                    @click="handleDeleteTask(row)"
-                  >
-                    <Trash2 class="mr-1 h-3.5 w-3.5" />
-                    删除
-                  </Button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+              </div>
+            </div>
 
-    <div class="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
-      <div>「生成计划」是 dry-run：只扫描网盘并出计划表，不动文件。</div>
-      <div>「执行」要求任务模式为「直接执行」，且该任务已有一次成功的计划记录（后端安全阀）。</div>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <ToggleSwitch
+                :model-value="row.enabled"
+                :disabled="!canWrite"
+                @update:model-value="(value: boolean) => toggleTask(row, value)"
+              />
+              <button
+                type="button"
+                class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-1 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                :title="isCardExpanded(row.id, idx) ? '收起详情' : '展开详情'"
+                @click="toggleCardExpanded(row.id, idx)"
+              >
+                <ChevronUp v-if="isCardExpanded(row.id, idx)" class="h-3.5 w-3.5" />
+                <ChevronDown v-else class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <!-- 源 → 目标路径卡片（展开/折叠常显，一眼清晰） -->
+          <div class="mt-3 rounded-xl border border-[hsl(var(--border)/0.6)] bg-[hsl(var(--muted)/0.28)] px-3 py-2 font-mono text-[11px] space-y-1">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="shrink-0 rounded bg-[hsl(var(--muted))] px-1 font-sans text-[10px] text-[hsl(var(--muted-foreground))]">源</span>
+              <span class="truncate text-[hsl(var(--muted-foreground))]" :title="sourceById(row.source_id)?.dir_path || ''">
+                {{ sourceById(row.source_id)?.dir_path || sourceName(row.source_id) }}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="shrink-0 rounded bg-emerald-500/12 px-1 font-sans text-[10px] text-emerald-700 dark:text-emerald-400">目</span>
+              <span class="truncate font-medium text-[hsl(var(--foreground))]" :title="row.target_root">
+                {{ row.action_type === 'rename' ? '原地重命名（不移动目录）' : (row.target_root || '—') }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 展开详情：MP v2 风格两列核心属性与后处理开关预览 -->
+          <div v-if="isCardExpanded(row.id, idx)" class="mt-3 space-y-2.5 border-t border-[hsl(var(--border)/0.65)] pt-3 text-xs">
+            <div class="grid grid-cols-2 gap-2">
+              <div class="rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-1.5">
+                <div class="text-[10.5px] text-[hsl(var(--muted-foreground))]">媒体类型</div>
+                <div class="mt-0.5 font-medium text-[hsl(var(--foreground))]">{{ mediaTypeText(row.media_type) }}</div>
+              </div>
+              <div class="rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-1.5">
+                <div class="text-[10.5px] text-[hsl(var(--muted-foreground))]">整理动作</div>
+                <div class="mt-0.5 font-medium text-[hsl(var(--foreground))]">{{ actionTypeText(row.action_type) }}</div>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+              <span class="rounded-md border border-[hsl(var(--border))] px-1.5 py-0.5 text-[hsl(var(--muted-foreground))]">
+                布局：{{ normalizeDirLayout(row.dir_layout) }}
+              </span>
+              <span
+                v-for="pa in normalizePostActions(row.post_actions)"
+                :key="pa"
+                class="rounded-md bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-400"
+              >
+                {{ POST_ACTION_OPTIONS.find((o) => o.value === pa)?.label || pa }}
+              </span>
+            </div>
+            <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+              <span>最近运行：{{ formatTime(row.last_run_at) }}</span>
+              <span v-if="row.last_error" class="inline-flex items-center gap-1 text-rose-500 font-medium" :title="row.last_error">
+                <TriangleAlert class="h-3 w-3" />
+                上次失败
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部快捷动作条 -->
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-[hsl(var(--border)/0.65)] pt-2.5">
+          <div class="flex items-center gap-1">
+            <Button variant="outline" size="sm" class="h-7 rounded-lg px-2 text-[11px]" :disabled="!canWrite" @click="openTaskDialog(row)">
+              <Pencil class="mr-1 h-3 w-3" />
+              编辑
+            </Button>
+            <Button variant="outline" size="sm" class="h-7 rounded-lg px-2 text-[11px]" :disabled="!canRun" title="立即扫描该监控源目录" @click="handleScanTaskSource(row)">
+              <Radar class="mr-1 h-3 w-3" />
+              扫描
+            </Button>
+            <Button
+              v-if="row.mode === 'apply'"
+              variant="outline"
+              size="sm"
+              class="h-7 rounded-lg px-2 text-[11px] text-amber-700 dark:text-amber-300"
+              :disabled="!canRun"
+              @click="handleApply(row)"
+            >
+              <Zap class="mr-1 h-3 w-3" />
+              执行
+            </Button>
+            <Button
+              v-else
+              variant="outline"
+              size="sm"
+              class="h-7 rounded-lg px-2 text-[11px]"
+              :disabled="!canRun"
+              @click="handlePlan(row)"
+            >
+              <Play class="mr-1 h-3 w-3" />
+              计划
+            </Button>
+          </div>
+          <div class="flex items-center gap-0.5">
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              title="查看运行记录"
+              @click="openRunDrawer(row)"
+            >
+              <History class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              title="克隆目录配置"
+              :disabled="!canWrite"
+              @click="handleCloneTask(row)"
+            >
+              <Copy class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              title="另存为模板"
+              :disabled="!canWrite"
+              @click="handleSaveOrganizeTemplate(row)"
+            >
+              <BookmarkPlus class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+              title="删除目录（无引用监控源将自动清理）"
+              :disabled="!canWrite"
+              @click="handleDeleteTask(row)"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </article>
     </div>
 
     <!-- 新建 / 编辑监控与整理任务（一体化配置监控目录与整理规则） -->
@@ -1209,55 +1271,6 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="space-y-2.5">
-          <label class="block">
-            <span class="field-label">综艺集号策略（普通电视剧零影响）</span>
-            <select v-model="taskDialog.form.variety_episode_mode" :class="selectClass">
-              <option v-for="opt in VARIETY_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
-          </label>
-          <!-- 选中策略对应的实时详细介绍与命名示例 -->
-          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs space-y-1.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-medium text-[hsl(var(--foreground))]">
-                {{ selectedTaskVarietyModeDetail.isInherit ? `当前继承全局：${selectedTaskVarietyModeDetail.title}` : selectedTaskVarietyModeDetail.title }}
-              </span>
-              <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
-                {{ selectedTaskVarietyModeDetail.isInherit ? `跟随全局 (${selectedTaskVarietyModeDetail.effective})` : selectedTaskVarietyModeDetail.badge }}
-              </span>
-            </div>
-            <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
-              {{ selectedTaskVarietyModeDetail.summary }}
-            </p>
-            <p class="rounded bg-[hsl(var(--background)/0.85)] px-2.5 py-1.5 font-mono text-[11px] text-[hsl(var(--primary))]">
-              命名示例：{{ selectedTaskVarietyModeDetail.example }}
-            </p>
-            <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-              💡 {{ selectedTaskVarietyModeDetail.tip }}
-            </p>
-          </div>
-
-          <div class="grid gap-4 sm:grid-cols-2">
-            <label class="block">
-              <span class="field-label">综艺加更/衍生版处理策略（Issue #4）</span>
-              <select v-model="taskDialog.form.variety_extra_policy" :class="selectClass">
-                <option v-for="opt in VARIETY_EXTRA_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
-                </option>
-              </select>
-            </label>
-            <label class="block">
-              <span class="field-label">附加衍生版关键词（可选，逗号分隔）</span>
-              <Input
-                v-model="taskDialog.form.variety_extra_keywords_text"
-                placeholder="默认内置：加更版,先导片,花絮,纯享版,未播版等"
-              />
-            </label>
-          </div>
-        </div>
-
         <div class="grid gap-4 sm:grid-cols-3">
           <div>
             <span class="field-label">联动搬移/改名伴随字幕</span>
@@ -1292,105 +1305,168 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="border-t border-[hsl(var(--border))] pt-3">
-          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
-                命名模板与自定义规则（留空 = 继承站点 TMDB 模板，与追剧任务共享同一套规则）
-              </p>
-              <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                支持 TMDB/MoviePilot 全套变量（<code>{hdr}</code>、<code>{fps}</code>、<code>{screen_size}</code>、<code>{video_codec}</code>、<code>{media_tags}</code>）以及「设置 → 重命名正则规则」的 <code>$XXX</code> 自定义规则。
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
-                ✨ 一键套用 MP 多版本格式（HDR/SDR/杜比分开）
-              </Button>
-              <router-link
-                to="/settings?section=magic_regex"
-                class="inline-flex h-7 items-center rounded-md border border-[hsl(var(--border))] px-2 text-[11px] font-medium text-[hsl(var(--primary))] hover:bg-[hsl(var(--muted))]/40"
+        <!-- 命名与识别：默认跟随全站「识别与命名中心」，任务级覆写收纳到折叠区 -->
+        <div class="border-t border-[hsl(var(--border))] pt-3 space-y-3">
+          <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-[hsl(var(--foreground))]">命名与识别：</span>
+                <span v-if="!hasOrganizeNamingOverride" class="text-[hsl(var(--muted-foreground))]">
+                  跟随全站默认（识别与命名中心）
+                </span>
+                <span v-else class="font-medium text-amber-600 dark:text-amber-400">
+                  已为本任务配置单独覆写
+                </span>
+                <router-link
+                  to="/settings?section=magic_regex"
+                  class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                >
+                  去设置全局默认
+                </router-link>
+              </div>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.5)] cursor-pointer"
+                @click="showOrganizeNamingOverride = !showOrganizeNamingOverride"
               >
-                管理自定义规则
-              </router-link>
+                <span>{{ showOrganizeNamingOverride ? '收起高级覆写' : '仅对本任务单独覆写（高级）' }}</span>
+              </button>
             </div>
           </div>
-          <div class="grid gap-4 sm:grid-cols-3">
-            <label class="block">
-              <span class="field-label">电影目录模板</span>
-              <Input v-model="taskDialog.form.movie_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
-            </label>
-            <label class="block">
-              <span class="field-label">剧集目录模板</span>
-              <Input v-model="taskDialog.form.tv_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
-            </label>
-            <label class="block">
-              <span class="field-label">季目录模板</span>
-              <Input
-                v-model="taskDialog.form.season_folder_template"
-                :disabled="isRename"
-                placeholder="Season {season:02d}"
-              />
-            </label>
-          </div>
-          <div class="mt-4 grid gap-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between gap-2">
-                <span class="field-label !mb-0">电影文件名模板 / 自定义规则</span>
-                <select
-                  v-if="availableMagicRules.length"
-                  class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
-                  @change="applyMagicRuleToTemplate('movie', $event)"
-                >
-                  <option value="">套用 $规则...</option>
-                  <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
-                    {{ r.key }} · {{ r.label || '自定义' }}
+
+          <div v-if="showOrganizeNamingOverride" class="space-y-4 rounded-xl border border-[hsl(var(--border))] p-3.5">
+            <div class="space-y-2.5">
+              <label class="block">
+                <span class="field-label">综艺集号策略（普通电视剧零影响）</span>
+                <select v-model="taskDialog.form.variety_episode_mode" :class="selectClass">
+                  <option v-for="opt in VARIETY_EPISODE_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
                   </option>
                 </select>
+              </label>
+              <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-medium text-[hsl(var(--foreground))]">
+                    {{ selectedTaskVarietyModeDetail.isInherit ? `当前继承全局：${selectedTaskVarietyModeDetail.title}` : selectedTaskVarietyModeDetail.title }}
+                  </span>
+                  <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
+                    {{ selectedTaskVarietyModeDetail.isInherit ? `跟随全局 (${selectedTaskVarietyModeDetail.effective})` : selectedTaskVarietyModeDetail.badge }}
+                  </span>
+                </div>
+                <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ selectedTaskVarietyModeDetail.summary }}
+                </p>
+                <p class="rounded bg-[hsl(var(--background)/0.85)] px-2.5 py-1.5 font-mono text-[11px] text-[hsl(var(--primary))]">
+                  命名示例：{{ selectedTaskVarietyModeDetail.example }}
+                </p>
               </div>
-              <Input
-                v-model="taskDialog.form.movie_rename_template"
-                placeholder="留空 = 继承全局；或填 {title_dot}.{year}.{media_tags}{ext} / $规则Key"
-              />
+              <div class="grid gap-4 sm:grid-cols-2">
+                <label class="block">
+                  <span class="field-label">综艺加更/衍生版处理策略</span>
+                  <select v-model="taskDialog.form.variety_extra_policy" :class="selectClass">
+                    <option v-for="opt in VARIETY_EXTRA_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                </label>
+                <label class="block">
+                  <span class="field-label">附加衍生版关键词（可选，逗号分隔）</span>
+                  <Input
+                    v-model="taskDialog.form.variety_extra_keywords_text"
+                    placeholder="默认内置：加更版,先导片,花絮,纯享版,剧透版等"
+                  />
+                </label>
+              </div>
             </div>
-            <div class="space-y-1.5">
+
+            <div class="border-t border-[hsl(var(--border))] pt-3">
+              <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p class="text-xs font-semibold text-[hsl(var(--muted-foreground))]">
+                  单任务模板覆写（留空 = 继承全站默认）
+                </p>
+                <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
+                  ✨ 套用 MP 多版本格式
+                </Button>
+              </div>
+              <div class="grid gap-4 sm:grid-cols-3">
+                <label class="block">
+                  <span class="field-label">电影目录模板</span>
+                  <Input v-model="taskDialog.form.movie_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+                </label>
+                <label class="block">
+                  <span class="field-label">剧集目录模板</span>
+                  <Input v-model="taskDialog.form.tv_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+                </label>
+                <label class="block">
+                  <span class="field-label">季目录模板</span>
+                  <Input
+                    v-model="taskDialog.form.season_folder_template"
+                    :disabled="isRename"
+                    placeholder="Season {season:02d}"
+                  />
+                </label>
+              </div>
+              <div class="mt-4 grid gap-4 sm:grid-cols-2">
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="field-label !mb-0">电影文件名模板</span>
+                    <select
+                      v-if="availableMagicRules.length"
+                      class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
+                      @change="applyMagicRuleToTemplate('movie', $event)"
+                    >
+                      <option value="">套用 $规则...</option>
+                      <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
+                        {{ r.key }} · {{ r.label || '自定义' }}
+                      </option>
+                    </select>
+                  </div>
+                  <Input
+                    v-model="taskDialog.form.movie_rename_template"
+                    placeholder="留空 = 继承全局"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="field-label !mb-0">剧集文件名模板</span>
+                    <select
+                      v-if="availableMagicRules.length"
+                      class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
+                      @change="applyMagicRuleToTemplate('tv', $event)"
+                    >
+                      <option value="">套用 $规则...</option>
+                      <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
+                        {{ r.key }} · {{ r.label || '自定义' }}
+                      </option>
+                    </select>
+                  </div>
+                  <Input
+                    v-model="taskDialog.form.tv_rename_template"
+                    placeholder="留空 = 继承全局"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <label class="block">
               <div class="flex items-center justify-between gap-2">
-                <span class="field-label !mb-0">剧集文件名模板 / 自定义规则</span>
-                <select
-                  v-if="availableMagicRules.length"
-                  class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
-                  @change="applyMagicRuleToTemplate('tv', $event)"
+                <span class="field-label !mb-0">任务级识别词覆盖（words_replace，JSON 数组，留空 = 继承全局）</span>
+                <router-link
+                  to="/settings?section=magic_regex&sub=identify_words"
+                  class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
                 >
-                  <option value="">套用 $规则...</option>
-                  <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
-                    {{ r.key }} · {{ r.label || '自定义' }}
-                  </option>
-                </select>
+                  管理全站片名纠正 →
+                </router-link>
               </div>
-              <Input
-                v-model="taskDialog.form.tv_rename_template"
-                placeholder="留空 = 继承全局；或填 {title}.S{season}E{episode}.{media_tags}{ext} / $VARIETY_SLOT"
+              <textarea
+                v-model="taskDialog.form.words_replace"
+                rows="3"
+                class="field-input mt-1.5 h-auto py-2 font-mono text-xs"
+                placeholder='例如：[{"rule_type":"replace","source":"WEB-DL","target":""}]'
               />
-            </div>
+            </label>
           </div>
         </div>
-
-        <label class="block">
-          <div class="flex items-center justify-between gap-2">
-            <span class="field-label !mb-0">任务级识别词覆盖（words_replace，JSON 数组，留空 = 继承全局）</span>
-            <router-link
-              to="/settings?section=magic_regex&sub=identify_words"
-              class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
-            >
-              管理全局自定义识别词 →
-            </router-link>
-          </div>
-          <textarea
-            v-model="taskDialog.form.words_replace"
-            rows="3"
-            class="field-input mt-1.5 h-auto py-2 font-mono text-xs"
-            placeholder='例如：[{"rule_type":"replace","source":"WEB-DL","target":""}]'
-          />
-        </label>
       </div>
       <template #footer>
         <Button variant="outline" size="sm" @click="taskDialog.visible = false">取消</Button>

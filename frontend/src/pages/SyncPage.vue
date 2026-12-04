@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -41,6 +41,7 @@ const streamLogUrl = ref('')
 const streamLogTitle = ref('执行日志')
 const streamLogMethod = ref<'GET' | 'POST'>('POST')
 const streamLogTaskId = ref<number | null>(null)
+const streamLogInitialExecId = ref<number | null>(null)
 
 // Delete confirm dialog
 const deleteDialogOpen = ref(false)
@@ -87,22 +88,65 @@ function handleSelect(task: SyncTaskItem) {
   selectedTaskId.value = selectedTaskId.value === task.id ? null : task.id
 }
 
+// 任务运行中时每 4 秒自动刷新卡片实时进度条
+let livePollTimer: ReturnType<typeof setInterval> | null = null
+watch(
+  runningCount,
+  (cnt) => {
+    if (cnt > 0 && !livePollTimer) {
+      livePollTimer = setInterval(() => {
+        refetchTasks()
+      }, 4000)
+    } else if (cnt === 0 && livePollTimer) {
+      clearInterval(livePollTimer)
+      livePollTimer = null
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => {
+  if (livePollTimer) {
+    clearInterval(livePollTimer)
+    livePollTimer = null
+  }
+})
+
 function handleRun(task: SyncTaskItem) {
   // Open stream log dialog for live execution
   streamLogTitle.value = `执行日志 — ${task.name}`
   streamLogUrl.value = `/api/sync-tasks/${task.id}/run/stream`
   streamLogMethod.value = 'POST'
   streamLogTaskId.value = task.id
+  streamLogInitialExecId.value = null
   streamLogVisible.value = true
   runningTaskIds.value.add(task.id)
 }
 
-function handleViewLog(task: SyncTaskItem) {
-  // Open stream log dialog to tail the running execution's log (GET)
-  streamLogTitle.value = `执行日志 — ${task.name}`
+function handleRetryFailed(task: SyncTaskItem, executionId: number) {
+  streamLogTitle.value = `重试失败文件 — ${task.name}`
+  streamLogUrl.value = `/api/sync-tasks/${task.id}/run/stream?retry_execution_id=${executionId}`
+  streamLogMethod.value = 'POST'
+  streamLogTaskId.value = task.id
+  streamLogInitialExecId.value = null
+  streamLogVisible.value = true
+  runningTaskIds.value.add(task.id)
+  toast.info(`已发起「仅重试失败文件」（来自执行 #${executionId}）`)
+}
+
+function handleDialogRetryFailed(executionId: number) {
+  const tid = streamLogTaskId.value
+  const task = (tasks.value || []).find((t) => t.id === tid)
+  if (!task) return
+  handleRetryFailed(task, executionId)
+}
+
+function handleViewLog(task: SyncTaskItem, executionId: number | null = null) {
+  // Open stream log dialog to tail the running execution's log (GET) or view history report
+  streamLogTitle.value = `运行报告 — ${task.name}`
   streamLogUrl.value = `/api/sync-tasks/${task.id}/log/stream`
   streamLogMethod.value = 'GET'
   streamLogTaskId.value = task.id
+  streamLogInitialExecId.value = executionId
   streamLogVisible.value = true
 }
 
@@ -303,6 +347,7 @@ function execStatusClass(status: string): string {
         @delete="handleDeleteRequest"
         @toggle="handleToggle"
         @view-log="handleViewLog"
+        @retry-failed="handleRetryFailed"
       />
     </div>
 
@@ -334,26 +379,45 @@ function execStatusClass(status: string): string {
               <th class="px-4 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
               <th class="px-4 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">文件数</th>
               <th class="px-4 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">耗时</th>
+              <th class="px-4 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">报告/重试</th>
             </tr>
           </thead>
           <tbody>
             <tr
               v-for="exec in executions"
               :key="exec.id"
-              class="border-t border-[hsl(var(--border))]"
+              class="border-t border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+              @click="selectedTask && handleViewLog(selectedTask, exec.id)"
             >
               <td class="px-4 py-2 text-[hsl(var(--foreground))]">{{ formatTime(exec.started_at) }}</td>
               <td class="px-4 py-2">
                 <span :class="execStatusClass(exec.status)">{{ execStatusLabel(exec.status) }}</span>
+                <span v-if="Number(exec.stats?.failed_files || 0) > 0" class="ml-1.5 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] text-red-600 dark:text-red-400">
+                  失败 {{ exec.stats?.failed_files }}
+                </span>
               </td>
               <td class="px-4 py-2 text-[hsl(var(--foreground))]">
                 <span class="inline-flex items-center gap-1">
                   <FileCheck class="h-3 w-3" />
-                  {{ exec.stats?.total_files ?? '—' }}
+                  {{ exec.stats?.done_files ?? 0 }} / {{ exec.stats?.total_files ?? '—' }}
                 </span>
               </td>
               <td class="px-4 py-2 text-[hsl(var(--muted-foreground))]">
                 {{ formatDuration(exec.started_at, exec.finished_at) }}
+              </td>
+              <td class="px-4 py-2 text-right space-x-1.5">
+                <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click.stop="selectedTask && handleViewLog(selectedTask, exec.id)">
+                  查看报告
+                </Button>
+                <Button
+                  v-if="Number(exec.stats?.failed_files || 0) > 0 && selectedTask"
+                  variant="outline"
+                  size="sm"
+                  class="h-7 border-red-500/35 px-2 text-xs text-red-600 hover:bg-red-500/10 dark:text-red-400"
+                  @click.stop="handleRetryFailed(selectedTask, exec.id)"
+                >
+                  重试失败
+                </Button>
               </td>
             </tr>
           </tbody>
@@ -373,8 +437,10 @@ function execStatusClass(status: string): string {
       :title="streamLogTitle"
       :method="streamLogMethod"
       :task-id="streamLogTaskId"
+      :initial-execution-id="streamLogInitialExecId"
       @update:visible="streamLogVisible = $event"
       @done="handleStreamLogDone"
+      @retry-failed="handleDialogRetryFailed"
     />
 
     <!-- Delete Confirm Dialog -->

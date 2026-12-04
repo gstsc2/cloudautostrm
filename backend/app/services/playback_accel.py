@@ -10,11 +10,10 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.settings import settings
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +44,8 @@ def _normalize_accel_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def load_accel_config(db: Session) -> dict[str, Any]:
-    row = db.scalars(select(SystemConfig).where(SystemConfig.config_key == ACCEL_CONFIG_KEY)).first()
-    parsed: dict[str, Any] = {}
-    if row is not None and row.config_json:
-        try:
-            obj = json.loads(row.config_json)
-            if isinstance(obj, dict):
-                parsed = obj
-        except Exception:
-            parsed = {}
+    raw = read_config_raw(db, ACCEL_CONFIG_KEY)
+    parsed = raw if isinstance(raw, dict) else {}
     return _normalize_accel_config(parsed)
 
 
@@ -61,13 +53,7 @@ def save_accel_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
     current = load_accel_config(db)
     merged = {**current, **{k: v for k, v in patch.items() if v is not None}}
     cfg = _normalize_accel_config(merged)
-    row = db.scalars(select(SystemConfig).where(SystemConfig.config_key == ACCEL_CONFIG_KEY)).first()
-    payload = json.dumps(cfg, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=ACCEL_CONFIG_KEY, config_json=payload))
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, ACCEL_CONFIG_KEY, cfg, commit=False)
     return cfg
 
 
@@ -130,8 +116,8 @@ def _evict_lru_locked(root: Path, *, max_total_bytes: int) -> None:
         try:
             p.unlink()
             total -= sz
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("evict stream head cache file %s failed: %s", p, exc)
 
 
 def get_cache_stats(db: Session | None = None) -> dict[str, Any]:
@@ -168,8 +154,8 @@ def clear_head_cache() -> dict[str, Any]:
                     freed += p.stat().st_size
                     p.unlink()
                     removed += 1
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug("clear stream head cache file %s failed: %s", p, exc)
         _HITS = 0
         _MISSES = 0
     return {"ok": True, "removed_files": removed, "freed_bytes": freed}

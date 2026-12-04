@@ -1043,6 +1043,7 @@ def load_context(
 
     magic_regex_map = get_enabled_magic_regex_map(db)
     variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
+    adv_naming = system_settings.get_naming_center_advanced_config(db)
     plan_config = planner.OrganizePlanConfig(
         source_dir_path=str(source.dir_path or ""),
         root_leaf=root_leaf,
@@ -1062,6 +1063,10 @@ def load_context(
         templates=templates,
         identify_rules=identify_rules,
         magic_regex_map=magic_regex_map,
+        is_local_source=is_local,
+        tv_special_policy=str(adv_naming.get("tv_special_policy") or "season00"),
+        allow_hdr_variants_coexist=bool(adv_naming.get("allow_hdr_variants_coexist", False)),
+        restore_disguised_iso=bool(adv_naming.get("restore_disguised_iso", False)),
     )
     if mode_log:
         log.append(mode_log)
@@ -1299,6 +1304,9 @@ def _run_scan_and_plan_stage(
     if ctx.overrides_by_fid:
         log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
 
+    from app.services.monitor_organize import ai_provider as _ai_prov
+
+    _ai_prov.reset_ai_circuit_breaker()
     plan_res = planner.scan_and_plan(
         todo,
         config=cfg,

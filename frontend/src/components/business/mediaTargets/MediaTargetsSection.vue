@@ -38,6 +38,7 @@ import type {
   MediaTargetUpdatePayload,
 } from '@/types/mediaTargets'
 
+import EmbySyncAndDriftCard from './EmbySyncAndDriftCard.vue'
 import MediaRefreshLogsDrawer from './MediaRefreshLogsDrawer.vue'
 import MediaTargetDialog from './MediaTargetDialog.vue'
 
@@ -338,6 +339,9 @@ onMounted(loadTargets)
     <p class="text-xs text-[hsl(var(--muted-foreground))]">
       媒体库目标用于整理 / 洗版完成后自动刷新外部媒体库。Token 只保存在后端，列表里始终显示「***」。
     </p>
+
+    <!-- v2.40.0: Emby 双向同步（Webhook + 反向漂移一键对齐） -->
+    <EmbySyncAndDriftCard />
 
     <MediaTargetDialog
       :open="targetDialog.visible"

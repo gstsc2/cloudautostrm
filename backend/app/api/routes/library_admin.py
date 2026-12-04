@@ -21,7 +21,7 @@ from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.services import audit
-from app.services.emby_drift import build_emby_drift_report
+from app.services.emby_drift import build_emby_drift_report, reconcile_emby_drift
 from app.services.emby_webhook import masked_config, update_emby_webhook_config
 from app.services import library_migrate
 from app.services.library_delete import delete_work
@@ -40,9 +40,14 @@ class LibraryDeleteIn(BaseModel):
 class EmbyWebhookIn(BaseModel):
     enabled: bool | None = None
     token: str | None = Field(default=None, max_length=128)
+    mode: str | None = Field(default=None, max_length=32)
     library_ids: list[str] | None = None
     debounce_seconds: int | None = Field(default=None, ge=0, le=86400)
     dry_run: bool | None = None
+
+
+class EmbyDriftReconcileIn(BaseModel):
+    action: str = Field(default="refresh_emby", max_length=32, description="refresh_emby | prune_stale_cache")
 
 
 @router.post("/delete", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -78,6 +83,28 @@ def post_library_delete(
 @router.get("/emby-drift", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_emby_drift(sample_limit: int = 20, db: Session = Depends(get_db)) -> dict:
     return build_emby_drift_report(db, sample_limit=max(1, min(int(sample_limit or 20), 100)))
+
+
+@router.post("/emby-drift/reconcile", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_emby_drift_reconcile(
+    request: Request,
+    payload: EmbyDriftReconcileIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    res = reconcile_emby_drift(db, action=payload.action, trigger=str(getattr(current.user, "username", "") or "manual"))
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action=f"library_admin.emby_drift.{payload.action}",
+        target_type="emby_drift",
+        target_id=payload.action,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+    )
+    db.commit()
+    return res
 
 
 @router.get("/emby-webhook", dependencies=[Depends(require_permissions(TASK_READ))])

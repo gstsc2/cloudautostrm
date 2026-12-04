@@ -402,6 +402,44 @@ export type IdentifyOverridePayload = {
   media_type?: 'movie' | 'tv'
   season?: number | null
   episode?: number | null
+  save_as_identify_word?: boolean
+  identify_word_pattern?: string | null
+  archive_unindexed_as_is?: boolean
+}
+
+export type NamingCenterAdvancedConfig = {
+  naming_style_preset: 'standard' | 'multi_version' | 'custom'
+  tv_special_policy: 'season00' | 'same_season' | 'exclude'
+  allow_hdr_variants_coexist: boolean
+  restore_disguised_iso: boolean
+}
+
+export type NamingCenterAdvancedPayload = Partial<NamingCenterAdvancedConfig>
+
+export type MediaHeaderProbeResult = {
+  ok: boolean
+  embedded_title: string
+  disguised_ext: string | null
+  container: string
+  bytes_read: number
+  tool_used: string
+  error: string
+}
+
+export type VisionIdentifyResult = {
+  title: string
+  alt_title: string
+  media_type: 'movie' | 'tv' | string
+  year: number | null
+  season: number | null
+  episode: number | null
+  confidence: number
+  reason: string
+  model_used: string
+  frames_used: number
+  header_title: string
+  disguised_ext: string | null
+  candidates: IdentifyCandidate[]
 }
 
 export type IdentifyCacheStats = {
@@ -550,6 +588,9 @@ export type AIConfigItem = {
   provider_preset: string
   base_url: string
   model: string
+  vision_model?: string
+  effective_vision_model?: string
+  vision_capable?: 'unknown' | 'supported' | 'unsupported' | string
   has_api_key: boolean
   api_key_masked: string
   api_key_source: 'db' | 'env' | 'none' | string
@@ -566,6 +607,7 @@ export type AIConfigUpdatePayload = {
   provider_preset?: string
   base_url?: string
   model?: string
+  vision_model?: string
   api_key?: string
   clear_api_key?: boolean
   timeout?: number
@@ -577,15 +619,20 @@ export type AIConfigUpdatePayload = {
 export type AIConfigTestPayload = {
   base_url?: string
   model?: string
+  vision_model?: string
   api_key?: string
   timeout?: number
   extra_prompt?: string
+  probe_vision?: boolean
 }
 
 export type AIConfigTestResult = {
   ok: boolean
   latency_ms: number
   model: string
+  vision_model?: string
+  vision_capable?: 'unknown' | 'supported' | 'unsupported' | string
+  vision_note?: string
   sample?: string
   error?: string | null
   message: string

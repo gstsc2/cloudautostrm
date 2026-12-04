@@ -1,7 +1,10 @@
 import json
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -19,6 +22,14 @@ from app.services.custom_plugins import (
     get_custom_plugin_runtime_logs,
     get_custom_plugin_security_policy,
     render_custom_plugin_template,
+)
+from app.services.plugin_hub import (
+    fetch_market_catalog,
+    generate_plugin_with_ai,
+    install_plugin_code,
+    list_market_sources,
+    preview_market_item_code,
+    save_market_sources,
 )
 from app.services.plugins import (
     delete_custom_plugin,
@@ -131,6 +142,161 @@ async def post_upload_plugin(
     if item.config is not None:
         db.refresh(item.config)
     return _out(item, _descriptor_map())
+
+
+class MarketSourceItemIn(BaseModel):
+    id: str | None = None
+    name: str = Field(default="", max_length=80)
+    repo_url: str = Field(default="", max_length=500)
+    manifest_url: str = Field(default="", max_length=500)
+    proxy_prefix: str = Field(default="", max_length=200)
+    enabled: bool = True
+
+
+class MarketSourcesSaveIn(BaseModel):
+    sources: list[MarketSourceItemIn] = Field(default_factory=list)
+
+
+class MarketPreviewIn(BaseModel):
+    kind: Literal["cas", "sync"] = "cas"
+    recipe_id: str | None = None
+    source_url: str | None = None
+    filename: str | None = None
+
+
+class MarketInstallIn(BaseModel):
+    kind: Literal["cas", "sync"] = "cas"
+    recipe_id: str | None = None
+    source_url: str | None = None
+    filename: str | None = None
+    code: str | None = None
+    overwrite: bool = True
+
+
+class PluginAIGenerateIn(BaseModel):
+    kind: Literal["cas", "sync"] = "cas"
+    prompt: str = Field(..., min_length=4, max_length=2000)
+    plugin_key: str | None = Field(default=None, max_length=48)
+
+
+@router.get('/market/sources', dependencies=[Depends(require_permissions(PLUGIN_READ))])
+def get_plugin_market_sources(db: Session = Depends(get_db)):
+    """v2.40.0: 获取扩展中心已配置的 GitHub 插件市场源列表。"""
+    return {'sources': list_market_sources(db)}
+
+
+@router.put('/market/sources', dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
+def put_plugin_market_sources(
+    request: Request,
+    payload: MarketSourcesSaveIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.40.0: 保存扩展中心 GitHub 插件市场源（仅超管，SSRF 安全校验）。"""
+    ensure_custom_plugin_upload_allowed(current)
+    saved = save_market_sources(db, [item.model_dump() for item in payload.sources])
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='plugin.market_sources.update',
+        target_type='plugin_market',
+        target_id='sources',
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+    )
+    db.commit()
+    return {'sources': saved}
+
+
+@router.get('/market/catalog', dependencies=[Depends(require_permissions(PLUGIN_READ))])
+def get_plugin_market_catalog(
+    kind: Literal["cas", "sync"] = Query(default="cas"),
+    db: Session = Depends(get_db),
+):
+    """v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。"""
+    return fetch_market_catalog(db, kind=kind)
+
+
+@router.post('/market/preview', dependencies=[Depends(require_permissions(PLUGIN_READ))])
+def post_plugin_market_preview(payload: MarketPreviewIn):
+    """v2.40.0: 安装前拉取插件源码并返回 AST 权限与安全审计摘要。"""
+    return preview_market_item_code(
+        kind=payload.kind,
+        recipe_id=payload.recipe_id,
+        source_url=payload.source_url,
+        filename=payload.filename,
+    )
+
+
+@router.post('/market/install', dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
+def post_plugin_market_install(
+    request: Request,
+    payload: MarketInstallIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.40.0: 从插件市场或 AI 生成源码安全安装/更新自定义插件（5 层 AST 审计 + 回滚 + 默认禁用）。"""
+    ensure_custom_plugin_upload_allowed(current)
+    check_upload_rate_limit(current.user.id)
+    if payload.code:
+        fname = str(payload.filename or 'custom_plugin.py').strip()
+        code = payload.code
+    else:
+        preview = preview_market_item_code(
+            kind=payload.kind,
+            recipe_id=payload.recipe_id,
+            source_url=payload.source_url,
+            filename=payload.filename,
+        )
+        fname = preview['filename']
+        code = preview['code']
+    item = install_plugin_code(
+        db,
+        kind=payload.kind,
+        filename=fname,
+        code=code,
+        overwrite=bool(payload.overwrite),
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='plugin.market.install',
+        target_type='plugin',
+        target_id=item.plugin_key,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+    )
+    db.commit()
+    db.refresh(item)
+    if item.config is not None:
+        db.refresh(item.config)
+    return {
+        'ok': True,
+        'kind': payload.kind,
+        'plugin_key': item.plugin_key,
+        'module_name': item.module_name,
+        'version': item.version,
+        'enabled': bool(item.config.enabled) if item.config else False,
+    }
+
+
+@router.post('/ai-generate', dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
+def post_plugin_ai_generate(
+    payload: PluginAIGenerateIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.40.0: AI 一句话生成合规插件源码，自动 AST 审计 + 沙箱干跑 + 1 轮自动自修复。"""
+    ensure_custom_plugin_upload_allowed(current)
+    check_dry_run_rate_limit(current.user.id)
+    return generate_plugin_with_ai(
+        db,
+        prompt=payload.prompt,
+        kind=payload.kind,
+        plugin_key=payload.plugin_key,
+    )
 
 
 @router.patch('/{plugin_key}', response_model=PluginOut, dependencies=[Depends(require_permissions(PLUGIN_WRITE))])

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Body, Depends, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
@@ -330,6 +332,52 @@ def delete_task_by_id(request: Request, task_id: int, current: CurrentUser = Dep
     )
     db.commit()
     return {"ok": True}
+
+
+class TaskBatchActionIn(BaseModel):
+    action: Literal["enable", "pause", "delete"]
+    task_ids: list[int] = Field(default_factory=list, min_length=1, max_length=200)
+
+
+@router.post("/batch", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_batch_task_action(
+    request: Request,
+    payload: TaskBatchActionIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.39.13: 追剧任务多选批量启用/暂停/删除，逐项汇报成功与失败清单。"""
+    ok_ids: list[int] = []
+    failed: list[dict[str, object]] = []
+    seen: set[int] = set()
+    for raw_id in payload.task_ids:
+        tid = int(raw_id)
+        if tid in seen:
+            continue
+        seen.add(tid)
+        try:
+            if payload.action == "enable":
+                set_task_enabled(db, tid, True)
+            elif payload.action == "pause":
+                set_task_enabled(db, tid, False)
+            elif payload.action == "delete":
+                delete_task(db, tid)
+            ok_ids.append(tid)
+        except Exception as exc:
+            failed.append({"id": tid, "error": str(exc)})
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action=f"task.batch.{payload.action}",
+        target_type="task",
+        target_id=",".join(str(i) for i in ok_ids[:20]),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=len(failed) == 0,
+        detail=f"ok={len(ok_ids)} failed={len(failed)}",
+    )
+    db.commit()
+    return {"ok": len(failed) == 0, "action": payload.action, "ok_ids": ok_ids, "failed": failed, "total": len(seen)}
 
 
 @router.post("/{task_id:int}/clone", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])

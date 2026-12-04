@@ -691,13 +691,23 @@ const summary = computed(() => {
   return { total: channels.length, configured, enabled }
 })
 
+const props = withDefaults(
+  defineProps<{
+    /** channels: 仅渲染推送渠道与企微卡片（由外层 NotifyAndChannelsSection 统一管理顶栏与模板） */
+    mode?: 'all' | 'channels'
+  }>(),
+  {
+    mode: 'all',
+  },
+)
+
 const activeSubTab = ref<'channels' | 'templates'>('channels')
 </script>
 
 <template>
   <div>
     <!-- Header + 2-tab switcher (channels vs event templates & WebPush) -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <div v-if="props.mode !== 'channels'" class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🔔 通知与企微应用</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">
@@ -737,7 +747,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
       </div>
     </div>
 
-    <template v-if="activeSubTab === 'channels'">
+    <template v-if="props.mode === 'channels' || activeSubTab === 'channels'">
     <!-- 选型速览提示（解决企微机器人 vs 企微应用混淆） -->
     <div class="mb-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))] leading-relaxed">
       <strong class="text-[hsl(var(--foreground))]">怎么选？</strong>
@@ -1269,7 +1279,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
       </div>
     </Transition>
 
-    <template v-if="activeSubTab === 'templates'">
+    <template v-if="props.mode !== 'channels' && activeSubTab === 'templates'">
     <!-- F-042 通知事件矩阵、模板与静默聚合 -->
     <div v-if="notifyTemplates" class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">

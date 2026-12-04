@@ -7,12 +7,14 @@ import { previewTaskTransferPlan, triggerTaskAutoSearch, type TaskTransferPlanRe
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
 import { useQueryClient } from '@tanstack/vue-query'
-import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, BookmarkPlus } from 'lucide-vue-next'
+import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, BookmarkPlus, RefreshCw } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
   /** 任务生效的网盘账号（由页面基于账号列表解析，自动任务解析为默认账号） */
   account?: ResolvedTaskAccount
+  batchMode?: boolean
+  selected?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -22,6 +24,8 @@ const emit = defineEmits<{
   'save-template': [task: TaskItem]
   delete: [task: TaskItem]
   'toggle-status': [task: TaskItem]
+  'toggle-select': [task: TaskItem, ev: MouseEvent]
+  'replace-link': [task: TaskItem]
 }>()
 
 function truncate(str: string | undefined | null, len = 40) {
@@ -183,6 +187,18 @@ const accountLabel = computed(() => {
   return '未识别账号'
 })
 
+const preferredAccounts = computed<string[]>(() => {
+  const raw = (props.task.extra as any)?.preferred_accounts
+  if (!Array.isArray(raw)) return []
+  return raw.map((x) => String(x || '').trim()).filter(Boolean)
+})
+
+const preferredAccountsTitle = computed(() =>
+  preferredAccounts.value.length > 1
+    ? `多网盘优先级：${preferredAccounts.value.map((n, i) => `#${i + 1} ${n}`).join(' → ')}`
+    : '',
+)
+
 const syncCount = computed(() => (props.task.sync_task_uids || []).length)
 const autoSearchEnabled = computed(() => Boolean((props.task.extra as any)?.auto_search?.enabled))
 const isZeroLinkPending = computed(() => !String(props.task.shareurl || '').trim())
@@ -228,12 +244,24 @@ async function handleAutoSearchNow() {
 
 <template>
   <article
-    class="glass-panel glass-panel--interactive drama-card"
-    :class="{ 'drama-card--off': !task.enabled }"
+    class="glass-panel glass-panel--interactive drama-card relative overflow-hidden"
+    :class="{
+      'drama-card--off': !task.enabled,
+      'ring-2 ring-[hsl(var(--primary))]': batchMode && selected,
+    }"
   >
     <!-- 标题 + 状态 -->
     <header class="drama-card__head">
-      <h3 class="drama-card__title" :title="task.taskname">{{ task.taskname }}</h3>
+      <div class="flex min-w-0 flex-1 items-center gap-2">
+        <input
+          v-if="batchMode"
+          type="checkbox"
+          class="h-4 w-4 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
+          :checked="Boolean(selected)"
+          @click.stop="emit('toggle-select', task, $event)"
+        />
+        <h3 class="drama-card__title" :title="task.taskname">{{ task.taskname }}</h3>
+      </div>
       <div class="drama-card__tags">
         <span
           v-if="task.extra?.auto_delete_on_complete"
@@ -281,6 +309,13 @@ async function handleAutoSearchNow() {
     <div v-if="account" class="drama-card__account">
       <span class="pill pill--primary">{{ getDriveTypeLabel(account.driveType) }}</span>
       <span class="truncate" :title="accountLabel">{{ accountLabel }}</span>
+      <span
+        v-if="preferredAccounts.length > 1"
+        class="pill pill--info shrink-0"
+        :title="preferredAccountsTitle"
+      >
+        +{{ preferredAccounts.length - 1 }} 优先盘
+      </span>
       <span v-if="syncCount" class="pill pill--accent" :title="`已关联 ${syncCount} 个同步任务`">
         同步 ×{{ syncCount }}
       </span>
@@ -298,9 +333,20 @@ async function handleAutoSearchNow() {
         <FolderClosed class="h-3.5 w-3.5 shrink-0" />
         <span class="truncate">{{ task.savepath || '-' }}</span>
       </div>
-      <div v-if="task.shareurl_ban" class="drama-card__meta-row drama-card__meta-row--ban" :title="banTitle">
-        <ShieldAlert class="h-3.5 w-3.5 shrink-0" />
-        <span class="truncate">{{ banLabel }}</span>
+      <div v-if="task.shareurl_ban" class="drama-card__meta-row drama-card__meta-row--ban justify-between gap-2" :title="banTitle">
+        <div class="flex min-w-0 items-center gap-1.5">
+          <ShieldAlert class="h-3.5 w-3.5 shrink-0" />
+          <span class="truncate">{{ banLabel }}</span>
+        </div>
+        <button
+          type="button"
+          class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-300 cursor-pointer"
+          title="原地搜出同片名新分享链并直接替换，保留目录与进度"
+          @click.stop="emit('replace-link', task)"
+        >
+          <RefreshCw class="h-3 w-3" />
+          一键重搜换链
+        </button>
       </div>
     </div>
 
@@ -402,6 +448,32 @@ async function handleAutoSearchNow() {
         </button>
       </div>
     </footer>
+
+    <!-- v2.39.13: 借鉴 MP v2 追剧卡底边细长进度条（追更中=主题色 / 完结=翠绿 / 失效=玫红，hover 显示精确集数与时间） -->
+    <div
+      class="absolute inset-x-0 bottom-0 h-[3px] bg-[hsl(var(--muted)/0.65)]"
+      :title="
+        progress
+          ? `已转存 ${progress.savedText} / 最新 ${progress.latestText}（${progress.percent}%）· 最近执行：${lastExecLabel}`
+          : `${statusLabel} · 最近执行：${lastExecLabel}`
+      "
+    >
+      <div
+        class="h-full transition-all duration-300"
+        :class="
+          task.shareurl_ban
+            ? 'bg-rose-500'
+            : task.subscription_completed || isEnded
+              ? 'bg-emerald-500'
+              : !task.enabled
+                ? 'bg-[hsl(var(--muted-foreground)/0.4)]'
+                : 'bg-[hsl(var(--primary))]'
+        "
+        :style="{
+          width: `${task.shareurl_ban ? 100 : progress?.hasBar ? Math.max(8, progress.percent) : task.subscription_completed ? 100 : 35}%`,
+        }"
+      />
+    </div>
 
     <!-- F-087 转存预演结果轻量弹窗 -->
     <Teleport to="body">

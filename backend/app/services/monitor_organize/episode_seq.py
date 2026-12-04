@@ -51,6 +51,44 @@ VARIETY_EXTRA_POLICIES = (
 )
 DEFAULT_VARIETY_EXTRA_POLICY = VARIETY_EXTRA_POLICY_SAME_SEASON
 
+# 全站唯一共享综艺/分版词表（identify.py 与 guessit_fallback.py 共同引用，v2.39.11 统一单一事实来源）
+SHARED_VARIETY_VERSION_TAGS: tuple[str, ...] = (
+    "导演剪辑版",
+    "未删减版",
+    "无删减版",
+    "未删减",
+    "无删减",
+    "沉浸版",
+    "加更版",
+    "抢先版",
+    "抢鲜版",
+    "剧透版",
+    "陪看版",
+    "衍生版",
+    "会员版",
+    "超前版",
+    "纯享版",
+    "花絮版",
+    "加长版",
+    "未播版",
+    "舞台版",
+    "加料版",
+    "惊喜版",
+    "彩蛋版",
+    "精简版",
+    "完整版",
+    "直拍版",
+    "先导片",
+    "番外篇",
+    "番外",
+    "剧透",
+    "陪看",
+    "衍生",
+    "加更",
+    "纯享",
+    "直拍",
+)
+
 # 默认识别为「加更 / 衍生 / 特别篇」的关键词（正片、上/中/下、沉浸版、未删减、加长版、完整版 默认保留在正片季）
 DEFAULT_VARIETY_EXTRA_KEYWORDS: tuple[str, ...] = (
     "加更版",
@@ -61,21 +99,26 @@ DEFAULT_VARIETY_EXTRA_KEYWORDS: tuple[str, ...] = (
     "超前版",
     "抢先版",
     "抢鲜版",
+    "剧透版",
+    "剧透",
+    "陪看版",
+    "陪看",
+    "衍生版",
+    "衍生",
     "会员版",
     "花絮版",
     "花絮",
+    "番外篇",
     "番外",
     "特辑",
     "未播版",
     "未播",
     "彩蛋版",
     "彩蛋",
-    "衍生",
     "加料版",
     "惊喜版",
     "舞台版",
     "精简版",
-    "陪看",
     "先导片",
 )
 
@@ -151,6 +194,14 @@ _SLOT_GROUP_60 = {
     "惊喜版": 63,
     "彩蛋版": 64,
     "精简版": 65,
+    "剧透版": 66,
+    "剧透": 66,
+    "陪看版": 67,
+    "陪看": 67,
+    "衍生版": 68,
+    "衍生": 68,
+    "番外篇": 69,
+    "番外": 69,
 }
 _SLOT_GROUP_70 = {
     "花絮版": 70,
@@ -247,7 +298,8 @@ def _to_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         try:
             return int(float(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("episode_seq int coerce skipped for %r: %s", value, exc)
             return None
 
 

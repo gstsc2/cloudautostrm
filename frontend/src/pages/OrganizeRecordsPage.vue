@@ -1,0 +1,908 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardList,
+  Clock,
+  Cloud,
+  Film,
+  FolderCog,
+  FolderOpen,
+  HardDrive,
+  Layers,
+  List,
+  Loader2,
+  MoreVertical,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  Tv,
+  Wand2,
+  X,
+} from 'lucide-vue-next'
+import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import { Button } from '@/components/ui/button'
+import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
+import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
+import { fetchOrganizeRecords } from '@/api/organizeHub'
+import { useAgentDrawer } from '@/composables/useAgentDrawer'
+import { useToast } from '@/composables/useToast'
+import { formatBytes } from '@/lib/capacity'
+import { extractErrorMessage } from '@/lib/driveAuth'
+import { formatTime } from '@/lib/monitorOrganize'
+import type {
+  OrganizeRecordItem,
+  OrganizeRecordsCounts,
+  OrganizeWorkGroup,
+} from '@/types/organizeHub'
+
+const route = useRoute()
+const router = useRouter()
+const { toast } = useToast()
+const { openDrawer: openAgentDrawer } = useAgentDrawer()
+
+const PREF_KEY = 'cloudautostrm_organize_records_pref_v1'
+function loadPref(): { group_by: 'item' | 'work'; page_size: number } {
+  try {
+    const raw = localStorage.getItem(PREF_KEY)
+    if (raw) {
+      const p = JSON.parse(raw)
+      return {
+        group_by: p.group_by === 'work' ? 'work' : 'item',
+        page_size: [20, 30, 50, 100].includes(Number(p.page_size)) ? Number(p.page_size) : 30,
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { group_by: 'item', page_size: 30 }
+}
+
+const initPref = loadPref()
+const filters = reactive({
+  q: '',
+  storage: 'all' as 'all' | 'cloud' | 'local',
+  account_name: '',
+  source: 'all' as 'all' | 'drama' | 'monitor',
+  status: (String(route.query.status || 'all') as 'all' | 'success' | 'needs_confirm' | 'failed' | 'skipped' | 'today'),
+  group_by: initPref.group_by as 'item' | 'work',
+  page: 1,
+  page_size: initPref.page_size,
+})
+
+const loading = ref(false)
+const total = ref(0)
+const accounts = ref<string[]>([])
+const counts = ref<OrganizeRecordsCounts>({ all: 0, cloud: 0, local: 0, needs_confirm: 0, failed: 0, today: 0 })
+const items = ref<OrganizeRecordItem[]>([])
+const works = ref<OrganizeWorkGroup[]>([])
+
+// 批量选择状态（支持 Shift 区间多选 + Esc 清空）
+const selectedIds = ref<string[]>([])
+const lastAnchorIndex = ref<number | null>(null)
+const openMenuId = ref<string | null>(null)
+
+// 抽屉与三档删除弹窗
+const organizeDrawerOpen = ref(false)
+const organizeContext = ref<ManualOrganizeContext | null>(null)
+const deleteDialogOpen = ref(false)
+const deleteTarget = ref<ThoroughDeleteTarget | null>(null)
+
+const selectedSet = computed(() => new Set(selectedIds.value))
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / filters.page_size)))
+const allOnPageSelected = computed(
+  () => items.value.length > 0 && items.value.every((r) => selectedSet.value.has(r.record_id)),
+)
+const abnormalOnPageCount = computed(
+  () => items.value.filter((r) => r.status === 'failed' || r.status === 'needs_confirm').length,
+)
+
+function persistPref() {
+  try {
+    localStorage.setItem(PREF_KEY, JSON.stringify({ group_by: filters.group_by, page_size: filters.page_size }))
+  } catch {
+    // ignore
+  }
+}
+
+let searchDebounce: ReturnType<typeof setTimeout> | null = null
+function onSearchInput() {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchDebounce = setTimeout(() => {
+    filters.page = 1
+    void loadRecords()
+  }, 260)
+}
+
+async function loadRecords() {
+  loading.value = true
+  try {
+    const res = await fetchOrganizeRecords({
+      q: filters.q.trim() || undefined,
+      storage: filters.storage,
+      account_name: filters.account_name || undefined,
+      source: filters.source,
+      status: filters.status,
+      group_by: filters.group_by,
+      page: filters.page,
+      page_size: filters.page_size,
+    })
+    total.value = res.total
+    counts.value = res.counts
+    accounts.value = res.accounts || []
+    items.value = res.items || []
+    works.value = res.works || []
+    selectedIds.value = []
+    lastAnchorIndex.value = null
+    openMenuId.value = null
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '加载整理记录失败'))
+  } finally {
+    loading.value = false
+  }
+}
+
+function setFilterAndReload<K extends keyof typeof filters>(key: K, val: (typeof filters)[K]) {
+  filters[key] = val
+  filters.page = 1
+  if (key === 'group_by' || key === 'page_size') persistPref()
+  void loadRecords()
+}
+
+function toggleSelectItem(id: string, index: number, ev?: MouseEvent) {
+  const next = new Set(selectedIds.value)
+  if (ev?.shiftKey && lastAnchorIndex.value !== null && filters.group_by === 'item') {
+    const start = Math.min(lastAnchorIndex.value, index)
+    const end = Math.max(lastAnchorIndex.value, index)
+    for (let i = start; i <= end; i++) {
+      const row = items.value[i]
+      if (row) next.add(row.record_id)
+    }
+  } else {
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    lastAnchorIndex.value = index
+  }
+  selectedIds.value = Array.from(next)
+}
+
+function toggleSelectAllPage() {
+  if (filters.group_by !== 'item') return
+  const allOnPage = items.value.map((r) => r.record_id)
+  selectedIds.value = allOnPageSelected.value ? [] : allOnPage
+}
+
+function selectFailedOnPage() {
+  selectedIds.value = items.value
+    .filter((r) => r.status === 'failed' || r.status === 'needs_confirm')
+    .map((r) => r.record_id)
+}
+
+function openManualOrganizeForRecord(rec: OrganizeRecordItem) {
+  openMenuId.value = null
+  organizeContext.value = {
+    storage_kind: rec.storage_kind,
+    storage_label: rec.storage_label,
+    account_id: rec.account_id,
+    account_name: rec.account_name,
+    target_root: rec.target_dir,
+    media_type: rec.media_type,
+    title: rec.title,
+    year: rec.year,
+    season: rec.season,
+    episode: rec.episode,
+    tmdb_id: rec.tmdb_id,
+    category: rec.category,
+    plan_item_id: rec.source_kind === 'monitor' ? rec.raw_id : null,
+    items: [
+      {
+        path: rec.target_path || rec.origin_path,
+        origin_path: rec.origin_path || rec.target_path,
+        name: rec.target_name || rec.origin_name,
+        origin_name: rec.origin_name,
+        fid: rec.fid,
+        record_id: rec.record_id,
+      },
+    ],
+  }
+  organizeDrawerOpen.value = true
+}
+
+function openBatchManualOrganize(records: OrganizeRecordItem[]) {
+  if (!records.length) return
+  const first = records[0]
+  organizeContext.value = {
+    storage_kind: first.storage_kind,
+    storage_label: first.storage_label,
+    account_id: first.account_id,
+    account_name: first.account_name,
+    target_root: first.target_dir,
+    media_type: first.media_type,
+    title: first.title,
+    year: first.year,
+    season: first.season,
+    tmdb_id: first.tmdb_id,
+    category: first.category,
+    items: records.map((r) => ({
+      path: r.target_path || r.origin_path,
+      origin_path: r.origin_path || r.target_path,
+      name: r.target_name || r.origin_name,
+      origin_name: r.origin_name,
+      fid: r.fid,
+      record_id: r.record_id,
+    })),
+  }
+  organizeDrawerOpen.value = true
+}
+
+function handoffToAi(rec: OrganizeRecordItem) {
+  openMenuId.value = null
+  const prompt = [
+    `请帮我诊断并整理这条媒体记录：`,
+    `- 存储：${rec.storage_kind === 'local' ? '本地目录' : `云盘账号 ${rec.account_name || rec.storage_label} (${rec.drive_type})`}`,
+    `- 原路径：${rec.origin_path || rec.origin_name}`,
+    `- 目标路径：${rec.target_path || '未生成'}`,
+    `- 当前识别：${rec.title || '未知'} ${rec.tmdb_id ? `(TMDB #${rec.tmdb_id})` : '(未命中 TMDB)'}`,
+    rec.reason ? `- 状态说明：${rec.reason}` : '',
+    `请先帮我核对正确片名/TMDB ID 和规范命名方案，经我确认后再执行整理。`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+  openAgentDrawer(prompt)
+}
+
+function openDeleteForIds(ids: string[], title?: string) {
+  openMenuId.value = null
+  if (!ids.length) return
+  deleteTarget.value = { kind: 'records', record_ids: ids, title }
+  deleteDialogOpen.value = true
+}
+
+function isMovieMedia(mediaType?: string | null) {
+  return String(mediaType || '').toLowerCase() === 'movie'
+}
+
+function statusPillClass(st: string) {
+  if (st === 'success') return 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 ring-1 ring-emerald-500/20'
+  if (st === 'needs_confirm') return 'bg-rose-500/12 text-rose-600 dark:text-rose-400 ring-1 ring-rose-500/25'
+  if (st === 'failed') return 'bg-amber-500/15 text-amber-700 dark:text-amber-400 ring-1 ring-amber-500/25'
+  return 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))] ring-1 ring-[hsl(var(--border))]'
+}
+
+function statusDotClass(st: string) {
+  if (st === 'success') return 'bg-emerald-500'
+  if (st === 'needs_confirm') return 'bg-rose-500'
+  if (st === 'failed') return 'bg-amber-500'
+  return 'bg-[hsl(var(--muted-foreground)/0.5)]'
+}
+
+function statusRailClass(st: string) {
+  if (st === 'success') return 'bg-emerald-500/75'
+  if (st === 'needs_confirm') return 'bg-rose-500'
+  if (st === 'failed') return 'bg-amber-500'
+  return 'bg-[hsl(var(--border))]'
+}
+
+function workRailClass(w: OrganizeWorkGroup) {
+  if (w.needs_confirm_count > 0) return 'bg-rose-500'
+  if (w.failed_count > 0) return 'bg-amber-500'
+  return 'bg-emerald-500/75'
+}
+
+function statusText(st: string) {
+  if (st === 'success') return '已整理'
+  if (st === 'needs_confirm') return '待确认'
+  if (st === 'failed') return '失败'
+  return '已跳过'
+}
+
+function formatEpisodeTag(season: number | null, episode: number | null) {
+  if (season === null || episode === null) return ''
+  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    openMenuId.value = null
+    if (selectedIds.value.length > 0 && !organizeDrawerOpen.value && !deleteDialogOpen.value) {
+      selectedIds.value = []
+    }
+  }
+}
+
+function handleGlobalClick(e: MouseEvent) {
+  if (!openMenuId.value) return
+  const target = e.target as HTMLElement | null
+  if (!target?.closest('[data-record-menu]')) {
+    openMenuId.value = null
+  }
+}
+
+watch(
+  () => route.query.status,
+  (val) => {
+    const s = String(val || '')
+    if (['all', 'success', 'needs_confirm', 'failed', 'skipped', 'today'].includes(s)) {
+      filters.status = s as typeof filters.status
+      void loadRecords()
+    }
+  },
+)
+
+onMounted(() => {
+  void loadRecords()
+  window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('click', handleGlobalClick)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  window.removeEventListener('click', handleGlobalClick)
+  if (searchDebounce) clearTimeout(searchDebounce)
+})
+</script>
+
+<template>
+  <div class="flex h-full flex-col">
+    <PageHeader
+      title="整理记录"
+      subtitle="全站统一整理总账（自动汇总云盘监控整理、本地整理与追剧转存明细），支持按作品聚合、一键手动重整、AI 诊断与三档防复活清理"
+      :icon="ClipboardList"
+    >
+      <template #actions>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" @click="router.push('/settings?section=monitor_tasks')">
+            <FolderCog class="mr-1.5 h-3.5 w-3.5" />
+            目录监控设置
+          </Button>
+          <Button variant="outline" size="sm" :disabled="loading" @click="loadRecords">
+            <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+            刷新
+          </Button>
+        </div>
+      </template>
+    </PageHeader>
+
+    <div class="mx-auto w-full max-w-[1360px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6 space-y-4">
+      <!-- 顶部筛选与工具栏 -->
+      <div class="glass-card p-3.5 sm:p-4 space-y-3">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <!-- 搜索框（支持 * / ? 通配符） -->
+          <div class="relative min-w-[220px] flex-1">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+            <input
+              v-model="filters.q"
+              type="text"
+              placeholder="搜片名、文件名或路径（支持 * 和 ? 通配符，如 *后会友期*）"
+              class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-9 pr-8 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:border-[hsl(var(--primary))] focus:outline-none"
+              @input="onSearchInput"
+            />
+            <button
+              v-if="filters.q"
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              @click="filters.q = ''; filters.page = 1; loadRecords()"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <!-- 云盘 / 本地分栏 -->
+          <div class="inline-flex rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] p-0.5 text-xs">
+            <button
+              type="button"
+              class="rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer"
+              :class="filters.storage === 'all' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="setFilterAndReload('storage', 'all')"
+            >
+              全部 ({{ counts.all }})
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer"
+              :class="filters.storage === 'cloud' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="setFilterAndReload('storage', 'cloud')"
+            >
+              <Cloud class="h-3.5 w-3.5" />
+              云盘 ({{ counts.cloud }})
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer"
+              :class="filters.storage === 'local' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="setFilterAndReload('storage', 'local')"
+            >
+              <HardDrive class="h-3.5 w-3.5" />
+              本地 ({{ counts.local }})
+            </button>
+          </div>
+
+          <!-- 账号 & 来源筛选 -->
+          <select
+            v-if="accounts.length"
+            v-model="filters.account_name"
+            class="h-9 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+            @change="setFilterAndReload('account_name', filters.account_name)"
+          >
+            <option value="">全部账号</option>
+            <option v-for="acc in accounts" :key="acc" :value="acc">{{ acc }}</option>
+          </select>
+
+          <select
+            v-model="filters.source"
+            class="h-9 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+            @change="setFilterAndReload('source', filters.source)"
+          >
+            <option value="all">全部来源</option>
+            <option value="monitor">监控整理</option>
+            <option value="drama">追剧转存</option>
+          </select>
+
+          <!-- 单条平铺 | 按作品分组 -->
+          <div class="inline-flex rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] p-0.5 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer"
+              :class="filters.group_by === 'item' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="setFilterAndReload('group_by', 'item')"
+            >
+              <List class="h-3.5 w-3.5" />
+              单条
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer"
+              :class="filters.group_by === 'work' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="setFilterAndReload('group_by', 'work')"
+            >
+              <Layers class="h-3.5 w-3.5" />
+              按作品
+            </button>
+          </div>
+        </div>
+
+        <!-- 状态快筛胶囊 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              v-for="chip in [
+                { key: 'all', label: '全部状态', badge: 0 },
+                { key: 'needs_confirm', label: '待确认', badge: counts.needs_confirm, alert: true },
+                { key: 'failed', label: '失败', badge: counts.failed, alert: true },
+                { key: 'success', label: '成功', badge: 0 },
+                { key: 'today', label: '今天', badge: counts.today },
+              ]"
+              :key="chip.key"
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-medium transition cursor-pointer"
+              :class="
+                filters.status === chip.key
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold shadow-2xs'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--foreground)/0.25)] hover:text-[hsl(var(--foreground))]'
+              "
+              @click="setFilterAndReload('status', chip.key as any)"
+            >
+              <span>{{ chip.label }}</span>
+              <span
+                v-if="chip.badge > 0"
+                class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
+                :class="chip.alert ? 'bg-rose-500 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--foreground))]'"
+              >
+                {{ chip.badge }}
+              </span>
+            </button>
+          </div>
+
+          <div v-if="total > 0" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            共 <span class="font-semibold text-[hsl(var(--foreground))]">{{ total }}</span> {{ filters.group_by === 'work' ? '部作品' : '条记录' }}
+          </div>
+        </div>
+      </div>
+
+      <!-- Loading -->
+      <div v-if="loading" class="flex items-center justify-center py-20 text-xs text-[hsl(var(--muted-foreground))]">
+        <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+        加载整理记录中...
+      </div>
+
+      <!-- Empty -->
+      <div
+        v-else-if="(filters.group_by === 'item' && !items.length) || (filters.group_by === 'work' && !works.length)"
+        class="glass-card py-20 text-center space-y-2.5"
+      >
+        <CheckCircle2 class="mx-auto h-9 w-9 text-[hsl(var(--muted-foreground)/0.45)]" />
+        <div class="text-sm font-medium text-[hsl(var(--foreground))]">当前筛选下暂无整理记录</div>
+        <p class="mx-auto max-w-md text-xs text-[hsl(var(--muted-foreground))]">
+          追剧转存与目录监控整理的新记录会自动汇总到此总账；您也可以前往「文件管理」手动整理任意文件。
+        </p>
+      </div>
+
+      <!-- 模式 A：按作品分组视图（呼吸感独立卡片） -->
+      <div v-else-if="filters.group_by === 'work'" class="grid gap-4 md:grid-cols-2">
+        <div
+          v-for="w in works"
+          :key="w.work_key"
+          class="group relative overflow-hidden rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-4 pl-5 shadow-xs transition-all duration-150 hover:border-[hsl(var(--primary)/0.38)] hover:shadow-md"
+        >
+          <!-- 左侧状态色条 -->
+          <div class="absolute inset-y-3.5 left-0 w-1 rounded-r-full" :class="workRailClass(w)" />
+
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex min-w-0 items-start gap-3">
+              <!-- 媒体类型图标徽章 -->
+              <div
+                class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border"
+                :class="
+                  isMovieMedia(w.media_type)
+                    ? 'border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400'
+                    : 'border-sky-500/20 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                "
+              >
+                <Film v-if="isMovieMedia(w.media_type)" class="h-4.5 w-4.5" />
+                <Tv v-else class="h-4.5 w-4.5" />
+              </div>
+
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-[14px] font-semibold tracking-tight text-[hsl(var(--foreground))]">{{ w.title }}</span>
+                  <span v-if="w.year" class="text-xs text-[hsl(var(--muted-foreground))]">({{ w.year }})</span>
+                  <span
+                    v-if="w.tmdb_id"
+                    class="rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] px-1.5 py-0.5 font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]"
+                  >
+                    TMDB #{{ w.tmdb_id }}
+                  </span>
+                </div>
+
+                <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <span class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] px-2 py-0.5 font-medium text-[hsl(var(--foreground)/0.85)]">
+                    <Cloud v-if="w.storage_kind === 'cloud'" class="h-3 w-3 text-sky-500" />
+                    <HardDrive v-else class="h-3 w-3 text-emerald-500" />
+                    {{ w.storage_label }}
+                  </span>
+                  <span class="rounded-full bg-[hsl(var(--muted)/0.5)] px-2 py-0.5">共 {{ w.item_count }} 集/文件</span>
+                  <span v-if="w.total_size > 0">{{ formatBytes(w.total_size) }}</span>
+                  <span v-if="w.needs_confirm_count > 0" class="rounded-full bg-rose-500/12 px-2 py-0.5 font-medium text-rose-600 dark:text-rose-400">
+                    待确认 {{ w.needs_confirm_count }}
+                  </span>
+                  <span v-if="w.failed_count > 0" class="rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+                    失败 {{ w.failed_count }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Button variant="outline" size="sm" class="h-7.5 rounded-xl px-2.5 text-xs" @click="openBatchManualOrganize(w.sample_items)">
+                <Wand2 class="mr-1 h-3 w-3" />
+                整部重整
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                class="h-7.5 rounded-xl px-2.5 text-xs text-rose-500 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600"
+                @click="openDeleteForIds(w.record_ids, w.title)"
+              >
+                <Trash2 class="mr-1 h-3 w-3" />
+                彻底清理
+              </Button>
+            </div>
+          </div>
+
+          <div
+            class="mt-3 flex items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.55)] bg-[hsl(var(--muted)/0.3)] px-3 py-2 font-mono text-[11px] text-[hsl(var(--foreground)/0.82)]"
+            :title="w.target_dir || '/'"
+          >
+            <FolderOpen class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+            <span class="truncate">{{ w.target_dir || '/' }}</span>
+          </div>
+
+          <div class="mt-2.5 flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+            <span>来源：{{ w.source_labels.join(' / ') }}</span>
+            <span class="inline-flex items-center gap-1">
+              <Clock class="h-3 w-3 opacity-70" />
+              {{ w.latest_at ? formatTime(w.latest_at) : '-' }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 模式 B：单条记录独立卡片流（桌面 + 移动统一呼吸感设计） -->
+      <div v-else class="space-y-3">
+        <!-- 轻量批量勾选控制条 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[hsl(var(--muted-foreground))]">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="inline-flex items-center gap-2 font-medium text-[hsl(var(--foreground)/0.85)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))] cursor-pointer"
+                :checked="allOnPageSelected"
+                @change="toggleSelectAllPage"
+              />
+              <span>全选本页</span>
+              <span v-if="selectedIds.length > 0" class="rounded-full bg-[hsl(var(--primary)/0.14)] px-2 py-0.5 text-[10.5px] font-semibold text-[hsl(var(--primary))]">
+                已选 {{ selectedIds.length }} / {{ items.length }}
+              </span>
+            </label>
+
+            <button
+              v-if="abnormalOnPageCount > 0"
+              type="button"
+              class="rounded-full border border-rose-500/25 bg-rose-500/8 px-2.5 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400 cursor-pointer"
+              @click="selectFailedOnPage"
+            >
+              仅选异常 ({{ abnormalOnPageCount }})
+            </button>
+            <span class="hidden text-[11px] text-[hsl(var(--muted-foreground)/0.75)] sm:inline">按住 Shift 可区间连选 · Esc 清空</span>
+          </div>
+
+          <div class="text-[11px]">
+            第 {{ filters.page }} / {{ totalPages }} 页
+          </div>
+        </div>
+
+        <!-- 独立记录卡片列表（v2.39.13 拍板预设 A：紧凑双行条带卡片 · 约 74px/条 · 一屏 8~9 条） -->
+        <div class="space-y-2">
+          <article
+            v-for="(rec, idx) in items"
+            :key="rec.record_id"
+            class="group relative rounded-xl border bg-[hsl(var(--card))] px-3.5 py-2.5 pl-4.5 shadow-2xs transition-all duration-150"
+            :class="
+              selectedSet.has(rec.record_id)
+                ? 'border-[hsl(var(--primary)/0.6)] bg-[hsl(var(--primary)/0.04)] ring-1 ring-[hsl(var(--primary)/0.22)] shadow-xs'
+                : 'border-[hsl(var(--border)/0.85)] hover:border-[hsl(var(--primary)/0.38)] hover:shadow-sm'
+            "
+          >
+            <!-- 左侧状态指示竖条 -->
+            <div class="absolute inset-y-2.5 left-0 w-1 rounded-r-full transition-opacity" :class="statusRailClass(rec.status)" />
+
+            <!-- 第 1 行：复选框 + 影视图标 + 片名/年份/季集/#TMDB · 存储与来源/分类 + 右侧状态/时间/操作 -->
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
+                  :checked="selectedSet.has(rec.record_id)"
+                  @click="toggleSelectItem(rec.record_id, idx, $event)"
+                />
+
+                <div
+                  class="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg border sm:flex"
+                  :class="
+                    isMovieMedia(rec.media_type)
+                      ? 'border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400'
+                      : 'border-sky-500/20 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                  "
+                >
+                  <Film v-if="isMovieMedia(rec.media_type)" class="h-3.5 w-3.5" />
+                  <Tv v-else class="h-3.5 w-3.5" />
+                </div>
+
+                <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
+                  <h3 class="text-[13.5px] font-semibold tracking-tight text-[hsl(var(--foreground))]">
+                    {{ rec.title }}
+                  </h3>
+                  <span v-if="rec.year" class="text-[11.5px] text-[hsl(var(--muted-foreground))]">({{ rec.year }})</span>
+                  <span
+                    v-if="formatEpisodeTag(rec.season, rec.episode)"
+                    class="rounded-md bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[hsl(var(--primary))]"
+                  >
+                    {{ formatEpisodeTag(rec.season, rec.episode) }}
+                  </span>
+                  <span
+                    v-if="rec.tmdb_id"
+                    class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
+                  >
+                    #{{ rec.tmdb_id }}
+                  </span>
+                  <span class="hidden text-[hsl(var(--muted-foreground)/0.5)] sm:inline">·</span>
+                  <span class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] px-2 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground)/0.88)]">
+                    <Cloud v-if="rec.storage_kind === 'cloud'" class="h-3 w-3 text-sky-500" />
+                    <HardDrive v-else class="h-3 w-3 text-emerald-500" />
+                    {{ rec.storage_label }}
+                  </span>
+                  <span class="hidden text-[11px] text-[hsl(var(--muted-foreground))] sm:inline">
+                    {{ rec.source_label }}<template v-if="rec.category && rec.category !== rec.source_label"> · {{ rec.category }}</template><template v-if="rec.file_size > 0"> · {{ formatBytes(rec.file_size) }}</template>
+                  </span>
+                </div>
+              </div>
+
+              <!-- 右侧：状态徽章（悬停可看正常 TMDB 匹配明细） + 时间 + 紧凑操作组 -->
+              <div class="flex shrink-0 items-center gap-2">
+                <span
+                  class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  :class="[statusPillClass(rec.status), rec.reason ? 'cursor-help' : '']"
+                  :title="rec.reason || statusText(rec.status)"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full" :class="statusDotClass(rec.status)" />
+                  {{ statusText(rec.status) }}
+                </span>
+
+                <span class="hidden items-center gap-1 text-[11px] tabular-nums text-[hsl(var(--muted-foreground))] lg:inline-flex">
+                  <Clock class="h-3 w-3 opacity-65" />
+                  {{ rec.created_at ? formatTime(rec.created_at) : '-' }}
+                </span>
+
+                <div class="hidden shrink-0 items-center gap-1 md:flex">
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-[hsl(var(--foreground)/0.9)] transition hover:border-[hsl(var(--primary)/0.45)] hover:bg-[hsl(var(--primary)/0.08)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                    title="交给 AI 助手诊断整理"
+                    @click="handoffToAi(rec)"
+                  >
+                    <Sparkles class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    <span>AI</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-[hsl(var(--foreground)/0.9)] transition hover:border-[hsl(var(--foreground)/0.3)] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                    @click="openManualOrganizeForRecord(rec)"
+                  >
+                    <Wand2 class="h-3 w-3" />
+                    <span>重整</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-rose-500 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 cursor-pointer"
+                    @click="openDeleteForIds([rec.record_id], rec.title)"
+                  >
+                    <Trash2 class="h-3 w-3" />
+                    <span>删除</span>
+                  </button>
+                </div>
+
+                <!-- 移动端更多菜单 -->
+                <div class="relative shrink-0 md:hidden" data-record-menu>
+                  <button
+                    type="button"
+                    class="rounded-lg border border-transparent p-1 text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))]"
+                    @click.stop="openMenuId = openMenuId === rec.record_id ? null : rec.record_id"
+                  >
+                    <MoreVertical class="h-4 w-4" />
+                  </button>
+                  <div
+                    v-if="openMenuId === rec.record_id"
+                    class="absolute right-0 top-8 z-20 w-40 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1.5 shadow-xl text-xs"
+                  >
+                    <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[hsl(var(--accent))]" @click="handoffToAi(rec)">
+                      <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                      AI 助手整理
+                    </button>
+                    <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[hsl(var(--accent))]" @click="openManualOrganizeForRecord(rec)">
+                      <Wand2 class="h-3.5 w-3.5" />
+                      重新整理
+                    </button>
+                    <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-rose-500 hover:bg-rose-500/10" @click="openDeleteForIds([rec.record_id], rec.title)">
+                      <Trash2 class="h-3.5 w-3.5" />
+                      删除 / 防复活
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 第 2 行：紧凑单行 源 → 新（无多余大框；悬停看完整路径，手机端自动换行） -->
+            <div class="mt-1.5 flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2 pl-6 sm:pl-[54px] text-[11.5px] font-mono">
+              <div class="flex min-w-0 items-center gap-1.5 sm:max-w-[44%]">
+                <span class="shrink-0 rounded bg-[hsl(var(--muted))] px-1.5 py-0.2 font-sans text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                  源
+                </span>
+                <span
+                  class="truncate text-[hsl(var(--muted-foreground))]"
+                  :title="rec.origin_path || rec.origin_name"
+                >
+                  {{ rec.origin_path || rec.origin_name || '-' }}
+                </span>
+              </div>
+              <span class="hidden shrink-0 font-sans text-[hsl(var(--muted-foreground)/0.65)] sm:inline">→</span>
+              <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                <span
+                  class="shrink-0 rounded px-1.5 py-0.2 font-sans text-[10px] font-medium"
+                  :class="
+                    rec.status === 'success'
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                  "
+                >
+                  新
+                </span>
+                <span
+                  class="truncate font-medium text-[hsl(var(--foreground)/0.92)]"
+                  :title="rec.target_path || '-'"
+                >
+                  {{ rec.target_path || '-' }}
+                </span>
+              </div>
+            </div>
+
+            <!-- 异常提示：仅待确认 / 失败自动展开柔和一行原因；正常成功项完全静默降噪（悬停状态徽章查看） -->
+            <div
+              v-if="rec.reason && (rec.status === 'needs_confirm' || rec.status === 'failed')"
+              class="mt-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] sm:ml-[54px]"
+              :class="
+                rec.status === 'needs_confirm'
+                  ? 'border-rose-500/25 bg-rose-500/8 text-rose-700 dark:text-rose-300'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              "
+            >
+              <AlertCircle class="h-3.5 w-3.5 shrink-0" />
+              <span class="truncate" :title="rec.reason">{{ rec.reason }}</span>
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- Pagination -->
+      <div
+        v-if="total > 0"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--card)/0.75)] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))]"
+      >
+        <div class="flex items-center gap-2.5">
+          <span>共 {{ total }} {{ filters.group_by === 'work' ? '部作品' : '条记录' }}</span>
+          <select
+            v-model.number="filters.page_size"
+            class="h-7.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-xs"
+            @change="setFilterAndReload('page_size', filters.page_size)"
+          >
+            <option :value="20">20 / 页</option>
+            <option :value="30">30 / 页</option>
+            <option :value="50">50 / 页</option>
+            <option :value="100">100 / 页</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-2">
+          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="filters.page <= 1" @click="filters.page--; loadRecords()">
+            <ChevronLeft class="h-3.5 w-3.5" />
+          </Button>
+          <span class="min-w-[54px] text-center font-medium text-[hsl(var(--foreground))]">{{ filters.page }} / {{ totalPages }}</span>
+          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="filters.page >= totalPages" @click="filters.page++; loadRecords()">
+            <ChevronRight class="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部悬浮批量操作栏 -->
+    <div
+      v-if="selectedIds.length > 0"
+      class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6"
+    >
+      <span class="text-xs font-semibold text-[hsl(var(--foreground))]">已选 {{ selectedIds.length }} 项</span>
+      <Button
+        size="sm"
+        variant="outline"
+        class="h-7 rounded-full text-xs"
+        @click="openBatchManualOrganize(items.filter((r) => selectedSet.has(r.record_id)))"
+      >
+        <Wand2 class="mr-1 h-3.5 w-3.5" />
+        批量重整
+      </Button>
+      <Button
+        size="sm"
+        variant="destructive"
+        class="h-7 rounded-full text-xs"
+        @click="openDeleteForIds(selectedIds, `${selectedIds.length} 条记录`)"
+      >
+        <Trash2 class="mr-1 h-3.5 w-3.5" />
+        批量三档删除
+      </Button>
+      <button
+        type="button"
+        class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+        title="清空选择 (Esc)"
+        @click="selectedIds = []"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!-- 全站复用：手动整理抽屉 + 三档防复活删除弹窗 -->
+    <ManualOrganizeDrawer v-model:open="organizeDrawerOpen" :context="organizeContext" @applied="loadRecords" />
+    <ThoroughDeleteDialog v-model:open="deleteDialogOpen" :target="deleteTarget" @deleted="loadRecords" />
+  </div>
+</template>

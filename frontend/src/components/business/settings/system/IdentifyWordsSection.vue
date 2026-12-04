@@ -1,30 +1,65 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Badge } from '@/components/ui/badge'
 import {
-  Plus, Save, Trash2, ArrowUp, ArrowDown, Sparkles, ScanSearch, Info, Loader2, RefreshCw,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  ScanSearch,
+  Sparkles,
+  Trash2,
 } from 'lucide-vue-next'
-import { fetchGlobalIdentifyWords, updateGlobalIdentifyWords } from '@/api/monitorOrganize'
-import type { GlobalIdentifyWordRule, GlobalIdentifyWordRuleType } from '@/types/monitorOrganize'
+import { fetchGlobalIdentifyWords, testIdentify, updateGlobalIdentifyWords } from '@/api/monitorOrganize'
 import { useToast } from '@/composables/useToast'
+import { extractErrorMessage } from '@/lib/driveAuth'
+import type { GlobalIdentifyWordRule, GlobalIdentifyWordRuleType, IdentifyTestResult } from '@/types/monitorOrganize'
 
-const router = useRouter()
 const { toast } = useToast()
 
 const loading = ref(false)
 const saving = ref(false)
 const rules = ref<GlobalIdentifyWordRule[]>([])
+const savedSnapshot = ref('')
+const activeCategory = ref<'all' | GlobalIdentifyWordRuleType>('all')
+const showSyntaxHelp = ref(false)
 
-const RULE_TYPE_OPTIONS: { value: GlobalIdentifyWordRuleType; label: string; hint: string }[] = [
-  { value: 'ignore', label: '屏蔽词', hint: '删除文件名/父目录中的广告或推广字样（支持正则）' },
-  { value: 'replace', label: '文本替换', hint: '把简称/别称替换为 TMDB 标准片名' },
-  { value: 'regex_replace', label: '正则替换', hint: '用正则表达式清洗复杂前缀或后缀' },
-  { value: 'tmdb_bind', label: '直绑 TMDB', hint: '命中关键词直接锁定 TMDB ID 与季号，跳过搜索与 AI' },
-  { value: 'ep_offset', label: '集号偏移', hint: '命中关键词后自动给集号加上正/负偏移量' },
+// 内嵌「片名试认」实时沙盒
+const sandbox = reactive({
+  parent_dir: '厚毁/油期-',
+  filename: '11.26上 抢鲜版.mp4',
+  use_tmdb: true,
+  ai_enabled: false,
+})
+const testingSandbox = ref(false)
+const sandboxResult = ref<IdentifyTestResult | null>(null)
+
+const RULE_TYPE_OPTIONS: { value: GlobalIdentifyWordRuleType; label: string; short: string; hint: string }[] = [
+  { value: 'ignore', label: '屏蔽词', short: '去广告/干扰词', hint: '删除文件名或目录中的广告、推广、压制组字样（支持正则）' },
+  { value: 'replace', label: '片名替换', short: '简称/谐音→正名', hint: '把防和谐谐音（如 厚毁/油期-）或简称替换为标准中文片名' },
+  { value: 'regex_replace', label: '正则替换', short: '复杂前缀清洗', hint: '使用正则表达式批量清洗或改写复杂片段' },
+  { value: 'tmdb_bind', label: '直绑 TMDB', short: '固定片名→TMDB ID', hint: '命中关键词直接锁定 TMDB ID 与季号，跳过搜索与 AI，0 Token' },
+  { value: 'ep_offset', label: '集号偏移', short: '绝对集号±校正', hint: '命中关键词后自动为集号加/减固定偏移量' },
 ]
+
+const isDirty = computed(() => JSON.stringify(rules.value) !== savedSnapshot.value)
+
+function countByType(t: 'all' | GlobalIdentifyWordRuleType): number {
+  if (t === 'all') return rules.value.length
+  return rules.value.filter((r) => r.rule_type === t).length
+}
+
+const filteredRuleEntries = computed(() =>
+  rules.value
+    .map((rule, idx) => ({ rule, idx }))
+    .filter((entry) => activeCategory.value === 'all' || entry.rule.rule_type === activeCategory.value),
+)
 
 function makeId() {
   return `iw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -46,18 +81,22 @@ async function loadRules() {
       episode_offset: Number(item.episode_offset || 0),
       note: item.note || '',
     }))
+    savedSnapshot.value = JSON.stringify(rules.value)
   } catch (e: any) {
-    toast.error(e?.response?.data?.message || e?.message || '加载全局自定义识别词失败')
+    toast.error(extractErrorMessage(e, '加载片名纠正规则失败'))
   } finally {
     loading.value = false
   }
 }
 
 function addRule(preset?: Partial<GlobalIdentifyWordRule>) {
+  const targetType: GlobalIdentifyWordRuleType =
+    preset?.rule_type || (activeCategory.value === 'all' ? 'replace' : activeCategory.value)
+  const newId = makeId()
   rules.value.push({
-    id: makeId(),
+    id: newId,
     enabled: true,
-    rule_type: preset?.rule_type || 'replace',
+    rule_type: targetType,
     pattern: preset?.pattern || '',
     replacement: preset?.replacement || '',
     tmdb_id: preset?.tmdb_id ?? null,
@@ -66,10 +105,17 @@ function addRule(preset?: Partial<GlobalIdentifyWordRule>) {
     episode_offset: preset?.episode_offset ?? 0,
     note: preset?.note || '',
   })
+  nextTick(() => {
+    const el = document.getElementById(`iw-rule-${newId}`)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  })
 }
 
 function addPreset(type: 'ad_brackets' | 'variety_bind' | 'alias_replace' | 'ep_offset') {
   if (type === 'ad_brackets') {
+    activeCategory.value = 'regex_replace'
     addRule({
       rule_type: 'regex_replace',
       pattern: '【[^】]{1,40}】',
@@ -77,27 +123,30 @@ function addPreset(type: 'ad_brackets' | 'variety_bind' | 'alias_replace' | 'ep_
       note: '屏蔽【无水印】【加群】等中文方括号推广前缀',
     })
   } else if (type === 'variety_bind') {
+    activeCategory.value = 'tmdb_bind'
     addRule({
       rule_type: 'tmdb_bind',
-      pattern: '奔跑吧茶马古道篇',
+      pattern: '厚毁/油期-',
       tmdb_id: null,
       media_type: 'tv',
       season: 1,
-      note: '示例：填入该综艺真实 TMDB ID 后命中即锁定，跳过搜索与 AI',
+      note: '谐音目录直绑 TMDB ID（填入真实 ID 后命中即秒认）',
     })
   } else if (type === 'alias_replace') {
+    activeCategory.value = 'replace'
     addRule({
       rule_type: 'replace',
       pattern: '花少6',
       replacement: '花儿与少年 S06',
-      note: '示例：将综艺简称替换为标准片名 + 季号',
+      note: '将简称替换为标准片名 + 季号',
     })
   } else if (type === 'ep_offset') {
+    activeCategory.value = 'ep_offset'
     addRule({
       rule_type: 'ep_offset',
       pattern: '某长篇番剧',
       episode_offset: -12,
-      note: '示例：命中后将绝对集号统一减去 12',
+      note: '命中后将绝对集号统一减去 12',
     })
   }
 }
@@ -151,11 +200,36 @@ async function handleSave() {
       media_type: item.media_type || 'auto',
       episode_offset: Number(item.episode_offset || 0),
     }))
-    toast.success(`已保存 ${rules.value.length} 条全局自定义识别词（即时对监控整理、识别测试与媒体库修复生效）`)
+    savedSnapshot.value = JSON.stringify(rules.value)
+    toast.success(`已保存 ${rules.value.length} 条片名纠正规则（追剧转存与监控整理已同步生效）`)
   } catch (e: any) {
-    toast.error(e?.response?.data?.message || e?.message || '保存失败，请检查正则语法或字段值')
+    toast.error(extractErrorMessage(e, '保存失败，请检查正则语法或字段值'))
   } finally {
     saving.value = false
+  }
+}
+
+async function runSandboxTest() {
+  if (!sandbox.filename.trim()) {
+    toast.info('请输入测试文件名')
+    return
+  }
+  if (isDirty.value) {
+    toast.info('提示：您有未保存的规则修改，建议先点击「保存规则」再试认以验证最新效果')
+  }
+  testingSandbox.value = true
+  try {
+    sandboxResult.value = await testIdentify({
+      filename: sandbox.filename.trim(),
+      parent_dir: sandbox.parent_dir.trim(),
+      media_type: 'auto',
+      use_tmdb: sandbox.use_tmdb,
+      ai_enabled: sandbox.ai_enabled,
+    })
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '片名试认失败'))
+  } finally {
+    testingSandbox.value = false
   }
 }
 
@@ -164,24 +238,22 @@ onMounted(() => void loadRules())
 
 <template>
   <div class="space-y-4">
-    <!-- 识别流水线说明卡 -->
-    <div class="glass-panel p-4 space-y-2.5">
+    <!-- 顶部操作栏 -->
+    <div class="glass-panel p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <Sparkles class="h-4 w-4 text-[hsl(var(--primary))]" />
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全局自定义识别词（综艺与不规范文件名增强）</h3>
+          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全站片名纠正（追剧转存 · 监控整理 · 媒体库修复共享）</h3>
           <Badge variant="outline" class="text-[10px]">共 {{ rules.length }} 条</Badge>
+          <span
+            v-if="isDirty"
+            class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+          >
+            <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
+            有未保存修改
+          </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            class="h-8 gap-1 text-xs"
-            @click="router.push('/tasks/monitor-organize?tab=identify')"
-          >
-            <ScanSearch class="h-3.5 w-3.5" />
-            去识别测试验证
-          </Button>
           <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="loading" @click="loadRules">
             <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
             刷新
@@ -194,205 +266,333 @@ onMounted(() => void loadRules())
         </div>
       </div>
 
-      <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5">
-        <div class="flex items-start gap-1.5">
-          <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]" />
-          <div>
-            <strong class="text-[hsl(var(--foreground))]">完整 5 层识别顺序（前一层命中就不消耗后面的 AI Token）：</strong>
-            <span class="ml-1">
-              ① 目录/文件名含 <code class="rounded bg-[hsl(var(--muted))] px-1">{tmdb-12345}</code> 强锁定 →
-              ② <strong>本页全局自定义识别词</strong>（同时作用于父目录与文件名，按从上到下顺序执行） →
-              ③ 规则解析 + TMDB 搜索 + 90 天缓存（自动支持父目录 <code class="rounded bg-[hsl(var(--muted))] px-1">(2026)/Season 1</code> 继承与 <code class="rounded bg-[hsl(var(--muted))] px-1">26—老猫.iso</code> 行首短集号） →
-              ④ 同目录多数投票上下文继承（无片名加更/纯享自动归入同目录综艺） →
-              ⑤ AI 兜底（自动附带同目录兄弟文件名做参考）。
-            </span>
+      <!-- 快捷模板 + 可折叠语法速查 -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-xs text-[hsl(var(--muted-foreground))]">一键新增：</span>
+          <Button variant="outline" size="sm" class="h-7 text-xs" @click="addRule({ rule_type: 'ignore' })">
+            <Plus class="mr-1 h-3 w-3" /> 屏蔽广告词
+          </Button>
+          <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('alias_replace')">
+            <Plus class="mr-1 h-3 w-3" /> 简称/谐音替换
+          </Button>
+          <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('ad_brackets')">
+            <Plus class="mr-1 h-3 w-3" /> 去【广告】正则
+          </Button>
+          <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('variety_bind')">
+            <Plus class="mr-1 h-3 w-3" /> 目录直绑 TMDB
+          </Button>
+          <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('ep_offset')">
+            <Plus class="mr-1 h-3 w-3" /> 集号偏移
+          </Button>
+        </div>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 text-xs text-[hsl(var(--primary))] hover:underline cursor-pointer"
+          @click="showSyntaxHelp = !showSyntaxHelp"
+        >
+          <span>识别顺序与语法速查</span>
+          <ChevronDown class="h-3.5 w-3.5 transition-transform" :class="showSyntaxHelp ? 'rotate-180' : ''" />
+        </button>
+      </div>
+
+      <div
+        v-if="showSyntaxHelp"
+        class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5"
+      >
+        <div>
+          <strong class="text-[hsl(var(--foreground))]">全站 5 层识别流水线（前层命中即跳过后续，省 AI Token）：</strong>
+          ① 既有 <code class="rounded bg-[hsl(var(--muted))] px-1">tvshow.nfo</code> 或 <code class="rounded bg-[hsl(var(--muted))] px-1">{tmdb-12345}</code> 目录硬锁 →
+          ② <strong>本页片名纠正规则</strong>（同时作用于父目录与文件名，追剧与整理共享） →
+          ③ 智能解析 + 繁简/别名/中文季/跨季折算 + TMDB 90 天缓存 →
+          ④ 同目录 ≥2/3 多数投票继承（自动跳过合集/杂盘目录） →
+          ⑤ AI 兜底（含中文谐音反推与单轮熔断）。
+        </div>
+      </div>
+    </div>
+
+    <!-- Master-Detail 两栏规则管理器（手机端顶部横向胶囊防遮挡，桌面端左侧分组） -->
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+      <!-- 分类切换 + 计数 -->
+      <aside class="glass-panel lg:col-span-3 self-start p-2.5 flex gap-1.5 overflow-x-auto lg:flex-col lg:overflow-visible">
+        <div class="hidden px-2 pb-1 text-[11px] font-semibold tracking-wide text-[hsl(var(--muted-foreground))] lg:block">
+          规则分类
+        </div>
+        <button
+          type="button"
+          class="flex shrink-0 items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer lg:w-full lg:py-2.5"
+          :class="
+            activeCategory === 'all'
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] font-semibold text-[hsl(var(--foreground))] shadow-xs'
+              : 'border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.45)] hover:bg-[hsl(var(--accent)/0.55)] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="activeCategory = 'all'"
+        >
+          <span class="whitespace-nowrap">全部</span>
+          <Badge variant="outline" class="text-[10px]">{{ countByType('all') }}</Badge>
+        </button>
+
+        <button
+          v-for="opt in RULE_TYPE_OPTIONS"
+          :key="opt.value"
+          type="button"
+          class="flex shrink-0 items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer lg:w-full lg:py-2.5"
+          :class="
+            activeCategory === opt.value
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--foreground))] shadow-xs'
+              : 'border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.45)] hover:bg-[hsl(var(--accent)/0.55)] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="activeCategory = opt.value"
+        >
+          <div class="min-w-0">
+            <div class="whitespace-nowrap font-medium">{{ opt.label }}</div>
+            <div class="hidden truncate text-[10px] opacity-75 lg:block">{{ opt.short }}</div>
           </div>
+          <Badge variant="outline" class="shrink-0 text-[10px]">{{ countByType(opt.value) }}</Badge>
+        </button>
+      </aside>
+
+      <!-- 右栏：当前分类规则卡片 -->
+      <section class="lg:col-span-9 space-y-2.5">
+        <div
+          v-if="loading && !rules.length"
+          class="glass-panel flex items-center justify-center py-12 text-xs text-[hsl(var(--muted-foreground))]"
+        >
+          <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+          加载片名纠正规则中...
+        </div>
+
+        <div
+          v-else-if="!filteredRuleEntries.length"
+          class="glass-panel flex flex-col items-center justify-center gap-2 py-10 text-center"
+        >
+          <p class="text-sm font-medium text-[hsl(var(--foreground))]">
+            {{ activeCategory === 'all' ? '还没有配置片名纠正规则' : '当前分类暂无规则' }}
+          </p>
+          <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
+            遇到防和谐谐音目录（如「厚毁/油期-」）、综艺简称、固定错配或番剧绝对集号偏移时，添加一条规则全站自动生效。
+          </p>
+          <Button size="sm" class="mt-1 h-8 gap-1 text-xs" @click="addRule()">
+            <Plus class="h-3.5 w-3.5" />
+            在此分类新增规则
+          </Button>
+        </div>
+
+        <template v-else>
+          <div
+            v-for="{ rule, idx } in filteredRuleEntries"
+            :id="`iw-rule-${rule.id}`"
+            :key="rule.id"
+            class="glass-panel p-3.5 space-y-2.5 transition-opacity"
+            :class="rule.enabled ? '' : 'opacity-60'"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
+                <input v-model="rule.enabled" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))]" />
+                <span>#{{ idx + 1 }}</span>
+              </label>
+
+              <select
+                v-model="rule.rule_type"
+                class="h-8 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
+              >
+                <option v-for="opt in RULE_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+
+              <Input
+                v-model="rule.pattern"
+                class="h-8 min-w-[180px] flex-1 text-xs font-mono"
+                :placeholder="rule.rule_type === 'regex_replace' ? '正则表达式，如 【[^】]+】' : '匹配关键词（同时检查父目录与文件名）'"
+              />
+
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="icon-action h-7 w-7"
+                  title="上移"
+                  :disabled="idx === 0"
+                  @click="moveRule(idx, -1)"
+                >
+                  <ArrowUp class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-action h-7 w-7"
+                  title="下移"
+                  :disabled="idx === rules.length - 1"
+                  @click="moveRule(idx, 1)"
+                >
+                  <ArrowDown class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-action h-7 w-7 text-red-500 hover:bg-red-500/10"
+                  title="删除规则"
+                  @click="removeRule(idx)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <template v-if="rule.rule_type === 'replace' || rule.rule_type === 'regex_replace'">
+                <div class="sm:col-span-6">
+                  <Input
+                    v-model="rule.replacement"
+                    class="h-8 text-xs font-mono"
+                    placeholder="替换为（留空表示删除命中片段）"
+                  />
+                </div>
+                <div class="sm:col-span-6">
+                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
+                </div>
+              </template>
+
+              <template v-else-if="rule.rule_type === 'tmdb_bind'">
+                <div class="sm:col-span-3">
+                  <Input
+                    :model-value="rule.tmdb_id ?? ''"
+                    type="number"
+                    min="1"
+                    class="h-8 text-xs font-mono"
+                    placeholder="TMDB ID（必填）"
+                    @update:model-value="rule.tmdb_id = $event ? Number($event) : null"
+                  />
+                </div>
+                <div class="sm:col-span-2">
+                  <select
+                    v-model="rule.media_type"
+                    class="h-8 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="tv">剧集 / 综艺</option>
+                    <option value="movie">电影</option>
+                    <option value="auto">自动</option>
+                  </select>
+                </div>
+                <div class="sm:col-span-2">
+                  <Input
+                    :model-value="rule.season ?? ''"
+                    type="number"
+                    min="0"
+                    class="h-8 text-xs font-mono"
+                    placeholder="锁定季号"
+                    @update:model-value="rule.season = $event !== '' && $event != null ? Number($event) : null"
+                  />
+                </div>
+                <div class="sm:col-span-5">
+                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：谐音目录直绑）" />
+                </div>
+              </template>
+
+              <template v-else-if="rule.rule_type === 'ep_offset'">
+                <div class="sm:col-span-4">
+                  <Input
+                    :model-value="rule.episode_offset || ''"
+                    type="number"
+                    class="h-8 text-xs font-mono"
+                    placeholder="偏移量（如 -12 或 +24）"
+                    @update:model-value="rule.episode_offset = $event !== '' && $event != null ? Number($event) : 0"
+                  />
+                </div>
+                <div class="sm:col-span-8">
+                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="sm:col-span-12">
+                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：去除推广字样）" />
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between pt-1">
+            <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" @click="addRule()">
+              <Plus class="h-3.5 w-3.5" />
+              新增一条规则
+            </Button>
+            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="saving" @click="handleSave">
+              <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
+              <Save v-else class="h-3.5 w-3.5" />
+              保存全部更改
+            </Button>
+          </div>
+        </template>
+      </section>
+    </div>
+
+    <!-- 内嵌「片名试认」实时沙盒 -->
+    <div class="glass-panel p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <ScanSearch class="h-4 w-4 text-[hsl(var(--primary))]" />
+          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">片名试认（改完规则直接在这里测）</h4>
+        </div>
+        <div class="flex items-center gap-3 text-xs text-[hsl(var(--muted-foreground))]">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="sandbox.use_tmdb" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+            <span>查 TMDB</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="sandbox.ai_enabled" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+            <span>允许 AI 兜底</span>
+          </label>
         </div>
       </div>
 
-      <!-- 快捷模板按钮 -->
-      <div class="flex flex-wrap items-center gap-2 pt-1">
-        <span class="text-xs text-[hsl(var(--muted-foreground))]">快捷添加：</span>
-        <Button variant="outline" size="sm" class="h-7 text-xs" @click="addRule({ rule_type: 'ignore' })">
-          <Plus class="mr-1 h-3 w-3" /> 屏蔽词
-        </Button>
-        <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('alias_replace')">
-          <Plus class="mr-1 h-3 w-3" /> 简称替换示例
-        </Button>
-        <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('ad_brackets')">
-          <Plus class="mr-1 h-3 w-3" /> 去【广告】正则
-        </Button>
-        <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('variety_bind')">
-          <Plus class="mr-1 h-3 w-3" /> 综艺直绑 TMDB
-        </Button>
-        <Button variant="outline" size="sm" class="h-7 text-xs" @click="addPreset('ep_offset')">
-          <Plus class="mr-1 h-3 w-3" /> 集号偏移
-        </Button>
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+        <div class="sm:col-span-4">
+          <Input v-model="sandbox.parent_dir" class="h-9 text-xs font-mono" placeholder="所在目录（可选，如 庆余年 第二季）" />
+        </div>
+        <div class="sm:col-span-6">
+          <Input
+            v-model="sandbox.filename"
+            class="h-9 text-xs font-mono"
+            placeholder="测试文件名（如 05.mkv / 11.26上 抢鲜版.mp4）"
+            @keyup.enter="runSandboxTest"
+          />
+        </div>
+        <div class="sm:col-span-2">
+          <Button size="sm" class="h-9 w-full gap-1 text-xs" :disabled="testingSandbox" @click="runSandboxTest">
+            <Loader2 v-if="testingSandbox" class="h-3.5 w-3.5 animate-spin" />
+            <Play v-else class="h-3.5 w-3.5" />
+            立即试认
+          </Button>
+        </div>
       </div>
-    </div>
 
-    <!-- 规则列表 -->
-    <div v-if="loading && !rules.length" class="glass-panel flex items-center justify-center py-12 text-xs text-[hsl(var(--muted-foreground))]">
-      <Loader2 class="mr-2 h-4 w-4 animate-spin" />
-      加载自定义识别词中...
-    </div>
-
-    <div
-      v-else-if="!rules.length"
-      class="glass-panel flex flex-col items-center justify-center gap-2 py-12 text-center"
-    >
-      <p class="text-sm font-medium text-[hsl(var(--foreground))]">还没有配置全局自定义识别词</p>
-      <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
-        遇到综艺别名、奇怪前缀、固定错配到旧剧集或需要绝对集号偏移时，点击上方快捷按钮添加规则即可全局生效。
-      </p>
-      <Button size="sm" class="mt-2 h-8 gap-1 text-xs" @click="addRule({ rule_type: 'tmdb_bind' })">
-        <Plus class="h-3.5 w-3.5" />
-        新增第一条规则
-      </Button>
-    </div>
-
-    <div v-else class="space-y-2.5">
       <div
-        v-for="(rule, idx) in rules"
-        :key="rule.id"
-        class="glass-panel p-3.5 space-y-2.5 transition-opacity"
-        :class="rule.enabled ? '' : 'opacity-60'"
+        v-if="sandboxResult"
+        class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-3 text-xs space-y-1.5"
       >
         <div class="flex flex-wrap items-center gap-2">
-          <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
-            <input v-model="rule.enabled" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))]" />
-            <span>#{{ idx + 1 }}</span>
-          </label>
-
-          <select
-            v-model="rule.rule_type"
-            class="h-8 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
-          >
-            <option v-for="opt in RULE_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </option>
-          </select>
-
-          <Input
-            v-model="rule.pattern"
-            class="h-8 min-w-[180px] flex-1 text-xs font-mono"
-            :placeholder="rule.rule_type === 'regex_replace' ? '正则表达式，如 【[^】]+】' : '匹配关键词/正则（作用于父目录与文件名）'"
-          />
-
-          <div class="flex items-center gap-1">
-            <button
-              type="button"
-              class="icon-action h-7 w-7"
-              title="上移"
-              :disabled="idx === 0"
-              @click="moveRule(idx, -1)"
-            >
-              <ArrowUp class="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              class="icon-action h-7 w-7"
-              title="下移"
-              :disabled="idx === rules.length - 1"
-              @click="moveRule(idx, 1)"
-            >
-              <ArrowDown class="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              class="icon-action h-7 w-7 text-red-500 hover:bg-red-500/10"
-              title="删除规则"
-              @click="removeRule(idx)"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-            </button>
-          </div>
+          <Badge :variant="sandboxResult.needs_confirm ? 'destructive' : 'default'" class="text-[10px]">
+            {{ sandboxResult.needs_confirm ? '需人工确认' : '可直接入库' }}
+          </Badge>
+          <span class="font-semibold text-[hsl(var(--foreground))]">
+            {{ sandboxResult.title || '未识别片名' }}
+            <span v-if="sandboxResult.year" class="font-normal text-[hsl(var(--muted-foreground))]">({{ sandboxResult.year }})</span>
+          </span>
+          <span v-if="sandboxResult.tmdb_id" class="font-mono text-[11px] text-[hsl(var(--primary))]">
+            TMDB #{{ sandboxResult.tmdb_id }}
+          </span>
+          <span v-if="sandboxResult.season !== null || sandboxResult.episode !== null" class="font-mono text-[11px]">
+            S{{ String(sandboxResult.season ?? 0).padStart(2, '0') }}E{{ String(sandboxResult.episode ?? 0).padStart(2, '0') }}
+          </span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            阶段：{{ sandboxResult.stage || 'rule' }} · 置信度 {{ Math.round((sandboxResult.confidence || 0) * 100) }}%
+          </span>
         </div>
-
-        <!-- 按类型渲染对应目标字段 -->
-        <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
-          <template v-if="rule.rule_type === 'replace' || rule.rule_type === 'regex_replace'">
-            <div class="sm:col-span-6">
-              <Input
-                v-model="rule.replacement"
-                class="h-8 text-xs font-mono"
-                placeholder="替换为（留空表示删除命中片段）"
-              />
-            </div>
-            <div class="sm:col-span-6">
-              <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
-            </div>
-          </template>
-
-          <template v-else-if="rule.rule_type === 'tmdb_bind'">
-            <div class="sm:col-span-3">
-              <Input
-                :model-value="rule.tmdb_id ?? ''"
-                type="number"
-                min="1"
-                class="h-8 text-xs font-mono"
-                placeholder="TMDB ID（必填）"
-                @update:model-value="rule.tmdb_id = $event ? Number($event) : null"
-              />
-            </div>
-            <div class="sm:col-span-2">
-              <select
-                v-model="rule.media_type"
-                class="h-8 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-              >
-                <option value="tv">剧集 / 综艺 (tv)</option>
-                <option value="movie">电影 (movie)</option>
-                <option value="auto">自动 (auto)</option>
-              </select>
-            </div>
-            <div class="sm:col-span-2">
-              <Input
-                :model-value="rule.season ?? ''"
-                type="number"
-                min="0"
-                class="h-8 text-xs font-mono"
-                placeholder="锁定季号（可选）"
-                @update:model-value="rule.season = $event !== '' && $event != null ? Number($event) : null"
-              />
-            </div>
-            <div class="sm:col-span-5">
-              <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：综艺别名直绑）" />
-            </div>
-          </template>
-
-          <template v-else-if="rule.rule_type === 'ep_offset'">
-            <div class="sm:col-span-4">
-              <Input
-                :model-value="rule.episode_offset || ''"
-                type="number"
-                class="h-8 text-xs font-mono"
-                placeholder="集号偏移量（如 -12 或 +24）"
-                @update:model-value="rule.episode_offset = $event !== '' && $event != null ? Number($event) : 0"
-              />
-            </div>
-            <div class="sm:col-span-8">
-              <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
-            </div>
-          </template>
-
-          <template v-else>
-            <div class="sm:col-span-12">
-              <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：去除推广字样）" />
-            </div>
-          </template>
+        <div v-if="sandboxResult.folder_name || sandboxResult.file_name" class="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+          输出预览：{{ [sandboxResult.folder_name, sandboxResult.file_name].filter(Boolean).join(' / ') }}
         </div>
-      </div>
-
-      <div class="flex items-center justify-between pt-1">
-        <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" @click="addRule()">
-          <Plus class="h-3.5 w-3.5" />
-          新增一条规则
-        </Button>
-        <Button size="sm" class="h-8 gap-1 text-xs" :disabled="saving" @click="handleSave">
-          <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
-          <Save v-else class="h-3.5 w-3.5" />
-          保存全部更改
-        </Button>
+        <div v-if="sandboxResult.reason" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          说明：{{ sandboxResult.reason }}
+        </div>
       </div>
     </div>
   </div>

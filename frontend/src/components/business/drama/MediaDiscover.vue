@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Search, Plus, Pencil, Film, Loader2, Star, Check, SlidersHorizontal, RotateCcw } from 'lucide-vue-next'
+import { Search, Plus, Pencil, Film, Loader2, Star, Check, SlidersHorizontal, RotateCcw, Cloud, ExternalLink, X, EyeOff } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { useMediaDiscoverQuery, useDoubanListQuery, useTmdbDiscoverQuery, useTmdbSearchQuery } from '@/hooks/queries/media'
+import { fetchLibraryStatusIndex, type LibraryStatusEntry } from '@/api/organizeHub'
+import { fetchTaskSuggestions } from '@/api/resourceSearch'
 import { useToast } from '@/composables/useToast'
 import { resolveDoubanDramaPreset } from '@/utils/dramaTmdbMatcher'
+import { detectDriveTypeByUrl, getDriveTypeLabel } from '@/utils/driveType'
 import type { DramaTaskPreset } from '@/types/dramaLauncher'
 import type { DoubanCategory, DoubanListItem, TMDBBrief } from '@/types/media'
+import type { TaskSuggestionItem } from '@/types/resourceSearch'
 
 const emit = defineEmits<{
   'add-task': [payload: DramaTaskPreset]
@@ -360,6 +364,145 @@ function handleAddFromTmdb(item: TMDBBrief) {
   })
 }
 
+// v2.39.13: 已入库交叉核对（绿色已入库对勾 + 隐藏已入库开关 + 详情弹窗原地搜云盘一键追剧）
+const HIDE_LIB_KEY = 'cloudautostrm_discover_hide_in_library'
+const hideInLibrary = ref(false)
+try {
+  hideInLibrary.value = localStorage.getItem(HIDE_LIB_KEY) === '1'
+} catch {
+  // ignore
+}
+watch(hideInLibrary, (val) => {
+  try {
+    localStorage.setItem(HIDE_LIB_KEY, val ? '1' : '0')
+  } catch {
+    // ignore
+  }
+})
+
+const inLibraryMap = ref<Record<string, LibraryStatusEntry>>({})
+async function loadLibraryIndex() {
+  try {
+    const res = await fetchLibraryStatusIndex()
+    inLibraryMap.value = res.in_library || {}
+  } catch {
+    // 非阻断
+  }
+}
+onMounted(() => void loadLibraryIndex())
+
+function getDoubanLibraryEntry(item: DoubanListItem): LibraryStatusEntry | null {
+  const id = Number(item.tmdb?.id) || 0
+  if (!id) return null
+  const mt = String(item.tmdb?.media_type || 'tv').toLowerCase() === 'movie' ? 'movie' : 'tv'
+  return inLibraryMap.value[`${mt}:${id}`] || null
+}
+
+function getTmdbLibraryEntry(item: TMDBBrief): LibraryStatusEntry | null {
+  const id = Number(item.id) || 0
+  if (!id) return null
+  const mt = String(item.media_type || '').toLowerCase() === 'movie' ? 'movie' : 'tv'
+  return inLibraryMap.value[`${mt}:${id}`] || null
+}
+
+function libraryTooltip(entry: LibraryStatusEntry | null): string {
+  if (!entry) return ''
+  return `已在库：${entry.storage_label}${entry.target_dir ? ` · ${entry.target_dir}` : ''}（共 ${entry.item_count} 个文件）`
+}
+
+const visibleDoubanItems = computed(() =>
+  hideInLibrary.value ? doubanItems.value.filter((it) => !getDoubanLibraryEntry(it)) : doubanItems.value,
+)
+const visibleTmdbItems = computed(() =>
+  hideInLibrary.value ? tmdbItems.value.filter((it) => !getTmdbLibraryEntry(it)) : tmdbItems.value,
+)
+
+// 详情弹窗 + 原地搜云盘资源
+interface DetailPreviewItem {
+  title: string
+  year: string
+  rating: string
+  poster: string
+  overview: string
+  media_type: 'movie' | 'tv'
+  tmdb_id: number | null
+  libEntry: LibraryStatusEntry | null
+  tracked: boolean
+  doubanRaw?: DoubanListItem
+  tmdbRaw?: TMDBBrief
+}
+const detailItem = ref<DetailPreviewItem | null>(null)
+const cloudSearching = ref(false)
+const cloudResults = ref<TaskSuggestionItem[]>([])
+const cloudSearchDone = ref(false)
+
+function openDetailFromDouban(item: DoubanListItem) {
+  const mt = String(item.tmdb?.media_type || currentCategory.value?.media_type || 'tv').toLowerCase() === 'movie' ? 'movie' : 'tv'
+  detailItem.value = {
+    title: item.title || '',
+    year: String(item.year || ''),
+    rating: item.rating?.value ? String(item.rating.value) : '',
+    poster: bestDoubanPoster(item),
+    overview: String(item.card_subtitle || ''),
+    media_type: mt,
+    tmdb_id: item.tmdb?.id ? Number(item.tmdb.id) : null,
+    libEntry: getDoubanLibraryEntry(item),
+    tracked: doubanTracked(item),
+    doubanRaw: item,
+  }
+  cloudResults.value = []
+  cloudSearchDone.value = false
+}
+
+function openDetailFromTmdb(item: TMDBBrief) {
+  const mt = String(item.media_type || 'tv').toLowerCase() === 'movie' ? 'movie' : 'tv'
+  detailItem.value = {
+    title: bestTmdbTitle(item),
+    year: tmdbYear(item),
+    rating: item.vote_average ? Number(item.vote_average).toFixed(1) : '',
+    poster: tmdbPoster(item.poster_path),
+    overview: String(item.overview || ''),
+    media_type: mt,
+    tmdb_id: Number(item.id) || null,
+    libEntry: getTmdbLibraryEntry(item),
+    tracked: tmdbTracked(item),
+    tmdbRaw: item,
+  }
+  cloudResults.value = []
+  cloudSearchDone.value = false
+}
+
+async function searchCloudResourcesForDetail() {
+  if (!detailItem.value || cloudSearching.value) return
+  cloudSearching.value = true
+  cloudSearchDone.value = false
+  try {
+    const res = await fetchTaskSuggestions(detailItem.value.title, 20)
+    cloudResults.value = (res.data || []).filter((it) => Boolean(it.shareurl))
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '搜索云盘资源失败')
+    cloudResults.value = []
+  } finally {
+    cloudSearching.value = false
+    cloudSearchDone.value = true
+  }
+}
+
+function launchTaskWithCloudLink(link: TaskSuggestionItem) {
+  const d = detailItem.value
+  if (!d) return
+  detailItem.value = null
+  emit('add-task', {
+    taskname: d.title,
+    tmdb_id: d.tmdb_id,
+    tmdb_media_type: d.media_type,
+    shareurl: link.shareurl,
+    open_tmdb_search: !d.tmdb_id,
+    tmdb_search_query: d.title,
+    tmdb_search_reason: null,
+  })
+}
+
 // Whether an item already has a drama task (for edit vs add button state)
 function doubanTracked(item: DoubanListItem): boolean {
   const id = Number(item.tmdb?.id) || 0
@@ -396,24 +539,34 @@ function tmdbTracked(item: TMDBBrief): boolean {
         </Button>
       </div>
 
-      <!-- Segmented mode toggle -->
-      <div class="mp-tabs self-start sm:self-auto">
-        <button
-          type="button"
-          class="mp-tab"
-          :class="{ 'mp-tab--active': viewMode === 'douban' }"
-          @click="switchToDouban"
+      <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+        <label
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-1.5 text-xs font-medium text-[hsl(var(--foreground))] select-none hover:border-[hsl(var(--primary)/0.45)]"
+          title="勾选后仅浏览尚未入库的新作品"
         >
-          豆瓣榜单
-        </button>
-        <button
-          type="button"
-          class="mp-tab"
-          :class="{ 'mp-tab--active': viewMode === 'tmdb' }"
-          @click="switchToTmdb"
-        >
-          TMDB 榜单
-        </button>
+          <input v-model="hideInLibrary" type="checkbox" class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))]" />
+          <EyeOff class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+          <span>隐藏已入库</span>
+        </label>
+        <!-- Segmented mode toggle -->
+        <div class="mp-tabs">
+          <button
+            type="button"
+            class="mp-tab"
+            :class="{ 'mp-tab--active': viewMode === 'douban' }"
+            @click="switchToDouban"
+          >
+            豆瓣榜单
+          </button>
+          <button
+            type="button"
+            class="mp-tab"
+            :class="{ 'mp-tab--active': viewMode === 'tmdb' }"
+            @click="switchToTmdb"
+          >
+            TMDB 榜单
+          </button>
+        </div>
       </div>
     </div>
 
@@ -460,9 +613,10 @@ function tmdbTracked(item: TMDBBrief): boolean {
       <!-- Douban item poster wall -->
       <div v-else class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         <div
-          v-for="item in doubanItems"
+          v-for="item in visibleDoubanItems"
           :key="item.id"
-          class="mp-poster-card group"
+          class="mp-poster-card group cursor-pointer"
+          @click="openDetailFromDouban(item)"
         >
           <!-- Poster -->
           <div class="relative aspect-[2/3] overflow-hidden bg-[hsl(var(--muted))]">
@@ -486,13 +640,20 @@ function tmdbTracked(item: TMDBBrief): boolean {
               <span>{{ item.rating.value }}</span>
             </div>
 
-            <!-- Tracked check -->
+            <!-- 绿色已入库对勾 vs 蓝色追更中徽标 -->
             <div
-              v-if="doubanTracked(item)"
-              class="absolute top-2 right-2 inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/90 text-white shadow-md"
-              title="已追剧"
+              v-if="getDoubanLibraryEntry(item)"
+              class="absolute top-2 right-2 inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500 text-white shadow-md ring-2 ring-white/80"
+              :title="libraryTooltip(getDoubanLibraryEntry(item))"
             >
-              <Check class="h-3.5 w-3.5" />
+              <Check class="h-3.5 w-3.5 stroke-[3]" />
+            </div>
+            <div
+              v-else-if="doubanTracked(item)"
+              class="absolute top-2 right-2 inline-flex items-center rounded-full bg-sky-500/90 px-2 py-0.5 text-[10px] font-bold text-white shadow-md"
+              title="已有自动追剧任务"
+            >
+              追更中
             </div>
 
             <!-- Poster-bleed frosted glass bar + solid high-contrast CTA -->
@@ -502,11 +663,11 @@ function tmdbTracked(item: TMDBBrief): boolean {
                   type="button"
                   class="glass-cta-solid inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
                   :disabled="resolvingDoubanId === String(item.id || '')"
-                  @click.stop="handleAddFromDouban(item)"
+                  @click.stop="getDoubanLibraryEntry(item) ? openDetailFromDouban(item) : handleAddFromDouban(item)"
                 >
                   <Loader2 v-if="resolvingDoubanId === String(item.id || '')" class="h-3.5 w-3.5 animate-spin" />
-                  <component v-else :is="doubanTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
-                  {{ resolvingDoubanId === String(item.id || '') ? '识别中' : (doubanTracked(item) ? '编辑任务' : '一键追剧') }}
+                  <component v-else :is="getDoubanLibraryEntry(item) ? Check : doubanTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
+                  {{ resolvingDoubanId === String(item.id || '') ? '识别中' : (getDoubanLibraryEntry(item) ? '已在库 · 查看' : doubanTracked(item) ? '编辑任务' : '一键追剧') }}
                 </button>
               </div>
             </div>
@@ -516,7 +677,8 @@ function tmdbTracked(item: TMDBBrief): boolean {
             <p class="truncate text-sm font-semibold text-[hsl(var(--foreground))]" :title="item.title">{{ item.title }}</p>
             <div class="flex items-center justify-between text-xs text-[hsl(var(--muted-foreground))]">
               <span>{{ item.year || '热映中' }}</span>
-              <span v-if="doubanTracked(item)" class="text-[11px] font-medium text-emerald-500">已追剧</span>
+              <span v-if="getDoubanLibraryEntry(item)" class="text-[11px] font-medium text-emerald-500">已入库</span>
+              <span v-else-if="doubanTracked(item)" class="text-[11px] font-medium text-sky-500">追更中</span>
             </div>
           </div>
         </div>
@@ -714,9 +876,10 @@ function tmdbTracked(item: TMDBBrief): boolean {
       <!-- TMDB poster wall -->
       <div v-else class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         <div
-          v-for="item in tmdbItems"
+          v-for="item in visibleTmdbItems"
           :key="item.id ?? bestTmdbTitle(item)"
-          class="mp-poster-card group"
+          class="mp-poster-card group cursor-pointer"
+          @click="openDetailFromTmdb(item)"
         >
           <!-- Poster -->
           <div class="relative aspect-[2/3] overflow-hidden bg-[hsl(var(--muted))]">
@@ -748,13 +911,20 @@ function tmdbTracked(item: TMDBBrief): boolean {
               </span>
             </div>
 
-            <!-- Tracked check -->
+            <!-- 绿色已入库对勾 vs 蓝色追更中 -->
             <div
-              v-if="tmdbTracked(item)"
-              class="absolute top-2 right-2 inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/90 text-white shadow-md"
-              title="已追剧"
+              v-if="getTmdbLibraryEntry(item)"
+              class="absolute top-2 right-2 inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500 text-white shadow-md ring-2 ring-white/80"
+              :title="libraryTooltip(getTmdbLibraryEntry(item))"
             >
-              <Check class="h-3.5 w-3.5" />
+              <Check class="h-3.5 w-3.5 stroke-[3]" />
+            </div>
+            <div
+              v-else-if="tmdbTracked(item)"
+              class="absolute top-2 right-2 inline-flex items-center rounded-full bg-sky-500/90 px-2 py-0.5 text-[10px] font-bold text-white shadow-md"
+              title="已有自动追剧任务"
+            >
+              追更中
             </div>
 
             <!-- Poster-bleed frosted glass bar + solid high-contrast CTA -->
@@ -764,10 +934,10 @@ function tmdbTracked(item: TMDBBrief): boolean {
                   type="button"
                   class="glass-cta-solid inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-60 cursor-pointer"
                   :disabled="item.media_type !== 'movie' && item.media_type !== 'tv'"
-                  @click.stop="handleAddFromTmdb(item)"
+                  @click.stop="getTmdbLibraryEntry(item) ? openDetailFromTmdb(item) : handleAddFromTmdb(item)"
                 >
-                  <component :is="tmdbTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
-                  {{ tmdbTracked(item) ? '编辑任务' : '一键追剧' }}
+                  <component :is="getTmdbLibraryEntry(item) ? Check : tmdbTracked(item) ? Pencil : Plus" class="h-3.5 w-3.5" />
+                  {{ getTmdbLibraryEntry(item) ? '已在库 · 查看' : tmdbTracked(item) ? '编辑任务' : '一键追剧' }}
                 </button>
               </div>
             </div>
@@ -779,7 +949,8 @@ function tmdbTracked(item: TMDBBrief): boolean {
             </p>
             <div class="flex items-center justify-between text-xs text-[hsl(var(--muted-foreground))]">
               <span v-if="tmdbYear(item)">{{ tmdbYear(item) }}</span>
-              <span v-if="tmdbTracked(item)" class="text-[11px] font-medium text-emerald-500">已追剧</span>
+              <span v-if="getTmdbLibraryEntry(item)" class="text-[11px] font-medium text-emerald-500">已入库</span>
+              <span v-else-if="tmdbTracked(item)" class="text-[11px] font-medium text-sky-500">追更中</span>
             </div>
             <p v-if="item.overview" class="mt-1 line-clamp-2 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
               {{ item.overview }}
@@ -807,5 +978,144 @@ function tmdbTracked(item: TMDBBrief): boolean {
         </Button>
       </div>
     </div>
+
+    <!-- v2.39.13: Overseerr / MP v2 风格「影视详情 + 弹窗内直搜云盘资源一键追剧」 -->
+    <Teleport to="body">
+      <div
+        v-if="detailItem"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+        @click.self="detailItem = null"
+      >
+        <div class="relative max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+          <!-- 头部虚化背景 + 详情 -->
+          <div class="relative overflow-hidden border-b border-[hsl(var(--border))] p-5">
+            <img
+              v-if="detailItem.poster"
+              :src="detailItem.poster"
+              alt=""
+              class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-15 blur-xl"
+            />
+            <button
+              type="button"
+              class="absolute right-3 top-3 z-10 rounded-full bg-[hsl(var(--card)/0.8)] p-1.5 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              @click="detailItem = null"
+            >
+              <X class="h-4 w-4" />
+            </button>
+
+            <div class="relative z-10 flex flex-col gap-4 sm:flex-row">
+              <div class="h-40 w-28 shrink-0 overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))] shadow-md">
+                <img v-if="detailItem.poster" :src="detailItem.poster" :alt="detailItem.title" class="h-full w-full object-cover" />
+              </div>
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="flex flex-wrap items-center gap-2 pr-8">
+                  <h3 class="text-lg font-bold text-[hsl(var(--foreground))]">{{ detailItem.title }}</h3>
+                  <span v-if="detailItem.year" class="text-xs text-[hsl(var(--muted-foreground))]">({{ detailItem.year }})</span>
+                  <span v-if="detailItem.rating" class="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-600">
+                    <Star class="h-3 w-3 fill-amber-500 text-amber-500" />
+                    {{ detailItem.rating }}
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 font-medium">
+                    {{ detailItem.media_type === 'movie' ? '电影' : '剧集' }}
+                  </span>
+                  <span v-if="detailItem.tmdb_id" class="rounded-full border border-[hsl(var(--border))] px-2 py-0.5 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+                    TMDB #{{ detailItem.tmdb_id }}
+                  </span>
+                  <span v-if="detailItem.libEntry" class="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-600">
+                    <Check class="h-3 w-3" />
+                    已在库：{{ detailItem.libEntry.storage_label }}（{{ detailItem.libEntry.item_count }} 个文件）
+                  </span>
+                  <span v-else-if="detailItem.tracked" class="rounded-full bg-sky-500/15 px-2.5 py-0.5 font-medium text-sky-600">
+                    追更中
+                  </span>
+                </div>
+                <p v-if="detailItem.overview" class="line-clamp-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ detailItem.overview }}
+                </p>
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <Button size="sm" :disabled="cloudSearching" @click="searchCloudResourcesForDetail">
+                    <Loader2 v-if="cloudSearching" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    <Search v-else class="mr-1.5 h-3.5 w-3.5" />
+                    搜云盘资源（原地选链）
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    @click="
+                      detailItem.tmdbRaw
+                        ? (handleAddFromTmdb(detailItem.tmdbRaw), (detailItem = null))
+                        : detailItem.doubanRaw
+                          ? (handleAddFromDouban(detailItem.doubanRaw), (detailItem = null))
+                          : null
+                    "
+                  >
+                    <Plus class="mr-1.5 h-3.5 w-3.5" />
+                    {{ detailItem.tracked ? '编辑追剧任务' : '直接建追剧任务' }}
+                  </Button>
+                  <Button v-if="detailItem.libEntry" size="sm" variant="ghost" @click="router.push('/organize/records'); detailItem = null">
+                    查看入库记录
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 原地云盘分享链接搜索结果 -->
+          <div class="p-4 space-y-2.5 text-xs">
+            <div v-if="cloudSearching" class="flex items-center justify-center gap-2 py-8 text-[hsl(var(--muted-foreground))]">
+              <Loader2 class="h-4 w-4 animate-spin text-[hsl(var(--primary))]" />
+              正在搜索夸克 / 115 / 天翼等网盘分享资源...
+            </div>
+            <div v-else-if="cloudSearchDone && cloudResults.length === 0" class="rounded-xl border border-dashed border-[hsl(var(--border))] py-6 text-center text-[hsl(var(--muted-foreground))]">
+              暂未搜到可用云盘分享链接，可直接点击上方「直接建追剧任务」开启零链接自动搜源。
+            </div>
+            <div v-else-if="cloudResults.length > 0" class="space-y-2">
+              <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+                <span>共搜到 {{ cloudResults.length }} 条网盘资源 · 点「选此链追剧」直接带入分享链接</span>
+              </div>
+              <div
+                v-for="(res, rIdx) in cloudResults"
+                :key="`${res.shareurl}-${rIdx}`"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 hover:border-[hsl(var(--primary)/0.45)]"
+              >
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex items-center gap-1.5">
+                    <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 text-[10.5px] font-semibold text-sky-600">
+                      <Cloud class="h-3 w-3" />
+                      {{ getDriveTypeLabel(detectDriveTypeByUrl(res.shareurl) || res.drive_type || '') }}
+                    </span>
+                    <span class="truncate font-medium text-[hsl(var(--foreground))]" :title="res.taskname || res.shareurl">
+                      {{ res.taskname || res.shareurl }}
+                    </span>
+                  </div>
+                  <div class="truncate font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]">
+                    {{ res.shareurl }}
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <a
+                    :href="res.shareurl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="rounded-lg border border-[hsl(var(--border))] p-1.5 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+                    title="新窗口打开原链接"
+                  >
+                    <ExternalLink class="h-3.5 w-3.5" />
+                  </a>
+                  <Button size="sm" class="h-7 rounded-lg px-2.5 text-xs" @click="launchTaskWithCloudLink(res)">
+                    选此链追剧
+                  </Button>
+                </div>
+              </div>
+            </div>
+            <div v-else class="py-3 text-center text-[11px] text-[hsl(var(--muted-foreground))]">
+              点击上方「搜云盘资源」即可在当前弹窗内直接搜出网盘分享链接并一键建追剧任务。
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

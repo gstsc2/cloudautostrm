@@ -285,7 +285,7 @@ class PlanItemOverrideIn(BaseModel):
 
 
 class PlanItemIdentifyOverrideIn(BaseModel):
-    """F-046: 待确认计划项人工纠正入参。"""
+    """F-046 + v2.39.11: 待确认计划项人工纠正入参（支持一键同步写入全局片名纠正词 & TMDB未收录原名归档）。"""
 
     title: str = Field(min_length=1, max_length=500)
     year: int | None = Field(default=None, ge=1900, le=2200)
@@ -293,6 +293,9 @@ class PlanItemIdentifyOverrideIn(BaseModel):
     media_type: TaskMediaType | None = None
     season: int | None = Field(default=None, ge=0, le=999)
     episode: int | None = Field(default=None, ge=0, le=9999)
+    save_as_identify_word: bool = False
+    identify_word_pattern: str | None = Field(default=None, max_length=256)
+    archive_unindexed_as_is: bool = False
 
 
 class BatchOverrideIn(BaseModel):
@@ -508,6 +511,9 @@ class AIConfigOut(BaseModel):
     provider_preset: str = "custom"
     base_url: str = ""
     model: str = ""
+    vision_model: str = ""
+    effective_vision_model: str = ""
+    vision_capable: str = "unknown"
     has_api_key: bool = False
     api_key_masked: str = ""
     api_key_source: str = "none"
@@ -524,6 +530,7 @@ class AIConfigUpdateIn(BaseModel):
     provider_preset: str | None = Field(default=None, max_length=64)
     base_url: str | None = Field(default=None, max_length=500)
     model: str | None = Field(default=None, max_length=200)
+    vision_model: str | None = Field(default=None, max_length=200)
     api_key: str | None = Field(default=None, max_length=1000)
     clear_api_key: bool = False
     timeout: float | None = Field(default=None, ge=5.0, le=300.0)
@@ -535,15 +542,20 @@ class AIConfigUpdateIn(BaseModel):
 class AIConfigTestIn(BaseModel):
     base_url: str | None = Field(default=None, max_length=500)
     model: str | None = Field(default=None, max_length=200)
+    vision_model: str | None = Field(default=None, max_length=200)
     api_key: str | None = Field(default=None, max_length=1000)
     timeout: float | None = Field(default=None, ge=5.0, le=120.0)
     extra_prompt: str | None = Field(default=None, max_length=2000)
+    probe_vision: bool = True
 
 
 class AIConfigTestOut(BaseModel):
     ok: bool
     latency_ms: int = 0
     model: str = ""
+    vision_model: str = ""
+    vision_capable: str = "unknown"
+    vision_note: str = ""
     sample: str = ""
     error: str | None = None
     message: str = ""
@@ -611,6 +623,46 @@ class GlobalIdentifyWordsOut(BaseModel):
     rules: list[GlobalIdentifyWordItem] = Field(default_factory=list)
 
 
+class NamingCenterAdvancedOut(BaseModel):
+    naming_style_preset: Literal["standard", "multi_version", "custom"] = "standard"
+    tv_special_policy: Literal["season00", "same_season", "exclude"] = "season00"
+    allow_hdr_variants_coexist: bool = False
+    restore_disguised_iso: bool = False
+
+
+class NamingCenterAdvancedIn(BaseModel):
+    naming_style_preset: Literal["standard", "multi_version", "custom"] | None = None
+    tv_special_policy: Literal["season00", "same_season", "exclude"] | None = None
+    allow_hdr_variants_coexist: bool | None = None
+    restore_disguised_iso: bool | None = None
+
+
+class MediaHeaderProbeOut(BaseModel):
+    ok: bool = False
+    embedded_title: str = ""
+    disguised_ext: str | None = None
+    container: str = ""
+    bytes_read: int = 0
+    tool_used: str = ""
+    error: str = ""
+
+
+class VisionIdentifyOut(BaseModel):
+    title: str = ""
+    alt_title: str = ""
+    media_type: str = "tv"
+    year: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    confidence: float = 0.0
+    reason: str = ""
+    model_used: str = ""
+    frames_used: int = 0
+    header_title: str = ""
+    disguised_ext: str | None = None
+    candidates: list[dict[str, Any]] = Field(default_factory=list)
+
+
 __all__ = [
     "AIConfigOut",
     "AIConfigTestIn",
@@ -635,10 +687,13 @@ __all__ = [
     "IdentifyCacheStatsOut",
     "IdentifyTestIn",
     "IdentifyTestOut",
+    "MediaHeaderProbeOut",
     "MonitorOverrideOut",
     "MonitorSourceCreateIn",
     "MonitorSourceOut",
     "MonitorSourceUpdateIn",
+    "NamingCenterAdvancedIn",
+    "NamingCenterAdvancedOut",
     "OrganizeTaskCreateIn",
     "OrganizeTaskOut",
     "OrganizeTaskUpdateIn",
@@ -652,4 +707,5 @@ __all__ = [
     "ScanPreviewOut",
     "StopTaskOut",
     "TaskRuntimeStatusOut",
+    "VisionIdentifyOut",
 ]

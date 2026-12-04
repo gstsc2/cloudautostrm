@@ -888,13 +888,43 @@ def resolve_drama_shareurl_update(
     if not old_shareurl and not is_generic_auto:
         return {"checked": False, "updated": False, "reason": "shareurl_empty"}
 
-    # F-064 / F-073: 全网盘任务级自动搜源允许按 preferred_drives → 账号驱动 → 全部已启用账号驱动依次解析
+    # F-064 / F-073 / v2.40.0: 任务级多选网盘账号优先级（preferred_accounts）→ preferred_drives → 账号驱动 → 全部已启用账号驱动
+    preferred_accounts: list[str] = [
+        str(x or "").strip()
+        for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
+        if str(x or "").strip()
+    ]
+    pref_acc_to_drive: dict[str, str] = {}
+    ordered_pref_drives: list[str] = []
+    if preferred_accounts:
+        acc_rows = db.execute(
+            select(DriveAccount.name, DriveAccount.drive_type).where(
+                DriveAccount.name.in_(preferred_accounts),
+                DriveAccount.enabled.is_(True),
+            )
+        ).all()
+        for aname, adt in acc_rows:
+            pref_acc_to_drive[str(aname or "").strip()] = str(adt or "").strip().lower()
+        for pname in preferred_accounts:
+            pdt = pref_acc_to_drive.get(pname, "")
+            if pdt and pdt not in ordered_pref_drives:
+                ordered_pref_drives.append(pdt)
+
+    drive_priority_bonus: dict[str, int] = {}
+    if ordered_pref_drives:
+        total_pd = len(ordered_pref_drives)
+        for idx_pd, dt_val in enumerate(ordered_pref_drives):
+            drive_priority_bonus[dt_val] = total_pd - idx_pd
+
     allowed_drives: set[str] = set()
     task_drive = _pick_drive_type(db, task)
     if is_generic_auto or not old_shareurl:
-        for d in auto_search.get("preferred_drives") or []:
-            if str(d or "").strip():
-                allowed_drives.add(str(d).strip().lower())
+        for d in ordered_pref_drives:
+            allowed_drives.add(d)
+        if not allowed_drives:
+            for d in auto_search.get("preferred_drives") or []:
+                if str(d or "").strip():
+                    allowed_drives.add(str(d).strip().lower())
         if not allowed_drives and task_drive:
             allowed_drives.add(task_drive.lower())
         if not allowed_drives:
@@ -1092,13 +1122,16 @@ def resolve_drama_shareurl_update(
             continue
         cand_files = int(cand_metrics.get("files") or 0)
         cand_bytes = int(cand_metrics.get("bytes") or candidate.size)
-        # R2-121: 零链接首次搜源优先选覆盖率充足的高质量全集源（避免 2 文件/2.3GB 残缺源因单集号靠后压过 36 文件/196GB 全集源）
+        cand_dt = str(AdapterRegistry.detect_drive_type(candidate.shareurl) or "").strip().lower()
+        cand_drive_rank = int(drive_priority_bonus.get(cand_dt, 0))
+        # R2-121 + v2.40.0: 零链接首次搜源兼顾任务级网盘优先级与全集覆盖率
         is_initial_search = not old_shareurl
         if is_initial_search:
             min_expected = max(3, int(candidate.episode * 0.3)) if candidate.episode >= 6 else 1
             coverage_ok = 1 if (cand_files == 0 or cand_files >= min_expected) else 0
             sort_key = (
                 coverage_ok,
+                cand_drive_rank,
                 cand_files,
                 int(cand_metrics.get("resolution_rank") or 1),
                 cand_bytes,
@@ -1110,6 +1143,7 @@ def resolve_drama_shareurl_update(
             sort_key = (
                 int(candidate.season),
                 int(candidate.episode),
+                cand_drive_rank,
                 cand_files,
                 int(cand_metrics.get("resolution_rank") or 1),
                 cand_bytes,
@@ -1219,6 +1253,13 @@ def resolve_drama_shareurl_update(
 
     # 新链接插入多链接列表首位成为活跃链接（旧链接保留在列表尾部，同时清空 shareurl_ban）
     replace_active_link(db, task, new_shareurl, source="auto_search" if is_generic_auto else "repair")
+    # v2.40.0: 若任务配置了多账号优先级且中标链接属于某个已选网盘，同步 task.account_name 至顺位最前的匹配账号
+    if preferred_accounts:
+        win_dt = str(AdapterRegistry.detect_drive_type(new_shareurl) or "").strip().lower()
+        if win_dt:
+            matched_acc = next((pname for pname in preferred_accounts if pref_acc_to_drive.get(pname) == win_dt), None)
+            if matched_acc:
+                task.account_name = matched_acc
     # T4: 将结构化换链 diff 落到 task.extra_json.auto_search.last_switch_diff，支持一键回滚
     try:
         updated_extra = _task_extra(task)
@@ -1655,7 +1696,15 @@ def trigger_async_auto_search_for_task(
             with lock:
                 _ACTIVE_AUTO_SEARCH_TASKS.discard(tid)
 
-    threading.Thread(target=_worker, daemon=True).start()
+    from app.services.background_jobs import background_job_manager
+
+    background_job_manager.submit(
+        "drama_auto_search",
+        lambda _ctx: _worker(),
+        name=f"追剧自动搜源:{label_title}",
+        dedup_key=f"task:{tid}",
+        max_concurrency=2,
+    )
     return {
         "ok": True,
         "queued": True,

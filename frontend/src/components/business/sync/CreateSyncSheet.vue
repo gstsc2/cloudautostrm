@@ -56,6 +56,9 @@ const overwrite = ref(false)
 const deleteExtras = ref(false)
 const forceRefresh = ref(false)
 const autoWash = ref(true)
+const deleteSourceAfterSync = ref(false)
+const fakeExt = ref('')
+const forceWashMd5 = ref(false)
 const concurrency = ref(4)
 const requestIntervalSeconds = ref(0)
 const openlistCopyBatchSize = ref(200)
@@ -82,6 +85,9 @@ function resetForm() {
   deleteExtras.value = false
   forceRefresh.value = false
   autoWash.value = true
+  deleteSourceAfterSync.value = false
+  fakeExt.value = ''
+  forceWashMd5.value = false
   concurrency.value = 4
   requestIntervalSeconds.value = 0
   openlistCopyBatchSize.value = 200
@@ -102,6 +108,9 @@ function fillFromTask(task: SyncTaskItem) {
   deleteExtras.value = task.strategy.one_way_delete_extras
   forceRefresh.value = task.strategy.force_refresh
   autoWash.value = task.strategy.auto_wash ?? true
+  deleteSourceAfterSync.value = Boolean(task.strategy.delete_source_after_sync)
+  fakeExt.value = String(task.strategy.fake_ext || '')
+  forceWashMd5.value = Boolean(task.strategy.force_wash_md5)
   concurrency.value = task.strategy.concurrency
   requestIntervalSeconds.value = task.strategy.request_interval_seconds
   openlistCopyBatchSize.value = task.strategy.openlist_copy_batch_size
@@ -144,6 +153,9 @@ function buildPayload() {
       request_interval_seconds: requestIntervalSeconds.value,
       openlist_copy_batch_size: openlistCopyBatchSize.value,
       auto_wash: autoWash.value,
+      delete_source_after_sync: mode.value === 'one_way' ? deleteSourceAfterSync.value : false,
+      fake_ext: fakeExt.value.trim(),
+      force_wash_md5: forceWashMd5.value,
     },
     drama_task_uids: dramaTaskUids.value,
   }
@@ -507,6 +519,12 @@ function closePicker() {
                     {{ acc.name }} ({{ acc.drive_type }})
                   </option>
                 </select>
+                <p
+                  v-if="targetType === 'netdisk' && targetDriveType && !['cloud189', '115'].includes(targetDriveType)"
+                  class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+                >
+                  说明：纯 Python 原生跨盘引擎已支持 139/夸克/UC/天翼/115 作为<strong>源盘</strong>，目前原生写入目标盘支持<strong>天翼云盘 (cloud189)</strong>与<strong>115 网盘</strong>；如需写入移动 139 等其它网盘，可将目标类型选为 <strong>OpenList</strong> 并指向对应挂载路径。
+                </p>
               </div>
 
               <div class="space-y-1.5">
@@ -550,6 +568,38 @@ function closePicker() {
                 <input type="checkbox" v-model="forceRefresh" class="h-4 w-4 rounded border-[hsl(var(--border))]" />
                 <span class="text-sm text-[hsl(var(--foreground))]">强制刷新</span>
               </label>
+
+              <label v-if="mode === 'one_way'" class="flex items-start gap-3 cursor-pointer">
+                <input type="checkbox" v-model="deleteSourceAfterSync" class="h-4 w-4 mt-0.5 rounded border-[hsl(var(--border))]" />
+                <span class="text-sm text-[hsl(var(--foreground))]">
+                  同步完成后删除源文件（仅单向模式）
+                  <span class="block text-xs text-[hsl(var(--muted-foreground))]">安全保护：仅当单个文件确认上传/复制成功后，才将源文件移入源网盘回收站（或删除本地源文件）；跳过、失败或取消的文件绝不删源。</span>
+                </span>
+              </label>
+
+              <div class="space-y-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3">
+                <div class="text-xs font-semibold text-[hsl(var(--foreground))]">防和谐与洗码选项（可选）</div>
+                <div class="space-y-1">
+                  <label class="text-xs text-[hsl(var(--muted-foreground))]">视频目标追加假后缀名</label>
+                  <select
+                    v-model="fakeExt"
+                    class="flex h-9 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                  >
+                    <option value="">不修改原后缀（默认）</option>
+                    <option value=".iso">追加 .iso 假后缀（如 Movie.mkv → Movie.mkv.iso）</option>
+                    <option value=".bin">追加 .bin 假后缀（如 Movie.mkv → Movie.mkv.bin）</option>
+                    <option value=".dat">追加 .dat 假后缀（如 Movie.mkv → Movie.mkv.dat）</option>
+                  </select>
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">仅对视频文件在目标端追加假后缀，保留原后缀名便于后续识别或还原。</p>
+                </div>
+                <label class="flex items-start gap-2.5 cursor-pointer pt-1">
+                  <input type="checkbox" v-model="forceWashMd5" class="h-4 w-4 mt-0.5 rounded border-[hsl(var(--border))]" />
+                  <span class="text-xs text-[hsl(var(--foreground))]">
+                    强制洗码（改写视频 MD5 / SHA1）
+                    <span class="block text-[11px] text-[hsl(var(--muted-foreground))]">原生跨盘同步上传视频时，在文件末尾追加 32 字节无害随机填充并跳过历史秒传哈希，避免因哈希命中被网盘和谐。</span>
+                  </span>
+                </label>
+              </div>
 
               <label v-if="showAutoWash" class="flex items-start gap-3 cursor-pointer">
                 <input type="checkbox" v-model="autoWash" class="h-4 w-4 mt-0.5 rounded border-[hsl(var(--border))]" />

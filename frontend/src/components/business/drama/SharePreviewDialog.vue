@@ -61,6 +61,7 @@ export interface SharePreviewTransferSelectedPayload {
   fids: string[]
   items: SharePreviewItem[]
   shareurl: string
+  passcode?: string
   root: boolean
   pdir_fid?: string
   dir_name?: string
@@ -72,6 +73,8 @@ const emit = defineEmits<{
   'pick-folder': [payload: { root: boolean; pdir_fid?: string; name?: string }]
   /** 首次加载完成（供调用方做任务名回填等） */
   loaded: [items: SharePreviewItem[]]
+  /** 预览使用手工填写提取码成功后回写给调用方（修复 139 等带密码链接预览成功但转存报提取码非法） */
+  'passcode-applied': [passcode: string]
   /** 详情页直达动作：自动携带当前进入的子目录 fid（若有） */
   'share-action': [payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }]
   /** 切换当前链接勾选态 */
@@ -170,10 +173,12 @@ function clearFileSelection() {
 function triggerTransferSelected() {
   if (!selectedFileItems.value.length) return
   const current = dirStack.value.at(-1)
+  const trimmedCode = passcodeInput.value.trim()
   emit('transfer-selected', {
     fids: selectedFileItems.value.map((it) => String(it.fid)),
     items: [...selectedFileItems.value],
     shareurl: String(props.shareurl || '').trim(),
+    passcode: trimmedCode || undefined,
     root: forcedRoot.value && dirStack.value.length === 0,
     pdir_fid: current?.pdir_fid,
     dir_name: current?.name,
@@ -257,6 +262,8 @@ async function loadDir(pdirFid?: string, opts: { emitLoaded?: boolean } = {}) {
     items.value = list
     total.value = list.length
     page.value = 1
+    const usedCode = passcodeInput.value.trim()
+    if (usedCode) emit('passcode-applied', usedCode)
     if (opts.emitLoaded) emit('loaded', list)
   } catch (e: any) {
     error.value = e?.message || '预览失败'

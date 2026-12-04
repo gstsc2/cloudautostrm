@@ -152,14 +152,14 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
             if dl_target is None:
                 return None
             drive_key, rel_path = dl_target
-            from app.db.session import SessionLocal
+            from app.db.session import session_scope
             from app.services import dl2_redirect
 
             ua = str(request.headers.get("user-agent") or "")
             is_head = request.method.upper() == "HEAD"
 
             def _resolve_sync():
-                with SessionLocal() as db:
+                with session_scope(auto_commit=False) as db:
                     return dl2_redirect.resolve_for_redirect(
                         db, drive_key, rel_path, user_agent=ua, is_head=is_head
                     )
@@ -180,11 +180,9 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
                     return Response(status_code=200, headers=hdrs)
                 # 夸克无界 Range 307 直连会被限速 ~100KB/s，回退走 Emby→/dl2/ 8MiB 窗口反代
                 if drive_key == "quark" or "quark.cn" in urlsplit(str(link.url or "")).netloc.lower():
-                    from app.api.routes.dl2 import should_force_quark_windowed_proxy
-
-                    with SessionLocal() as opt_db:
+                    with session_scope(auto_commit=False) as opt_db:
                         pb_opts = dl2_redirect.get_dl2_playback_options(opt_db)
-                    force_px, _ = should_force_quark_windowed_proxy(
+                    force_px, _ = dl2_redirect.should_force_quark_windowed_proxy(
                         request.headers.get("range"),
                         is_head=False,
                         transport_mode=str(pb_opts.get("quark_intranet_transport") or "auto"),
@@ -433,10 +431,10 @@ def reload_reverse_proxy() -> dict[str, Any]:
             return get_reverse_proxy_status()
 
         try:
-            from app.db.session import SessionLocal
+            from app.db.session import session_scope
             from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
-            with SessionLocal() as db:
+            with session_scope(auto_commit=False) as db:
                 cfg = load_dl302_config(get_or_create_dl302_setting(db))
         except Exception as exc:
             _LAST_ERROR = f"读取反代配置失败：{exc}"

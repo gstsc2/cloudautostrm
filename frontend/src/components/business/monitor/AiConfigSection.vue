@@ -127,11 +127,19 @@ const form = reactive({
   providerPreset: 'custom',
   baseUrl: 'https://api.openai.com/v1',
   model: 'gpt-4o-mini',
+  visionModel: '',
   apiKeyInput: '',
   timeout: 60,
   minConfidence: 0.6,
   maxCandidates: 5,
   extraPrompt: '',
+})
+
+const visionBadge = computed(() => {
+  const cap = testResult.value?.vision_capable || config.value?.vision_capable || 'unknown'
+  if (cap === 'supported') return { text: '支持看图', cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' }
+  if (cap === 'unsupported') return { text: '仅文本（不支持看图）', cls: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' }
+  return { text: '视觉未探测', cls: 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] text-[hsl(var(--muted-foreground))]' }
 })
 
 const currentPresetHint = computed(
@@ -167,6 +175,7 @@ function applyFromServer(data: AIConfigItem) {
   form.providerPreset = data.provider_preset || 'custom'
   form.baseUrl = data.base_url || 'https://api.openai.com/v1'
   form.model = data.model || 'gpt-4o-mini'
+  form.visionModel = data.vision_model || ''
   form.timeout = Number(data.timeout || 60)
   form.minConfidence = Number(data.min_confidence ?? 0.6)
   form.maxCandidates = Number(data.max_candidates || 5)
@@ -209,6 +218,7 @@ async function save() {
       provider_preset: form.providerPreset,
       base_url: form.baseUrl.trim(),
       model: form.model.trim(),
+      vision_model: form.visionModel.trim(),
       timeout: Number(form.timeout) || 60,
       min_confidence: Number(form.minConfidence) || 0.6,
       max_candidates: Number(form.maxCandidates) || 5,
@@ -247,12 +257,17 @@ async function runConnectionTest() {
     const res = await testAIConfig({
       base_url: form.baseUrl.trim() || undefined,
       model: form.model.trim() || undefined,
+      vision_model: form.visionModel.trim() || undefined,
       api_key: form.apiKeyInput.trim() || undefined,
       timeout: Number(form.timeout) || 60,
       extra_prompt: form.extraPrompt.trim(),
+      probe_vision: true,
     })
     testResult.value = res
     if (res.ok) {
+      if (config.value && res.vision_capable) {
+        config.value.vision_capable = res.vision_capable
+      }
       toast.success(res.message)
     } else {
       toast.error(res.message)
@@ -298,7 +313,12 @@ onMounted(() => {
       :icon="Bot"
     >
       <template #actions>
-        <Badge :variant="statusBadge.variant" class="text-[11px]">{{ statusBadge.text }}</Badge>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="visionBadge.cls">
+            {{ visionBadge.text }}
+          </span>
+          <Badge :variant="statusBadge.variant" class="text-[11px]">{{ statusBadge.text }}</Badge>
+        </div>
       </template>
 
       <!-- 状态与配置来源 -->
@@ -418,6 +438,22 @@ onMounted(() => {
               <option v-for="m in fetchedModels" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
+        </div>
+
+        <!-- 视觉模型（可选独立指定，用于「按需 AI 看图识片」） -->
+        <div>
+          <div class="mb-1.5 flex items-center justify-between gap-2">
+            <label class="text-sm font-medium text-[hsl(var(--foreground))]">视觉模型名称（看图识片专用，可选）</label>
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">留空则复用上方主模型</span>
+          </div>
+          <Input
+            v-model="form.visionModel"
+            placeholder="如主模型为 deepseek-chat，可在此单填：gpt-4o-mini / qwen-vl-plus / gemini-2.5-flash"
+            :disabled="loading"
+          />
+          <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+            仅在待确认页面手动点击「AI 看图识片」时调用；点击「测试连通性」会自动探测视觉能力并更新上方徽章。
+          </p>
         </div>
       </div>
 

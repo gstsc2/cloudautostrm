@@ -61,10 +61,18 @@ const activeKey = ref<CacheTabKey>('caches')
     </div>
 
     <div v-if="activeKey === 'caches'" class="space-y-5">
-      <ProxyImageCachePanel />
-      <ShareLinkCachePanel />
-      <TmdbCachePanel />
+      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+        <ProxyImageCachePanel />
+      </div>
+      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+        <ShareLinkCachePanel />
+      </div>
+      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+        <TmdbCachePanel />
+      </div>
     </div>
-    <DbMaintenancePanel v-else />
+    <div v-else class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+      <DbMaintenancePanel />
+    </div>
   </div>
 </template>

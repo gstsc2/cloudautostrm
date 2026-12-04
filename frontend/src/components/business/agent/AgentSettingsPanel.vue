@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Bot, CheckCircle2, Loader2, MessageSquare, Save, Send, ShieldAlert, XCircle, Zap } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
+import { ArrowUpRight, Bot, CheckCircle2, Loader2, MessageSquare, Save, ShieldAlert, XCircle, Zap } from 'lucide-vue-next'
 import {
   fetchAgentSettings,
   fetchWecomAgentConfig,
   testAgentSettings,
-  testWecomAgentSend,
   updateAgentSettings,
-  updateWecomAgentConfig,
   type AgentProviderPreset,
   type AgentSettings,
   type AgentTestResult,
@@ -25,6 +24,7 @@ const emit = defineEmits<{
   (e: 'saved', cfg: AgentSettings): void
 }>()
 
+const router = useRouter()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
@@ -34,43 +34,7 @@ const saving = ref(false)
 const testing = ref(false)
 const settingsData = ref<AgentSettings | null>(null)
 const testResult = ref<AgentTestResult | null>(null)
-
-const savingWecom = ref(false)
-const testingWecom = ref(false)
 const wecomData = ref<WecomAgentConfig | null>(null)
-const wecomForm = reactive({
-  enabled: false,
-  corp_id: '',
-  corp_secret: '',
-  agent_id: '',
-  token: '',
-  encoding_aes_key: '',
-  api_origin: 'https://qyapi.weixin.qq.com',
-  allowed_users_text: '',
-  allow_all_users: false,
-  default_touser: '',
-  auto_save_links: true,
-})
-
-const wecomCallbackUrl = computed(() => {
-  const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  return `${origin}${wecomData.value?.callback_path || '/api/inbound/wecom'}`
-})
-
-function syncWecomForm(d: WecomAgentConfig) {
-  wecomData.value = d
-  wecomForm.enabled = Boolean(d.enabled)
-  wecomForm.corp_id = d.corp_id || ''
-  wecomForm.corp_secret = d.has_corp_secret ? '***' : ''
-  wecomForm.agent_id = d.agent_id || ''
-  wecomForm.token = d.has_token ? '***' : ''
-  wecomForm.encoding_aes_key = d.has_encoding_aes_key ? '***' : ''
-  wecomForm.api_origin = d.api_origin || 'https://qyapi.weixin.qq.com'
-  wecomForm.allowed_users_text = (d.allowed_users || []).join(', ')
-  wecomForm.allow_all_users = Boolean(d.allow_all_users)
-  wecomForm.default_touser = d.default_touser || ''
-  wecomForm.auto_save_links = d.auto_save_links ?? true
-}
 
 const form = reactive({
   enabled: true,
@@ -117,49 +81,11 @@ async function load() {
       fetchWecomAgentConfig().catch(() => null),
     ])
     syncForm(data)
-    if (wc) syncWecomForm(wc)
+    if (wc) wecomData.value = wc
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载智能体配置失败'))
   } finally {
     loading.value = false
-  }
-}
-
-async function handleSaveWecom() {
-  savingWecom.value = true
-  try {
-    const saved = await updateWecomAgentConfig({
-      enabled: wecomForm.enabled,
-      corp_id: wecomForm.corp_id.trim(),
-      corp_secret: wecomForm.corp_secret.trim(),
-      agent_id: wecomForm.agent_id.trim(),
-      token: wecomForm.token.trim(),
-      encoding_aes_key: wecomForm.encoding_aes_key.trim(),
-      api_origin: wecomForm.api_origin.trim() || 'https://qyapi.weixin.qq.com',
-      allowed_users: wecomForm.allowed_users_text,
-      allow_all_users: wecomForm.allow_all_users,
-      default_touser: wecomForm.default_touser.trim(),
-      auto_save_links: wecomForm.auto_save_links,
-    })
-    syncWecomForm(saved)
-    toast.success('企业微信智能体回调配置已保存')
-  } catch (err) {
-    toast.error(extractErrorMessage(err, '保存企业微信配置失败'))
-  } finally {
-    savingWecom.value = false
-  }
-}
-
-async function handleTestWecom() {
-  testingWecom.value = true
-  try {
-    const res = await testWecomAgentSend(wecomForm.default_touser.trim() || undefined)
-    if (res.ok) toast.success(res.message)
-    else toast.error(res.message)
-  } catch (err) {
-    toast.error(extractErrorMessage(err, '发送企业微信测试消息失败'))
-  } finally {
-    testingWecom.value = false
   }
 }
 
@@ -400,81 +326,44 @@ onMounted(() => void load())
         </Button>
       </div>
 
-      <!-- IM 渠道接入：Telegram & 企业微信调用 AI 智能体 -->
-      <div class="space-y-3 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.7)] p-3.5">
+      <!-- v2.39.13: 单一事实来源收口——企微双向与 Telegram 渠道已统一迁至「系统设置 → 通知与交互」 -->
+      <div class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.28)] p-3.5 text-xs">
         <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-1.5 text-xs font-semibold text-[hsl(var(--foreground))]">
+          <div class="flex items-center gap-1.5 font-medium text-[hsl(var(--foreground))]">
             <MessageSquare :size="14" class="text-emerald-500" />
-            <span>企业微信自建应用接入 AI 智能体（双向对话与审批）</span>
-          </div>
-          <ToggleSwitch v-model="wecomForm.enabled" :disabled="!canWrite" />
-        </div>
-        <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          Telegram 机器人已自动内置 <code class="font-mono">/ai</code> 与「🤖 AI 智能体」菜单按钮；企业微信可配置下方自建应用「接收消息服务器」回调地址：
-          <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--foreground))]">{{ wecomCallbackUrl }}</code>
-          （若已在「通知设置」配置 <code class="font-mono">QYWX_AM</code>，CorpID/Secret/AgentID 会自动继承）。
-        </p>
-
-        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">企业 ID（CorpID）</label>
-            <Input v-model="wecomForm.corp_id" placeholder="ww..." :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">应用 AgentID</label>
-            <Input v-model="wecomForm.agent_id" placeholder="如 1000002" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">应用 Secret（留空或 *** 不改）</label>
-            <Input v-model="wecomForm.corp_secret" type="password" placeholder="自建应用 Secret" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">测试/默认接收人 UserID</label>
-            <Input v-model="wecomForm.default_touser" placeholder="如 ZhangSan 或 @all" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">回调 Token（企微后台「接收消息」生成）</label>
-            <Input v-model="wecomForm.token" type="password" placeholder="回调校验 Token" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">EncodingAESKey（43 位）</label>
-            <Input v-model="wecomForm.encoding_aes_key" type="password" placeholder="43 位加解密密钥" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">允许对话的企微 UserID 白名单（留空默认拒绝，建议必填）</label>
-            <Input v-model="wecomForm.allowed_users_text" placeholder="逗号分隔，如 user1, user2" :disabled="!canWrite" class="text-xs" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-[hsl(var(--muted-foreground))]">企业微信 API 反代地址（可选）</label>
-            <Input v-model="wecomForm.api_origin" placeholder="https://qyapi.weixin.qq.com" :disabled="!canWrite" class="text-xs" />
+            <span>外部对话渠道 & 共享引擎</span>
           </div>
         </div>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div class="flex flex-wrap items-center gap-4">
-            <label class="inline-flex items-center gap-2 text-xs text-[hsl(var(--foreground))]">
-              <ToggleSwitch v-model="wecomForm.auto_save_links" :disabled="!canWrite" />
-              <span>企微直发磁力/网盘链接自动提交离线或转存</span>
-            </label>
-            <label
-              class="inline-flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300"
-              title="安全防护：关闭时（默认）白名单为空将拒绝所有企微消息；仅在确认内网/私有企业微信环境时可开启"
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2 rounded-lg bg-[hsl(var(--card))] px-3 py-2 border border-[hsl(var(--border)/0.6)]">
+            <div class="min-w-0 truncate text-[hsl(var(--muted-foreground))]">
+              共享 AI 引擎：
+              <span class="font-medium text-[hsl(var(--foreground))]">
+                {{ settingsData?.shared_ai_available ? settingsData.shared_ai_model : '尚未配置' }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="inline-flex shrink-0 items-center gap-0.5 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+              @click="router.push('/settings?section=engines')"
             >
-              <ToggleSwitch v-model="wecomForm.allow_all_users" :disabled="!canWrite" />
-              <span>白名单为空时放行全部成员（不推荐）</span>
-            </label>
+              去配置引擎 <ArrowUpRight :size="12" />
+            </button>
           </div>
-          <div class="flex items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="!canWrite || testingWecom" @click="handleTestWecom">
-              <Loader2 v-if="testingWecom" :size="14" class="mr-1.5 animate-spin" />
-              <Send v-else :size="14" class="mr-1.5" />
-              发送测试消息
-            </Button>
-            <Button size="sm" :disabled="!canWrite || savingWecom" @click="handleSaveWecom">
-              <Loader2 v-if="savingWecom" :size="14" class="mr-1.5 animate-spin" />
-              <Save v-else :size="14" class="mr-1.5" />
-              保存企微配置
-            </Button>
+          <div class="flex items-center justify-between gap-2 rounded-lg bg-[hsl(var(--card))] px-3 py-2 border border-[hsl(var(--border)/0.6)]">
+            <div class="min-w-0 truncate text-[hsl(var(--muted-foreground))]">
+              双向对话渠道：
+              <span class="font-medium text-[hsl(var(--foreground))]">
+                企业微信 {{ wecomData?.enabled ? '✅ 已启用' : '未启用' }} · Telegram 内置 /ai
+              </span>
+            </div>
+            <button
+              type="button"
+              class="inline-flex shrink-0 items-center gap-0.5 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+              @click="router.push('/settings?section=notifications')"
+            >
+              统一管理渠道 <ArrowUpRight :size="12" />
+            </button>
           </div>
         </div>
       </div>

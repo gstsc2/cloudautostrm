@@ -236,3 +236,53 @@ def resolve_task_variety_extra_config(db: Session, task_id: int) -> tuple[str, l
         if kw not in eff_kws:
             eff_kws.append(kw)
     return eff_policy, eff_kws
+
+
+TV_SPECIAL_POLICIES = ("season00", "same_season", "exclude")
+NAMING_STYLE_PRESETS = ("standard", "multi_version", "custom")
+
+
+def get_naming_center_advanced_config(db: Session) -> dict[str, Any]:
+    """v2.39.11: 读取「识别与命名中心」扩展策略（零 DB 迁移，复用 monitor_organize_settings JSON）。"""
+    _item, raw = _monitor_organize_payload(db)
+    tv_sp = str(raw.get("tv_special_policy") or "season00").strip().lower()
+    if tv_sp not in TV_SPECIAL_POLICIES:
+        tv_sp = "season00"
+    style = str(raw.get("naming_style_preset") or "standard").strip().lower()
+    if style not in NAMING_STYLE_PRESETS:
+        style = "standard"
+    return {
+        "naming_style_preset": style,
+        "tv_special_policy": tv_sp,
+        "allow_hdr_variants_coexist": bool(raw.get("allow_hdr_variants_coexist", False)),
+        "restore_disguised_iso": bool(raw.get("restore_disguised_iso", False)),
+    }
+
+
+def update_naming_center_advanced_config(
+    db: Session,
+    *,
+    naming_style_preset: str | None = None,
+    tv_special_policy: str | None = None,
+    allow_hdr_variants_coexist: bool | None = None,
+    restore_disguised_iso: bool | None = None,
+) -> dict[str, Any]:
+    """v2.39.11: 保存「识别与命名中心」扩展策略（剧集/动漫特别篇、DV/HDR共存、伪装ISO还原、命名风格预设）。"""
+    item, raw = _monitor_organize_payload(db)
+    if naming_style_preset is not None:
+        st = str(naming_style_preset or "").strip().lower()
+        if st not in NAMING_STYLE_PRESETS:
+            raise ValueError(f"不支持的命名风格预设：{naming_style_preset}（可选 {'/'.join(NAMING_STYLE_PRESETS)}）")
+        raw["naming_style_preset"] = st
+    if tv_special_policy is not None:
+        sp = str(tv_special_policy or "").strip().lower()
+        if sp not in TV_SPECIAL_POLICIES:
+            raise ValueError(f"不支持的剧集/动漫特别篇策略：{tv_special_policy}（可选 {'/'.join(TV_SPECIAL_POLICIES)}）")
+        raw["tv_special_policy"] = sp
+    if allow_hdr_variants_coexist is not None:
+        raw["allow_hdr_variants_coexist"] = bool(allow_hdr_variants_coexist)
+    if restore_disguised_iso is not None:
+        raw["restore_disguised_iso"] = bool(restore_disguised_iso)
+    item.config_json = json.dumps(raw, ensure_ascii=False)
+    db.flush()
+    return get_naming_center_advanced_config(db)

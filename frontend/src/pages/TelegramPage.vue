@@ -38,6 +38,8 @@ import { useAuthStore } from '@/stores/auth'
 type TabKey = 'bot' | 'monitor' | 'captures'
 type CapturesSubTab = 'captures' | 'logs'
 
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -406,8 +408,9 @@ onMounted(() => void loadAll())
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div :class="props.embedded ? 'space-y-4' : 'flex h-full flex-col'">
     <PageHeader
+      v-if="!props.embedded"
       title="Telegram 机器人与群组监控"
       subtitle="支持 Bot 私聊/进群秒抓磁力与网盘分享链接，以及个人账号（MTProto）实时监听任意公开/私密资源频道自动转存与 115 离线"
       :icon="Bot"
@@ -458,8 +461,50 @@ onMounted(() => void loadAll())
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl space-y-5">
+    <div v-else class="flex flex-wrap items-center justify-between gap-2">
+      <div class="mp-tabs flex-wrap">
+        <button
+          type="button"
+          class="mp-tab shrink-0 text-xs"
+          :class="{ 'mp-tab--active': activeTab === 'bot' }"
+          @click="activeTab = 'bot'"
+        >
+          <Bot class="h-3.5 w-3.5" />
+          <span>Telegram 机器人</span>
+        </button>
+        <button
+          type="button"
+          class="mp-tab shrink-0 text-xs"
+          :class="{ 'mp-tab--active': activeTab === 'monitor' }"
+          @click="activeTab = 'monitor'"
+        >
+          <Users class="h-3.5 w-3.5" />
+          <span>账号群组监控（MTProto）</span>
+        </button>
+        <button
+          type="button"
+          class="mp-tab shrink-0 text-xs"
+          :class="{ 'mp-tab--active': activeTab === 'captures' }"
+          @click="activeTab = 'captures'"
+        >
+          <History class="h-3.5 w-3.5" />
+          <span>捕获与诊断日志</span>
+          <span
+            v-if="failedLogCount > 0"
+            class="ml-1 rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
+          >
+            {{ failedLogCount }}
+          </span>
+        </button>
+      </div>
+      <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+        <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+        刷新状态
+      </Button>
+    </div>
+
+    <div :class="props.embedded ? 'space-y-4' : 'flex-1 overflow-y-auto px-4 py-6 sm:px-6'">
+      <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl space-y-5'">
     <!-- 统一网络出口提示栏（Bot / MTProto / 通知统一复用设置 → 出站代理） -->
     <div
       class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
@@ -484,12 +529,13 @@ onMounted(() => void loadAll())
       </button>
     </div>
 
-    <!-- 顶部状态摘要 -->
+    <!-- 顶部状态摘要（v2.39.13: 修复报错文本字体不协调与横向溢出跨卡遮挡） -->
     <div class="grid gap-3 sm:grid-cols-3">
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1">
-        <div class="flex items-center justify-between">
-          <span class="font-semibold flex items-center gap-1.5"><Bot class="h-4 w-4 text-primary" />Telegram 机器人</span>
+      <div class="min-w-0 overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 text-xs space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-semibold flex items-center gap-1.5 truncate"><Bot class="h-4 w-4 shrink-0 text-primary" />Telegram 机器人</span>
           <span
+            class="shrink-0"
             :class="
               !botStatus?.enabled
                 ? 'text-[hsl(var(--muted-foreground))]'
@@ -511,17 +557,18 @@ onMounted(() => void loadAll())
             }}
           </span>
         </div>
-        <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        <div class="text-[11px] text-[hsl(var(--muted-foreground))] break-words">
           出口：{{ botStatus?.proxy_summary || '—' }} · 最近轮询：{{ botStatus?.last_polled_at ? formatTime(botStatus.last_polled_at) : '—' }}
         </div>
         <button
           v-if="botStatus?.last_error"
           type="button"
-          class="mt-1 flex items-center gap-1 text-left text-[11px] text-rose-600 hover:underline dark:text-rose-400"
+          class="mt-1 flex w-full min-w-0 items-start gap-1.5 rounded-lg border border-rose-500/20 bg-rose-500/8 px-2.5 py-1.5 text-left text-[11.5px] leading-snug font-normal text-rose-700 transition hover:bg-rose-500/14 dark:text-rose-300 cursor-pointer"
+          :title="botStatus.last_error_hint || botStatus.last_error"
           @click="openLogsSub"
         >
-          <AlertTriangle class="h-3 w-3 shrink-0" />
-          <span class="truncate">{{ botStatus.last_error_hint || botStatus.last_error }}</span>
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+          <span class="min-w-0 flex-1 break-words line-clamp-2">{{ botStatus.last_error_hint || botStatus.last_error }}</span>
         </button>
       </div>
 

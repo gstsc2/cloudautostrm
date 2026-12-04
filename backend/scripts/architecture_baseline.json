@@ -1,23 +1,13 @@
 {
   "schema": 1,
   "rules": {
-    "NO_SERVICE_IMPORT_API": {
-      "extensions/runtime/task_scheduler.py": 1,
-      "services/dl2_reverse_proxy.py": 1,
-      "services/selfcheck/checks.py": 1
-    },
-    "NO_ROUTE_RAW_THREAD": {
-      "api/routes/sync_tasks.py": 1
-    },
-    "NO_ROUTE_RAW_SESSION": {
-      "api/routes/dl2.py": 2,
-      "api/routes/drive_accounts.py": 1,
-      "api/routes/sync_tasks.py": 5
-    }
+    "NO_SERVICE_IMPORT_API": {},
+    "NO_ROUTE_RAW_THREAD": {},
+    "NO_ROUTE_RAW_SESSION": {}
   },
   "totals": {
-    "NO_SERVICE_IMPORT_API": 3,
-    "NO_ROUTE_RAW_THREAD": 1,
-    "NO_ROUTE_RAW_SESSION": 8
+    "NO_SERVICE_IMPORT_API": 0,
+    "NO_ROUTE_RAW_THREAD": 0,
+    "NO_ROUTE_RAW_SESSION": 0
   }
 }

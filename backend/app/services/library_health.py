@@ -1180,13 +1180,15 @@ def start_library_health_scan_job(*, root: str = "/", send_notify: bool = False)
         _JOB_ORDER.append(job_id)
         _JOBS[job_id] = job_info
 
-    th = threading.Thread(
-        target=_health_scan_worker,
-        args=(job_id, norm_root, bool(send_notify)),
-        name=f"library-health-scan-{job_id}",
-        daemon=True,
+    from app.services.background_jobs import background_job_manager
+
+    background_job_manager.submit(
+        "library_health",
+        lambda _ctx: _health_scan_worker(job_id, norm_root, bool(send_notify)),
+        name=f"媒体库健康扫描:{norm_root}",
+        max_concurrency=1,
+        job_id=job_id,
     )
-    th.start()
     return {
         "ok": True,
         "job_id": job_id,

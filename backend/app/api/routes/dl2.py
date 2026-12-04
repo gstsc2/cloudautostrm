@@ -20,7 +20,7 @@ from app.core.deps import require_permissions
 from app.core.errors import ApiError
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.db.session import SessionLocal, get_db
+from app.db.session import get_db
 from app.services import dl2_reverse_proxy
 from app.services.dl2_redirect import (
     DL2_DRIVE_SPECS,
@@ -36,7 +36,9 @@ from app.services.dl2_redirect import (
     normalize_dl2_path,
     probe_redirect_head_meta,
     resolve_for_redirect,
+    resolve_for_redirect_in_fresh_session,
     schedule_next_episode_prewarm,
+    should_force_quark_windowed_proxy,
     warmup_dl2_adapters,
 )
 from app.services.dl2_stream_proxy import proxy_stream_response
@@ -53,50 +55,6 @@ class Dl2ResolveIn(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
     user_agent: str = Field(default="", max_length=512)
     nocache: bool = False
-
-
-_QUARK_BOUNDED_REDIRECT_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB：夸克 CDN 实测 <=64MB 有界 Range 高速，无界 bytes=N- 限速 ~100KB/s
-_SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$", re.IGNORECASE)
-
-
-def should_force_quark_windowed_proxy(
-    range_header: str | None,
-    *,
-    is_head: bool,
-    transport_mode: str = "auto",
-    is_m3u8: bool = False,
-) -> tuple[bool, str]:
-    """根据客户端 Range 形态与 QuarkIntranetTransport 策略决定夸克是否强制走 8MiB 窗口反代。
-
-    - `HEAD` 与 `.m3u8` 转码流不走窗口反代；
-    - `redirect`：强制尊重 307 重定向；
-    - `proxy`：始终走 8MiB 窗口反代；
-    - `auto`（默认）：仅对有界且 <= 64 MiB 的小 Range 走 307 重定向；
-      无 Range、无界 `bytes=N-` 或超大 Range（> 64 MiB）一律强制走 8MiB 窗口反代，避免夸克对无界长连接限速 ~100KB/s。
-    """
-    if is_head or is_m3u8:
-        return False, ""
-    mode = str(transport_mode or "auto").strip().lower()
-    if mode == "redirect":
-        return False, ""
-    if mode == "proxy":
-        return True, "quark-forced-proxy"
-    raw_range = str(range_header or "").strip()
-    if not raw_range:
-        return True, "quark-unbounded-range-proxy"
-    m = _SINGLE_BYTE_RANGE_RE.match(raw_range)
-    if not m:
-        return True, "quark-unbounded-range-proxy"
-    start_str, end_str = m.group(1), m.group(2)
-    if not end_str:
-        return True, "quark-unbounded-range-proxy"
-    start_b = int(start_str)
-    end_b = int(end_str)
-    if end_b < start_b:
-        return True, "quark-unbounded-range-proxy"
-    if (end_b - start_b + 1) > _QUARK_BOUNDED_REDIRECT_MAX_BYTES:
-        return True, "quark-large-range-proxy"
-    return False, ""
 
 
 def _safe_header_value(raw: str) -> str:
@@ -188,17 +146,18 @@ async def dl2_redirect_endpoint(
                 quality=eff_quality,
             )
         else:
+            db_bind = db.get_bind()
+
             def _resolve_in_thread():
-                with SessionLocal() as thread_db:
-                    return resolve_for_redirect(
-                        thread_db,
-                        drive_key,
-                        clean_path,
-                        user_agent=ua,
-                        nocache=(int(nocache or 0) == 1),
-                        is_head=is_head,
-                        quality=eff_quality,
-                    )
+                return resolve_for_redirect_in_fresh_session(
+                    db_bind,
+                    drive_key,
+                    clean_path,
+                    user_agent=ua,
+                    nocache=(int(nocache or 0) == 1),
+                    is_head=is_head,
+                    quality=eff_quality,
+                )
 
             link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
 
@@ -290,23 +249,24 @@ async def dl2_redirect_endpoint(
                     )
                     dl2_link_cache.evict_account_path(aid, clean_path)
 
+            refresh_bind = db.get_bind()
+
             def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
                 old_id = int(active_account["id"] or 0)
                 if old_id > 0:
                     dl2_link_cache.evict_account_path(old_id, clean_path)
-                with SessionLocal() as fresh_db:
-                    refreshed, _, _, _ = resolve_for_redirect(
-                        fresh_db,
-                        drive_key,
-                        clean_path,
-                        user_agent=ua,
-                        nocache=True,
-                        is_head=False,
-                        quality=eff_quality,
-                    )
-                    active_account["id"] = int(refreshed.account_id or 0)
-                    active_account["name"] = str(refreshed.account_name or "")
-                    return refreshed.url, refreshed.upstream_headers
+                refreshed, _, _, _ = resolve_for_redirect_in_fresh_session(
+                    refresh_bind,
+                    drive_key,
+                    clean_path,
+                    user_agent=ua,
+                    nocache=True,
+                    is_head=False,
+                    quality=eff_quality,
+                )
+                active_account["id"] = int(refreshed.account_id or 0)
+                active_account["name"] = str(refreshed.account_name or "")
+                return refreshed.url, refreshed.upstream_headers
 
             return await proxy_stream_response(
                 request,

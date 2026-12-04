@@ -659,39 +659,50 @@ class TaskExecutor:
         extra_cfg = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
         try:
             from app.services import system_settings as _sys_settings
+            from app.services.monitor_organize.identify_words import get_global_identify_words
 
-            global_v_mode, global_v_extra_pol, global_v_extra_kws = self._read_with_session(
+            global_v_mode, global_v_extra_pol, global_v_extra_kws, global_id_rules = self._read_with_session(
                 lambda db: (
                     _sys_settings.get_variety_episode_mode(db),
                     *_sys_settings.get_variety_extra_config(db),
+                    get_global_identify_words(db),
                 )
             )
             task_data["variety_episode_mode"] = str(extra_cfg.get("variety_episode_mode") or "").strip() or global_v_mode
             task_data["variety_extra_policy"] = str(extra_cfg.get("variety_extra_policy") or "").strip() or global_v_extra_pol
             raw_task_kws = extra_cfg.get("variety_extra_keywords")
             task_data["variety_extra_keywords"] = list(raw_task_kws) if isinstance(raw_task_kws, list) and raw_task_kws else list(global_v_extra_kws or [])
+            task_data["global_identify_rules"] = list(global_id_rules or [])
         except Exception as v_exc:
             logger.debug("load variety rename policy for drama task failed: %s", v_exc)
             task_data["variety_episode_mode"] = str(extra_cfg.get("variety_episode_mode") or "per_period")
             task_data["variety_extra_policy"] = str(extra_cfg.get("variety_extra_policy") or "same_season")
             task_data["variety_extra_keywords"] = []
+            task_data["global_identify_rules"] = []
 
-        # F-078: 收集目标媒体库已入库的集/期签名，避免重命名后重复转存全套文件
+        # F-078 + v2.40.0: 收集目标媒体库（含任务多账号优先级全部账号）已入库的集/期签名，避免换盘/重命名后重复转存
         if extra_cfg.get("dedup_library_episodes", True) is not False:
             try:
                 from app.services.library_episode_dedup import collect_library_existing_episodes
 
+                pref_accs = [
+                    str(x or "").strip()
+                    for x in (extra_cfg.get("preferred_accounts") if isinstance(extra_cfg.get("preferred_accounts"), list) else [])
+                    if str(x or "").strip()
+                ]
                 task_data["library_existing_episodes"] = self._read_with_session(
                     lambda db: collect_library_existing_episodes(
                         db,
                         account_name=task_data.get("account_name"),
+                        account_names=pref_accs or None,
                         taskname=str(task_data.get("taskname") or ""),
                         tmdb_series_title=task_data.get("tmdb_series_title"),
                         tmdb_id=task_data.get("tmdb_id"),
                         media_type=task_data.get("tmdb_media_type"),
                     )
                 )
-            except Exception:
+            except Exception as exc:
+                logger.debug("task_executor collect library_existing_episodes failed: %s", exc)
                 task_data["library_existing_episodes"] = set()
         else:
             task_data["library_existing_episodes"] = set()
@@ -1198,8 +1209,8 @@ class TaskExecutor:
                         stage,
                         message,
                     )
-            except Exception:
-                pass
+            except Exception as notify_exc:
+                logger.debug("drama task notify hook skipped: %s", notify_exc)
             if (
                 status == "failed"
                 and str(getattr(task, "task_type", "") or "") == "drama"

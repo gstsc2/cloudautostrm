@@ -562,13 +562,15 @@ def start_three_way_drive_scan_job(*, limit: int = 500) -> dict[str, Any]:
         _JOB_ORDER.append(job_id)
         _JOBS[job_id] = job_info
 
-    th = threading.Thread(
-        target=_drive_scan_worker,
-        args=(job_id, lim),
-        name=f"reconcile-drive-scan-{job_id}",
-        daemon=True,
+    from app.services.background_jobs import background_job_manager
+
+    background_job_manager.submit(
+        "three_way_reconcile",
+        lambda _ctx: _drive_scan_worker(job_id, lim),
+        name=f"三方对账网盘扫描(limit={lim})",
+        max_concurrency=1,
+        job_id=job_id,
     )
-    th.start()
     return {
         "ok": True,
         "job_id": job_id,

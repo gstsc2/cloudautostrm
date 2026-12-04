@@ -1,14 +1,10 @@
 import json
 import logging
-import queue
-import threading
-import time
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,11 +13,12 @@ from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped
 from app.core.net_safety import get_client_ip
 from app.core.errors import ApiError
 from app.core.permissions import SYNC_READ, SYNC_RUN, SYNC_WRITE
-from app.db.session import SessionLocal, get_db
+from app.db.session import get_db
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.sync_executor import SyncExecutor
 from app.models.drive_account import DriveAccount
 from app.models.sync_execution import SyncExecution
+from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
 from app.schemas.task_browse import DriveBrowseIn, DriveBrowseOut
@@ -30,6 +27,7 @@ from app.schemas.sync_task import SyncCancelIn, SyncExecutionOut, SyncRunIn, Syn
 from app.schemas.path_browse import PathBrowseIn, PathBrowseItemOut, PathBrowseOut, PathBrowsePathOut
 from app.services import audit
 from app.services.drive_browse import browse_drive_directory
+from app.services.sync_stream_runner import stream_run_sync_task, stream_sync_task_log
 from app.services.sync_tasks import (
     browse_local_dir,
     coerce_netdisk_path_to_base,
@@ -72,7 +70,8 @@ def _build_account_map(db: Session, rows: list[SyncTask]) -> dict[int, dict[str,
             try:
                 if raw is not None:
                     account_ids.add(int(raw))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                logger.debug("skip invalid sync_task account_id=%r: %s", raw, exc)
                 continue
     if not account_ids:
         return {}
@@ -218,26 +217,58 @@ def get_sync_tasks(current: CurrentUser = Depends(get_current_user), db: Session
         for it in links:
             mapping.setdefault(str(it.sync_task_uid), []).append(str(it.task_uid))
     account_map = _build_account_map(db, rows)
-    # Query running executions for all tasks
+    # Query running & latest executions for all tasks (for card progress bar & quick retry)
     task_ids = [int(t.id) for t in rows]
     running_map: dict[int, int] = {}
+    latest_map: dict[int, dict[str, Any]] = {}
     if task_ids:
-        running_execs = (
+        recent_execs = (
             db.execute(
                 select(SyncExecution)
-                .where(SyncExecution.sync_task_id.in_(task_ids), SyncExecution.status == "running", SyncExecution.finished_at.is_(None))
+                .where(SyncExecution.sync_task_id.in_(task_ids))
+                .order_by(SyncExecution.started_at.desc(), SyncExecution.id.desc())
             )
             .scalars()
             .all()
         )
-        for ex in running_execs:
-            running_map[int(ex.sync_task_id)] = int(ex.id)
+        for ex in recent_execs:
+            tid = int(ex.sync_task_id)
+            if ex.status == "running" and ex.finished_at is None and tid not in running_map:
+                running_map[tid] = int(ex.id)
+            if tid not in latest_map:
+                st: dict[str, Any] = {}
+                if ex.stats_json:
+                    try:
+                        parsed = json.loads(ex.stats_json)
+                        if isinstance(parsed, dict):
+                            st = parsed
+                    except Exception as exc:
+                        logger.debug("parse latest sync execution stats failed id=%s err=%s", ex.id, exc)
+                latest_map[tid] = {
+                    "id": int(ex.id),
+                    "status": str(ex.status or ""),
+                    "stage": ex.stage,
+                    "started_at": ex.started_at.isoformat() if ex.started_at else None,
+                    "finished_at": ex.finished_at.isoformat() if ex.finished_at else None,
+                    "total_files": int(st.get("total_files", 0) or 0),
+                    "done_files": int(st.get("done_files", 0) or 0),
+                    "copied_files": int(st.get("copied_files", 0) or 0),
+                    "deleted_files": int(st.get("deleted_files", 0) or 0),
+                    "skipped_files": int(st.get("skipped_files", 0) or 0),
+                    "failed_files": int(st.get("failed_files", 0) or 0),
+                    "total_bytes": int(st.get("total_bytes", 0) or 0),
+                    "done_bytes": int(st.get("done_bytes", 0) or 0),
+                    "source_deleted_files": int(st.get("source_deleted_files", 0) or 0),
+                    "message": ex.message,
+                }
     result = []
     for t in rows:
         out = _task_out(t, drama_task_uids=mapping.get(str(t.uid), []), account_map=account_map)
         if int(t.id) in running_map:
             out.is_running = True
             out.running_execution_id = running_map[int(t.id)]
+        if int(t.id) in latest_map:
+            out.latest_execution = latest_map[int(t.id)]
         result.append(out)
     return result
 
@@ -518,149 +549,34 @@ def get_running_log_stream(
     current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """SSE endpoint that tails the run_log of the currently running execution for a task."""
-    with SessionLocal() as db:
-        # 先找 running 的
-        running = (
-            db.execute(
-                select(SyncExecution)
-                .where(
-                    SyncExecution.sync_task_id == sync_task_id,
-                    SyncExecution.status == "running",
-                    SyncExecution.finished_at.is_(None),
-                )
-                .order_by(SyncExecution.started_at.desc())
-            )
-            .scalars()
-            .first()
+    _ = (request, current)
+    return stream_sync_task_log(sync_task_id)
+
+
+def _resolve_retry_failed_paths(db: Session, sync_task_id: int, retry_execution_id: int) -> list[str]:
+    """v2.40.0: 从指定历史执行中提取所有失败文件路径，用于一键仅重试失败文件。"""
+    exe = db.execute(
+        select(SyncExecution).where(
+            SyncExecution.id == int(retry_execution_id),
+            SyncExecution.sync_task_id == int(sync_task_id),
         )
-        # 没有 running 的就找最近一条
-        if running is None:
-            running = (
-                db.execute(
-                    select(SyncExecution)
-                    .where(SyncExecution.sync_task_id == sync_task_id)
-                    .order_by(SyncExecution.started_at.desc())
-                )
-                .scalars()
-                .first()
+    ).scalars().first()
+    if exe is None:
+        raise ApiError(code="SYNC_EXECUTION_NOT_FOUND", message="未找到要重试的历史执行记录", http_status=404)
+    rows = (
+        db.execute(
+            select(SyncExecutionFile.path).where(
+                SyncExecutionFile.sync_execution_id == int(retry_execution_id),
+                SyncExecutionFile.status == "failed",
             )
-        if running is None:
-            raise ApiError(code="SYNC_EXECUTION_NOT_FOUND", message="该任务没有执行记录", http_status=404)
-        execution_id = int(running.id)
-        is_already_finished = running.finished_at is not None or running.status != "running"
-
-    def sse(event: str, data: object) -> bytes:
-        payload = json.dumps(data, ensure_ascii=False)
-        return f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
-
-    def _parse_stats(exe) -> dict:
-        """Parse stats_json field into a progress dict."""
-        raw = exe.stats_json
-        if not raw:
-            return {}
-        try:
-            s = json.loads(raw) if isinstance(raw, str) else raw
-        except (json.JSONDecodeError, TypeError):
-            return {}
-        return {
-            "total_files": s.get("total_files", 0),
-            "done_files": s.get("done_files", 0),
-            "success_files": s.get("success_files", s.get("copied_files", 0)),
-            "skipped_files": s.get("skipped_files", 0),
-            "failed_files": s.get("failed_files", 0),
-        }
-
-    def _stats_log_version(exe) -> int | None:
-        """从 stats_json 中取日志版本号（累计追加行数），旧记录无此字段时返回 None。"""
-        raw = exe.stats_json
-        if not raw:
-            return None
-        try:
-            s = json.loads(raw) if isinstance(raw, str) else raw
-            value = s.get("log_version")
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            return None
-        try:
-            return int(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
-
-    def gen():
-        yield sse("init", {"sync_task_id": sync_task_id, "execution_id": execution_id, "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")})
-
-        # If execution already finished, send all data at once and exit
-        if is_already_finished:
-            with SessionLocal() as db:
-                exe = db.execute(select(SyncExecution).where(SyncExecution.id == execution_id)).scalars().first()
-                if exe is None:
-                    yield sse("done", {"status": "failed", "message": "执行记录不存在"})
-                    return
-                current_log = str(exe.run_log or "")
-                current_status = str(exe.status or "")
-                message = str(exe.message or "")
-                progress = _parse_stats(exe)
-            # Send all log lines
-            for line in current_log.splitlines():
-                if line:
-                    yield sse("log", {"line": line})
-            # Send progress
-            if progress:
-                yield sse("progress", progress)
-            # Send done
-            yield sse("done", {"status": current_status, "message": message})
-            return
-
-        # Live tailing for running execution
-        last_log_len = 0
-        last_log_version: int | None = None
-        while True:
-            time.sleep(2)
-            with SessionLocal() as db:
-                exe = db.execute(select(SyncExecution).where(SyncExecution.id == execution_id)).scalars().first()
-                if exe is None:
-                    yield sse("done", {"status": "failed", "message": "执行记录不存在"})
-                    break
-                current_log = str(exe.run_log or "")
-                current_status = str(exe.status or "")
-                current_stage = str(exe.stage or "")
-                finished = exe.finished_at is not None
-                message = str(exe.message or "")
-                progress = _parse_stats(exe)
-                log_version = _stats_log_version(exe)
-            # Emit new log lines
-            if log_version is not None:
-                # run_log 可能被中间截断，长度 diff 会错位；改用版本号（累计行数）从尾部取增量
-                current_lines = current_log.splitlines()
-                if last_log_version is None:
-                    new_lines = current_lines
-                else:
-                    delta = max(0, int(log_version) - int(last_log_version))
-                    new_lines = current_lines[-delta:] if delta else []
-                for line in new_lines:
-                    if line:
-                        yield sse("log", {"line": line})
-                last_log_version = int(log_version)
-            elif len(current_log) > last_log_len:
-                # 兼容旧执行记录：按 run_log 长度增量推送
-                new_text = current_log[last_log_len:]
-                for line in new_text.splitlines():
-                    if line:
-                        yield sse("log", {"line": line})
-                last_log_len = len(current_log)
-            # Emit progress
-            if progress:
-                yield sse("progress", progress)
-            # Emit stage
-            if current_stage:
-                yield sse("stage", {"stage": current_stage})
-            # Check if done
-            if finished or current_status != "running":
-                yield sse("done", {"status": current_status, "message": message})
-                break
-            # Keep alive
-            yield b": ping\n\n"
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        )
+        .scalars()
+        .all()
+    )
+    paths = [str(p).strip() for p in rows if str(p or "").strip()]
+    if not paths:
+        raise ApiError(code="SYNC_NO_FAILED_FILES", message="该次执行没有失败的文件需要重试", http_status=400)
+    return paths
 
 
 @router.post("/{sync_task_id:int}/run/stream", dependencies=[Depends(require_permissions_scoped(SYNC_RUN))])
@@ -668,132 +584,24 @@ def post_run_sync_task_stream(
     request: Request,
     sync_task_id: int,
     payload: SyncRunIn | None = None,
+    retry_execution_id: int | None = Query(default=None, ge=1),
     current: CurrentUser = Depends(get_current_user_scoped),
+    db: Session = Depends(get_db),
 ):
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
     audit_ip = get_client_ip(request)
-    init_payload = {"sync_task_id": int(sync_task_id), "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-    with SessionLocal() as adb:
-        running = (
-            adb.execute(
-                select(SyncExecution)
-                .where(
-                    SyncExecution.sync_task_id == sync_task_id,
-                    SyncExecution.status == "running",
-                    SyncExecution.finished_at.is_(None),
-                )
-                .order_by(SyncExecution.started_at.desc())
-            )
-            .scalars()
-            .first()
-        )
-        if running is not None:
-            raise ApiError(code="SYNC_TASK_RUNNING", message="同步任务正在执行", http_status=409, detail=str(running.id))
-
-    q: queue.Queue[tuple[str, object]] = queue.Queue()
-    done_sentinel = object()
-
-    def emit_line(line: str) -> None:
-        q.put(("log", line))
-
-    def emit_stage(stage: str) -> None:
-        q.put(("stage", stage))
-
-    def emit_progress(payload: dict) -> None:
-        q.put(("progress", dict(payload or {})))
-
     override = payload.strategy.model_dump(mode="json") if payload and payload.strategy else None
-
-    def worker() -> None:
-        log = ExecutionLog(emit_line=emit_line, emit_stage=emit_stage, emit_progress=emit_progress)
-        try:
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "sync run(stream) start sync_task_id=%s user_id=%s ip=%s override=%s",
-                    int(sync_task_id),
-                    actor_user_id,
-                    get_client_ip(request),
-                    json.dumps(override, ensure_ascii=False) if override else None,
-                )
-            with SessionLocal() as wdb:
-                wtask = get_sync_task(wdb, sync_task_id)
-            execution = SyncExecutor(db=None).run_sync_task(
-                wtask,
-                log=log,
-                strategy_override=override,
-                audit_actor=audit.user_actor(actor_user_id, actor_username),
-                audit_source=audit.SOURCE_MANUAL,
-                audit_ip=audit_ip,
-            )
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "sync run(stream) finished sync_task_id=%s sync_execution_id=%s status=%s stage=%s",
-                    int(sync_task_id),
-                    int(getattr(execution, "id", 0) or 0),
-                    str(getattr(execution, "status", "") or ""),
-                    str(getattr(execution, "stage", "") or ""),
-                )
-            q.put(("done", {"status": execution.status, "message": execution.message, "execution": _execution_out(execution).model_dump(mode="json")}))
-        except Exception as exc:
-            message = getattr(exc, "message", None) or str(exc).strip() or type(exc).__name__
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "sync run(stream) failed sync_task_id=%s err=%s",
-                    int(sync_task_id),
-                    message,
-                )
-            q.put(
-                (
-                    "done",
-                    {
-                            "status": "failed",
-                            "message": message,
-                            "execution": {
-                                "id": 0,
-                                "sync_task_id": sync_task_id,
-                                "status": "failed",
-                                "started_at": log.started_at.isoformat(),
-                                "finished_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                                "stage": log.stage,
-                                "run_log": log.render(),
-                                "stats": {},
-                                "message": message,
-                            },
-                    },
-                )
-            )
-        finally:
-            q.put(("done_sentinel", done_sentinel))
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-
-    def sse(event: str, data: object) -> bytes:
-        payload = json.dumps(data, ensure_ascii=False)
-        return f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
-
-    def gen():
-        yield sse("init", init_payload)
-        while True:
-            try:
-                kind, value = q.get(timeout=15)
-            except queue.Empty:
-                yield b": ping\n\n"
-                continue
-            if kind == "log":
-                yield sse("log", {"line": str(value)})
-                continue
-            if kind == "stage":
-                yield sse("stage", {"stage": str(value)})
-                continue
-            if kind == "progress":
-                yield sse("progress", value)
-                continue
-            if kind == "done":
-                yield sse("done", value)
-                continue
-            if kind == "done_sentinel":
-                break
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    if retry_execution_id is not None:
+        failed_paths = _resolve_retry_failed_paths(db, sync_task_id, retry_execution_id)
+        override = dict(override or {})
+        override["only_paths"] = failed_paths
+    db.close()
+    return stream_run_sync_task(
+        sync_task_id,
+        override=override,
+        actor_user_id=actor_user_id,
+        actor_username=actor_username,
+        audit_ip=audit_ip,
+        serialize_execution=_execution_out,
+    )

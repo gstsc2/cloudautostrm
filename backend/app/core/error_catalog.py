@@ -80,6 +80,51 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         retryable=True,
         doc="ops/db-init",
     ),
+    "AI_NOT_CONFIGURED": _entry(
+        "尚未配置 AI 模型接口",
+        "请前往「设置 → AI 助手」填写 OpenAI 兼容网关地址、模型名与 API Key。",
+        retryable=False,
+    ),
+    "AI_VISION_NOT_SUPPORTED": _entry(
+        "当前 AI 模型不支持看图识片（仅支持纯文本）",
+        "请前往「设置 → AI 助手」填写支持视觉的多模态模型（如 gpt-4o-mini、qwen-vl-plus、gemini-2.5-flash），可与主文本模型分开配置。",
+        retryable=False,
+    ),
+    "AI_VISION_FFMPEG_UNAVAILABLE": _entry(
+        "运行环境缺少 ffmpeg，无法截取视频画面帧",
+        "Docker 标准镜像已内置 ffmpeg；若为本地源码运行，请先安装 ffmpeg 并确保其在 PATH 中。",
+        retryable=False,
+    ),
+    "AI_VISION_FAILED": _entry(
+        "AI 看图识片未能识别出有效影片信息",
+        "可能是视频加密/损坏、网盘直链限制或画面无文字线索，请尝试手动填写片名或勾选按原名归档。",
+        retryable=True,
+    ),
+    "ORGANIZE_RECORD_NOT_FOUND": _entry(
+        "未找到指定的整理记录",
+        "该记录可能已被删除或刷新，请刷新整理记录列表后重试。",
+        retryable=False,
+    ),
+    "FILE_MANAGER_SOURCE_NOT_FOUND": _entry(
+        "未找到指定的存储源",
+        "请确认网盘账号仍处于启用状态，或本地目录已配置在授权目录列表中。",
+        retryable=False,
+    ),
+    "FILE_MANAGER_PATH_FORBIDDEN": _entry(
+        "安全限制：禁止访问授权目录之外的本地路径",
+        "本地文件管理仅允许浏览与操作已配置的本地监控目录、STRM 输出目录及白名单目录。",
+        retryable=False,
+    ),
+    "FILE_MANAGER_PATH_NOT_FOUND": _entry(
+        "目标目录或文件已不存在",
+        "若您在云盘外部客户端删改过该目录，系统已自动清理对应缓存，请点击「刷新当前目录」。",
+        retryable=False,
+    ),
+    "FILE_MANAGER_SEARCH_COOLDOWN": _entry(
+        "云端实时搜索冷却中，请稍后再试",
+        "为防止触发网盘接口限流或验证码，同账号云端实时搜索限每 5 秒 1 次；默认本地目录缓存搜索无任何冷却限制。",
+        retryable=True,
+    ),
     "VALIDATION_ERROR": _entry(
         "请求参数格式不正确",
         "请核对表单必填项、数值范围或 URL 格式后重新提交。",
@@ -535,6 +580,7 @@ _KNOWN_CODES: tuple[str, ...] = (
     "SYNC_PLUGIN_CONFIG_URL_INVALID",
     "SYNC_PLUGIN_NOT_FOUND",
     "SYNC_TASK_DISABLED",
+    "SYNC_NO_FAILED_FILES",
     "SYNC_TASK_NOT_FOUND",
     "TASK_ACCOUNT_REQUIRED",
     "TASK_EXECUTION_NOT_FOUND",
@@ -879,6 +925,41 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "PLUGIN_UPLOAD_RATE_LIMITED": _entry(
         "自定义插件上传过于频繁",
         "为防异常高频上传，每分钟最多允许上传 10 次，请稍后再试。",
+        retryable=True,
+    ),
+    "PLUGIN_SOURCE_URL_INVALID": _entry(
+        "插件市场源或下载地址不合法",
+        "请确认填入了合法的公网 HTTPS 地址（禁止指向内网或回环地址）。",
+        retryable=False,
+    ),
+    "PLUGIN_MARKET_ITEM_NOT_FOUND": _entry(
+        "未找到指定的市场插件条目",
+        "请刷新扩展市场清单后重试。",
+        retryable=False,
+    ),
+    "PLUGIN_MARKET_ITEM_INVALID": _entry(
+        "市场插件安装参数不完整",
+        "请重新从扩展市场选择插件或提供完整源码。",
+        retryable=False,
+    ),
+    "PLUGIN_DOWNLOAD_FAILED": _entry(
+        "远程拉取插件源码失败",
+        "请检查网络连接，或为 GitHub 插件源配置国内加速代理前缀后重试。",
+        retryable=True,
+    ),
+    "AI_PLUGIN_PROMPT_TOO_SHORT": _entry(
+        "插件需求描述过短",
+        "请至少用一句话清楚说明插件触发时机和要完成的动作。",
+        retryable=False,
+    ),
+    "AI_NOT_CONFIGURED": _entry(
+        "尚未配置全局 AI 模型",
+        "请先前往「系统设置 → 搜索与 AI 引擎」填写 API 地址、模型名与密钥。",
+        retryable=False,
+    ),
+    "AI_PLUGIN_GENERATE_FAILED": _entry(
+        "AI 生成插件源码失败",
+        "请检查 AI 网关连通性或换一种更清晰的描述重试。",
         retryable=True,
     ),
     "MAGNET_SUB_INVALID": _entry(

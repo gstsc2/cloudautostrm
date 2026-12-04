@@ -1,13 +1,13 @@
 import type { Component } from 'vue'
 import {
   Clapperboard,
-  Database,
+  ClipboardList,
+  FileCode2,
   Film,
   FolderCog,
+  FolderOpen,
   HardDrive,
   Home,
-  PlayCircle,
-  Radio,
   RefreshCw,
   Rss,
   ScrollText,
@@ -32,10 +32,11 @@ export interface AppNavItem {
 }
 
 /**
- * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源（v2.39.0 精简至一级 6 项 / 二级 12 项）：
- * - 整理分组：合并「NFO 刮削 + 媒体库目标/健康」为单一入口「媒体库与刮削」；
- * - 系统分组：合并「运行日志 + 调度日历 + 审计日志」为「运维与日志」，「说明文档」移至右上角用户菜单与 Ctrl+K 快捷直达；
- * - 所有旧路由（/tools/strm-scrape、/scheduler 等）在 router/routes.ts 自动重定向，零破坏外部书签。
+ * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源（v2.39.13 最终定稿：首页 + 3/3/3/3 零三级菜单）：
+ * - 追剧（3 项）：追剧与离线 / 影视发现 / 自动订阅（TG 渠道配置归入「系统设置 → 通知与交互」）；
+ * - 整理（3 项）：整理记录 / 文件管理 / 工作流编排；
+ * - 网盘（3 项）：网盘账号 / STRM 同步 / 跨盘/本地同步；
+ * - 系统（3 项）：系统设置 / 运维与日志 / 用户与权限。
  */
 export const APP_NAV_ITEMS: AppNavItem[] = [
   {
@@ -56,8 +57,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     children: [
       { id: 'tasks', path: '/tasks', label: '追剧与离线', mobileLabel: '追剧', icon: Film, permission: TASK_READ, tour: 'nav-tasks' },
       { id: 'discover', path: '/discover', label: '影视发现', mobileLabel: '发现', icon: Search, permission: TASK_READ, tour: 'nav-discover' },
-      { id: 'subscriptions-hub', path: '/tools/subscriptions-hub', label: '订阅中心', mobileLabel: '订阅', icon: Rss, permission: TASK_READ, tour: 'nav-subscriptions-hub' },
-      { id: 'telegram', path: '/telegram', label: 'Telegram 监控', mobileLabel: 'TG监控', icon: Radio, permission: TASK_READ, tour: 'nav-telegram' },
+      { id: 'subscriptions-hub', path: '/subscriptions', label: '自动订阅', mobileLabel: '订阅', icon: Rss, permission: TASK_READ, tour: 'nav-subscriptions-hub' },
     ],
   },
   {
@@ -67,19 +67,10 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     icon: FolderCog,
     permission: null,
     children: [
-      { id: 'monitor-organize', path: '/tasks/monitor-organize', label: '监控整理', mobileLabel: '监控整理', icon: FolderCog, permission: TASK_READ, tour: 'nav-monitor-organize' },
-      { id: 'media-targets', path: '/tools/media-targets', label: '媒体库与刮削', mobileLabel: '媒体库', icon: Database, permission: TASK_READ, tour: 'nav-media-targets' },
+      { id: 'organize-records', path: '/organize/records', label: '整理记录', mobileLabel: '整理记录', icon: ClipboardList, permission: TASK_READ, tour: 'nav-organize-records' },
+      { id: 'organize-files', path: '/organize/files', label: '文件管理', mobileLabel: '文件管理', icon: FolderOpen, permission: TASK_READ, tour: 'nav-organize-files' },
       { id: 'workflows', path: '/workflows', label: '工作流编排', mobileLabel: '工作流', icon: Workflow, permission: TASK_READ, tour: 'nav-workflows' },
     ],
-  },
-  {
-    id: 'dl302',
-    path: '/dl302',
-    label: '播放与 302',
-    mobileLabel: '播放',
-    icon: PlayCircle,
-    permission: null,
-    tour: 'nav-dl302',
   },
   {
     id: 'group-drives',
@@ -89,6 +80,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     permission: null,
     children: [
       { id: 'drives', path: '/drives', label: '网盘账号', mobileLabel: '网盘账号', icon: HardDrive, permission: DRIVE_ACCOUNT_READ, tour: 'nav-drives' },
+      { id: 'drives-strm', path: '/drives/strm', label: 'STRM 同步', mobileLabel: 'STRM同步', icon: FileCode2, permission: null, tour: 'nav-drives-strm' },
       { id: 'sync', path: '/sync', label: '跨盘/本地同步', mobileLabel: '跨盘同步', icon: RefreshCw, permission: SYNC_READ, tour: 'nav-sync' },
     ],
   },
@@ -99,9 +91,9 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     icon: SlidersHorizontal,
     permission: null,
     children: [
+      { id: 'settings', path: '/settings', label: '系统设置', mobileLabel: '设置', icon: Settings, permission: null, tour: 'nav-settings' },
       { id: 'ops-logs', path: '/logs', label: '运维与日志', mobileLabel: '运维日志', icon: ScrollText, permission: TASK_READ, tour: 'nav-logs' },
       { id: 'users', path: '/users', label: '用户与权限', mobileLabel: '用户', icon: Users, permission: USER_READ, tour: 'nav-users' },
-      { id: 'settings', path: '/settings', label: '系统设置', mobileLabel: '设置', icon: Settings, permission: null, tour: 'nav-settings' },
     ],
   },
 ]
@@ -127,8 +119,8 @@ export function filterVisibleNavItems(permissions: string[], items: AppNavItem[]
 export function isNavPathActive(routePath: string, itemPath?: string): boolean {
   if (!itemPath) return false
   if (itemPath === '/') return routePath === '/'
-  // /tasks/monitor-organize is a child path of /tasks: highlight only the exact one.
   if (itemPath === '/tasks') return routePath === '/tasks'
+  if (itemPath === '/drives') return routePath === '/drives'
   return routePath.startsWith(itemPath)
 }
 

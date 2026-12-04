@@ -9,7 +9,7 @@ defineProps<{
 </script>
 
 <template>
-  <section class="glass-card transition-all duration-200 hover:border-[hsl(var(--cinema-gold)/0.45)] sm:p-6">
+  <section class="glass-card border border-[hsl(var(--border))] shadow-sm transition-all duration-200 hover:border-[hsl(var(--cinema-gold)/0.45)] sm:p-6">
     <header v-if="title || $slots.header || $slots.actions" class="mb-5 flex items-start gap-3.5">
       <div
         v-if="icon"

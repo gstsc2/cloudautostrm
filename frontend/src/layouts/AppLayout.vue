@@ -6,6 +6,7 @@ import Header from '@/components/layout/Header.vue'
 import CommandPalette from '@/components/layout/CommandPalette.vue'
 import OnboardingTour from '@/components/onboarding/OnboardingTour.vue'
 import AgentFloatingDrawer from '@/components/business/agent/AgentFloatingDrawer.vue'
+import FloatingAgentMascot from '@/components/business/agent/FloatingAgentMascot.vue'
 
 const swUpdateAvailable = ref(false)
 
@@ -57,8 +58,9 @@ onUnmounted(() => {
     <!-- Mobile floating bottom nav -->
     <MobileNav />
 
-    <!-- Global AI Agent Floating Drawer -->
+    <!-- Global AI Agent Floating Drawer & Draggable Cartoon Robot Mascot -->
     <AgentFloatingDrawer />
+    <FloatingAgentMascot />
 
     <!-- Global Ctrl+K Command Palette -->
     <CommandPalette />

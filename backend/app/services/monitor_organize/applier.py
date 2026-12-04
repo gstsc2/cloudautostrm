@@ -788,8 +788,17 @@ def match_sidecar_target_name(
     if cand_stem.lower() == origin_stem.lower():
         return f"{target_stem}{cand_ext}"
     if cand_stem.lower().startswith(origin_stem.lower() + "."):
-        suffix = cand_stem[len(origin_stem):]  # 保留原始大小写的 .zh/.chs/.forced 等语言后缀
+        suffix = cand_stem[len(origin_stem):]  # 保留原始大小写的 .zh-Hans/.chs&eng/.forced/.default 等语言后缀
         return f"{target_stem}{suffix}{cand_ext}"
+    for sep in ("_", "-"):
+        if cand_stem.lower().startswith(origin_stem.lower() + sep):
+            raw_sfx = cand_stem[len(origin_stem) + 1:].strip()
+            if raw_sfx and re.match(
+                r"^(?:chs|cht|zh|eng|en|jpn|ja|kor|ko|sc|tc|forced|default|sdh|简体|繁体|中英|双语)",
+                raw_sfx,
+                re.I,
+            ):
+                return f"{target_stem}.{raw_sfx}{cand_ext}"
     return None
 
 

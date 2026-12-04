@@ -166,12 +166,47 @@ def run_post_actions(
     if not actions:
         return {}
 
+    # v2.39.13: 空转静默门禁——当本次监控整理 0 变动且 0 异常/待确认时，跳过无意义的 STRM/NFO/刷库/空通知，终结定时轮询刷屏
+    items_list = list(items or [])
+    run_status = str(getattr(run, "status", "") or "").strip().lower() if run is not None else ""
+    raw_stats: dict[str, Any] = {}
+    if run is not None and getattr(run, "stats_json", None):
+        try:
+            parsed_stats = json.loads(str(run.stats_json))
+            if isinstance(parsed_stats, dict):
+                raw_stats = parsed_stats
+        except (TypeError, ValueError):
+            raw_stats = {}
+    applied_cnt = int(raw_stats.get("applied") or 0) + sum(
+        1 for it in items_list if str(getattr(it, "status", "") or "").lower() == "applied"
+    )
+    redundant_cnt = int(raw_stats.get("redundant_moved") or raw_stats.get("redundant") or 0)
+    failed_cnt = int(raw_stats.get("failed") or 0) + sum(
+        1 for it in items_list if str(getattr(it, "status", "") or "").lower() == "failed"
+    )
+    confirm_cnt = int(raw_stats.get("needs_confirm") or 0) + sum(
+        1 for it in items_list if str(getattr(it, "status", "") or "").lower() == "needs_confirm"
+    )
+    has_meaningful_change = (
+        applied_cnt > 0
+        or redundant_cnt > 0
+        or failed_cnt > 0
+        or confirm_cnt > 0
+        or run_status in ("failed", "partial")
+    )
+    if run is not None and not has_meaningful_change:
+        log_lines.append("本次监控扫描无新增入库变动且无异常，已自动跳过空通知与空后处理")
+        return {
+            step: {"ok": True, "sent": 0, "skipped": "no_changes", "message": "无新增变动，已跳过空后处理"}
+            for step in actions
+        } | {"ok": True, "errors": [], "skipped": "no_changes"}
+
     results: dict[str, Any] = {}
     errors: list[str] = []
 
     for step in actions:
         try:
-            result = _run_step(step, db, task=task, run=run, items=items, log=log_lines, results=results)
+            result = _run_step(step, db, task=task, run=run, items=items_list, log=log_lines, results=results)
             if not isinstance(result, dict):
                 result = {"ok": bool(result), "raw": result}
         except Exception as exc:

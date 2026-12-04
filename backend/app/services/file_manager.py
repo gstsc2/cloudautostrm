@@ -1,0 +1,815 @@
+"""v2.39.12: 统一「文件管理」中心服务（8 大网盘 + 授权本地媒体目录统一浏览 + 零风控两层搜索 + 缓存防幽灵自愈）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import fnmatch
+import logging
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from app.core.errors import bad_request, not_found
+from app.core.net_safety import validate_local_organize_path
+from app.models.drive_account import DriveAccount
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.models.monitor_source import MonitorSource
+from app.services.account_resolver import resolve_write_adapter
+from app.services.dl302_strm import load_effective_strm_config
+from app.services.media_sync_hooks import resolve_strm_root_dir, sync_after_storage_mutation
+from app.services.drive_browse import (
+    _bool_is_dir,
+    _pick_children_count,
+    _pick_fid,
+    _pick_name,
+    _pick_size,
+)
+from app.services.monitor_organize import applier
+from app.services.organize_records import invalidate_lsdir_cache_for_paths
+
+logger = logging.getLogger(__name__)
+
+# 云端实时搜索冷却（防频繁触发网盘风控/验证码）：同账号 5 秒冷却
+_CLOUD_SEARCH_COOLDOWN_SEC = 5.0
+_LAST_CLOUD_SEARCH_AT: dict[int, float] = {}
+
+
+def _to_utc_iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _norm_cloud_path(path: str | None) -> str:
+    text = str(path or "/").strip().replace("\\", "/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    if not text.startswith("/"):
+        text = "/" + text
+    return text.rstrip("/") or "/"
+
+
+def _build_breadcrumbs(path: str, *, root_label: str = "根目录", root_path: str = "/") -> list[dict[str, str]]:
+    crumbs = [{"name": root_label, "path": root_path}]
+    norm = path.replace("\\", "/")
+    base = root_path.replace("\\", "/").rstrip("/")
+    rel = norm[len(base) :].strip("/") if (base and norm.startswith(base)) else norm.strip("/")
+    acc = base
+    for seg in [s for s in rel.split("/") if s]:
+        acc = f"{acc}/{seg}" if acc else f"/{seg}"
+        crumbs.append({"name": seg, "path": acc})
+    return crumbs
+
+
+def _collect_authorized_local_roots(db: Session) -> list[dict[str, str]]:
+    roots: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str | None, label: str) -> None:
+        text = str(raw_path or "").strip()
+        if not text:
+            return
+        try:
+            validate_local_organize_path(text, field_name="dir_path")
+        except ValueError as exc:
+            logger.debug("file_manager skip unauthorized local root %s: %s", text, exc)
+            return
+        norm = str(Path(text))
+        if norm in seen:
+            return
+        seen.add(norm)
+        roots.append({"path": norm, "label": label})
+
+    for src in db.execute(select(MonitorSource)).scalars().all():
+        if str(src.source_type or "").strip().lower() in ("local", "offline"):
+            _add(src.dir_path, f"本地 · {src.name}")
+
+    try:
+        strm_root = resolve_strm_root_dir(db)
+        if strm_root.exists() and strm_root.is_dir():
+            _add(str(strm_root), "本地 · STRM 媒体库")
+    except Exception as exc:
+        logger.debug("file_manager load strm root skipped: %s", exc)
+
+    env_roots = str(os.getenv("MONITOR_LOCAL_ALLOWED_ROOTS") or "").strip()
+    for seg in [x.strip() for x in env_roots.split(",") if x.strip()]:
+        if os.path.isdir(seg):
+            _add(seg, f"本地 · {os.path.basename(seg.rstrip('/\\')) or seg}")
+
+    return roots
+
+
+def list_storage_sources(db: Session) -> dict[str, Any]:
+    """列出文件管理可选的全部存储源（8 大网盘账号 + 授权本地媒体目录）。"""
+    sources: list[dict[str, Any]] = []
+
+    accounts = (
+        db.execute(
+            select(DriveAccount)
+            .where(DriveAccount.enabled.is_(True))
+            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    cache_stats_rows = db.execute(
+        select(
+            DriveAccountLsdirCache.account_id,
+            func.count(DriveAccountLsdirCache.id),
+            func.max(DriveAccountLsdirCache.scanned_at),
+        ).group_by(DriveAccountLsdirCache.account_id)
+    ).all()
+    stats_map = {int(r[0]): (int(r[1] or 0), r[2]) for r in cache_stats_rows}
+
+    for acc in accounts:
+        cnt, latest_scan = stats_map.get(int(acc.id), (0, None))
+        sources.append(
+            {
+                "source_key": f"account:{acc.id}",
+                "storage_kind": "cloud",
+                "account_id": int(acc.id),
+                "account_name": str(acc.name),
+                "drive_type": str(acc.drive_type),
+                "label": f"{acc.name} ({acc.drive_type})",
+                "root_path": "/",
+                "runtime_status": str(acc.runtime_status or "unknown"),
+                "cached_entries": cnt,
+                "cached_at": _to_utc_iso(latest_scan),
+            }
+        )
+
+    for idx, loc in enumerate(_collect_authorized_local_roots(db), start=1):
+        sources.append(
+            {
+                "source_key": f"local:{idx}",
+                "storage_kind": "local",
+                "account_id": None,
+                "account_name": "",
+                "drive_type": "local",
+                "label": loc["label"],
+                "root_path": loc["path"],
+                "runtime_status": "active" if os.path.isdir(loc["path"]) else "missing",
+                "cached_entries": 0,
+                "cached_at": None,
+            }
+        )
+
+    return {"sources": sources}
+
+
+def _resolve_source(db: Session, source_key: str) -> dict[str, Any]:
+    all_src = list_storage_sources(db)["sources"]
+    for s in all_src:
+        if s["source_key"] == source_key:
+            return s
+    raise not_found("FILE_MANAGER_SOURCE_NOT_FOUND", f"未找到存储源：{source_key}")
+
+
+def _browse_local_dir(root_path: str, req_path: str) -> dict[str, Any]:
+    root = Path(root_path).resolve()
+    target = Path(req_path).resolve() if req_path else root
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "安全限制：路径超出授权本地媒体目录范围") from exc
+
+    if not target.exists() or not target.is_dir():
+        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"本地目录不存在：{target}")
+
+    items: list[dict[str, Any]] = []
+    for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        try:
+            st = entry.stat()
+            size = 0 if entry.is_dir() else int(st.st_size)
+            mtime = _to_utc_iso(datetime.fromtimestamp(st.st_mtime, tz=timezone.utc))
+        except OSError as exc:
+            logger.debug("file_manager stat skipped for %s: %s", entry, exc)
+            size = 0
+            mtime = None
+        items.append(
+            {
+                "fid": str(entry),
+                "name": entry.name,
+                "path": str(entry),
+                "is_dir": entry.is_dir(),
+                "size": size,
+                "updated_at": mtime,
+                "children_count": None,
+                "from_cache": False,
+            }
+        )
+    return {
+        "storage_kind": "local",
+        "path": str(target),
+        "breadcrumbs": _build_breadcrumbs(str(target), root_label=root.name or str(root), root_path=str(root)),
+        "from_cache": False,
+        "cached_at": None,
+        "items": items,
+    }
+
+
+def _cache_rows_for_dir(db: Session, account_id: int, dir_path: str) -> tuple[list[dict[str, Any]], datetime | None]:
+    norm = _norm_cloud_path(dir_path)
+    prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+    rows = (
+        db.execute(
+            select(DriveAccountLsdirCache).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.full_path.like(prefix + "%"),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    direct: list[dict[str, Any]] = []
+    latest_ts: datetime | None = None
+    for r in rows:
+        rel = str(r.full_path or "")[len(prefix) :].strip("/")
+        if not rel or "/" in rel:
+            continue
+        if r.scanned_at is not None and (latest_ts is None or r.scanned_at > latest_ts):
+            latest_ts = r.scanned_at
+        direct.append(
+            {
+                "fid": str(r.fid or ""),
+                "name": str(r.name or rel),
+                "path": str(r.full_path),
+                "is_dir": bool(r.is_dir),
+                "size": int(r.size or 0),
+                "updated_at": _to_utc_iso(r.updated_at_remote or r.scanned_at),
+                "children_count": r.children_count,
+                "from_cache": True,
+            }
+        )
+    direct.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    return direct, latest_ts
+
+
+def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> dict[str, Any]:
+    """只实时拉取当前这 1 层目录（1 次 API 请求，防风控）并立即覆写本层 lsdir_cache 清理幽灵项。"""
+    norm = _norm_cloud_path(dir_path)
+    acc_id = int(acc.id)
+    acc_name = str(acc.name or "")
+    acc_drive_type = str(acc.drive_type or "")
+    adapter, _ = resolve_write_adapter(db, acc_name, prefer_drive_type=acc_drive_type)
+    dir_fid = "0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm)
+    if not dir_fid:
+        # 幽灵目录自愈：云端已不存在则立刻剔除缓存
+        invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
+        db.commit()
+        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+
+    raw_resp = adapter.ls_dir(dir_fid, max_items=0) or {}
+    raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
+    now = datetime.now(timezone.utc)
+    prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+
+    # 先清理该层旧的直接子项缓存（不误删深层已缓存子树，仅把本层已消失的幽灵剔除）
+    existing_rows = (
+        db.execute(
+            select(DriveAccountLsdirCache).where(
+                DriveAccountLsdirCache.account_id == int(acc.id),
+                DriveAccountLsdirCache.full_path.like(prefix + "%"),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    direct_by_path: dict[str, DriveAccountLsdirCache] = {}
+    for er in existing_rows:
+        rel = str(er.full_path or "")[len(prefix) :].strip("/")
+        if rel and "/" not in rel:
+            direct_by_path[str(er.full_path)] = er
+
+    items: list[dict[str, Any]] = []
+    live_paths: set[str] = set()
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        name = _pick_name(entry).strip()
+        if not name:
+            continue
+        fid = _pick_fid(entry)
+        is_dir = _bool_is_dir(entry)
+        size = _pick_size(entry) or 0
+        child_cnt = _pick_children_count(entry)
+        full_p = f"{prefix}{name}"
+        live_paths.add(full_p)
+        row = direct_by_path.get(full_p)
+        if row is None:
+            row = DriveAccountLsdirCache(
+                account_id=int(acc.id),
+                drive_type=str(acc.drive_type),
+                parent_fid=str(dir_fid),
+                fid=fid,
+                full_path=full_p,
+                name=name,
+                is_dir=is_dir,
+                size=size,
+                children_count=child_cnt,
+                scanned_at=now,
+            )
+            db.add(row)
+        else:
+            row.fid = fid
+            row.parent_fid = str(dir_fid)
+            row.is_dir = is_dir
+            row.size = size
+            row.children_count = child_cnt
+            row.scanned_at = now
+        items.append(
+            {
+                "fid": fid,
+                "name": name,
+                "path": full_p,
+                "is_dir": is_dir,
+                "size": size,
+                "updated_at": _to_utc_iso(now),
+                "children_count": child_cnt,
+                "from_cache": False,
+            }
+        )
+
+    # 剔除本层已在云端消失的幽灵行
+    for stale_path, stale_row in direct_by_path.items():
+        if stale_path not in live_paths:
+            db.delete(stale_row)
+    db.flush()
+
+    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    return {
+        "storage_kind": "cloud",
+        "account_id": int(acc.id),
+        "account_name": str(acc.name),
+        "drive_type": str(acc.drive_type),
+        "path": norm,
+        "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
+        "from_cache": False,
+        "cached_at": _to_utc_iso(now),
+        "items": items,
+    }
+
+
+def browse_storage_dir(
+    db: Session,
+    *,
+    source_key: str,
+    path: str = "",
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """统一浏览本地或云盘目录（云盘默认读本地 lsdir_cache 零风控；refresh=True 时单层刷新覆盖缓存）。"""
+    src = _resolve_source(db, source_key)
+    if src["storage_kind"] == "local":
+        return _browse_local_dir(src["root_path"], path or src["root_path"])
+
+    acc = db.get(DriveAccount, int(src["account_id"]))
+    if acc is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    norm = _norm_cloud_path(path or "/")
+    if not refresh:
+        cached_items, cached_ts = _cache_rows_for_dir(db, int(acc.id), norm)
+        if cached_items:
+            return {
+                "storage_kind": "cloud",
+                "account_id": int(acc.id),
+                "account_name": str(acc.name),
+                "drive_type": str(acc.drive_type),
+                "path": norm,
+                "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
+                "from_cache": True,
+                "cached_at": _to_utc_iso(cached_ts),
+                "items": cached_items,
+            }
+    return _refresh_single_cloud_dir(db, acc, norm)
+
+
+def search_storage_files(
+    db: Session,
+    *,
+    source_key: str,
+    path: str = "",
+    q: str = "",
+    case_sensitive: bool = False,
+    cloud_live: bool = False,
+) -> dict[str, Any]:
+    """零风控两层跨子目录搜索：本地直接递归；云盘默认搜本地 lsdir_cache（0 请求），显式 cloud_live=True 才走单次原生搜+冷却。"""
+    query = str(q or "").strip()
+    if not query:
+        return {"items": [], "mode": "empty", "cloud_search_supported": True, "message": ""}
+
+    src = _resolve_source(db, source_key)
+    has_wc = ("*" in query) or ("?" in query)
+    pat = query if has_wc else f"*{query}*"
+
+    def _matches(name: str) -> bool:
+        if case_sensitive:
+            return fnmatch.fnmatchcase(name, pat) if has_wc else (query in name)
+        return fnmatch.fnmatchcase(name.lower(), pat.lower()) if has_wc else (query.lower() in name.lower())
+
+    if src["storage_kind"] == "local":
+        root = Path(src["root_path"]).resolve()
+        start = Path(path).resolve() if path else root
+        try:
+            start.relative_to(root)
+        except ValueError as exc:
+            raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "搜索目录超出授权本地媒体目录范围") from exc
+        hits: list[dict[str, Any]] = []
+        for dirpath, dirnames, filenames in os.walk(start):
+            for d in dirnames:
+                if _matches(d):
+                    fp = os.path.join(dirpath, d)
+                    hits.append({"fid": fp, "name": d, "path": fp, "is_dir": True, "size": 0, "updated_at": None, "from_cache": False})
+            for fn in filenames:
+                if _matches(fn):
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        sz = os.path.getsize(fp)
+                    except OSError as exc:
+                        logger.debug("file_manager search getsize skipped %s: %s", fp, exc)
+                        sz = 0
+                    hits.append({"fid": fp, "name": fn, "path": fp, "is_dir": False, "size": sz, "updated_at": None, "from_cache": False})
+                if len(hits) >= 300:
+                    break
+            if len(hits) >= 300:
+                break
+        return {"items": hits, "mode": "local_recursive", "cloud_search_supported": True, "message": f"本地递归命中 {len(hits)} 项"}
+
+    acc = db.get(DriveAccount, int(src["account_id"]))
+    if acc is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    norm = _norm_cloud_path(path or "/")
+
+    if cloud_live:
+        if len(query.replace("*", "").replace("?", "")) < 2:
+            raise bad_request("VALIDATION_ERROR", "云端实时搜索至少需要输入 2 个有效字符，避免触发网盘风控")
+        now_mono = time.monotonic()
+        last_t = _LAST_CLOUD_SEARCH_AT.get(int(acc.id), 0.0)
+        if now_mono - last_t < _CLOUD_SEARCH_COOLDOWN_SEC:
+            wait_s = int(_CLOUD_SEARCH_COOLDOWN_SEC - (now_mono - last_t)) + 1
+            raise bad_request("FILE_MANAGER_SEARCH_COOLDOWN", f"云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）")
+        _LAST_CLOUD_SEARCH_AT[int(acc.id)] = now_mono
+
+        adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
+        search_fn = getattr(adapter, "search_files", None) or getattr(adapter, "search", None)
+        if callable(search_fn):
+            try:
+                raw_resp = search_fn(query) or {}
+                raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else (raw_resp if isinstance(raw_resp, list) else [])
+                live_hits = [
+                    {
+                        "fid": _pick_fid(e),
+                        "name": _pick_name(e),
+                        "path": str(e.get("full_path") or e.get("path") or f"/{_pick_name(e)}"),
+                        "is_dir": _bool_is_dir(e),
+                        "size": _pick_size(e) or 0,
+                        "updated_at": None,
+                        "from_cache": False,
+                    }
+                    for e in raw_list
+                    if isinstance(e, dict) and _pick_name(e)
+                ]
+                return {
+                    "items": live_hits[:200],
+                    "mode": "cloud_live",
+                    "cloud_search_supported": True,
+                    "message": f"云端单次原生搜索命中 {len(live_hits)} 项",
+                }
+            except Exception as exc:
+                logger.warning("file_manager cloud live search fallback to cache acc=%s err=%s", acc.name, exc)
+
+    # 默认 0 风险：在本地 lsdir_cache 毫秒检索
+    prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+    stmt = select(DriveAccountLsdirCache).where(
+        DriveAccountLsdirCache.account_id == int(acc.id),
+        DriveAccountLsdirCache.full_path.like(prefix + "%"),
+    )
+    rows = db.execute(stmt).scalars().all()
+    cache_hits: list[dict[str, Any]] = []
+    for r in rows:
+        if _matches(str(r.name or "")) or _matches(str(r.full_path or "")):
+            cache_hits.append(
+                {
+                    "fid": str(r.fid or ""),
+                    "name": str(r.name or ""),
+                    "path": str(r.full_path or ""),
+                    "is_dir": bool(r.is_dir),
+                    "size": int(r.size or 0),
+                    "updated_at": _to_utc_iso(r.updated_at_remote or r.scanned_at),
+                    "from_cache": True,
+                }
+            )
+            if len(cache_hits) >= 300:
+                break
+    msg = (
+        f"当前网盘不支持原生云端搜，已从本地缓存检索命中 {len(cache_hits)} 项（0 风控）"
+        if cloud_live
+        else f"本地目录缓存秒搜命中 {len(cache_hits)} 项（0 网络请求 / 0 风控）"
+    )
+    return {
+        "items": cache_hits,
+        "mode": "cloud_cache",
+        "cloud_search_supported": not cloud_live,
+        "message": msg,
+    }
+
+
+def mkdir_in_storage(db: Session, *, source_key: str, parent_path: str, name: str) -> dict[str, Any]:
+    clean_name = str(name or "").strip().strip("/\\")
+    if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
+        raise bad_request("VALIDATION_ERROR", "文件夹名称不合法")
+    src = _resolve_source(db, source_key)
+    if src["storage_kind"] == "local":
+        root = Path(src["root_path"]).resolve()
+        parent = Path(parent_path or src["root_path"]).resolve()
+        try:
+            parent.relative_to(root)
+        except ValueError as exc:
+            raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "路径超出授权本地媒体目录") from exc
+        new_dir = parent / clean_name
+        new_dir.mkdir(parents=True, exist_ok=True)
+        return {"ok": True, "path": str(new_dir)}
+
+    acc = db.get(DriveAccount, int(src["account_id"]))
+    if acc is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    norm_parent = _norm_cloud_path(parent_path or "/")
+    new_path = f"/{clean_name}" if norm_parent == "/" else f"{norm_parent}/{clean_name}"
+    acc_id = int(acc.id)
+    adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
+    dir_fid = applier.ensure_dir_path(adapter, new_path, {})
+    if not dir_fid:
+        raise bad_request("VALIDATION_ERROR", f"云盘创建文件夹失败：{new_path}")
+    invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm_parent, new_path])
+    db.flush()
+    return {"ok": True, "path": new_path}
+
+
+def rename_in_storage(
+    db: Session,
+    *,
+    source_key: str,
+    path: str,
+    fid: str = "",
+    new_name: str,
+) -> dict[str, Any]:
+    clean_name = str(new_name or "").strip().strip("/\\")
+    if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
+        raise bad_request("VALIDATION_ERROR", "新名称不合法")
+    src = _resolve_source(db, source_key)
+    if src["storage_kind"] == "local":
+        root = Path(src["root_path"]).resolve()
+        target = Path(path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "路径超出授权本地媒体目录") from exc
+        if not target.exists():
+            raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "文件或目录不存在")
+        dst = target.with_name(clean_name)
+        target.rename(dst)
+        return {"ok": True, "path": str(dst)}
+
+    acc = db.get(DriveAccount, int(src["account_id"]))
+    if acc is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    norm = _norm_cloud_path(path)
+    acc_id = int(acc.id)
+    adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
+    eff_fid = fid or applier.resolve_fid_with_fallback(adapter, norm)
+    if not eff_fid:
+        invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
+        db.commit()
+        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "云端文件已不存在，已自动清理过期缓存")
+    adapter.rename(eff_fid, clean_name)
+    parent = norm.rsplit("/", 1)[0] or "/"
+    new_path = f"/{clean_name}" if parent == "/" else f"{parent}/{clean_name}"
+    invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm, new_path])
+    sync_after_storage_mutation(
+        db,
+        storage_kind="cloud",
+        account_id=acc_id,
+        touched_paths=[norm, new_path],
+        trigger="file_manager.rename",
+        rebuild_strm=True,
+        refresh_media=True,
+    )
+    db.flush()
+    return {"ok": True, "path": new_path}
+
+
+def evict_ghost_cache_entry(db: Session, *, source_key: str, path: str) -> dict[str, Any]:
+    """显式清理单条已失效的幽灵缓存路径。"""
+    src = _resolve_source(db, source_key)
+    if src["storage_kind"] != "cloud" or not src.get("account_id"):
+        return {"ok": True, "evicted": 0}
+    evicted = invalidate_lsdir_cache_for_paths(db, account_id=int(src["account_id"]), paths=[path])
+    db.flush()
+    return {"ok": True, "evicted": evicted}
+
+
+def preview_storage_delete(
+    db: Session,
+    *,
+    source_key: str,
+    items: list[dict[str, Any]],
+    mode: str = "record_and_media",
+) -> dict[str, Any]:
+    """文件管理多选删除影响面预览（复用三档彻底清理语义）。"""
+    from app.services.organize_records import _find_matching_strm_files, _find_related_drama_tasks
+
+    src = _resolve_source(db, source_key)
+    if not items:
+        raise bad_request("VALIDATION_ERROR", "请至少选择 1 个文件或目录")
+
+    pseudo_rows: list[dict[str, Any]] = []
+    cloud_targets: list[dict[str, Any]] = []
+    local_targets: list[str] = []
+    for it in items:
+        p = str(it.get("path") or "").strip()
+        name = str(it.get("name") or (p.rsplit("/", 1)[-1] if "/" in p else p)).strip()
+        if not p:
+            continue
+        pseudo_rows.append(
+            {
+                "title": Path(name).stem,
+                "target_name": name,
+                "origin_name": name,
+                "tmdb_id": None,
+                "source_kind": "file",
+                "task_id": None,
+            }
+        )
+        if src["storage_kind"] == "cloud":
+            cloud_targets.append({"account_name": src["account_name"], "path": p, "fid": str(it.get("fid") or "")})
+        else:
+            local_targets.append(p)
+
+    strm_hits = _find_matching_strm_files(db, pseudo_rows) if mode == "thorough" else []
+    related_tasks = _find_related_drama_tasks(db, pseudo_rows) if mode == "thorough" else []
+    warnings: list[str] = []
+    if mode == "record_and_media":
+        warnings.append("将删除所选云盘/本地文件或目录，并立即清理对应缓存防止幽灵项残留。")
+    elif mode == "thorough":
+        warnings.append("彻底清理防复活：将同步删除所选媒体文件、对应本地 .strm/.nfo，并可一键暂停关联追剧任务。")
+
+    return {
+        "mode": mode,
+        "record_count": len(items),
+        "cloud_files": cloud_targets[:50],
+        "cloud_file_count": len(cloud_targets),
+        "local_files": local_targets[:50],
+        "local_file_count": len(local_targets),
+        "strm_files": [str(p) for p in strm_hits[:50]],
+        "strm_file_count": len(strm_hits),
+        "related_tasks": [
+            {"id": int(t.id), "taskname": str(t.taskname), "enabled": bool(t.enabled), "savepath": str(t.savepath or "")}
+            for t in related_tasks
+        ],
+        "warnings": warnings,
+    }
+
+
+def execute_storage_delete(
+    db: Session,
+    *,
+    source_key: str,
+    items: list[dict[str, Any]],
+    mode: str = "record_and_media",
+    pause_related_tasks: bool = True,
+    deleted_by: str = "",
+) -> dict[str, Any]:
+    """执行文件管理多选删除（支持云盘回收站/本地删除 + 立即清缓存 + 可选连根清 STRM 与暂停追剧）。"""
+    import shutil
+    from app.services import drive_trash, operation_logs
+    from app.services.organize_records import _find_matching_strm_files, _find_related_drama_tasks
+
+    if mode not in ("record_only", "record_and_media", "thorough"):
+        raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
+    src = _resolve_source(db, source_key)
+    if not items:
+        raise bad_request("VALIDATION_ERROR", "请至少选择 1 个文件或目录")
+
+    deleted_cloud = 0
+    deleted_local = 0
+    deleted_strm = 0
+    cache_evicted = 0
+    paused_tasks: list[str] = []
+    errors: list[str] = []
+
+    pseudo_rows = [
+        {
+            "title": Path(str(it.get("name") or "")).stem,
+            "target_name": str(it.get("name") or ""),
+            "origin_name": str(it.get("name") or ""),
+            "tmdb_id": None,
+            "source_kind": "file",
+            "task_id": None,
+        }
+        for it in items
+    ]
+
+    if mode in ("record_and_media", "thorough"):
+        if src["storage_kind"] == "local":
+            root = Path(src["root_path"]).resolve()
+            for it in items:
+                p_raw = str(it.get("path") or "").strip()
+                if not p_raw:
+                    continue
+                try:
+                    target = Path(p_raw).resolve()
+                    target.relative_to(root)
+                    if target == root:
+                        raise ValueError("禁止删除授权根目录本身")
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                        deleted_local += 1
+                    elif target.exists():
+                        target.unlink()
+                        deleted_local += 1
+                except Exception as exc:
+                    errors.append(f"删除本地项失败 {p_raw}: {exc}")
+        else:
+            acc_id = int(src["account_id"])
+            fids = [str(it.get("fid") or "") for it in items if str(it.get("fid") or "").strip()]
+            paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
+            try:
+                trash_res = drive_trash.trash_drive_files(
+                    db,
+                    account_id=acc_id,
+                    fids=fids or None,
+                    paths=paths or None,
+                    dry_run=False,
+                    confirm=True,
+                    permanent=False,
+                    deleted_by=deleted_by,
+                    reason=f"文件管理删除({mode})",
+                )
+                deleted_cloud += int(trash_res.get("deleted_count") or len(paths))
+            except Exception as exc:
+                errors.append(f"删除云盘项失败：{exc}")
+            cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
+    elif src["storage_kind"] == "cloud" and src.get("account_id"):
+        # record_only 在文件管理里等价于仅清过期缓存
+        paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
+        cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=int(src["account_id"]), paths=paths)
+
+    if mode == "thorough":
+        for sp in _find_matching_strm_files(db, pseudo_rows):
+            try:
+                if sp.is_file():
+                    sp.unlink()
+                    deleted_strm += 1
+                for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
+                    side = sp.with_name(sp.stem + suf)
+                    if side.is_file():
+                        side.unlink()
+            except OSError as exc:
+                errors.append(f"清理 STRM 失败 {sp}: {exc}")
+        if pause_related_tasks:
+            for task in _find_related_drama_tasks(db, pseudo_rows):
+                if task.enabled:
+                    task.enabled = False
+                    paused_tasks.append(str(task.taskname))
+
+    operation_logs.write_operation_log(
+        db,
+        module="file_manager",
+        action=f"delete_{mode}",
+        status="partial" if errors else "success",
+        trigger="manual",
+        target_type=src["storage_kind"],
+        target_id=str(source_key),
+        target_name=f"{len(items)} 项",
+        summary=f"文件管理删除({mode})：云盘 {deleted_cloud}、本地 {deleted_local}、STRM {deleted_strm}、清缓存 {cache_evicted}、暂停追剧 {len(paused_tasks)}",
+        detail={"errors": errors, "paused_tasks": paused_tasks},
+    )
+    db.flush()
+    if deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0:
+        sync_after_storage_mutation(
+            db,
+            storage_kind=str(src.get("storage_kind") or "local"),
+            account_id=int(src["account_id"]) if src.get("account_id") else None,
+            touched_paths=[str(it.get("path") or "") for it in items],
+            trigger=f"file_manager.delete_{mode}",
+            rebuild_strm=(src.get("storage_kind") == "cloud"),
+            refresh_media=True,
+        )
+    return {
+        "ok": len(errors) == 0,
+        "mode": mode,
+        "deleted_records": 0,
+        "deleted_cloud": deleted_cloud,
+        "deleted_local": deleted_local,
+        "deleted_strm": deleted_strm,
+        "cache_evicted": cache_evicted,
+        "paused_tasks": paused_tasks,
+        "errors": errors,
+    }

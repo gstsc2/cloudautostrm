@@ -247,4 +247,79 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
     return report
 
 
-__all__ = ["build_emby_drift_report"]
+def reconcile_emby_drift(db: Session, *, action: str = "refresh_emby", trigger: str = "manual") -> dict[str, Any]:
+    """v2.40.0: Emby 漂移一键安全对齐（refresh_emby 刷库补齐/清死条 | prune_stale_cache 清理过期台账与刮削索引）。"""
+    from sqlalchemy import delete as sa_delete
+    from app.models.drive_account import DriveAccount
+    from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+    from app.models.monitor_file_record import MonitorFileRecord
+    from app.models.monitor_source import MonitorSource
+    from app.services.media_post.refresh import refresh_all_enabled
+    from app.services.media_sync_hooks import prune_dead_strm_scrape_items, resolve_strm_root_dir
+
+    act = str(action or "").strip().lower()
+    if act == "refresh_emby":
+        ref = refresh_all_enabled(db, paths=None, trigger=f"emby_drift:{trigger}")
+        db.commit()
+        return {
+            "ok": bool(ref.get("ok")),
+            "action": act,
+            "refreshed_targets": int(ref.get("success") or 0),
+            "failed_targets": int(ref.get("failed") or 0),
+            "message": f"已触发 {ref.get('success', 0)} 个媒体库目标刷库（失败 {ref.get('failed', 0)}）",
+        }
+
+    if act == "prune_stale_cache":
+        strm_root = resolve_strm_root_dir(db)
+        pruned_scrape = prune_dead_strm_scrape_items(db, strm_root=strm_root)
+
+        # 清理在有 lsdir_cache 账号上已彻底消失的历史 MonitorFileRecord（绝不触碰网盘）
+        acc_map = {str(a.name or "").strip(): int(a.id) for a in db.execute(select(DriveAccount)).scalars().all()}
+        cache_aids = set(int(x) for x in db.execute(select(DriveAccountLsdirCache.account_id).distinct()).scalars().all())
+        cached_paths: dict[int, set[str]] = {aid: set() for aid in cache_aids}
+        if cache_aids:
+            for r_aid, r_fp in db.execute(
+                select(DriveAccountLsdirCache.account_id, DriveAccountLsdirCache.full_path).where(
+                    DriveAccountLsdirCache.is_dir.is_(False)
+                )
+            ).all():
+                norm = "/" + str(r_fp or "").replace("\\", "/").strip("/")
+                cached_paths.setdefault(int(r_aid), set()).add(norm.lower())
+
+        stale_mfr_ids: list[int] = []
+        mrows = db.execute(
+            select(MonitorFileRecord.id, MonitorFileRecord.dest_path, MonitorSource.source_type, MonitorSource.account_name)
+            .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
+            .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
+        ).all()
+        for mid, dp, stype, aname in mrows:
+            tp = str(dp or "").strip()
+            if not tp:
+                continue
+            if str(stype or "account").lower() in ("local", "offline"):
+                if not Path(tp).is_file():
+                    stale_mfr_ids.append(int(mid))
+            else:
+                aid = acc_map.get(str(aname or "").strip())
+                if aid is not None and aid in cache_aids:
+                    norm = ("/" + tp.replace("\\", "/").strip("/")).lower()
+                    if norm not in cached_paths.get(aid, set()):
+                        stale_mfr_ids.append(int(mid))
+
+        pruned_mfr = 0
+        if stale_mfr_ids:
+            res = db.execute(sa_delete(MonitorFileRecord).where(MonitorFileRecord.id.in_(stale_mfr_ids)))
+            pruned_mfr = int(res.rowcount or len(stale_mfr_ids))
+        db.commit()
+        return {
+            "ok": True,
+            "action": act,
+            "pruned_scrape_items": pruned_scrape,
+            "pruned_monitor_records": pruned_mfr,
+            "message": f"已清理失效刮削索引 {pruned_scrape} 条、已删文件的过期入库台账 {pruned_mfr} 条（未动网盘文件）",
+        }
+
+    return {"ok": False, "action": act, "message": f"不支持的对齐动作：{act}"}
+
+
+__all__ = ["build_emby_drift_report", "reconcile_emby_drift"]

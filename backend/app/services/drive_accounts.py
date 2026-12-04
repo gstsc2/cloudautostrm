@@ -76,6 +76,30 @@ def _rename_account_references(db: Session, old_name: str, new_name: str) -> dic
         cnt = int(res.rowcount or 0)
         if cnt > 0:
             moved[label] = cnt
+
+    # v2.40.0: 级联更新 Task.extra_json.preferred_accounts 中的账号名
+    try:
+        pref_updated = 0
+        for t in db.execute(select(Task).where(Task.extra_json.is_not(None))).scalars().all():
+            raw = str(t.extra_json or "").strip()
+            if old_name not in raw:
+                continue
+            try:
+                ex = json.loads(raw)
+            except Exception as exc:
+                logger.debug("cascade rename parse task extra_json skipped: %s", exc)
+                continue
+            if not isinstance(ex, dict) or not isinstance(ex.get("preferred_accounts"), list):
+                continue
+            new_list = [new_name if str(x or "").strip() == old_name else x for x in ex["preferred_accounts"]]
+            if new_list != ex["preferred_accounts"]:
+                ex["preferred_accounts"] = new_list
+                t.extra_json = json.dumps(ex, ensure_ascii=False)
+                pref_updated += 1
+        if pref_updated > 0:
+            moved["追剧多账号优先级"] = pref_updated
+    except Exception as exc:
+        logger.debug("cascade rename preferred_accounts skipped: %s", exc)
     return moved
 
 
@@ -196,8 +220,8 @@ def is_transient_probe_error(exc: BaseException) -> bool:
             status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
             if status in (408, 429) or 500 <= status <= 599:
                 return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("probe error status inspect skipped: %s", exc)
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     return any(token in text for token in TRANSIENT_PROBE_ERROR_PATTERNS)
@@ -564,7 +588,8 @@ def _rollback_clean_session_transaction(db: Session) -> None:
             return
         if db.in_transaction():
             db.rollback()
-    except Exception:
+    except Exception as exc:
+        logger.debug("safe rollback skipped: %s", exc)
         return
 
 
@@ -581,7 +606,8 @@ def resolve_drive_account_profile(account: DriveAccount) -> dict[str, Any]:
         return {}
     try:
         profile = json.loads(account.profile_json)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("parse account profile_json failed: %s", exc)
         return {}
     return profile if isinstance(profile, dict) else {}
 
@@ -1127,3 +1153,46 @@ def _normalize_account_payload(
         else:
             normalized_config[root_key] = ",".join(validated_roots)
     return normalized_config, runtime_cookie
+
+
+def log_drive_cache_refresh_result(
+    account_id: int,
+    result: dict[str, Any],
+    *,
+    source: str = "api",
+    bind: Any = None,
+) -> None:
+    """P1: 在独立短事务中记录网盘目录缓存刷新日志（消除路由层裸 SessionLocal）。"""
+    from app.db.session import session_scope
+
+    try:
+        with session_scope(bind=bind, auto_commit=False) as ldb:
+            acc = ldb.get(DriveAccount, int(account_id))
+            acc_name = str(acc.name) if acc is not None else f"#{account_id}"
+            acc_type = str(acc.drive_type) if acc is not None else "drive"
+        queued = bool(result.get("queued") or result.get("static_queued"))
+        reason = str(result.get("reason") or result.get("static_skipped_reason") or "")
+        write_drive_account_log(
+            action="refresh_cache",
+            status="success" if queued else "skipped",
+            account_id=int(account_id),
+            account_name=acc_name,
+            drive_type=acc_type,
+            stage="lsdir_cache",
+            trigger=str(source or "api")[:32],
+            summary_override=(
+                f"[{acc_type}] {acc_name} 目录缓存刷新已入队（目录：{result.get('base_path') or '-'}）"
+                if queued
+                else f"[{acc_type}] {acc_name} 目录缓存刷新已跳过：{reason or '无需重建'}"
+            ),
+            extra={
+                "source": source,
+                "base_path": result.get("base_path"),
+                "cleared": result.get("cleared"),
+                "queued": result.get("queued"),
+                "static_queued": result.get("static_queued"),
+                "reason": reason,
+            },
+        )
+    except Exception as exc:
+        logger.debug("log lsdir cache rebuild skipped account_id=%s err=%s", account_id, exc)

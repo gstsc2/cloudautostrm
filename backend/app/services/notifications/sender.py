@@ -31,11 +31,74 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
     "quiet_end": "07:00",
     "aggregate_window_s": 0,
     "events": {
-        "drama_saved": {"enabled": True, "label": "追剧转存完成", "title": "🎬 追剧更新通知", "body": "{task_name} 新增转存 {count} 个文件"},
-        "task_done": {"enabled": True, "label": "追剧任务完成", "title": "🎬 追剧更新：{task_name}", "body": "{task_name} 完成转存，新增 {count} 个文件"},
+        "drama_saved": {
+            "enabled": True,
+            "label": "追剧转存更新成功",
+            "title": "🎬 {title_year}{% if season_episode %} {season_episode}{% endif %} 已转存更新",
+            "body": (
+                "{% if vote_average %}评分：{vote_average} · {% endif %}"
+                "{% if media_type_label %}类型：{media_type_label}{% endif %}"
+                "{% if category %} · 分类：{category}{% endif %}\n"
+                "{% if storage_label %}网盘：{storage_label} · {% endif %}"
+                "本次新增：{count} 个文件{% if total_size %}（{total_size}）{% endif %}\n"
+                "{% if save_path %}目录：{save_path}\n{% endif %}"
+                "{% if file_list_preview %}集目：{file_list_preview}{% endif %}"
+            ),
+        },
+        "task_done": {
+            "enabled": True,
+            "label": "追剧任务完成汇总",
+            "title": "🎬 追剧更新：{task_name}",
+            "body": (
+                "{task_name} 新增转存 {count} 个文件"
+                "{% if total_size %}（{total_size}）{% endif %}"
+                "{% if save_path %}\n目录：{save_path}{% endif %}"
+                "{% if reason %}\n{reason}{% endif %}"
+            ),
+        },
         "task_partial": {"enabled": True, "label": "追剧任务部分完成/异常", "title": "⚠️ 追剧任务异常：{task_name}", "body": "{task_name} 状态 {status}：{reason}"},
-        "organize_done": {"enabled": True, "label": "监控整理入库", "title": "📦 媒体整理完成", "body": "{task_name} 成功 {applied} / 跳过 {skipped} / 冗余 {redundant}"},
+        "organize_done": {
+            "enabled": True,
+            "label": "媒体整理入库成功",
+            "title": "📦 {title_year}{% if season_episode %} {season_episode}{% endif %} 已整理入库",
+            "body": (
+                "{% if vote_average %}评分：{vote_average} · {% endif %}"
+                "{% if media_type_label %}类型：{media_type_label}{% endif %}"
+                "{% if category %} · 分类：{category}{% endif %}"
+                "{% if quality %} · 画质：{quality}{% endif %}\n"
+                "{% if storage_label %}存储：{storage_label} · {% endif %}"
+                "共 {applied} 个文件{% if total_size %}（{total_size}）{% endif %}"
+                "{% if skipped %} · 跳过 {skipped}{% endif %}"
+                "{% if redundant %} · 冗余 {redundant}{% endif %}\n"
+                "{% if works_summary %}明细：{works_summary}\n{% endif %}"
+                "{% if post_summary %}后处理：{post_summary}\n{% endif %}"
+                "{% if err_msg %}以下文件需处理：{err_msg}{% endif %}"
+            ),
+        },
         "organize_failed": {"enabled": True, "label": "监控整理失败", "title": "❌ 媒体整理失败：{task_name}", "body": "{task_name} 整理失败：{reason}"},
+        "sub_added": {
+            "enabled": True,
+            "label": "新增追剧/订阅",
+            "title": "📌 {title_year}{% if season_fmt %} {season_fmt}{% endif %} 已加入追更",
+            "body": (
+                "{% if vote_average %}评分：{vote_average} · {% endif %}"
+                "{% if media_type_label %}类型：{media_type_label}{% endif %}"
+                "{% if storage_label %} · 网盘：{storage_label}{% endif %}"
+                "{% if save_path %}\n目录：{save_path}{% endif %}"
+            ),
+        },
+        "sub_completed": {
+            "enabled": True,
+            "label": "追剧/订阅完结",
+            "title": "✅ {title_year}{% if season_fmt %} {season_fmt}{% endif %} 已完结",
+            "body": (
+                "{% if vote_average %}评分：{vote_average}{% endif %}"
+                "{% if total_episodes %} · 共转存 {total_episodes} 集{% endif %}"
+                "{% if username %} · 来自用户：{username}{% endif %}\n"
+                "{% if actors %}演员：{actors}\n{% endif %}"
+                "{% if overview %}简介：{overview}{% endif %}"
+            ),
+        },
         "workflow_failed": {"enabled": True, "label": "工作流执行失败", "title": "⚠️ 工作流异常告警", "body": "工作流 {workflow_name} 执行失败：{error}"},
         "library_health_weekly": {"enabled": True, "label": "媒体库健康周报", "title": "📊 {task_name}", "body": "{reason}"},
         "reconcile_partial": {"enabled": True, "label": "三方对账异常", "title": "⚠️ 三方对账异常", "body": "{reason}"},
@@ -114,6 +177,27 @@ def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", de
     safe: dict[str, Any] = {
         "task_name": task_name,
         "workflow_name": str(raw.get("workflow_name") or task_name),
+        "title_year": str(raw.get("title_year") or task_name),
+        "season_episode": str(raw.get("season_episode") or ""),
+        "season_fmt": str(raw.get("season_fmt") or ""),
+        "vote_average": str(raw.get("vote_average") or ""),
+        "media_type_label": str(raw.get("media_type_label") or raw.get("type") or ""),
+        "type": str(raw.get("type") or raw.get("media_type_label") or ""),
+        "category": str(raw.get("category") or ""),
+        "quality": str(raw.get("quality") or raw.get("resource_term") or ""),
+        "resource_term": str(raw.get("resource_term") or raw.get("quality") or ""),
+        "file_count": raw.get("file_count", raw.get("applied", raw.get("count", 0))),
+        "total_size": str(raw.get("total_size") or ""),
+        "storage_label": str(raw.get("storage_label") or account),
+        "save_path": str(raw.get("save_path") or ""),
+        "works_summary": str(raw.get("works_summary") or ""),
+        "file_list_preview": str(raw.get("file_list_preview") or ""),
+        "post_summary": str(raw.get("post_summary") or ""),
+        "err_msg": str(raw.get("err_msg") or ""),
+        "actors": str(raw.get("actors") or ""),
+        "overview": str(raw.get("overview") or ""),
+        "total_episodes": raw.get("total_episodes", ""),
+        "username": str(raw.get("username") or ""),
         "episode": str(raw.get("episode") or ""),
         "count": raw.get("count", 0),
         "status": str(raw.get("status") or ""),
@@ -138,6 +222,27 @@ KNOWN_NOTIFY_TEMPLATE_VARS: frozenset[str] = frozenset(
     {
         "task_name",
         "workflow_name",
+        "title_year",
+        "season_episode",
+        "season_fmt",
+        "vote_average",
+        "media_type_label",
+        "type",
+        "category",
+        "quality",
+        "resource_term",
+        "file_count",
+        "total_size",
+        "storage_label",
+        "save_path",
+        "works_summary",
+        "file_list_preview",
+        "post_summary",
+        "err_msg",
+        "actors",
+        "overview",
+        "total_episodes",
+        "username",
         "episode",
         "count",
         "status",
@@ -158,9 +263,37 @@ KNOWN_NOTIFY_TEMPLATE_VARS: frozenset[str] = frozenset(
     }
 )
 
+_IF_BLOCK_RE = re.compile(r"\{%\s*if\s+([A-Za-z_][A-Za-z0-9_]*)\s*%\}(.*?)\{%\s*endif\s*%\}", re.S)
+_MUSTACHE_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _is_truthy_tpl_val(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if isinstance(val, (int, float)):
+        return val != 0
+    return bool(str(val).strip())
+
+
+def _eval_conditional_blocks(text: str, safe_ctx: dict[str, Any]) -> str:
+    """安全沙盒化解析轻量 `{% if var %}...{% endif %}` 与 `{{ var }}`（无 eval / 零 SSTI 风险）。"""
+    out = text
+    # 最多展开 4 层，防异常嵌套
+    for _ in range(4):
+        nxt = _IF_BLOCK_RE.sub(
+            lambda m: m.group(2) if _is_truthy_tpl_val(safe_ctx.get(m.group(1))) else "",
+            out,
+        )
+        if nxt == out:
+            break
+        out = nxt
+    # 把 {{ var }} 规范成 {var} 统一走白名单校验与渲染
+    out = _MUSTACHE_VAR_RE.sub(r"{\1}", out)
+    return out
+
 
 def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[str] | None = None) -> list[str]:
-    """F-093: 解析通知模板占位符，返回未在白名单中登记的未知变量名列表（去重保序）。"""
+    """F-093 + v2.39.13: 解析通知模板占位符（支持 {var} / {{ var }} / {% if var %}），返回未登记变量列表。"""
     import string
 
     text = str(tpl or "")
@@ -168,8 +301,16 @@ def find_unknown_template_vars(tpl: str, *, allowed_vars: frozenset[str] | set[s
         return []
     allowed = allowed_vars if allowed_vars is not None else KNOWN_NOTIFY_TEMPLATE_VARS
     unknown: list[str] = []
+    # 1. 检查 {% if var %} 条件变量名
+    for m in _IF_BLOCK_RE.finditer(text):
+        v = m.group(1).strip()
+        if v and v not in allowed and v not in unknown:
+            unknown.append(v)
+    # 2. 剥离 {% if ... %} / {% endif %} 并转换 {{ var }} → {var}
+    normalized = _IF_BLOCK_RE.sub(lambda m: m.group(2), text)
+    normalized = _MUSTACHE_VAR_RE.sub(r"{\1}", normalized)
     try:
-        for _literal, field_name, _fmt, _conv in string.Formatter().parse(text):
+        for _literal, field_name, _fmt, _conv in string.Formatter().parse(normalized):
             if not field_name:
                 continue
             root_var = field_name.split(".", 1)[0].split("[", 1)[0].strip()
@@ -189,7 +330,11 @@ def _safe_render_template(tpl: str, safe_ctx: dict[str, Any]) -> str:
         logger.warning("F-093 通知模板包含未知变量 %s，已触发回退防原样输出 tpl=%r", unknown, text[:120])
         return ""
     try:
-        return text.format(**safe_ctx)
+        expanded = _eval_conditional_blocks(text, safe_ctx)
+        rendered = expanded.format(**safe_ctx)
+        # 清理条件块折叠后留下的多余空行或首尾孤立分隔符
+        cleaned_lines = [line.strip(" ·") for line in rendered.splitlines() if line.strip(" ·\t")]
+        return "\n".join(cleaned_lines)
     except Exception as exc:
         logger.warning("F-093 通知模板变量渲染失败，回退默认文本 tpl=%r err=%s", text[:120], exc)
         return ""
@@ -265,7 +410,8 @@ def _is_in_quiet_hours(
     try:
         sh, sm = [int(x) for x in start_s.split(":", 1)]
         eh, em = [int(x) for x in end_s.split(":", 1)]
-    except Exception:
+    except (ValueError, TypeError) as exc:
+        logger.debug("静默时段解析失败 start=%r end=%r err=%s", start_s, end_s, exc)
         return False
     cur = now_dt or datetime.now(ZoneInfo("Asia/Shanghai"))
     cur_m = cur.hour * 60 + cur.minute

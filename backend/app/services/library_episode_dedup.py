@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -17,12 +18,13 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
+from app.models.monitor_source import MonitorSource
 from app.services.monitor_organize import identify
 
 logger = logging.getLogger(__name__)
@@ -409,6 +411,7 @@ def collect_library_existing_episodes(
     db: Session,
     *,
     account_name: str | None = None,
+    account_names: Iterable[str] | None = None,
     taskname: str = "",
     tmdb_series_title: str | None = None,
     tmdb_id: int | None = None,
@@ -441,26 +444,57 @@ def collect_library_existing_episodes(
     except Exception as exc:
         logger.debug("扫描本地电影 NFO 判重签名失败: %s", exc)
 
-    # 1. 从 DriveAccountLsdirCache（已扫描的媒体库缓存）收集
+    # 1. 从 DriveAccountLsdirCache（已扫描的媒体库缓存）收集，并记录各账号实时缓存索引以核验历史台账
+    cached_paths_by_acc: dict[int, set[str]] = {}
+    latest_cache_scan_by_acc: dict[int, datetime] = {}
+    accounts_with_cache: set[int] = set()
+    acc_name_to_id: dict[str, int] = {}
     try:
+        all_acc_rows = db.execute(select(DriveAccount.id, DriveAccount.name, DriveAccount.enabled)).all()
+        for aid_row, aname_row, _aen in all_acc_rows:
+            if aname_row:
+                acc_name_to_id[str(aname_row).strip()] = int(aid_row)
+
         acc_ids: list[int] = []
+        requested_names: list[str] = []
+        for nm in account_names or ():
+            s = str(nm or "").strip()
+            if s and s not in requested_names:
+                requested_names.append(s)
         if account_name and str(account_name).strip():
-            aid = db.execute(
-                select(DriveAccount.id).where(DriveAccount.name == str(account_name).strip())
-            ).scalars().first()
-            if aid is not None:
-                acc_ids = [int(aid)]
+            s = str(account_name).strip()
+            if s not in requested_names:
+                requested_names.append(s)
+        for nm in requested_names:
+            aid = acc_name_to_id.get(nm)
+            if aid is not None and int(aid) not in acc_ids:
+                acc_ids.append(int(aid))
         if not acc_ids:
-            acc_ids = [
-                int(x)
-                for x in db.execute(
-                    select(DriveAccount.id).where(DriveAccount.enabled.is_(True))
-                ).scalars().all()
-            ]
+            acc_ids = [int(aid_row) for aid_row, _an, aen in all_acc_rows if aen]
+
         if acc_ids:
+            # 统计哪些账号已经具备 lsdir 缓存及最新扫描时间（含仅剩目录的情况）
+            scan_stats = db.execute(
+                select(
+                    DriveAccountLsdirCache.account_id,
+                    func.max(DriveAccountLsdirCache.scanned_at),
+                )
+                .where(DriveAccountLsdirCache.account_id.in_(acc_ids))
+                .group_by(DriveAccountLsdirCache.account_id)
+            ).all()
+            for stat_aid, stat_max_dt in scan_stats:
+                aid_int = int(stat_aid)
+                accounts_with_cache.add(aid_int)
+                cached_paths_by_acc.setdefault(aid_int, set())
+                if stat_max_dt is not None:
+                    if stat_max_dt.tzinfo is None:
+                        stat_max_dt = stat_max_dt.replace(tzinfo=timezone.utc)
+                    latest_cache_scan_by_acc[aid_int] = stat_max_dt
+
             rows = (
                 db.execute(
                     select(
+                        DriveAccountLsdirCache.account_id,
                         DriveAccountLsdirCache.full_path,
                         DriveAccountLsdirCache.name,
                         DriveAccountLsdirCache.size,
@@ -473,8 +507,10 @@ def collect_library_existing_episodes(
             )
             from app.services.dl302_strm import is_staging_path
 
-            for full_path, name, size in rows:
+            for row_aid, full_path, name, size in rows:
                 fp = str(full_path or "")
+                norm_fp = "/" + fp.replace("\\", "/").strip("/")
+                cached_paths_by_acc.setdefault(int(row_aid), set()).add(norm_fp.lower())
                 # F-110 + R2-129: 暂存转存目录（如 /转存目录）尚未整理入库，不计入「媒体库已有」判重源
                 if is_staging_path(fp):
                     continue
@@ -506,20 +542,66 @@ def collect_library_existing_episodes(
     except Exception as exc:
         logger.debug("收集 lsdir 缓存已入库集号失败: %s", exc)
 
-    # 2. 从 MonitorFileRecord（已应用入库台账）补充（使用真实列 dest_path / identified_json / size）
+    # 2. 从 MonitorFileRecord（已应用入库台账）补充，但必须与实时缓存/本地文件交叉核验，
+    #    防止用户已在 Emby/网盘手动删除作品后仍被历史 applied 台账永久幽灵跳过（v2.39.14）
     try:
+        now_utc = datetime.now(timezone.utc)
+        grace_cutoff = now_utc - timedelta(minutes=5)
+        target_acc_names = {
+            str(x or "").strip()
+            for x in ([account_name] if account_name else []) + list(account_names or [])
+            if str(x or "").strip()
+        }
+        target_acc_name = str(account_name or "").strip()
+
         mrows = db.execute(
             select(
                 MonitorFileRecord.dest_path,
                 MonitorFileRecord.identified_json,
                 MonitorFileRecord.name,
                 MonitorFileRecord.size,
+                MonitorFileRecord.processed_at,
+                MonitorFileRecord.updated_at,
+                MonitorSource.source_type,
+                MonitorSource.account_name,
             )
+            .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
             .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
             .limit(2000)
         ).all()
-        for dest_path, identified_json, rec_name, rec_size in mrows:
+        for dest_path, identified_json, rec_name, rec_size, rec_proc_at, rec_upd_at, src_type, src_acc_name in mrows:
             tp = str(dest_path or "")
+            src_type_s = str(src_type or "account").strip().lower()
+            src_acc_s = str(src_acc_name or "").strip()
+
+            # 指定了目标账号集合时，不串读其他网盘账号的历史整理台账
+            if target_acc_names and src_type_s == "account" and src_acc_s and src_acc_s not in target_acc_names:
+                continue
+
+            # 实时存在性核验：已删除文件不再作为「媒体库已存在」判重依据
+            if src_type_s in ("local", "offline"):
+                if tp and not Path(tp).is_file():
+                    continue
+            else:
+                rec_aid = acc_name_to_id.get(src_acc_s)
+                if rec_aid is None and target_acc_name:
+                    rec_aid = acc_name_to_id.get(target_acc_name)
+                if rec_aid is not None and rec_aid in accounts_with_cache:
+                    norm_tp = ("/" + tp.replace("\\", "/").strip("/")).lower() if tp else ""
+                    if not norm_tp or norm_tp not in cached_paths_by_acc.get(rec_aid, set()):
+                        # 仅对 5 分钟内刚整理完成且晚于上次 lsdir 扫描的新文件给予短暂宽限，避免连跑重复转存
+                        rec_ts = rec_proc_at or rec_upd_at
+                        if rec_ts is not None and rec_ts.tzinfo is None:
+                            rec_ts = rec_ts.replace(tzinfo=timezone.utc)
+                        last_scan = latest_cache_scan_by_acc.get(rec_aid)
+                        in_recent_grace = (
+                            rec_ts is not None
+                            and rec_ts >= grace_cutoff
+                            and (last_scan is None or rec_ts > last_scan)
+                        )
+                        if not in_recent_grace:
+                            continue
+
             ident: dict[str, Any] = {}
             if identified_json:
                 try:
@@ -644,7 +726,8 @@ def should_skip_by_episode_dedup(
                         continue
                     try:
                         lib_size = int(k[1])
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError) as exc:
+                        logger.debug("跳过非法 movie_size 判重键 %r: %s", k, exc)
                         continue
                     if lib_size < _MOVIE_SIZE_MIN_BYTES:
                         continue

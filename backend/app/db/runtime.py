@@ -74,7 +74,11 @@ def session_scope(
     if bind is not None:
         db = sessionmaker(bind=bind, autocommit=False, autoflush=False, future=True)()
     else:
-        db = SessionLocal()
+        import sys as _sys
+
+        sess_mod = _sys.modules.get("app.db.session")
+        factory = getattr(sess_mod, "SessionLocal", SessionLocal) if sess_mod is not None else SessionLocal
+        db = factory()
 
     if writer_module:
         from app.services import task_heartbeat

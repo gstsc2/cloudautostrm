@@ -17,10 +17,13 @@ import type {
   IdentifyOverridePayload,
   IdentifyTestPayload,
   IdentifyTestResult,
+  MediaHeaderProbeResult,
   MonitorOverrideItem,
   MonitorSourceCreatePayload,
   MonitorSourceItem,
   MonitorSourceUpdatePayload,
+  NamingCenterAdvancedConfig,
+  NamingCenterAdvancedPayload,
   OrganizePlanItem,
   OrganizeRunDetail,
   OrganizeRunItem,
@@ -37,6 +40,7 @@ import type {
   StopTaskResult,
   VarietyEpisodeMode,
   VarietyEpisodeModeOut,
+  VisionIdentifyResult,
 } from '@/types/monitorOrganize'
 
 /** 写操作交给页面自己提示，避免 http 拦截器重复弹错 */
@@ -286,6 +290,40 @@ export async function updateGlobalIdentifyWords(rules: GlobalIdentifyWordRule[])
     '/monitor-organize/identify-words',
     { rules },
     SILENT,
+  )
+  return data
+}
+
+// ---------------------------------------------------------------- 识别与命名中心扩展策略 & 嗅探/看图（v2.39.11）
+
+export async function fetchNamingCenterAdvanced() {
+  const { data } = await http.get<NamingCenterAdvancedConfig>('/monitor-organize/naming-center/advanced')
+  return data
+}
+
+export async function updateNamingCenterAdvanced(payload: NamingCenterAdvancedPayload) {
+  const { data } = await http.put<NamingCenterAdvancedConfig>(
+    '/monitor-organize/naming-center/advanced',
+    payload,
+    SILENT,
+  )
+  return data
+}
+
+export async function probePlanItemHeader(itemId: number) {
+  const { data } = await http.post<MediaHeaderProbeResult>(
+    `/monitor-organize/items/${itemId}/probe-header`,
+    {},
+    { ...SILENT, timeout: 30000 },
+  )
+  return data
+}
+
+export async function visionIdentifyPlanItem(itemId: number) {
+  const { data } = await http.post<VisionIdentifyResult>(
+    `/monitor-organize/items/${itemId}/vision-identify`,
+    {},
+    { ...SILENT, timeout: 90000 },
   )
   return data
 }

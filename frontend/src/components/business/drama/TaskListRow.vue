@@ -5,12 +5,14 @@ import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { parseServerDate } from '@/lib/datetime'
 import {
-  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, BookmarkPlus,
+  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, BookmarkPlus, RefreshCw,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
   account?: ResolvedTaskAccount
+  batchMode?: boolean
+  selected?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,6 +22,8 @@ const emit = defineEmits<{
   'save-template': [task: TaskItem]
   delete: [task: TaskItem]
   'toggle-status': [task: TaskItem]
+  'toggle-select': [task: TaskItem, ev: MouseEvent]
+  'replace-link': [task: TaskItem]
 }>()
 
 function formatTime(dateStr: string | undefined | null) {
@@ -110,16 +114,35 @@ const accountLabel = computed(() => {
   return '未识别'
 })
 
+const preferredAccounts = computed<string[]>(() => {
+  const raw = (props.task.extra as any)?.preferred_accounts
+  if (!Array.isArray(raw)) return []
+  return raw.map((x) => String(x || '').trim()).filter(Boolean)
+})
+
+const preferredAccountsTitle = computed(() =>
+  preferredAccounts.value.length > 1
+    ? `多网盘优先级：${preferredAccounts.value.map((n, i) => `#${i + 1} ${n}`).join(' → ')}`
+    : '',
+)
+
 const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filter((x) => !x.is_active).length))
 </script>
 
 <template>
   <div
     class="group flex flex-col gap-2 px-4 py-2.5 transition-colors hover:bg-[hsl(var(--accent)/0.45)] md:grid md:grid-cols-[minmax(190px,1.5fr)_minmax(160px,1.2fr)_minmax(150px,1fr)_minmax(125px,0.85fr)_auto] md:items-center md:gap-3"
-    :class="!task.enabled ? 'opacity-65' : ''"
+    :class="[!task.enabled ? 'opacity-65' : '', batchMode && selected ? 'bg-[hsl(var(--primary)/0.07)]' : '']"
   >
     <!-- 1. 任务名与状态 -->
     <div class="min-w-0 flex items-center gap-2">
+      <input
+        v-if="batchMode"
+        type="checkbox"
+        class="h-4 w-4 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
+        :checked="Boolean(selected)"
+        @click.stop="emit('toggle-select', task, $event)"
+      />
       <span
         class="h-2 w-2 shrink-0 rounded-full"
         :class="!task.enabled ? 'bg-slate-400' : task.shareurl_ban ? 'bg-red-500' : 'bg-emerald-500'"
@@ -134,14 +157,17 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         {{ task.taskname }}
       </button>
       <div class="flex shrink-0 items-center gap-1">
-        <span
+        <button
           v-if="task.shareurl_ban"
-          class="inline-flex items-center gap-0.5 rounded-full bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-500"
-          :title="task.shareurl_ban"
+          type="button"
+          class="inline-flex items-center gap-0.5 rounded-full bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-500 hover:bg-red-500/25 cursor-pointer"
+          :title="`失效：${task.shareurl_ban}（点击一键重搜换链）`"
+          @click.stop="emit('replace-link', task)"
         >
           <ShieldAlert class="h-3 w-3" />
-          失效
-        </span>
+          <RefreshCw class="h-2.5 w-2.5" />
+          换链
+        </button>
         <span
           v-if="airStatusLabel"
           class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
@@ -169,6 +195,13 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
           {{ driveLabel }}
         </span>
         <span class="truncate text-[hsl(var(--foreground)/0.85)]" :title="accountLabel">{{ accountLabel }}</span>
+        <span
+          v-if="preferredAccounts.length > 1"
+          class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400"
+          :title="preferredAccountsTitle"
+        >
+          +{{ preferredAccounts.length - 1 }}
+        </span>
       </div>
       <div class="flex items-center gap-1 min-w-0 text-[11px] text-[hsl(var(--muted-foreground))]" :title="task.savepath">
         <FolderClosed class="h-3 w-3 shrink-0" />

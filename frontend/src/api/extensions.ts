@@ -393,3 +393,144 @@ export async function fetchCustomPluginLogs(kind: 'cas' | 'sync', pluginKey: str
   const { data } = await http.get<PluginRuntimeLogsResult>(endpoint)
   return data
 }
+
+// ===== v2.40.0 扩展中心（插件市场源 + AST 权限审计 + AI 一句话生成插件） =====
+
+export interface PluginMarketSource {
+  id?: string
+  name: string
+  repo_url: string
+  manifest_url: string
+  proxy_prefix: string
+  enabled: boolean
+}
+
+export interface PluginMarketPermissions {
+  network_access: boolean
+  file_access: boolean
+  hooks: string[]
+  imports: string[]
+}
+
+export interface PluginMarketItem {
+  id: string
+  kind: 'cas' | 'sync'
+  plugin_key: string
+  filename: string
+  name: string
+  version: string
+  author: string
+  category: string
+  description: string
+  tags: string[]
+  source_name: string
+  source_url: string
+  has_inline_code: boolean
+  installed: boolean
+  installed_version: string | null
+  has_update: boolean
+  permissions: PluginMarketPermissions
+}
+
+export interface PluginMarketCatalogResult {
+  kind: 'cas' | 'sync'
+  items: PluginMarketItem[]
+  sources_count: number
+  source_errors: Array<{ source: string; error: string }>
+  fetched_at: string
+}
+
+export interface PluginInspectReport {
+  ok: boolean
+  filename: string
+  plugin_key: string
+  class_name: string
+  version: string | null
+  hooks: string[]
+  imports: string[]
+  network_access: boolean
+  file_access: boolean
+  config_fields_count: number
+  violations: string[]
+  error: string | null
+}
+
+export interface PluginMarketPreviewResult {
+  filename: string
+  code: string
+  inspect: PluginInspectReport
+}
+
+export interface PluginAIGenerateResult {
+  ok: boolean
+  kind: 'cas' | 'sync'
+  filename: string
+  plugin_key: string
+  class_name: string
+  version: string
+  code: string
+  repaired: boolean
+  inspect: PluginInspectReport
+  dry_run_ok: boolean
+  dry_run_message: string
+}
+
+export async function fetchPluginMarketSources() {
+  const { data } = await http.get<{ sources: PluginMarketSource[] }>('/plugins/market/sources', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data.sources || []
+}
+
+export async function savePluginMarketSources(sources: PluginMarketSource[]) {
+  const { data } = await http.put<{ sources: PluginMarketSource[] }>('/plugins/market/sources', { sources })
+  return data.sources || []
+}
+
+export async function fetchPluginMarketCatalog(kind: 'cas' | 'sync') {
+  const { data } = await http.get<PluginMarketCatalogResult>('/plugins/market/catalog', {
+    params: { kind },
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function previewPluginMarketItem(payload: {
+  kind: 'cas' | 'sync'
+  recipe_id?: string
+  source_url?: string
+  filename?: string
+}) {
+  const { data } = await http.post<PluginMarketPreviewResult>('/plugins/market/preview', payload)
+  return data
+}
+
+export async function installPluginFromHub(payload: {
+  kind: 'cas' | 'sync'
+  recipe_id?: string
+  source_url?: string
+  filename?: string
+  code?: string
+  overwrite?: boolean
+}) {
+  const { data } = await http.post<{
+    ok: boolean
+    kind: 'cas' | 'sync'
+    plugin_key: string
+    module_name: string
+    version: string | null
+    enabled: boolean
+  }>('/plugins/market/install', payload)
+  return data
+}
+
+export async function generatePluginWithAI(payload: {
+  kind: 'cas' | 'sync'
+  prompt: string
+  plugin_key?: string
+}) {
+  const { data } = await http.post<PluginAIGenerateResult>('/plugins/ai-generate', payload, {
+    timeout: 120_000,
+  })
+  return data
+}

@@ -378,20 +378,32 @@ def run_single_task(
         if is_drama:
             try:
                 section, should_notify = build_task_section(task, execution)
-                if should_notify:
-                    ex_status = str(getattr(execution, "status", "") or "success").lower()
-                    ev_key = "task_done" if ex_status == "success" else "task_partial"
+                saved_cnt = int(getattr(execution, "saved_count", 0) or 0)
+                ex_status = str(getattr(execution, "status", "") or "success").lower()
+                if should_notify and (saved_cnt > 0 or ex_status != "success"):
+                    ev_key = "drama_saved" if (ex_status == "success" and saved_cnt > 0) else "task_partial"
+                    tname = str(getattr(task, "taskname", "") or "")
+                    mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
+                    mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
                     send_runtime(
                         adb,
                         DRAMA_NOTIFY_TITLE,
                         section,
                         event_key=ev_key,
                         ctx={
-                            "task_name": str(getattr(task, "taskname", "") or ""),
-                            "count": int(getattr(execution, "saved_count", 0) or 0),
+                            "task_name": tname,
+                            "title_year": tname,
+                            "media_type_label": mt_lbl,
+                            "type": mt_lbl,
+                            "category": "追剧转存",
+                            "count": saved_cnt,
+                            "file_count": saved_cnt,
                             "status": ex_status,
                             "reason": section,
                             "account": str(getattr(task, "account_name", "") or ""),
+                            "storage_label": str(getattr(task, "account_name", "") or "云盘"),
+                            "save_path": str(getattr(task, "savepath", "") or ""),
+                            "file_list_preview": section[:260],
                         },
                     )
             except Exception as notify_exc:
@@ -494,6 +506,28 @@ def _post_process_stream_drama(
             )
         elif sync_task_uids:
             trigger_sync_tasks_by_sync_uids(list(sync_task_uids), source=source_tag)
+    else:
+        # v2.40.0: 追剧直接转存至媒体库目录（非暂存目录）且有新增文件时，自动触发轻量 STRM/Emby 同步
+        saved_cnt = int(getattr(execution, "saved_count", 0) or 0)
+        sp_raw = str(getattr(wtask, "savepath", "") or "").strip()
+        if saved_cnt > 0 and sp_raw:
+            try:
+                from app.services.dl302_strm import is_staging_path
+                from app.services.media_sync_hooks import sync_after_storage_mutation
+
+                if not is_staging_path(sp_raw):
+                    with _open_short_session(session_factory=session_factory) as sdb:
+                        sync_after_storage_mutation(
+                            sdb,
+                            storage_kind="cloud",
+                            account_id=None,
+                            touched_paths=[sp_raw],
+                            trigger=f"drama_direct_save:{source_tag}",
+                            rebuild_strm=True,
+                            refresh_media=True,
+                        )
+            except Exception as sync_exc:
+                logger.debug("drama direct save media sync skipped: %s", sync_exc)
 
 
 def stream_run_task(

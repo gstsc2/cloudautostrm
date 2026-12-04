@@ -74,3 +74,83 @@ export async function fetchRemoteLibraries(targetId: number) {
   })
   return data
 }
+
+export interface EmbyWebhookConfig {
+  enabled: boolean
+  token: string
+  token_configured?: boolean
+  mode: 'clean_cache_only' | 'trash_drive' | string
+  library_ids: string[]
+  debounce_seconds: number
+  dry_run: boolean
+  last_event?: {
+    at: string
+    event: string
+    action: string
+    detail: string
+    work_path?: string
+  } | null
+}
+
+export interface EmbyDriftReport {
+  ok: boolean
+  strm_root: string
+  local_strm_count: number
+  targets: Array<{
+    target_id?: number | null
+    name: string
+    ok: boolean
+    message?: string
+    emby_strm_count?: number
+    strm_only?: number
+    emby_only?: number
+  }>
+  strm_only_total: number
+  emby_only_total: number
+  strm_only_samples: string[]
+  emby_only_samples: string[]
+  message: string
+}
+
+export async function fetchEmbyWebhookConfig() {
+  const { data } = await http.get<EmbyWebhookConfig>('/library-admin/emby-webhook', SILENT)
+  return data
+}
+
+export async function updateEmbyWebhookConfig(payload: Partial<{
+  enabled: boolean
+  token: string
+  mode: string
+  library_ids: string[]
+  debounce_seconds: number
+  dry_run: boolean
+}>) {
+  const { data } = await http.put<{ ok: boolean; config: EmbyWebhookConfig; enabled: boolean }>(
+    '/library-admin/emby-webhook',
+    payload,
+    SILENT,
+  )
+  return data
+}
+
+export async function fetchEmbyDriftReport(sampleLimit = 20) {
+  const { data } = await http.get<EmbyDriftReport>('/library-admin/emby-drift', {
+    ...SILENT,
+    params: { sample_limit: sampleLimit },
+    timeout: ACTION_TIMEOUT_MS,
+  })
+  return data
+}
+
+export async function reconcileEmbyDrift(action: 'refresh_emby' | 'prune_stale_cache') {
+  const { data } = await http.post<{
+    ok: boolean
+    action: string
+    message: string
+    refreshed_targets?: number
+    failed_targets?: number
+    pruned_scrape_items?: number
+    pruned_monitor_records?: number
+  }>('/library-admin/emby-drift/reconcile', { action }, { ...SILENT, timeout: ACTION_TIMEOUT_MS })
+  return data
+}

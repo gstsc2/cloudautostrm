@@ -1229,7 +1229,11 @@ const allWidgetIds = computed(() => layout.order)
     </div>
 
     <!-- ===== Bottom-Right Floating Customize Homepage FAB + Upward 99% Opaque Popover ===== -->
-    <div ref="fabAnchorRef" class="fixed right-4 bottom-20 z-30 flex flex-col items-end md:right-6 md:bottom-6 md:z-50">
+    <div
+      ref="fabAnchorRef"
+      class="fixed right-4 bottom-20 flex flex-col items-end md:right-6 md:bottom-6"
+      :class="customizerOpen ? 'z-[60]' : 'z-30 md:z-50'"
+    >
       <Transition name="fab-pop">
         <div
           v-if="customizerOpen"
@@ -1371,7 +1375,7 @@ const allWidgetIds = computed(() => layout.order)
       <!-- Floating Bottom-Right Icon-Only Frosted Circle FAB (Preset A) -->
       <div class="group/fab relative inline-flex items-center">
         <span
-          class="pointer-events-none absolute right-[calc(100%+10px)] hidden whitespace-nowrap rounded-full bg-[hsl(var(--foreground)/0.92)] px-2.5 py-1 text-[11.5px] font-semibold tracking-[-0.01em] text-[hsl(var(--background))] opacity-0 shadow-lg transition-all duration-150 translate-x-1 group-hover/fab:translate-x-0 group-hover/fab:opacity-100 sm:block"
+          class="pointer-events-none absolute right-[calc(100%+10px)] hidden whitespace-nowrap rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.96)] px-2.5 py-1 text-[11.5px] font-semibold tracking-[-0.01em] text-[hsl(var(--foreground))] opacity-0 shadow-lg backdrop-blur transition-all duration-150 translate-x-1 group-hover/fab:translate-x-0 group-hover/fab:opacity-100 sm:block"
         >
           {{ customizerOpen ? '收起面板' : editMode.active ? '编辑布局中' : '自定义首页' }}
         </span>
@@ -1381,12 +1385,12 @@ const allWidgetIds = computed(() => layout.order)
           :title="customizerOpen ? '收起面板' : editMode.active ? '编辑布局中' : '自定义首页'"
           class="relative inline-flex h-11 w-11 items-center justify-center rounded-full border shadow-xl backdrop-blur-2xl transition-all duration-200 hover:-translate-y-0.5 hover:scale-[1.03] active:scale-95 cursor-pointer"
           :class="customizerOpen || editMode.active
-            ? 'border-[var(--apple-gold)] bg-[hsl(var(--foreground))] text-[var(--apple-gold-soft)] dark:text-[hsl(var(--background))] shadow-[0_12px_30px_-8px_rgba(166,118,38,0.38)]'
+            ? 'border-amber-500/80 bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-[0_12px_28px_-6px_rgba(245,158,11,0.5)]'
             : 'border-[var(--apple-hairline)] bg-[var(--apple-glass-bar)] text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] hover:shadow-[0_14px_32px_-8px_rgba(166,118,38,0.28)]'"
-          @click="customizerOpen = !customizerOpen"
+          @click.stop="customizerOpen = !customizerOpen"
         >
-          <X v-if="customizerOpen" class="h-[18px] w-[18px]" />
-          <SlidersHorizontal v-else class="h-[18px] w-[18px]" />
+          <X v-if="customizerOpen" class="pointer-events-none h-[18px] w-[18px]" />
+          <SlidersHorizontal v-else class="pointer-events-none h-[18px] w-[18px]" />
           <span
             v-if="editMode.active"
             class="absolute top-0.5 right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[hsl(var(--card))] bg-emerald-400 shadow-[0_0_0_2px_rgba(52,211,153,0.3)]"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { BarChart3, Flame, Inbox, Plus, RefreshCw, Rss, Trash2 } from 'lucide-vue-next'
+import { BarChart3, Flame, Inbox, Plus, Radio, RefreshCw, Rss, Trash2 } from 'lucide-vue-next'
 
 import {
   createDoubanSub,
@@ -55,8 +55,8 @@ const TABS: { key: TabKey; label: string; icon: typeof Rss }[] = [
 ]
 
 const SUB_GROUPS: Array<{ id: string; label: string; tabs: TabKey[] }> = [
-  { id: 'auto', label: '自动追更', tabs: ['douban', 'keyword', 'rss', 'tmdb'] },
-  { id: 'collab', label: '协作与求片', tabs: ['moviepilot', 'subreq'] },
+  { id: 'auto', label: '自动追更规则', tabs: ['douban', 'keyword', 'rss', 'tmdb', 'moviepilot'] },
+  { id: 'collab', label: '求片与审批', tabs: ['subreq'] },
 ]
 
 const activeSubGroupId = computed(() => SUB_GROUPS.find((g) => g.tabs.includes(activeTab.value))?.id || 'auto')
@@ -414,15 +414,21 @@ onMounted(loadTab)
 <template>
   <div class="flex h-full flex-col">
     <PageHeader
-      title="订阅中心"
-      subtitle="豆瓣片单与榜单、关键词 / RSS / TMDB 自动追更、MoviePilot 对接与求片审批（115 磁力已归入「追剧任务」，HDHive 已归入「设置 → 资源搜索」）"
+      title="自动订阅"
+      subtitle="统一管理豆瓣片单/榜单、关键词、RSS、TMDB、MoviePilot 自动追更与求片审批（TG 机器人与群组监控已归入「系统设置 → 通知与交互」）"
       :icon="Rss"
     >
       <template #actions>
-        <Button variant="outline" size="sm" :disabled="loading" @click="loadTab">
-          <RefreshCw class="mr-1.5 h-4 w-4" :class="loading ? 'animate-spin' : ''" />
-          刷新
-        </Button>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" @click="router.push('/settings?section=notifications&channel=telegram')">
+            <Radio class="mr-1.5 h-3.5 w-3.5" />
+            TG 监控设置
+          </Button>
+          <Button variant="outline" size="sm" :disabled="loading" @click="loadTab">
+            <RefreshCw class="mr-1.5 h-4 w-4" :class="loading ? 'animate-spin' : ''" />
+            刷新
+          </Button>
+        </div>
       </template>
 
       <template #tabs>
@@ -439,7 +445,8 @@ onMounted(loadTab)
               <span>{{ grp.label }}</span>
             </button>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div v-if="activeSubGroupTabs.length > 1" class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">来源：</span>
             <button
               v-for="tab in activeSubGroupTabs"
               :key="tab.key"

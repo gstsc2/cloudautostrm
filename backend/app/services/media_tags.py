@@ -34,6 +34,8 @@ _RE_HDR10 = re.compile(r"(?<![A-Za-z0-9])hdr10(?![A-Za-z0-9+])", re.I)
 _RE_HDR_GENERIC = re.compile(r"(?<![A-Za-z0-9])hdr(?![A-Za-z0-9])", re.I)
 _RE_HLG = re.compile(r"(?<![A-Za-z0-9])hlg(?![A-Za-z0-9])", re.I)
 _RE_SDR = re.compile(r"(?<![A-Za-z0-9])sdr(?![A-Za-z0-9])", re.I)
+_RE_3D_HSBS = re.compile(r"(?<![A-Za-z0-9])(?:3d[\s._\-]*)?h[\s._\-]*sbs(?![A-Za-z0-9])", re.I)
+_RE_3D_HTAB = re.compile(r"(?<![A-Za-z0-9])(?:3d[\s._\-]*)?h[\s._\-]*(?:tab|ou)(?![A-Za-z0-9])", re.I)
 _RE_3D = re.compile(r"(?<![A-Za-z0-9])3d(?![A-Za-z0-9])", re.I)
 
 # 帧率与色深
@@ -100,6 +102,7 @@ _LANG_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"国粤双语"), "国粤双语"),
     (re.compile(r"国英双语"), "国英双语"),
     (re.compile(r"国日双语"), "国日双语"),
+    (re.compile(r"双语"), "双语"),
     (re.compile(r"国语配音|国语"), "国语"),
     (re.compile(r"粤语"), "粤语"),
 )
@@ -146,7 +149,11 @@ def extract_media_tags(file_name: str) -> dict[str, str]:
         hdr_parts.append("SDR")
 
     effect_parts = list(hdr_parts)
-    if _RE_3D.search(base):
+    if _RE_3D_HSBS.search(base):
+        effect_parts.append("3D.HSBS")
+    elif _RE_3D_HTAB.search(base):
+        effect_parts.append("3D.HTAB")
+    elif _RE_3D.search(base):
         effect_parts.append("3D")
     hdr = ".".join(hdr_parts)
     effect = ".".join(effect_parts)
@@ -242,11 +249,13 @@ def extract_media_tags(file_name: str) -> dict[str, str]:
             language = label
             break
 
-    # 9. MoviePilot 风格自动组合格式标签（保证 HDR/SDR/杜比/帧率/分辨率多版本彻底分开）
+    # 9. MoviePilot 风格自动组合格式标签（保证 HDR/SDR/杜比/3D/双语/帧率/分辨率多版本彻底分开）
     core_parts: list[str] = []
     for item in (screen_size, edition or source, effect, fps, bit_depth, video_codec, audio_codec, audio_channels):
         if item and item not in core_parts:
             core_parts.append(item)
+    if language in ("国粤双语", "国英双语", "国日双语", "双语") and language not in core_parts:
+        core_parts.append(language)
     media_tags = ".".join(core_parts)
 
     full_parts = list(core_parts)
@@ -341,3 +350,28 @@ def clean_rendered_filename(name: str, *, ext: str = "") -> str:
     if norm_ext and not s.lower().endswith(norm_ext.lower()):
         s = f"{s.rstrip('. ')}{norm_ext}"
     return s
+
+
+def detect_disguised_iso_ext(header_bytes: bytes) -> str:
+    """校验伪装 `.iso` 文件头魔数：若实为 Matroska/MP4 容器返回还原后缀（`.mkv`/`.mp4`），真蓝光镜像返回 `""`。"""
+    if not header_bytes or len(header_bytes) < 12:
+        return ""
+    if header_bytes[:4] == b"\x1a\x45\xdf\xa3":
+        return ".mkv"
+    if header_bytes[4:8] == b"ftyp":
+        return ".mp4"
+    # 真蓝光 ISO9660/UDF 镜像在 0x8001 处含 CD001 / BEA01，绝不误改后缀
+    return ""
+
+
+def hdr_bucket_for_coexist(file_name: str) -> str:
+    """为「同集多动态范围版本共存」开关计算动态范围分桶（dv / hdr / sdr / ""）。"""
+    tags = extract_media_tags(file_name)
+    hdr = str(tags.get("hdr") or "").upper()
+    if "DV" in hdr:
+        return "dv"
+    if "HDR" in hdr or "HLG" in hdr:
+        return "hdr"
+    if "SDR" in hdr:
+        return "sdr"
+    return ""

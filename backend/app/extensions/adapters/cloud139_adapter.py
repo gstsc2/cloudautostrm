@@ -2971,16 +2971,23 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
         passwd = ""
         pwd_patterns = [
-            r"passwd=([a-zA-Z0-9]{4,8})",
-            r"pwd=([a-zA-Z0-9]{4,8})",
-            r"密码[：:]\s*([a-zA-Z0-9]{4,8})",
-            r"提取码[：:]\s*([a-zA-Z0-9]{4,8})",
-            r"\(([a-zA-Z0-9]{4,8})\)",
+            r"(?:passwd|pwd|passcode|accessCode|access_code|code)=([a-zA-Z0-9]{4,8})",
+            r"密码[：:\s]+([a-zA-Z0-9]{4,8})",
+            r"提取码[：:\s]+([a-zA-Z0-9]{4,8})",
+            r"访问码[：:\s]+([a-zA-Z0-9]{4,8})",
         ]
         for pat in pwd_patterns:
-            match = re.search(pat, compact, flags=re.I)
+            match = re.search(pat, text, flags=re.I) or re.search(pat, compact, flags=re.I)
             if match:
                 passwd = str(match.group(1) or "").strip()
+                break
+        if not passwd:
+            # 兜底：括号内 4 位纯字母数字提取码（排除 1900-2099 年份与 720p/1080p/2160p）
+            for m_par in re.finditer(r"\(([a-zA-Z0-9]{4,6})\)", compact):
+                cand_p = str(m_par.group(1) or "").strip()
+                if re.fullmatch(r"(?:19|20)\d{2}", cand_p) or re.fullmatch(r"\d{3,4}p", cand_p, flags=re.I):
+                    continue
+                passwd = cand_p
                 break
 
         if re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", raw) and "/" not in raw:
@@ -3024,8 +3031,10 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             pdir_fid = fid_from_frag
 
         link_id = (query.get("linkID") or query.get("linkId") or [""])[0]
-        if not link_id and parsed.query and re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", parsed.query):
-            link_id = parsed.query
+        if not link_id and parsed.query:
+            first_q = parsed.query.split("&", 1)[0].strip()
+            if "=" not in first_q and re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", first_q):
+                link_id = first_q
         if not link_id and parsed.fragment and not generic_share_fid:
             link_id = (frag_qs.get("linkID") or frag_qs.get("linkId") or [""])[0]
             if not link_id:

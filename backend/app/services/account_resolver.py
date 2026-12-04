@@ -30,6 +30,10 @@ def resolve_write_adapter(
     prefer_drive_type: str = "",
 ) -> tuple[Any, str]:
     """返回 (adapter, 实际使用的账号名)。失败抛 400，带可读原因。"""
+    if not isinstance(account_name, str) and hasattr(account_name, "name"):
+        if not prefer_drive_type and hasattr(account_name, "drive_type"):
+            prefer_drive_type = str(getattr(account_name, "drive_type", "") or "")
+        account_name = str(getattr(account_name, "name", "") or "")
     name = str(account_name or "").strip()
     factory = None
     try:

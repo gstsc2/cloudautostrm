@@ -32,9 +32,9 @@ export const HOME_WIDGET_META: Record<
     sizeLabels: { S: '紧凑 1条', M: '标准 2条', L: '舒展展开' },
   },
   activity: {
-    name: '最近转存动态',
-    desc: '时间轴入库流与成功/异常筛选',
-    sizeLabels: { S: '2条', M: '3条', L: '全部' },
+    name: '近期整理与入库',
+    desc: '追剧转存与监控整理合并流（失败/待确认自动置顶，点击直达重整）',
+    sizeLabels: { S: '3条', M: '5条', L: '8条' },
   },
   storage: {
     name: '存储空间分布',

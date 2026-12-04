@@ -59,10 +59,13 @@ from app.schemas.monitor_organize import (
     IdentifyCacheStatsOut,
     IdentifyTestIn,
     IdentifyTestOut,
+    MediaHeaderProbeOut,
     MonitorOverrideOut,
     MonitorSourceCreateIn,
     MonitorSourceOut,
     MonitorSourceUpdateIn,
+    NamingCenterAdvancedIn,
+    NamingCenterAdvancedOut,
     OrganizeTaskCreateIn,
     OrganizeTaskOut,
     OrganizeTaskUpdateIn,
@@ -76,9 +79,10 @@ from app.schemas.monitor_organize import (
     ScanPreviewOut,
     StopTaskOut,
     TaskRuntimeStatusOut,
+    VisionIdentifyOut,
 )
 from app.services import audit, operation_logs, system_settings
-from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, redundant as redundant_service, runner, scanner
+from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, media_probe, redundant as redundant_service, runner, scanner
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -911,6 +915,7 @@ def identify_override_plan_item(
     if eff_episode is not None:
         provided.add("episode")
 
+    note_text = "TMDB 未收录原名规范归档" if payload.archive_unindexed_as_is else "人工识别纠正"
     updated = runner.apply_item_override(
         db,
         task,
@@ -921,13 +926,51 @@ def identify_override_plan_item(
         year=data.get("year"),
         season=eff_season,
         episode=eff_episode,
-        tmdb_id=data.get("tmdb_id"),
+        tmdb_id=None if payload.archive_unindexed_as_is else data.get("tmdb_id"),
         skip=False,
         locked=True,
-        note="人工识别纠正",
+        note=note_text,
         provided_fields=provided,
     )
     updated.identify_stage = "manual"
+
+    # v2.39.11: 支持「同时保存为全局片名纠正规则（目录名/自定义关键词 → TMDB ID）」
+    if payload.save_as_identify_word and data.get("tmdb_id") and not payload.archive_unindexed_as_is:
+        raw_pat = str(payload.identify_word_pattern or "").strip()
+        if not raw_pat:
+            # 优先取该文件的直接父目录名作为匹配词，其次取原始文件去扩展名
+            origin_p = str(item.origin_path or "").replace("\\", "/").strip("/")
+            parts_p = [p for p in origin_p.split("/") if p]
+            if len(parts_p) >= 2:
+                raw_pat = parts_p[-2]
+            else:
+                raw_pat = str(item.origin_name or "").rsplit(".", 1)[0].strip()
+        if raw_pat:
+            import re as _re
+
+            escaped_pat = _re.escape(raw_pat)
+            existing_rules = identify_words.get_global_identify_words(db)
+            dup = any(
+                r.get("rule_type") == "tmdb_bind"
+                and str(r.get("pattern") or "") == escaped_pat
+                and int(r.get("tmdb_id") or 0) == int(data["tmdb_id"])
+                for r in existing_rules
+            )
+            if not dup:
+                existing_rules.append(
+                    {
+                        "enabled": True,
+                        "rule_type": "tmdb_bind",
+                        "pattern": escaped_pat,
+                        "replacement": "",
+                        "tmdb_id": int(data["tmdb_id"]),
+                        "media_type": eff_media_type if eff_media_type in ("movie", "tv") else "auto",
+                        "season": eff_season if eff_media_type == "tv" else None,
+                        "episode_offset": 0,
+                        "note": f"待确认抽屉一键沉淀→{title_val}",
+                    }
+                )
+                identify_words.save_global_identify_words(db, existing_rules)
 
     operation_logs.write_operation_log(
         db,
@@ -1126,12 +1169,11 @@ def identify_test(payload: IdentifyTestIn, db: Session = Depends(get_db), curren
 
     hint = payload.media_type if payload.media_type in ("movie", "tv") else "auto"
     raw_parent = str(payload.parent_dir or "").strip()
-    parent_leaf = _os.path.basename(raw_parent.replace("\\", "/").rstrip("/")) if raw_parent else ""
     result = identify.identify_with_cache(
         db,
         file_name=payload.filename,
-        parent_dir=parent_leaf,
-        # 传了父目录时按「作品目录优先」识别，和真正跑整理时完全一致；完整路径仅作路径类型先验
+        parent_dir=raw_parent,
+        # 传了父目录时按「作品目录优先」识别，保留完整路径以支持防和谐多段谐音目录（如 厚毁/油期-）
         directory_title=identify.work_title_from_parent(raw_parent),
         path_hint=raw_parent,
         media_type_hint=hint,
@@ -1264,13 +1306,20 @@ def test_ai_config_endpoint(
         enabled=True,
         base_url=target_base_url,
         model=(body.model or "").strip() or base_cfg.model,
+        vision_model=(body.vision_model if body.vision_model is not None else base_cfg.vision_model),
         api_key=effective_key,
         timeout=float(body.timeout) if body.timeout is not None else min(base_cfg.timeout, 20.0),
         min_confidence=base_cfg.min_confidence,
         max_candidates=base_cfg.max_candidates,
         extra_prompt=body.extra_prompt if body.extra_prompt is not None else base_cfg.extra_prompt,
     )
-    res = ai_provider.test_ai_connection(effective)
+    res = ai_provider.test_ai_connection(effective, probe_vision=bool(body.probe_vision))
+    if res.get("ok") and res.get("vision_capable") in ("supported", "unsupported") and is_same_origin(target_base_url, base_cfg.base_url):
+        try:
+            ai_provider.save_ai_config(db, {"vision_capable": res["vision_capable"]})
+            db.commit()
+        except Exception as exc:
+            logger.debug("persist vision_capable after test skipped: %s", exc)
     return AIConfigTestOut(**res)
 
 
@@ -1686,3 +1735,133 @@ def update_global_identify_words_api(
     )
     db.commit()
     return GlobalIdentifyWordsOut(rules=[GlobalIdentifyWordItem(**r) for r in saved])
+
+
+@router.get(
+    "/naming-center/advanced",
+    response_model=NamingCenterAdvancedOut,
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_naming_center_advanced(db: Session = Depends(get_db)) -> NamingCenterAdvancedOut:
+    """v2.39.11: 读取识别与命名中心扩展策略（风格预设、剧集/动漫特别篇、DV/HDR 共存、伪装 ISO 还原）。"""
+    return NamingCenterAdvancedOut(**system_settings.get_naming_center_advanced_config(db))
+
+
+@router.put(
+    "/naming-center/advanced",
+    response_model=NamingCenterAdvancedOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def update_naming_center_advanced(
+    payload: NamingCenterAdvancedIn,
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> NamingCenterAdvancedOut:
+    """v2.39.11: 保存识别与命名中心扩展策略。"""
+    try:
+        saved = system_settings.update_naming_center_advanced_config(
+            db,
+            naming_style_preset=payload.naming_style_preset,
+            tv_special_policy=payload.tv_special_policy,
+            allow_hdr_variants_coexist=payload.allow_hdr_variants_coexist,
+            restore_disguised_iso=payload.restore_disguised_iso,
+        )
+    except ValueError as exc:
+        raise bad_request("VALIDATION_ERROR", str(exc)) from exc
+    _audit(
+        db,
+        current,
+        request,
+        action="monitor_organize.naming_center.update",
+        target_type="monitor_organize",
+        target_id="naming_center_advanced",
+        detail=json.dumps(saved, ensure_ascii=False),
+    )
+    db.commit()
+    return NamingCenterAdvancedOut(**saved)
+
+
+def _resolve_plan_item_media_location(
+    db: Session, item_id: int
+) -> tuple[MonitorOrganizePlanItem, MonitorSource, str, str]:
+    """定位计划项对应的物理/云盘媒体位置（返回 item, source, local_path, cloud_rel_path）。"""
+    item = db.get(MonitorOrganizePlanItem, item_id)
+    if item is None:
+        raise not_found("MONITOR_PLAN_ITEM_NOT_FOUND", "计划项不存在")
+    run = db.get(MonitorOrganizeRun, item.run_id)
+    if run is None:
+        raise not_found("MONITOR_RUN_NOT_FOUND", "运行记录不存在")
+    task = db.get(MonitorOrganizeTask, run.task_id)
+    if task is None:
+        raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
+    source = db.get(MonitorSource, task.source_id) if task.source_id else None
+    if source is None:
+        raise not_found("MONITOR_SOURCE_NOT_FOUND", "关联监控源不存在")
+
+    origin_path = str(item.origin_path or "").strip()
+    is_local = str(getattr(source, "source_type", "account") or "account").strip().lower() in ("local", "offline")
+    if is_local:
+        return item, source, origin_path, ""
+    return item, source, "", origin_path
+
+
+@router.post(
+    "/items/{item_id:int}/probe-header",
+    response_model=MediaHeaderProbeOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def probe_plan_item_header(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+) -> MediaHeaderProbeOut:
+    """v2.39.11: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。"""
+    _ = current
+    item, source, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+    res = media_probe.probe_video_header_metadata(
+        db,
+        local_path=local_path,
+        account_id=getattr(source, "account_id", None),
+        drive_type=getattr(source, "drive_type", None),
+        rel_path=cloud_rel_path,
+        file_name=str(item.origin_name or ""),
+    )
+    return MediaHeaderProbeOut(**res.to_dict())
+
+
+@router.post(
+    "/items/{item_id:int}/vision-identify",
+    response_model=VisionIdentifyOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def vision_identify_plan_item(
+    item_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+) -> VisionIdentifyOut:
+    """v2.39.11: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。"""
+    item, source, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+    origin_p = str(item.origin_path or "").replace("\\", "/")
+    parent_dir = origin_p.rsplit("/", 1)[0] if "/" in origin_p else ""
+    res = media_probe.vision_identify_media(
+        db,
+        local_path=local_path,
+        account_id=getattr(source, "account_id", None),
+        drive_type=getattr(source, "drive_type", None),
+        rel_path=cloud_rel_path,
+        file_name=str(item.origin_name or ""),
+        parent_dir=parent_dir,
+    )
+    _audit(
+        db,
+        current,
+        request,
+        action="monitor_organize.item.vision_identify",
+        target_type="monitor_organize_plan_item",
+        target_id=str(item_id),
+        detail=f"model={res.model_used} title={res.title} frames={res.frames_used}",
+    )
+    db.commit()
+    return VisionIdentifyOut(**res.to_dict())

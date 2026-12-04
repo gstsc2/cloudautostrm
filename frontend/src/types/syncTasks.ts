@@ -18,6 +18,28 @@ export type SyncStrategy = {
   request_interval_seconds: number
   openlist_copy_batch_size: number
   auto_wash?: boolean
+  delete_source_after_sync?: boolean
+  fake_ext?: string
+  force_wash_md5?: boolean
+  only_paths?: string[] | null
+}
+
+export type SyncLatestExecutionSummary = {
+  id: number
+  status: string
+  stage?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  total_files: number
+  done_files: number
+  copied_files: number
+  deleted_files: number
+  skipped_files: number
+  failed_files: number
+  total_bytes: number
+  done_bytes: number
+  source_deleted_files?: number
+  message?: string | null
 }
 
 export type SyncExecutionItem = {
@@ -67,6 +89,7 @@ export type SyncTaskItem = {
   addition?: Record<string, any>
   is_running?: boolean
   running_execution_id?: number | null
+  latest_execution?: SyncLatestExecutionSummary | null
   created_at: string
   updated_at: string
 }

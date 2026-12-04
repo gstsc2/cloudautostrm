@@ -998,10 +998,11 @@ def run_daily_strm_reconcile() -> None:
 
 def run_daily_retention_cleanup() -> None:
     """R2-53 / T21: 每日 04:30 按配置保留天数清理过期运行日志、历史整理文件记录与播放记录（保留 planned）。"""
-    with SessionLocal() as db:
-        try:
-            from app.api.routes.overview import run_retention_cleanup
+    from app.db.session import session_scope
+    from app.services.retention_cleanup import run_retention_cleanup
 
+    with session_scope(auto_commit=False) as db:
+        try:
             res = run_retention_cleanup(
                 db,
                 operation_logs_retention_days=int(settings.operation_logs_retention_days),

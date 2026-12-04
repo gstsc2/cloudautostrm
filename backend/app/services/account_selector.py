@@ -389,22 +389,59 @@ def select_for_task(
     fallback_from: str | None = None
     fallback_reason: str | None = None
 
+    # v2.40.0: 任务级多选网盘账号优先级（Task.extra_json.preferred_accounts）
+    raw_extra = _task_field(task, "extra", None)
+    if not isinstance(raw_extra, dict):
+        raw_extra_json = _task_field(task, "extra_json", None)
+        if isinstance(raw_extra_json, str) and raw_extra_json.strip():
+            try:
+                parsed_ex = json.loads(raw_extra_json)
+                raw_extra = parsed_ex if isinstance(parsed_ex, dict) else {}
+            except Exception as exc:
+                logger.debug("account_selector parse extra_json skipped: %s", exc)
+                raw_extra = {}
+        else:
+            raw_extra = {}
+    pref_accounts: list[str] = []
+    for pa in (raw_extra.get("preferred_accounts") if isinstance(raw_extra, dict) else None) or []:
+        s = str(pa or "").strip()
+        if s and s not in pref_accounts:
+            pref_accounts.append(s)
+
+    if pref_accounts:
+        by_name = {str(c.get("name") or "").strip(): c for c in pool}
+        for pname in pref_accounts:
+            cand = by_name.get(pname)
+            if cand is None:
+                continue
+            cand_dt = str(cand.get("drive_type") or "").strip().lower()
+            if target_dt and cand_dt != target_dt:
+                continue
+            reason = _inactive_reason(cand)
+            if reason is None:
+                return _enrich(cand)
+            if not fallback_from:
+                fallback_from = pname
+                fallback_reason = reason
+
     if requested_name:
         exact = next((c for c in pool if str(c.get("name") or "").strip() == requested_name), None)
         if exact is not None:
+            exact_dt = str(exact.get("drive_type") or "").strip().lower()
             if not target_dt:
-                target_dt = str(exact.get("drive_type") or "").strip().lower()
-            reason = _inactive_reason(exact)
-            if reason is None:
-                return _enrich(exact)
-            fallback_from = requested_name
-            fallback_reason = reason
-            logger.info(
-                "[account_select] 指定账号 '%s' 不可用（%s），尝试回落同类型（%s）健康账号",
-                requested_name,
-                reason,
-                target_dt or "unknown",
-            )
+                target_dt = exact_dt
+            if exact_dt == target_dt:
+                reason = _inactive_reason(exact)
+                if reason is None:
+                    return _enrich(exact)
+                fallback_from = requested_name
+                fallback_reason = reason
+                logger.info(
+                    "[account_select] 指定账号 '%s' 不可用（%s），尝试回落同类型（%s）健康账号",
+                    requested_name,
+                    reason,
+                    target_dt or "unknown",
+                )
         else:
             fallback_from = requested_name
             fallback_reason = "not_found"

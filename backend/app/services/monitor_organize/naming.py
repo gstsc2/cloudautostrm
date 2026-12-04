@@ -449,6 +449,9 @@ def build_name_plan(
         used_magic_rule = bool(file_name)
     else:
         rendered = render_template(file_template, values)
+        if media_type == "tv" and episode is None and rendered:
+            # v2.39.13: 剧集缺有效集号时杜绝输出 `宝珠.S01E.iso` 等空集号残缺预览名
+            rendered = re.sub(r"([.\s_-]S\d{1,2})E(?=[.\s_-]|$)", r"\1", rendered, flags=re.I)
         file_name = sanitize_name(clean_rendered_filename(rendered or "", ext=ext)) if rendered else ""
 
     if not file_name:
@@ -468,7 +471,40 @@ def build_name_plan(
             file_name = f"{stem}.{'.'.join(dedup_tags)}{file_ext}"
 
     dir_parts = [part for part in (category, folder_name, season_folder) if part]
+    file_name = truncate_filename_utf8(file_name)
     return NamePlan(dir_parts=dir_parts, file_name=file_name, folder_name=folder_name, season_folder=season_folder)
+
+
+MAX_FILENAME_UTF8_BYTES = 220
+
+
+def truncate_filename_utf8(file_name: str, *, max_bytes: int = MAX_FILENAME_UTF8_BYTES) -> str:
+    """按 UTF-8 字节上限安全截断单段文件名，严禁截断 SxxExx、版本后缀与扩展名（兼容云盘/Linux 255 字节上限）。"""
+    raw = str(file_name or "")
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return raw
+    stem, ext = os.path.splitext(raw)
+    # 保护末尾季集/版本/画质后缀（从第一个 SxxExx 或第一个 `.` 分隔符起的尾缀）
+    m_se = re.search(r"([.\s_-]S\d{2}E\d{2,6}.*)$", stem, re.I)
+    if m_se and len((m_se.group(1) + ext).encode("utf-8")) < max_bytes - 12:
+        prefix = stem[: m_se.start()]
+        tail = m_se.group(1) + ext
+    else:
+        prefix = stem
+        tail = ext
+    budget = max(12, max_bytes - len(tail.encode("utf-8")))
+    encoded_chars: list[str] = []
+    used = 0
+    for ch in prefix:
+        cb = len(ch.encode("utf-8"))
+        if used + cb > budget:
+            break
+        encoded_chars.append(ch)
+        used += cb
+    trimmed = "".join(encoded_chars).rstrip(". -_")
+    if not trimmed:
+        trimmed = "media"
+    return f"{trimmed}{tail}"
 
 
 __all__ = [
@@ -476,6 +512,7 @@ __all__ = [
     "DEFAULT_SEASON_FOLDER_TEMPLATE",
     "DEFAULT_TV_DIR_TEMPLATE",
     "IDENTIFY_RULE_TYPES",
+    "MAX_FILENAME_UTF8_BYTES",
     "NamePlan",
     "NamingTemplates",
     "apply_identify_rules",
@@ -486,4 +523,5 @@ __all__ = [
     "render_template",
     "resolve_templates",
     "sanitize_name",
+    "truncate_filename_utf8",
 ]

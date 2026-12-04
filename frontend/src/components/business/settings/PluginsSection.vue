@@ -5,7 +5,8 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
-import { Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-vue-next'
+import { Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Store, Trash2, Upload, X } from 'lucide-vue-next'
+import PluginHubMarketAndAI from '@/components/business/settings/PluginHubMarketAndAI.vue'
 import { usePluginsQuery, useSyncPluginsQuery } from '@/hooks/queries/extensions'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import {
@@ -25,9 +26,18 @@ import { formatTime } from '@/lib/monitorOrganize'
 import { useToast } from '@/composables/useToast'
 import type { PluginItem, ConfigFieldItem } from '@/types/extensions'
 
+const viewMode = ref<'installed' | 'market'>('installed')
 const activeTab = ref<'cas' | 'sync'>('cas')
+const aiModalOpen = ref(false)
+const sourcesModalOpen = ref(false)
 const queryClient = useQueryClient()
 const { toast } = useToast()
+
+function handleHubInstalled() {
+  queryClient.invalidateQueries({ queryKey: ['plugins'] })
+  queryClient.invalidateQueries({ queryKey: ['sync-plugins'] })
+  viewMode.value = 'installed'
+}
 
 const { data: casPlugins, isLoading: casLoading } = usePluginsQuery()
 const { data: syncPlugins, isLoading: syncLoading } = useSyncPluginsQuery()
@@ -274,12 +284,22 @@ async function openPluginLogs(plugin: PluginItem) {
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">管理内置与自定义转存/同步后置插件（自定义插件持久化于 data/custom_plugins/）</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <Button
+          v-if="uploadPolicy?.upload_enabled !== false"
+          size="sm"
+          class="bg-gradient-to-r from-amber-500 to-orange-500 text-white hover:from-amber-600 hover:to-orange-600 shadow-sm"
+          @click="aiModalOpen = true"
+        >
+          <Sparkles class="mr-1 h-4 w-4" />
+          AI 生成插件
+        </Button>
         <Button variant="outline" size="sm" @click="handleDownloadTemplate">
           <Download class="mr-1 h-4 w-4" />
           下载模板
         </Button>
         <Button
           v-if="uploadPolicy?.upload_enabled !== false"
+          variant="outline"
           size="sm"
           @click="openUploadDialog"
         >
@@ -293,24 +313,55 @@ async function openPluginLogs(plugin: PluginItem) {
       </div>
     </div>
 
-    <!-- Tab bar -->
-    <div class="mb-4 flex gap-1 rounded-lg bg-[hsl(var(--muted))] p-1 w-fit">
-      <button
-        class="rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
-        :class="activeTab === 'cas' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-        @click="activeTab = 'cas'"
-      >
-        转存插件
-      </button>
-      <button
-        class="rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
-        :class="activeTab === 'sync' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-        @click="activeTab = 'sync'"
-      >
-        同步插件
-      </button>
+    <!-- 顶层双栏：已安装 / 扩展市场 + 子类型（转存 / 同步） -->
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1 shadow-sm">
+        <button
+          class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer"
+          :class="viewMode === 'installed' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="viewMode = 'installed'"
+        >
+          <Puzzle class="h-3.5 w-3.5" />
+          已安装
+        </button>
+        <button
+          class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer"
+          :class="viewMode === 'market' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="viewMode = 'market'"
+        >
+          <Store class="h-3.5 w-3.5" />
+          扩展市场
+        </button>
+      </div>
+
+      <div class="flex gap-1 rounded-lg bg-[hsl(var(--muted))] p-1 w-fit">
+        <button
+          class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+          :class="activeTab === 'cas' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="activeTab = 'cas'"
+        >
+          转存插件
+        </button>
+        <button
+          class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+          :class="activeTab === 'sync' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="activeTab = 'sync'"
+        >
+          同步插件
+        </button>
+      </div>
     </div>
 
+    <!-- 扩展市场 + GitHub 插件源 + AI 一句话生成弹窗 -->
+    <PluginHubMarketAndAI
+      v-model:ai-modal-open="aiModalOpen"
+      v-model:sources-modal-open="sourcesModalOpen"
+      :kind="activeTab"
+      :show-market="viewMode === 'market'"
+      @installed="handleHubInstalled"
+    />
+
+    <template v-if="viewMode === 'installed'">
     <!-- Loading -->
     <div v-if="isLoading" class="grid gap-4 sm:grid-cols-2">
       <Skeleton v-for="i in 4" :key="i" class="h-32 rounded-lg" />
@@ -332,7 +383,7 @@ async function openPluginLogs(plugin: PluginItem) {
       <Card
         v-for="plugin in plugins"
         :key="plugin.plugin_key"
-        class="border-[hsl(var(--border))]"
+        class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm"
       >
         <CardHeader class="pb-2">
           <div class="flex items-center justify-between gap-2">
@@ -438,6 +489,7 @@ async function openPluginLogs(plugin: PluginItem) {
         </CardContent>
       </Card>
     </div>
+    </template>
 
     <!-- Config Sheet (right-side drawer) -->
     <Teleport to="body">

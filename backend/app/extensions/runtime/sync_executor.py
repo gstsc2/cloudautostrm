@@ -95,6 +95,9 @@ class Strategy:
     concurrency: int
     request_interval_seconds: float
     openlist_copy_batch_size: int
+    delete_source_after_sync: bool = False
+    fake_ext: str = ""
+    only_paths: tuple[str, ...] = ()
 
 
 class SyncCancelled(Exception):
@@ -161,7 +164,8 @@ def _parse_iso_ts(value: Any) -> float:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except Exception:
+    except Exception as exc:
+        logger.debug("parse iso ts failed value=%r err=%s", value, exc)
         return 0.0
 
 
@@ -285,8 +289,8 @@ class SyncExecutor:
                         ip=audit_ip,
                     )
                     setattr(exc, "_sync_run_audited", True)
-                except Exception:
-                    pass
+                except Exception as audit_exc:
+                    logger.debug("audit sync run exception skipped: %s", audit_exc)
             raise
         if audit_enabled:
             self._audit_sync_run(
@@ -320,8 +324,8 @@ class SyncExecutor:
                 copied = int(stats.get("copied_files", 0) or 0)
                 deleted = int(stats.get("deleted_files", 0) or 0)
                 failed = int(stats.get("failed_files", 0) or 0)
-            except Exception:
-                pass
+            except Exception as stat_exc:
+                logger.debug("parse sync stats summary skipped: %s", stat_exc)
 
             if success:
                 parts: list[str] = []
@@ -419,8 +423,8 @@ class SyncExecutor:
                 with SessionLocal() as ldb:
                     ldb.execute(delete(SyncTaskLock).where(SyncTaskLock.sync_task_id == task_id))
                     ldb.commit()
-            except Exception:
-                pass
+            except Exception as lock_exc:
+                logger.debug("release sync task lock skipped task_id=%s err=%s", task_id, lock_exc)
 
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         initial_stats: dict[str, Any] = {
@@ -549,7 +553,8 @@ class SyncExecutor:
                     if meta is None or meta.is_dir:
                         continue
                     a["_size"] = int(meta.size)
-                except Exception:
+                except Exception as sz_exc:
+                    logger.debug("resolve action size skipped: %s", sz_exc)
                     continue
             if logger.isEnabledFor(logging.DEBUG):
                 head = []
@@ -568,7 +573,8 @@ class SyncExecutor:
                                 "conflict": bool(a.get("conflict")) if a.get("conflict") is not None else None,
                             }
                         )
-                    except Exception:
+                    except Exception as head_exc:
+                        logger.debug("format sync action head skipped: %s", head_exc)
                         continue
                 logger.debug(
                     "sync actions built sync_execution_id=%s total=%s head=%s",
@@ -958,6 +964,18 @@ class SyncExecutor:
                 v = default
             return max(lo, min(hi, v))
 
+        raw_only = base.get("only_paths")
+        only_paths = (
+            tuple(str(p).strip() for p in raw_only if str(p or "").strip())
+            if isinstance(raw_only, list)
+            else ()
+        )
+        raw_fake_ext = str(base.get("fake_ext") or "").strip().lower()
+        if raw_fake_ext and not raw_fake_ext.startswith("."):
+            raw_fake_ext = "." + raw_fake_ext
+        if len(raw_fake_ext) > 12 or "/" in raw_fake_ext or "\\" in raw_fake_ext or ".." in raw_fake_ext:
+            raw_fake_ext = ""
+
         return Strategy(
             overwrite=_b("overwrite", False),
             one_way_delete_extras=_b("one_way_delete_extras", False),
@@ -965,6 +983,9 @@ class SyncExecutor:
             concurrency=_i("concurrency", 4, 1, 32),
             request_interval_seconds=_f("request_interval_seconds", 0.0, 0.0, 5.0),
             openlist_copy_batch_size=_i("openlist_copy_batch_size", 200, 1, 5000),
+            delete_source_after_sync=_b("delete_source_after_sync", False),
+            fake_ext=raw_fake_ext,
+            only_paths=only_paths,
         )
 
     def _scan_endpoint(self, endpoint: Endpoint, *, strategy: Strategy, cancel_checker: _CancelChecker | None = None) -> dict[str, FileMeta]:
@@ -1066,7 +1087,8 @@ class SyncExecutor:
                 try:
                     if page * per_page >= int(total):
                         break
-                except Exception:
+                except Exception as page_exc:
+                    logger.debug("openlist list page total check stopped: %s", page_exc)
                     break
                 page += 1
         return out
@@ -1147,11 +1169,18 @@ class SyncExecutor:
         source_map: dict[str, FileMeta],
         target_map: dict[str, FileMeta],
     ) -> list[dict[str, Any]]:
+        from app.extensions.runtime.sync_executor_dl302 import _apply_fake_ext, _match_only_paths
+
         actions: list[dict[str, Any]] = []
+        only_paths = tuple(getattr(strategy, "only_paths", ()) or ())
+        fake_ext = str(getattr(strategy, "fake_ext", "") or "")
         for rel, meta in source_map.items():
             if meta.is_dir:
                 continue
-            tmeta = target_map.get(rel)
+            dst_rel = _apply_fake_ext(rel, fake_ext) if fake_ext else rel
+            if only_paths and not _match_only_paths(rel, _join_openlist(target.path, dst_rel), only_paths):
+                continue
+            tmeta = target_map.get(dst_rel)
             if tmeta is None or tmeta.is_dir:
                 actions.append(
                     {
@@ -1159,25 +1188,27 @@ class SyncExecutor:
                         "src": source,
                         "dst": target,
                         "src_rel": rel,
-                        "dst_rel": rel,
+                        "dst_rel": dst_rel,
                         "dst_exists": False,
+                        "one_way": True,
                     }
                 )
                 continue
-            if not strategy.overwrite:
+            if not strategy.overwrite and not only_paths:
                 continue
-            if not _same_meta(meta, tmeta):
+            if only_paths or not _same_meta(meta, tmeta):
                 actions.append(
                     {
                         "kind": "copy",
                         "src": source,
                         "dst": target,
                         "src_rel": rel,
-                        "dst_rel": rel,
+                        "dst_rel": dst_rel,
                         "dst_exists": True,
+                        "one_way": True,
                     }
                 )
-        if strategy.one_way_delete_extras:
+        if strategy.one_way_delete_extras and not only_paths:
             for rel, meta in target_map.items():
                 if meta.is_dir:
                     continue
@@ -1804,7 +1835,8 @@ class SyncExecutor:
                             nonlocal bytes_done, last_emit_ts, last_pct
                             try:
                                 bytes_done += int(n or 0)
-                            except Exception:
+                            except Exception as chunk_exc:
+                                logger.debug("chunk byte count skipped: %s", chunk_exc)
                                 return
                             if bytes_done < 0:
                                 bytes_done = 0
@@ -1831,7 +1863,15 @@ class SyncExecutor:
                         dst_exists=bool(a.get("dst_exists")) if a.get("dst_exists") is not None else None,
                         on_chunk=on_chunk,
                     )
-                    return {"action": "copy", "status": st, "path": path, "size": size, "message": None}
+                    del_msg: str | None = None
+                    if st == "success" and getattr(strategy, "delete_source_after_sync", False) and a.get("one_way"):
+                        try:
+                            self._delete_at(src, src_rel)
+                            del_msg = "已删源"
+                        except Exception as del_exc:
+                            logger.warning("sync delete source failed src=%s err=%s", src_rel, del_exc)
+                            del_msg = f"同步成功但删源失败: {del_exc}"
+                    return {"action": "copy", "status": st, "path": path, "size": size, "message": del_msg}
                 except Exception as e:
                     msg = str(e).strip() or type(e).__name__
                     return {"action": "copy", "status": "failed", "path": path, "size": size, "message": msg}
@@ -1907,9 +1947,8 @@ class SyncExecutor:
                 if cancel_checker is not None and cancel_checker.is_cancelled():
                     cancelled = True
                     return False
-                try:
-                    a = next(it)
-                except StopIteration:
+                a = next(it, None)
+                if a is None:
                     return False
                 inflight.add(ex.submit(run_one, a))
                 return True
@@ -2120,8 +2159,8 @@ class SyncExecutor:
                 try:
                     if dst_path.exists():
                         dst_path.unlink()
-                except Exception:
-                    pass
+                except Exception as unlink_exc:
+                    logger.debug("remove existing dst before replace failed: %s", unlink_exc)
                 os.replace(tmp_path, dst_path)
             shutil.copystat(src_path, dst_path)
         except Exception:
@@ -2129,8 +2168,8 @@ class SyncExecutor:
                 try:
                     if tmp_path.exists():
                         tmp_path.unlink()
-                except Exception:
-                    pass
+                except Exception as tmp_exc:
+                    logger.debug("cleanup tmp sync file failed: %s", tmp_exc)
             raise
         return "success"
 

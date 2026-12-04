@@ -172,10 +172,12 @@ class _TmdbPreviewMeta:
     variety_episode_mode: str = "per_period"
     variety_extra_policy: str = "same_season"
     variety_extra_keywords: tuple[str, ...] = ()
+    global_identify_rules: tuple[dict[str, Any], ...] = ()
 
 
 def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPreviewMeta:
     from app.services import system_settings as _sys_settings
+    from app.services.monitor_organize.identify_words import get_global_identify_words
 
     tmdb_cfg = get_tmdb_runtime_config(get_or_create_tmdb_setting(db))
     disable_fb = bool(tmdb_cfg.get("disable_guessit_tmdb_fallback_rename") or False)
@@ -183,6 +185,7 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
     movie_tpl = str(tmdb_cfg.get("guessit_tmdb_movie_rename_template") or "").strip()
     v_mode = _sys_settings.get_variety_episode_mode(db)
     v_extra_pol, v_extra_kws = _sys_settings.get_variety_extra_config(db)
+    g_rules = get_global_identify_words(db)
     tmdb_id = int(payload.tmdb_id) if payload.tmdb_id is not None else 0
     tmdb_media_type = str(payload.tmdb_media_type or "").strip().lower()
     meta = _TmdbPreviewMeta(
@@ -193,6 +196,7 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
         variety_episode_mode=v_mode,
         variety_extra_policy=v_extra_pol,
         variety_extra_keywords=tuple(v_extra_kws or ()),
+        global_identify_rules=tuple(g_rules or ()),
     )
     if not disable_fb and tmdb_id > 0 and tmdb_media_type in ("movie", "tv"):
         try:
@@ -386,6 +390,7 @@ def _evaluate_preview_item(
                     variety_episode_mode=tmdb_meta.variety_episode_mode,
                     variety_extra_policy=tmdb_meta.variety_extra_policy,
                     variety_extra_keywords=tmdb_meta.variety_extra_keywords,
+                    global_identify_rules=list(tmdb_meta.global_identify_rules) if tmdb_meta.global_identify_rules else None,
                     trace_tag="preview",
                 )
                 or file_name

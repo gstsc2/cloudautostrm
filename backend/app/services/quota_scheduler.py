@@ -9,10 +9,9 @@ import threading
 import time
 from typing import Any, Iterator
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -69,15 +68,8 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 def load_quota_config(db: Session) -> dict[str, Any]:
     global _CACHED_CONFIG
-    row = db.scalars(select(SystemConfig).where(SystemConfig.config_key == QUOTA_CONFIG_KEY)).first()
-    parsed: dict[str, Any] = {}
-    if row is not None and row.config_json:
-        try:
-            obj = json.loads(row.config_json)
-            if isinstance(obj, dict):
-                parsed = obj
-        except Exception:
-            parsed = {}
+    raw = read_config_raw(db, QUOTA_CONFIG_KEY)
+    parsed = raw if isinstance(raw, dict) else {}
     cfg = _normalize_config(parsed)
     with _STATE_LOCK:
         _CACHED_CONFIG = cfg
@@ -96,14 +88,7 @@ def save_quota_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
         clean_patch["default_concurrency"] = clean_patch["per_account_max_concurrency"]
     merged = {**current, **clean_patch}
     cfg = _normalize_config(merged)
-    row = db.scalars(select(SystemConfig).where(SystemConfig.config_key == QUOTA_CONFIG_KEY)).first()
-    payload = json.dumps(cfg, ensure_ascii=False)
-    if row is None:
-        row = SystemConfig(config_key=QUOTA_CONFIG_KEY, config_json=payload)
-        db.add(row)
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, QUOTA_CONFIG_KEY, cfg, commit=False)
     with _STATE_LOCK:
         _CACHED_CONFIG = cfg
     return dict(cfg)
