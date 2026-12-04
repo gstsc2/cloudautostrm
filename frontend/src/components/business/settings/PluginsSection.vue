@@ -351,6 +351,9 @@ async function openPluginLogs(plugin: PluginItem) {
         </button>
       </div>
     </div>
+    <p class="-mt-2 text-xs text-[hsl(var(--muted-foreground))]">
+      「转存插件」在追剧任务转存完成后触发（如自动解压、通知、刷库）；「同步插件」在跨盘/本地同步任务结束后触发，按需启用即可。
+    </p>
 
     <!-- 扩展市场 + GitHub 插件源 + AI 一句话生成弹窗 -->
     <PluginHubMarketAndAI

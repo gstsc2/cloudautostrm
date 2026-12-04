@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
 import threading
 import time
 
@@ -16,7 +17,7 @@ from app.core.net_safety import get_client_ip
 from app.core.permissions import USER_WRITE
 from app.core.security import hash_refresh_token
 from app.core.settings import settings
-from app.db.session import get_db
+from app.db.session import get_db, with_db_retry
 from app.models.refresh_token import RefreshToken
 from app.schemas.auth import LoginOut, MeOut, TokenOut
 from app.schemas.system_settings import LoginBackgroundPublicOut
@@ -32,6 +33,13 @@ from app.services.auth import (
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+def _copy_set_cookie_headers(src: Response, dst: Response) -> None:
+    for key, value in src.raw_headers:
+        if key.lower() == b"set-cookie":
+            dst.raw_headers.append((key, value))
 
 _LOGIN_RATE_LOCK = threading.Lock()
 _LOGIN_FAILURES: dict[str, deque[float]] = {}
@@ -103,39 +111,62 @@ def login(
         user = authenticate_user(db, form_data.username, form_data.password)
     except ApiError:
         _record_login_failure(rate_key)
-        audit.write_audit_log(
-            db,
-            actor_user_id=None,
-            action="auth.login",
-            ip=client_ip,
-            user_agent=request.headers.get("user-agent"),
-            success=False,
-            detail=f"username={(form_data.username or '').strip()[:64]}",
-        )
-        db.commit()
+        try:
+            def _write_fail_audit() -> None:
+                audit.write_audit_log(
+                    db,
+                    actor_user_id=None,
+                    action="auth.login",
+                    ip=client_ip,
+                    user_agent=request.headers.get("user-agent"),
+                    success=False,
+                    detail=f"username={(form_data.username or '').strip()[:64]}",
+                )
+                db.commit()
+
+            with_db_retry(db, _write_fail_audit, attempts=4, base_delay=0.2, module="auth", action="login_fail_audit")
+        except Exception as audit_exc:
+            logger.warning("auth.login 失败审计写库受阻，保留原 401 响应: %s", audit_exc)
         raise
 
     _clear_login_failures(rate_key)
     roles, permissions = load_user_roles_permissions(db, user.id)
-    access_token = issue_tokens(db, user=user, permissions=permissions, request=request, response=response)
+    user_id = int(user.id)
+    username = str(user.username)
+    user_email = user.email
 
-    audit.write_audit_log(
+    def _commit_login() -> tuple[str, Response]:
+        tmp_resp = Response()
+        fresh_user = db.get(type(user), user_id) or user
+        token = issue_tokens(db, user=fresh_user, permissions=permissions, request=request, response=tmp_resp)
+        audit.write_audit_log(
+            db,
+            actor_user_id=user_id,
+            action="auth.login",
+            ip=client_ip,
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+        db.commit()
+        return token, tmp_resp
+
+    access_token, cookie_resp = with_db_retry(
         db,
-        actor_user_id=user.id,
-        action="auth.login",
-        ip=client_ip,
-        user_agent=request.headers.get("user-agent"),
-        success=True,
+        _commit_login,
+        attempts=5,
+        base_delay=0.25,
+        module="auth",
+        action="login",
     )
-    db.commit()
+    _copy_set_cookie_headers(cookie_resp, response)
 
     return LoginOut(
         access_token=access_token,
         expires_in=settings.access_token_expires_seconds,
         user=MeOut(
-            id=user.id,
-            username=user.username,
-            email=user.email,
+            id=user_id,
+            username=username,
+            email=user_email,
             roles=roles,
             permissions=permissions,
         ),
@@ -144,16 +175,29 @@ def login(
 
 @router.post("/refresh", response_model=TokenOut)
 def refresh(request: Request, response: Response, db: Session = Depends(get_db)):
-    user, access_token = refresh_access_token(db, request=request, response=response)
-    audit.write_audit_log(
+    def _commit_refresh() -> tuple[str, Response]:
+        tmp_resp = Response()
+        user, token = refresh_access_token(db, request=request, response=tmp_resp)
+        audit.write_audit_log(
+            db,
+            actor_user_id=user.id,
+            action="auth.refresh",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+        db.commit()
+        return token, tmp_resp
+
+    access_token, cookie_resp = with_db_retry(
         db,
-        actor_user_id=user.id,
-        action="auth.refresh",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
+        _commit_refresh,
+        attempts=5,
+        base_delay=0.25,
+        module="auth",
+        action="refresh",
     )
-    db.commit()
+    _copy_set_cookie_headers(cookie_resp, response)
 
     return TokenOut(access_token=access_token, expires_in=settings.access_token_expires_seconds)
 

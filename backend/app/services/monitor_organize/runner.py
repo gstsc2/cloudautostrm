@@ -141,6 +141,38 @@ def _acquire_db_lock(db: Session, task_id: int, run_id: int, *, ttl_seconds: flo
         raise MonitorOrganizeError(f"整理任务 #{tid} 正在运行，请等待完成或先停止") from exc
 
 
+def renew_task_lock(
+    task_id: int,
+    run_id: int,
+    *,
+    db: Session | None = None,
+    ttl_seconds: float = _DEFAULT_LOCK_TTL_SECONDS,
+) -> bool:
+    """v2.42.0: 为运行中的监控整理任务动态续期数据库级跨进程锁，防止长耗时扫盘/整理被误判过期。"""
+    tid = int(task_id)
+    rid = int(run_id)
+    now = time.time()
+    exp = now + max(30.0, float(ttl_seconds))
+    try:
+        if db is not None:
+            row = db.get(MonitorOrganizeTaskLock, tid)
+            if row is not None and int(row.run_id) == rid:
+                row.expires_at_epoch = exp
+                db.commit()
+                return True
+            return False
+        with SessionLocal() as sess:
+            row = sess.get(MonitorOrganizeTaskLock, tid)
+            if row is not None and int(row.run_id) == rid:
+                row.expires_at_epoch = exp
+                sess.commit()
+                return True
+            return False
+    except Exception as exc:
+        logger.debug("monitor_organize renew_task_lock failed task=%s run=%s: %s", tid, rid, exc)
+        return False
+
+
 def acquire_task_lock(
     task_id: int,
     run_id: int,
@@ -1300,7 +1332,8 @@ def _run_scan_and_plan_stage(
     todo = _collect_settled_todo(db, ctx, outcome, stats=stats, log=log)
     cfg = ctx.plan_config
     log.append(f"整理方式：{'原地改名（不改目录结构）' if cfg.action_type == 'rename' else '移动+改名'}｜目录布局：{cfg.layout}")
-    db.flush()  # 确保扫描新记录已分配主键
+    # v2.41.3: 扫描落库后立即提交释放 SQLite 写锁，避免 TMDB/AI 识别网络 I/O 期间长持锁
+    db.commit()
     if ctx.overrides_by_fid:
         log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
 
@@ -1334,7 +1367,8 @@ def _run_scan_and_plan_stage(
     stats["mismatch"] = qc["mismatch"]
     for warning_line in qc["warnings"]:
         log.append(f"[预检查] {warning_line}")
-    db.flush()
+    # v2.41.3: 计划项全部落库后立即提交，确保进入 Stage 3 网盘循环前彻底释放 SQLite 写锁
+    db.commit()
 
     movie_groups = sum(1 for kind, _ in groups if kind == "movie")
     tv_groups = sum(1 for kind, _ in groups if kind == "tv")
@@ -1486,7 +1520,7 @@ def execute_plan(
     stats: dict[str, Any],
     log: list[str],
 ) -> bool:
-    """Stage 3：逐项执行网盘改名/移动，通过 db.flush() 分批刷新回写并上报 task_heartbeat（R2-21 后处理前统一 db.commit() 释放写锁）。"""
+    """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，严禁持锁做网络 I/O 或 sleep。"""
     from app.services.monitor_organize import redundant as redundant_service
 
     apply_root = ctx.plan_config.apply_root
@@ -1561,6 +1595,7 @@ def execute_plan(
                         + f"另一项 fid={claimed[target_key].fid} 也将生成同名文件，按 fid 去重跳过"
                     )
                     stats["skipped"] += 1
+                    db.commit()
                     continue
 
             target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
@@ -1603,8 +1638,8 @@ def execute_plan(
             )
             consecutive_failures = (consecutive_failures + 1) if failed_this else 0
             hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
-            if ops_done % 10 == 0:
-                db.flush()
+            # v2.41.3: 逐项短事务提交，避免下一轮网盘请求/防风控 sleep 期间持有 SQLite 全局写锁
+            db.commit()
 
     sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
     redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
@@ -1757,6 +1792,8 @@ def run_task(
     log: list[str] = []
     stats = _init_run_stats()
     stop_event = acquire_task_lock(task_id, run_id, db=db) if not lock_held else _STOP_EVENTS.get(run_id)
+    # v2.41.3: 提交 run 创建与任务锁行，避免 load_context/网盘登录/扫描期间持有 SQLite 写锁
+    db.commit()
     stopped = False
 
     def _reload_entities_after_rollback() -> tuple[MonitorOrganizeRun, MonitorOrganizeTask | None, MonitorSource | None]:
@@ -1772,26 +1809,60 @@ def run_task(
             reloaded_run = run
         return reloaded_run, reloaded_task, reloaded_source
 
-    try:
-        ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
-        items, stopped = _run_scan_and_plan_stage(db, ctx, run=run, stop_event=stop_event, stats=stats, log=log)
+    from app.services import task_heartbeat
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
-        if stopped:
-            log.append("已在执行前收到停止信号，跳过后续落盘")
-        elif ctx.dry_run:
-            log.append("[dry-run] 只生成计划表，未对网盘做任何写操作")
-        else:
-            stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
-            if not stopped:
-                run_post_actions_stage(
-                    db,
-                    ctx,
-                    run=run,
-                    items=items,
-                    stats=stats,
-                    log=log,
-                    skip_post_actions=skip_post_actions,
+    try:
+        with task_heartbeat.start_task(
+            f"monitor_organize:{task_id}:run:{run_id}",
+            kind="monitor_organize",
+            module="monitor_organize",
+            action=run_mode,
+            name=f"监控整理：{task_name_snapshot or f'任务#{task_id}'}",
+            stage="load_context",
+            progress="初始化上下文与登录网盘",
+            stop_target=f"monitor_organize:{task_id}",
+            timeout_seconds=1800.0,
+        ) as hb:
+            ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
+            hb.beat(stage="scan_and_plan", progress="扫描目录并生成识别整理计划")
+            renew_task_lock(task_id, run_id, db=db)
+            items, stopped = _run_scan_and_plan_stage(db, ctx, run=run, stop_event=stop_event, stats=stats, log=log)
+
+            if stopped:
+                log.append("已在执行前收到停止信号，跳过后续落盘")
+            elif ctx.dry_run:
+                log.append("[dry-run] 只生成计划表，未对网盘做任何写操作")
+            else:
+                hb.beat(stage="execute_plan", progress=f"执行整理落盘（共 {len(items)} 项）")
+                renew_task_lock(task_id, run_id, db=db)
+                write_key = normalize_account_key(
+                    getattr(ctx.source, "account_name", None),
+                    is_local=bool(ctx.is_local),
                 )
+                write_paths = [
+                    str(getattr(ctx.source, "dir_path", "") or "/"),
+                    str(getattr(ctx.task, "target_root", "") or "/"),
+                ]
+                with acquire_account_write(
+                    write_key,
+                    paths=write_paths,
+                    owner=f"monitor:{task_name_snapshot or task_id}",
+                    wait_seconds=180.0,
+                ):
+                    stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
+                if not stopped:
+                    hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
+                    renew_task_lock(task_id, run_id, db=db)
+                    run_post_actions_stage(
+                        db,
+                        ctx,
+                        run=run,
+                        items=items,
+                        stats=stats,
+                        log=log,
+                        skip_post_actions=skip_post_actions,
+                    )
 
         if stopped:
             run.status = "stopped"
@@ -1837,7 +1908,8 @@ def run_task(
     run.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
     run.log_text = "\n".join(log)[:200000] if log_limit > 200000 else "\n".join(log)[:200000]
     run.stats_json = _json_dumps(stats)
-    db.flush()
+    # v2.41.3: 结束状态与锁释放立即提交，避免失败通知发外部 HTTP 时持有写锁
+    db.commit()
 
     if str(run.status or "") == "failed":
         try:

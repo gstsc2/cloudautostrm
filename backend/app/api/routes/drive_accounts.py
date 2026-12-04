@@ -165,6 +165,9 @@ def _drive_account_cache_signature(account: DriveAccount | None) -> dict[str, ob
     config = resolve_drive_account_config(account)
     dynamic_config = dict(config)
     dynamic_config.pop("static_lsdir_cache_path", None)
+    dynamic_config.pop("default_transfer_dir", None)
+    dynamic_config.pop("default_library_root", None)
+    dynamic_config.pop("dl2_weight", None)
     base_paths = extract_dl302_cache_base_paths(account)
     return {
         "config": dynamic_config,
@@ -820,8 +823,9 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
     if bool(account.enabled):
         _request_lsdir_cache_rebuild(
@@ -874,9 +878,15 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    if str(before_account.name or "") != str(account.name or ""):
+        try:
+            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(before_account.name or ""))
+        except Exception as exc:
+            logger.debug("清理旧名适配器缓存失败 account_id=%s err=%s", account.id, exc)
     after_signature = _drive_account_cache_signature(account)
     rebuild_dynamic = _should_rebuild_lsdir_cache(before_signature, after_signature)
     rebuild_static = _should_rebuild_static_lsdir_cache(before_signature, after_signature)
@@ -959,8 +969,9 @@ def post_account_default(request: Request, account_id: int, current: CurrentUser
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
     return _out(account, db=db)
 
@@ -1049,6 +1060,15 @@ def delete_account(
         extra={"force": bool(force), "refs": res.get("refs") or {}, "disabled": res.get("disabled") or {}},
     )
     db.commit()
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+        from app.services.dl2_redirect import dl2_adapter_cache
+
+        dl2_adapter_cache.pop(int(account_id))
+        AdapterFactory.clear_cache(drive_type=str(drive_type or ""), account_name=account_name)
+        task_scheduler_manager.reload()
+    except Exception as exc:
+        logger.debug("删除账号后清理适配器缓存/重载调度器跳过 account_id=%s err=%s", account_id, exc)
     _reload_dl302_if_needed(drive_type, enabled=was_enabled)
     return {'ok': True, 'disabled': res.get("disabled") or {}}
 
@@ -1063,8 +1083,9 @@ def post_account_probe(request: Request, account_id: int, current: CurrentUser =
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
     return _out(account, db=db)
 
@@ -1186,8 +1207,9 @@ def post_account_open_token_start(
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
     return _out(account, db=db)
 
@@ -1607,8 +1629,9 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
         from app.services.dl2_redirect import dl2_adapter_cache
 
         dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
-        logger.debug("清理 dl2 适配器缓存失败 account_id=%s err=%s", account.id, exc)
+        logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
     _request_lsdir_cache_rebuild(
         int(account.id),

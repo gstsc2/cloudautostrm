@@ -187,58 +187,74 @@ class XunleiAdapter(BaseCloudDriveAdapter):
     # ==================== Token 管理 ====================
 
     def _refresh_access_token(self) -> bool:
-        """刷新 access_token"""
+        """刷新 access_token（v2.42.0：前置跨进程 drive_token_lock + 双检复用最新库内令牌）"""
         if not self._refresh_token:
             logger.error("[Xunlei] 没有 refresh_token，无法刷新")
             return False
 
-        try:
-            url = f"{AUTH_BASE}/v1/auth/token"
-            data = {
-                "client_id": CLIENT_ID,
-                "grant_type": "refresh_token",
-                "refresh_token": self._refresh_token,
-            }
-            # Token 刷新请求不需要 Authorization 和 captcha
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": XUNLEI_UA,
-            }
+        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-            resp = requests.post(url, json=data, headers=headers, timeout=30)
-            result = resp.json()
+        with token_refresh_lock_context("xunlei", getattr(self, "_account_name", None)) as latest_cfg:
+            if isinstance(latest_cfg, dict):
+                db_refresh = str(latest_cfg.get("refresh_token") or "").strip()
+                db_access = str(latest_cfg.get("access_token") or "").strip()
+                if db_access and db_access != self._access_token and db_refresh and db_refresh != self._refresh_token:
+                    self._access_token = db_access
+                    self._refresh_token = db_refresh
+                    self._access_token_expire = time.time() + 3600
+                    self._session.headers["Authorization"] = f"Bearer {self._access_token}"
+                    logger.info("[Xunlei] 检测到同账号已被其他进程刷新，直接复用最新令牌")
+                    return True
+                if db_refresh and db_refresh != self._refresh_token:
+                    self._refresh_token = db_refresh
 
-            if "access_token" not in result:
-                error = result.get("error_description", result.get("error", "未知错误"))
-                logger.error(f"[Xunlei] 刷新 access_token 失败: {error}")
+            try:
+                url = f"{AUTH_BASE}/v1/auth/token"
+                data = {
+                    "client_id": CLIENT_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._refresh_token,
+                }
+                # Token 刷新请求不需要 Authorization 和 captcha
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": XUNLEI_UA,
+                }
+
+                resp = requests.post(url, json=data, headers=headers, timeout=30)
+                result = resp.json()
+
+                if "access_token" not in result:
+                    error = result.get("error_description", result.get("error", "未知错误"))
+                    logger.error(f"[Xunlei] 刷新 access_token 失败: {error}")
+                    return False
+
+                self._access_token = result["access_token"]
+                self._access_token_expire = time.time() + int(result.get("expires_in", 7200)) - 120
+
+                # 更新 refresh_token（迅雷会轮转）
+                new_refresh = result.get("refresh_token", "")
+                if new_refresh and new_refresh != self._refresh_token:
+                    self._refresh_token = new_refresh
+                    logger.debug("[Xunlei] refresh_token 已轮转")
+
+                # 提取用户信息
+                self._user_id = str(result.get("user_id", ""))
+                self._user_name = result.get("user_name", "")
+
+                # 更新 session headers
+                self._session.headers["Authorization"] = f"Bearer {self._access_token}"
+                self._session.headers["x-device-id"] = self._device_id
+
+                # access_token 与轮转后的 refresh_token 一并落库，重启后可直接复用
+                self._save_refresh_token()
+
+                logger.debug(f"[Xunlei] access_token 刷新成功，用户: {self._user_name or self._user_id}")
+                return True
+
+            except Exception as e:
+                logger.error(f"[Xunlei] 刷新 access_token 异常: {e}")
                 return False
-
-            self._access_token = result["access_token"]
-            self._access_token_expire = time.time() + int(result.get("expires_in", 7200)) - 120
-
-            # 更新 refresh_token（迅雷会轮转）
-            new_refresh = result.get("refresh_token", "")
-            if new_refresh and new_refresh != self._refresh_token:
-                self._refresh_token = new_refresh
-                logger.debug("[Xunlei] refresh_token 已轮转")
-
-            # 提取用户信息
-            self._user_id = str(result.get("user_id", ""))
-            self._user_name = result.get("user_name", "")
-
-            # 更新 session headers
-            self._session.headers["Authorization"] = f"Bearer {self._access_token}"
-            self._session.headers["x-device-id"] = self._device_id
-
-            # access_token 与轮转后的 refresh_token 一并落库，重启后可直接复用
-            self._save_refresh_token()
-
-            logger.debug(f"[Xunlei] access_token 刷新成功，用户: {self._user_name or self._user_id}")
-            return True
-
-        except Exception as e:
-            logger.error(f"[Xunlei] 刷新 access_token 异常: {e}")
-            return False
 
     def _refresh_captcha_token(self) -> bool:
         """刷新 captcha_token"""

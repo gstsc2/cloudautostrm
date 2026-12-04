@@ -165,10 +165,25 @@ class AdapterFactory:
                 return None
 
     @classmethod
-    def clear_cache(cls):
-        """清空实例缓存（配置更新时调用）"""
+    def clear_cache(cls, *, drive_type: str | None = None, account_name: str | None = None) -> int:
+        """清空实例缓存（支持按 drive_type / account_name 精确淘汰，无参清空全量）。"""
+        dt = str(drive_type or "").strip()
+        an = str(account_name or "").strip()
         with cls._cache_lock:
-            cls._instance_cache.clear()
+            if not dt and not an:
+                removed = len(cls._instance_cache)
+                cls._instance_cache.clear()
+                return removed
+            to_del = []
+            for k in list(cls._instance_cache.keys()):
+                parts = k.split(":", 3)
+                k_dt = parts[0] if len(parts) > 0 else ""
+                k_an = parts[1] if len(parts) > 1 else ""
+                if (not dt or k_dt == dt) and (not an or k_an == an):
+                    to_del.append(k)
+            for k in to_del:
+                cls._instance_cache.pop(k, None)
+            return len(to_del)
 
     @classmethod
     def get_drive_type_by_url(cls, url: str) -> Optional[str]:

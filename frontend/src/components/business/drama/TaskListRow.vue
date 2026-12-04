@@ -5,7 +5,7 @@ import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { parseServerDate } from '@/lib/datetime'
 import {
-  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, BookmarkPlus, RefreshCw,
+  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, RefreshCw,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -19,11 +19,11 @@ const emit = defineEmits<{
   'run-once': [task: TaskItem]
   edit: [task: TaskItem]
   clone: [task: TaskItem]
-  'save-template': [task: TaskItem]
   delete: [task: TaskItem]
   'toggle-status': [task: TaskItem]
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
+  'view-logs': [task: TaskItem]
 }>()
 
 function formatTime(dateStr: string | undefined | null) {
@@ -41,6 +41,21 @@ function formatEpisode(season?: number | null, episode?: number | null) {
   const sn = Number(season)
   const ep = Number(episode)
   if (!Number.isFinite(sn) || sn <= 0 || !Number.isFinite(ep) || ep <= 0) return '-'
+  if (ep >= 10000000 && ep <= 29991231) {
+    const y = Math.floor(ep / 10000)
+    const m = Math.floor((ep % 10000) / 100)
+    const d = ep % 100
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+  if (ep >= 10100 && ep <= 123199) {
+    const m = Math.floor(ep / 10000)
+    const d = Math.floor((ep % 10000) / 100)
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `S${String(sn).padStart(2, '0')} · ${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}期`
+    }
+  }
   return `S${String(sn).padStart(2, '0')}E${String(ep).padStart(2, '0')}`
 }
 
@@ -243,9 +258,10 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
       <span v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">未关联 TMDB</span>
     </div>
 
-    <!-- 4. 最近执行 -->
-    <div
-      class="min-w-0 truncate text-[11px]"
+    <!-- 4. 最近执行（点击查看追剧执行日志） -->
+    <button
+      type="button"
+      class="inline-flex min-w-0 items-center gap-1 truncate rounded-md px-1.5 py-0.5 -ml-1.5 text-left text-[11px] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
       :class="
         lastExecStatus === 'success'
           ? 'text-emerald-600 dark:text-emerald-400'
@@ -253,10 +269,12 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
             ? 'text-red-500'
             : 'text-[hsl(var(--muted-foreground))]'
       "
-      :title="lastExec?.message || lastExecText"
+      :title="`${lastExec?.message || lastExecText}（点击查看追剧日志）`"
+      @click="emit('view-logs', task)"
     >
-      {{ lastExecText }}
-    </div>
+      <span class="truncate">{{ lastExecText }}</span>
+      <span class="shrink-0 rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">日志</span>
+    </button>
 
     <!-- 5. 快捷操作 -->
     <div class="flex shrink-0 items-center justify-end gap-1">
@@ -292,14 +310,6 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         @click="emit('clone', task)"
       >
         <Copy class="h-3.5 w-3.5" />
-      </button>
-      <button
-        type="button"
-        class="icon-action h-7 w-7"
-        title="另存为任务模板"
-        @click="emit('save-template', task)"
-      >
-        <BookmarkPlus class="h-3.5 w-3.5" />
       </button>
       <button
         type="button"

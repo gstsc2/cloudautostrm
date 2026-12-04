@@ -611,6 +611,7 @@ def rebuild_dl302_strm(
     mode: str | None = None,
     persist_prefix_if_empty: bool = True,
     prune_orphans: bool = True,
+    skip_async_nfo_backfill: bool = False,
 ) -> dict[str, Any]:
     config = load_effective_strm_config(db, mode=mode)
     effective_mode = str(config.get("strm_mode") or "auto")
@@ -661,6 +662,63 @@ def rebuild_dl302_strm(
                 db, accounts, prefix_url, config, stats_out=tree_stats
             )
 
+        # v2.41.4 P0-1: 跨账号与空缓存孤儿保护 —— 禁止因单个账号短暂探测异常/缓存重建空窗而误删其他账号全量 .strm 及已刮削 NFO/海报
+        strm_drive_types = tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun")
+        inactive_enabled_accounts = list(
+            db.execute(
+                select(DriveAccount).where(
+                    DriveAccount.enabled.is_(True),
+                    DriveAccount.runtime_status != "active",
+                    DriveAccount.drive_type.in_(strm_drive_types),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        empty_cache_accounts = list(tree_stats.get("empty_cache_accounts") or [])
+        protected_account_names: set[str] = set()
+        for acc in inactive_enabled_accounts:
+            nm = str(getattr(acc, "name", "") or "").strip()
+            if nm:
+                protected_account_names.add(nm)
+        for item in empty_cache_accounts:
+            nm = str(item.get("name") or "").strip()
+            if nm:
+                protected_account_names.add(nm)
+        for item in cookie_missing_accounts:
+            nm = str(item.get("name") or "").strip()
+            if nm:
+                protected_account_names.add(nm)
+
+        effective_prune = bool(prune_orphans)
+        prune_predicate = None
+        if effective_prune and protected_account_names:
+            strm_layout = str(config.get("strm_layout") or "account").strip().lower()
+            if effective_mode == "independent" and strm_layout == "account":
+                protected_prefixes = {
+                    _sanitize_path_segment(nm) for nm in protected_account_names if _sanitize_path_segment(nm)
+                }
+
+                def _protect_unavailable_accounts(rel_candidate: str, _cand_path: Path) -> bool:
+                    first_seg = str(rel_candidate or "").split("/", 1)[0]
+                    return first_seg not in protected_prefixes
+
+                prune_predicate = _protect_unavailable_accounts
+                logger.info(
+                    "STRM 自动重建已启用跨账号孤儿保护（account 布局） trigger=%s protected_accounts=%s",
+                    trigger,
+                    sorted(protected_account_names),
+                )
+            else:
+                # flat / auto 布局下多账号共用目录，存在异常/空缓存账号时降级为禁删保护
+                effective_prune = False
+                logger.warning(
+                    "STRM 自动重建检测到异常/空缓存账号（%s），当前布局(%s/%s)已降级为禁删保护防误删他账 .strm",
+                    ",".join(sorted(protected_account_names)),
+                    effective_mode,
+                    strm_layout,
+                )
+
         # R2-65: 落盘写 .strm 文件前先提交/释放当前事务，杜绝磁盘 I/O 期间持有 SQLite 写锁
         try:
             db.commit()
@@ -673,7 +731,8 @@ def rebuild_dl302_strm(
             root_dir=root_dir,
             mode=effective_mode,
             tree=tree,
-            prune_orphans=bool(prune_orphans),
+            prune_orphans=effective_prune,
+            prune_predicate=prune_predicate,
         )
     reason: str | None = None
     if cookie_missing_accounts and int(stats["generated_files"]) == 0:
@@ -752,7 +811,8 @@ def rebuild_dl302_strm(
     except Exception as exc:
         logger.debug("记录 STRM 重建操作日志失败 trigger=%s err=%s", trigger, exc)
     # R2-90: 若本次有新增/更新 .strm，后台异步补齐缺失的本地 NFO 与海报封面，避免 Emby 出现灰占位图
-    if int(stats.get("added_files") or 0) > 0 or int(stats.get("updated_files") or 0) > 0:
+    # v2.41.4: 若调用方（如 media_post.pipeline）紧接着会同步执行 nfo 步骤，则跳过异步 backfill 防双线程抢写同一 NFO
+    if (not skip_async_nfo_backfill) and (int(stats.get("added_files") or 0) > 0 or int(stats.get("updated_files") or 0) > 0):
         try:
             from app.services.media_post.nfo import trigger_async_strm_nfo_backfill
 
@@ -782,6 +842,7 @@ def maybe_auto_generate_dl302_strm(
     *,
     source: str,
     prune_orphans: bool = True,
+    skip_async_nfo_backfill: bool = False,
 ) -> dict[str, Any] | None:
     config = load_effective_strm_config(db)
     if not bool(config.get("strm_enabled")):
@@ -814,6 +875,7 @@ def maybe_auto_generate_dl302_strm(
                 trigger=source,
                 persist_prefix_if_empty=False,
                 prune_orphans=bool(prune_orphans),
+                skip_async_nfo_backfill=bool(skip_async_nfo_backfill),
             )
             try:
                 db.commit()

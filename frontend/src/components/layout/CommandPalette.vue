@@ -35,7 +35,6 @@ import {
   Sparkles,
   Users,
   Wand2,
-  Workflow,
   X,
 } from 'lucide-vue-next'
 import { DRIVE_ACCOUNT_READ, SYNC_READ, TASK_READ, USER_READ } from '@/constants/permissions'
@@ -68,7 +67,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'org-repair', group: '整理中心', label: '文件管理 · 批量重整 / 库内重整', desc: '指定文件夹三开关自由组合重整、自定义移动与定向重刮削', to: '/organize/files?tab=repair', keywords: ['重整', '库内重整', '重命名', '移动', '指定文件夹', '重刮削', 'repair'], icon: FolderSync, permission: TASK_READ },
   { id: 'org-variety', group: '整理中心', label: '文件管理 · 存量综艺一键重编号', desc: 'Emby 槽位重编与加更版归入 Season 00 / 排除', to: '/organize/files?tab=repair&sub=variety', keywords: ['综艺重编', '重编号', '槽位', '加更版', 'season 00', 'renumber'], icon: Sparkles, permission: TASK_READ },
   { id: 'org-redundant', group: '整理中心', label: '文件管理 · 整理冗余区', desc: '查看和清理重复/洗版移入的冗余文件', to: '/organize/files?tab=redundant', keywords: ['冗余', '重复', '洗版', 'redundant'], icon: Archive, permission: TASK_READ },
-  { id: 'workflows', group: '整理中心', label: '工作流编排', desc: '可视化串联追剧、整理、STRM、刮削、刷库与通知', to: '/workflows', keywords: ['工作流', '编排', '自动化', 'workflow'], icon: Workflow, permission: TASK_READ },
+  { id: 'org-directories', group: '整理中心', label: '监控与整理目录', desc: '管理存储网盘浏览与自动监控整理目录卡、源目录与入库目标库', to: '/organize/directories', keywords: ['监控', '目录监控', '整理目录', '整理任务', '监控目录'], icon: Radar, permission: TASK_READ },
 
   // 网盘存储与 STRM
   { id: 'drives', group: '网盘存储', label: '网盘账号管理', desc: '115 / 夸克 / UC / 阿里云 / 天翼 / 移动 / 123 / 光鸭账号、扫码与缓存路径', to: '/drives', keywords: ['网盘', '账号', '115', '夸克', 'uc', '天翼', '移动', '阿里', '扫码', 'cookie', 'drives'], icon: HardDrive, permission: DRIVE_ACCOUNT_READ },
@@ -86,7 +85,7 @@ const COMMANDS: CommandEntry[] = [
 
   // 系统设置（按使用频率排序）
   { id: 'set-regex', group: '系统设置', label: '设置 · 识别与命名中心（纠正词 / 试认 / 正则）', desc: '可视化管理片名纠正规则、谐音试认沙盒与自定义正则模板', to: '/settings?section=magic_regex', keywords: ['正则', '魔法规则', 'regex', '重命名规则', '命名', '识别测试', '纠正词'], icon: Wand2, permission: null },
-  { id: 'org-tasks', group: '系统设置', label: '设置 · 目录与监控（整理任务 / 分类规则）', desc: '配置自动监控目录、整理任务、二级分类目录与任务模板', to: '/settings?section=monitor_tasks', keywords: ['目录监控', '整理任务', '监控源', '分类规则', '综艺', 'season00'], icon: Radar, permission: TASK_READ },
+  { id: 'set-category-rules', group: '系统设置', label: '设置 · 分类规则（电影 / 剧集二级分流）', desc: '按 TMDB 类型、语种与产地配置自动分流子目录规则', to: '/settings?section=category_rules', keywords: ['分类规则', '二级分类', '电影', '剧集', '综艺', '动画', 'category'], icon: FolderTree, permission: TASK_READ },
   { id: 'set-tmdb', group: '系统设置', label: '设置 · TMDB 与重命名模板', desc: '配置 TMDB API Key、语言与电影/剧集默认命名模板', to: '/settings?section=tmdb', keywords: ['tmdb', 'api key', '模板', '刮削key'], icon: Clapperboard, permission: null },
   { id: 'set-ai', group: '系统设置', label: '设置 · AI 模型配置（OpenCode / OpenAI）', desc: '配置整理兜底、AI 看图识片与 AI 智能体模型', to: '/settings?section=ai', keywords: ['ai', 'llm', 'opencode', 'deepseek', 'openai', '模型', '看图'], icon: Bot, permission: null },
   { id: 'dl302-config', group: '系统设置', label: '设置 · 播放与 302 策略（夸克三模式 / CAS / 反代）', desc: '夸克全场景转码 302 / 仅外网 / 原画下载预设、多账号负载均衡与进阶引擎', to: '/settings?section=dl302', keywords: ['302', '直链', '夸克', '加速', '负载均衡', 'token', '播放', 'cas', '反代'], icon: Globe, permission: null },

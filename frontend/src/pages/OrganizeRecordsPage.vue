@@ -356,9 +356,9 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" @click="router.push('/settings?section=monitor_tasks')">
+          <Button variant="outline" size="sm" @click="router.push('/organize/directories')">
             <FolderCog class="mr-1.5 h-3.5 w-3.5" />
-            目录监控设置
+            监控与整理目录
           </Button>
           <Button variant="outline" size="sm" :disabled="loading" @click="loadRecords">
             <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />

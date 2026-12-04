@@ -55,8 +55,6 @@ _TOOL_DISPLAY_ORDER: tuple[str, ...] = (
     'list_drama_tasks',
     'run_drama_task',
     'search_cloud_resources',
-    'list_workflows',
-    'run_workflow_now',
     'manage_subreq_requests',
     'get_system_overview',
     'browse_drive_files',

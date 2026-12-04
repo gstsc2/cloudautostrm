@@ -3410,6 +3410,12 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     co_path_list.append(path)
             need_password = bool(passwd)
             target_catalog_id = "/" if str(to_pdir_fid or "") in ("", "0", "/", "root") else str(to_pdir_fid)
+            # v2.41.4: 必须在提交转存请求之前拍目标目录快照（与其余 8 个网盘对齐），
+            # 否则移动云盘秒传落地的文件会被拍进 before_items 当成旧文件过滤，导致空等 60 秒并丢失 saved_fids
+            before_items: dict[str, str] = {}
+            if file_names:
+                before_items = self.snapshot_dest_dir_items(target_catalog_id, max_items=1000)
+
             data = self._share_kd_post(
                 "/yun-share/richlifeApp/devapp/IBatchOprTask/createOuterLinkBatchOprTask",
                 {
@@ -3430,10 +3436,6 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 },
             )
             task_id = str((data or {}).get("taskID") or (data or {}).get("taskId") or "")
-
-            before_items: dict[str, str] = {}
-            if file_names:
-                before_items = self.snapshot_dest_dir_items(target_catalog_id, max_items=1000)
 
             aligned_fids = self.align_saved_fids_from_dir(
                 target_catalog_id,

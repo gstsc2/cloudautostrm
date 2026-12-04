@@ -29,14 +29,11 @@ from app.models.item_template import ItemTemplate
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.models.task import Task
-from app.models.workflow import Workflow
 from app.services import operation_logs
 from app.services.monitor_organize import applier as monitor_applier
 from app.services.monitor_organize import scanner as monitor_scanner
 from app.services.tasks import create_task as create_drama_task
 from app.services.task_share_links import load_share_links
-from app.services.workflows import engine as workflow_engine
-from app.services.workflows.modules import VALID_MODULE_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +50,7 @@ _SECRET_KEYS = {
     "secret",
     "secret_key",
 }
-_VALID_PAYLOAD_SECTIONS = ("drama_task", "monitor_source", "organize_task", "workflow")
+_VALID_PAYLOAD_SECTIONS = ("drama_task", "monitor_source", "organize_task")
 
 # T10: 5 个官方内置模板（通过 payload_json.__meta__.is_builtin=true 标识，不新增数据库列）
 BUILTIN_TEMPLATES_SPEC: list[dict[str, Any]] = [
@@ -321,36 +318,6 @@ def _extract_organize_dict(task: MonitorOrganizeTask) -> dict[str, Any]:
     }
 
 
-def _extract_workflow_dict(wf: Workflow) -> dict[str, Any]:
-    raw_steps = workflow_engine.parse_steps(wf)
-    steps: list[dict[str, Any]] = []
-    for st in raw_steps:
-        if not isinstance(st, dict):
-            continue
-        mod = str(st.get("module") or st.get("type") or "").strip()
-        if not mod:
-            continue
-        cfg = _strip_secrets(st.get("config") if isinstance(st.get("config"), dict) else {})
-        steps.append(
-            {
-                "module": mod,
-                "name": st.get("name"),
-                "enabled": bool(st.get("enabled", True)),
-                "config": cfg,
-            }
-        )
-    return {
-        "name": str(wf.name or ""),
-        "description": wf.description,
-        "trigger_type": str(wf.trigger_type or "manual"),
-        "crontab": wf.crontab,
-        "timezone": str(wf.timezone or "Asia/Shanghai"),
-        "hook_require_new_files": bool(wf.hook_require_new_files),
-        "on_failure": str(wf.on_failure or "stop"),
-        "steps": steps,
-    }
-
-
 def _extract_drama_task_dict(task: Task) -> dict[str, Any]:
     share_links = [str(x.get("url") or "").strip() for x in load_share_links(task) if x.get("url")]
     extra = _strip_secrets(_parse_json_safe(task.extra_json, {}))
@@ -374,46 +341,12 @@ def _extract_drama_task_dict(task: Task) -> dict[str, Any]:
     }
 
 
-def _find_workflow_for_organize_task(db: Session, organize_task_id: int) -> Workflow | None:
-    rows = db.scalars(select(Workflow).order_by(Workflow.id.asc())).all()
-    for wf in rows:
-        for st in workflow_engine.parse_steps(wf):
-            if not isinstance(st, dict):
-                continue
-            mod = str(st.get("module") or st.get("type") or "").strip()
-            if mod != "monitor_organize":
-                continue
-            cfg = st.get("config") if isinstance(st.get("config"), dict) else {}
-            ids = cfg.get("task_ids")
-            if isinstance(ids, list) and int(organize_task_id) in [int(x) for x in ids if str(x).isdigit()]:
-                return wf
-    return None
-
-
-def _find_workflow_for_drama_task(db: Session, task: Task) -> Workflow | None:
-    rows = db.scalars(select(Workflow).order_by(Workflow.id.asc())).all()
-    for wf in rows:
-        hook_uids = workflow_engine.parse_hook_task_uids(wf)
-        if task.task_uid and task.task_uid in hook_uids:
-            return wf
-        for st in workflow_engine.parse_steps(wf):
-            if not isinstance(st, dict):
-                continue
-            if str(st.get("module") or "").strip() == "drama_tasks":
-                cfg = st.get("config") if isinstance(st.get("config"), dict) else {}
-                ids = cfg.get("task_ids")
-                if isinstance(ids, list) and int(task.id) in [int(x) for x in ids if str(x).isdigit()]:
-                    return wf
-    return None
-
-
 def build_payload_from_existing(
     db: Session,
     *,
     from_task_id: int | None = None,
     from_source_id: int | None = None,
     from_organize_task_id: int | None = None,
-    from_workflow_id: int | None = None,
     explicit_payload: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """从已有对象反推套装 payload，并返回 (payload, suggested_name)。"""
@@ -434,9 +367,6 @@ def build_payload_from_existing(
         ).first()
         if org is not None:
             payload["organize_task"] = _extract_organize_dict(org)
-            wf = _find_workflow_for_organize_task(db, org.id)
-            if wf is not None:
-                payload["workflow"] = _extract_workflow_dict(wf)
 
     if from_organize_task_id is not None:
         org = db.get(MonitorOrganizeTask, int(from_organize_task_id))
@@ -448,10 +378,6 @@ def build_payload_from_existing(
             src = db.get(MonitorSource, int(org.source_id))
             if src is not None:
                 payload["monitor_source"] = _extract_source_dict(src)
-        if "workflow" not in payload:
-            wf = _find_workflow_for_organize_task(db, org.id)
-            if wf is not None:
-                payload["workflow"] = _extract_workflow_dict(wf)
 
     if from_task_id is not None:
         task = db.get(Task, int(from_task_id))
@@ -477,10 +403,6 @@ def build_payload_from_existing(
                         ).first()
                         if org is not None:
                             payload["organize_task"] = _extract_organize_dict(org)
-            if "workflow" not in payload:
-                wf = _find_workflow_for_drama_task(db, task)
-                if wf is not None:
-                    payload["workflow"] = _extract_workflow_dict(wf)
         else:
             # 兼容：若传的 from_task_id 是整理任务 ID 且未命中追剧任务，则回落查 MonitorOrganizeTask
             org = db.get(MonitorOrganizeTask, int(from_task_id))
@@ -492,36 +414,6 @@ def build_payload_from_existing(
                 src = db.get(MonitorSource, int(org.source_id))
                 if src is not None:
                     payload["monitor_source"] = _extract_source_dict(src)
-            if "workflow" not in payload:
-                wf = _find_workflow_for_organize_task(db, org.id)
-                if wf is not None:
-                    payload["workflow"] = _extract_workflow_dict(wf)
-
-    if from_workflow_id is not None:
-        wf = db.get(Workflow, int(from_workflow_id))
-        if wf is None:
-            raise not_found("WORKFLOW_NOT_FOUND", f"工作流 #{from_workflow_id} 不存在")
-        payload["workflow"] = _extract_workflow_dict(wf)
-        suggested_name = suggested_name or f"{wf.name} 模板"
-        # 尝试关联工作流里引用的首个整理任务与监控源
-        if "organize_task" not in payload:
-            for st in workflow_engine.parse_steps(wf):
-                if not isinstance(st, dict):
-                    continue
-                if str(st.get("module") or "").strip() == "monitor_organize":
-                    cfg = st.get("config") if isinstance(st.get("config"), dict) else {}
-                    ids = cfg.get("task_ids")
-                    if isinstance(ids, list) and ids:
-                        first_id = int(ids[0]) if str(ids[0]).isdigit() else None
-                        if first_id:
-                            org = db.get(MonitorOrganizeTask, first_id)
-                            if org is not None:
-                                payload["organize_task"] = _extract_organize_dict(org)
-                                if "monitor_source" not in payload and org.source_id:
-                                    src = db.get(MonitorSource, int(org.source_id))
-                                    if src is not None:
-                                        payload["monitor_source"] = _extract_source_dict(src)
-                                break
 
     if isinstance(explicit_payload, dict) and explicit_payload:
         for k, v in explicit_payload.items():
@@ -574,14 +466,12 @@ def create_template(
     from_task_id: int | None = None,
     from_source_id: int | None = None,
     from_organize_task_id: int | None = None,
-    from_workflow_id: int | None = None,
 ) -> ItemTemplate:
     resolved_payload, suggested_name = build_payload_from_existing(
         db,
         from_task_id=from_task_id,
         from_source_id=from_source_id,
         from_organize_task_id=from_organize_task_id,
-        from_workflow_id=from_workflow_id,
         explicit_payload=payload,
     )
     final_name = str(name or "").strip() or suggested_name or f"任务套装模板 {datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d')}"
@@ -723,49 +613,6 @@ def _allocate_safe_crontab(base_cron: str | None, used_crons: set[str], idx: int
     return fallback
 
 
-def _normalize_workflow_steps(
-    raw_steps: Any,
-    *,
-    organize_task_id: int | None,
-    drama_task_id: int | None,
-) -> list[dict[str, Any]]:
-    steps_in = raw_steps if isinstance(raw_steps, list) else []
-    normalized: list[dict[str, Any]] = []
-    for st in steps_in:
-        if not isinstance(st, dict):
-            continue
-        mod = str(st.get("module") or st.get("type") or "").strip()
-        if mod not in VALID_MODULE_KEYS:
-            continue
-        cfg = dict(st.get("config") or {}) if isinstance(st.get("config"), dict) else {}
-        if mod == "monitor_organize" and organize_task_id is not None:
-            cfg["task_ids"] = [int(organize_task_id)]
-        elif mod == "drama_tasks" and drama_task_id is not None:
-            cfg["task_ids"] = [int(drama_task_id)]
-        normalized.append(
-            {
-                "module": mod,
-                "name": st.get("name"),
-                "enabled": bool(st.get("enabled", True)),
-                "config": cfg,
-            }
-        )
-    if not normalized:
-        default_cfg: dict[str, Any] = {"task_ids": [int(organize_task_id)]} if organize_task_id is not None else {}
-        normalized = [{"module": "monitor_organize", "name": "监控整理", "enabled": True, "config": default_cfg}]
-    return normalized
-
-
-def _reload_workflow_crons_safe() -> None:
-    try:
-        from app.extensions.runtime.task_scheduler import task_scheduler_manager
-
-        if task_scheduler_manager.scheduler is not None:
-            workflow_engine.apply_workflow_cron_jobs(task_scheduler_manager.scheduler)
-    except Exception:
-        logger.debug("实例化模板后刷新工作流定时调度失败", exc_info=True)
-
-
 def instantiate_template(
     db: Session,
     template_ref: int | str,
@@ -799,23 +646,15 @@ def instantiate_template(
     existing_drama_names = {str(x) for x in db.scalars(select(Task.taskname)).all() if x}
     existing_source_names = {str(x) for x in db.scalars(select(MonitorSource.name)).all() if x}
     existing_org_names = {str(x) for x in db.scalars(select(MonitorOrganizeTask.name)).all() if x}
-    existing_wf_names = {str(x) for x in db.scalars(select(Workflow.name)).all() if x}
-    used_crons = {
-        str(x).strip()
-        for x in db.scalars(select(Workflow.crontab).where(Workflow.crontab.is_not(None))).all()
-        if str(x or "").strip()
-    }
     # 释放初始读事务，避免后续独立提交前持有旧快照
     db.commit()
 
     created: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    any_cron_enabled = False
 
     drama_cfg = payload.get("drama_task") if isinstance(payload.get("drama_task"), dict) else None
     source_cfg = payload.get("monitor_source") if isinstance(payload.get("monitor_source"), dict) else None
     org_cfg = payload.get("organize_task") if isinstance(payload.get("organize_task"), dict) else None
-    wf_cfg = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else None
 
     for idx in range(1, cnt + 1):
         base_name = _render_pattern(pattern, template=tpl_name, idx=idx, date_str=date_str)
@@ -823,7 +662,6 @@ def instantiate_template(
         created_drama_id: int | None = None
         created_source_id: int | None = None
         created_org_id: int | None = None
-        created_wf_id: int | None = None
 
         # 1) 追剧任务（独立 commit；force=True 绕过 R2-50 同 shareurl 防重）
         if drama_cfg is not None:
@@ -988,62 +826,8 @@ def instantiate_template(
                 db.rollback()
                 skipped.append({"index": idx, "kind": "organize_task", "name": base_name, "reason": str(exc)})
 
-        # 4) 工作流（独立 commit；cron 自动错峰去整点且互不重叠）
-        if wf_cfg is not None:
-            try:
-                raw_wf_name = str(wf_cfg.get("name") or "").strip()
-                if any(tok in raw_wf_name for tok in ("{src}", "{template}", "{idx}", "{date}")):
-                    rendered_wf = _render_pattern(raw_wf_name, template=tpl_name, idx=idx, date_str=date_str, src=base_name)
-                else:
-                    rendered_wf = base_name
-                w_name = _ensure_unique_name(rendered_wf, existing_wf_names)
-                trigger_type = str(wf_cfg.get("trigger_type") or "manual").strip() or "manual"
-                if trigger_type not in ("cron", "drama_hook", "webhook", "manual"):
-                    trigger_type = "manual"
-                tz_name = str(wf_cfg.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
-                crontab_val: str | None = None
-                if trigger_type == "cron" or wf_cfg.get("crontab"):
-                    crontab_val = _allocate_safe_crontab(wf_cfg.get("crontab"), used_crons, idx, tz_name)
-                steps = _normalize_workflow_steps(
-                    wf_cfg.get("steps"),
-                    organize_task_id=created_org_id,
-                    drama_task_id=created_drama_id,
-                )
-                on_failure = str(wf_cfg.get("on_failure") or "stop").strip()
-                if on_failure not in ("stop", "continue"):
-                    on_failure = "stop"
-                wf_row = Workflow(
-                    uid=uuid.uuid4().hex,
-                    name=w_name,
-                    description=str(wf_cfg.get("description") or "").strip() or f"由模板「{tpl_name}」实例化",
-                    enabled=bool(enable),
-                    trigger_type=trigger_type,
-                    crontab=crontab_val,
-                    timezone=tz_name,
-                    hook_task_uids_json=None,
-                    hook_require_new_files=bool(wf_cfg.get("hook_require_new_files", True)),
-                    on_failure=on_failure,
-                    steps_json=json.dumps(steps, ensure_ascii=False),
-                    webhook_token=secrets.token_urlsafe(24) if trigger_type == "webhook" else None,
-                )
-                db.add(wf_row)
-                db.commit()
-                db.refresh(wf_row)
-                created_wf_id = int(wf_row.id)
-                entry["workflow_id"] = created_wf_id
-                entry["workflow_name"] = wf_row.name
-                entry["crontab"] = wf_row.crontab
-                if bool(enable) and trigger_type == "cron":
-                    any_cron_enabled = True
-            except Exception as exc:
-                db.rollback()
-                skipped.append({"index": idx, "kind": "workflow", "name": base_name, "reason": str(exc)})
-
-        if any(k in entry for k in ("task_id", "source_id", "organize_task_id", "workflow_id")):
+        if any(k in entry for k in ("task_id", "source_id", "organize_task_id")):
             created.append(entry)
-
-    if any_cron_enabled:
-        _reload_workflow_crons_safe()
 
     status = "success" if (created and not skipped) else ("partial" if created else "failed")
     operation_logs.write_operation_log(

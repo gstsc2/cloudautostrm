@@ -15,6 +15,7 @@ import json
 import logging
 import queue
 import threading
+import time
 from typing import Any, Callable, Iterator
 import uuid
 
@@ -88,11 +89,14 @@ def _build_sse_streaming_response(
 
     def _gen():
         yield _sse_bytes("init", init_payload)
+        started_mono = time.monotonic()
         while True:
             try:
-                kind, value = q.get(timeout=15)
+                kind, value = q.get(timeout=10)
             except queue.Empty:
+                elapsed_s = int(time.monotonic() - started_mono)
                 yield b": ping\n\n"
+                yield _sse_bytes("log", {"line": f"⏳ 仍在等待网盘接口响应（已耗时 {elapsed_s}s）…"})
                 continue
             if kind == "log":
                 yield _sse_bytes("log", {"line": str(value)})
@@ -467,6 +471,51 @@ def run_single_task(
     return execution_out(execution)
 
 
+def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None:
+    """v2.41.4: 统一追剧执行（同步/流式/运行一次）富文本通知，透出片名、新增文件与转存/入库状态。"""
+    from app.services.dl302_strm import is_staging_path
+    from app.services.notifications.task_notify import extract_root_new_files
+
+    section, should_notify = build_task_section(task, execution)
+    ex_status = str(getattr(execution, "status", "") or "success").lower()
+    new_files = extract_root_new_files(getattr(execution, "tree_summary", None))
+    saved_cnt = max(int(getattr(execution, "saved_count", 0) or 0), len(new_files))
+    if not should_notify or (saved_cnt <= 0 and ex_status == "success"):
+        return
+    ev_key = "drama_saved" if (ex_status == "success" and saved_cnt > 0) else "task_partial"
+    tname = str(getattr(task, "taskname", "") or "")
+    mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
+    mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
+    sp_raw = str(getattr(task, "savepath", "") or "").strip()
+    ingest_note = "已落转存目录（等待监控整理入库）" if (sp_raw and is_staging_path(sp_raw)) else "已直达媒体库（将自动同步 STRM/刷库）"
+    preview_lines = "、".join(new_files[:5]) + (f" 等 {len(new_files)} 个" if len(new_files) > 5 else "")
+    if preview_lines:
+        preview_lines = f"{preview_lines}\n状态：{ingest_note}"
+    else:
+        preview_lines = f"{section[:220]}\n状态：{ingest_note}"
+    send_runtime(
+        db,
+        DRAMA_NOTIFY_TITLE,
+        section,
+        event_key=ev_key,
+        ctx={
+            "task_name": tname,
+            "title_year": tname,
+            "media_type_label": mt_lbl,
+            "type": mt_lbl,
+            "category": "追剧转存",
+            "count": saved_cnt,
+            "file_count": saved_cnt,
+            "status": ex_status,
+            "reason": section,
+            "account": str(getattr(task, "account_name", "") or ""),
+            "storage_label": str(getattr(task, "account_name", "") or "云盘"),
+            "save_path": sp_raw,
+            "file_list_preview": preview_lines,
+        },
+    )
+
+
 def _post_process_stream_drama(
     wtask: Task,
     execution: Any,
@@ -482,10 +531,8 @@ def _post_process_stream_drama(
     if notify_in_stream:
         with _open_short_session(session_factory=session_factory) as ndb:
             try:
-                section, should_notify = build_task_section(wtask, execution)
-                if should_notify:
-                    send_runtime(ndb, DRAMA_NOTIFY_TITLE, section)
-                    ndb.commit()
+                _send_drama_run_notification(ndb, wtask, execution)
+                ndb.commit()
             except Exception as exc:
                 logger.debug("stream task notify rollback: %s", exc)
                 ndb.rollback()
@@ -726,7 +773,8 @@ def stream_run_task_by_payload(
                 log=log,
                 source_tag="api.tasks.run.stream.preview",
                 sync_task_uids=payload_sync_uids or None,
-                notify_in_stream=False,
+                # v2.41.4: 真实已保存追剧任务通过「运行一次」执行时必须正常推送转存通知（仅临时未保存预览才静默）
+                notify_in_stream=bool(existing_task_id > 0),
                 session_factory=session_factory,
             )
             task_deleted, task_deleted_reason = (False, "")

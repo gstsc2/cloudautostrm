@@ -261,46 +261,64 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             logger.error(f"[Aliyun] 初始化 token 失败: {e}")
 
     def _do_refresh_token(self) -> bool:
-        """刷新 access_token"""
+        """刷新 access_token（v2.42.0：前置跨进程 drive_token_lock + 双检复用最新库内令牌）"""
         with self._token_lock:
             if not self._refresh_token:
                 logger.error("[Aliyun] 没有 refresh_token，无法刷新")
                 return False
-            
-            try:
-                # 使用 /v2/account/token 端点，与 aligo 保持一致
-                url = f"{API_HOST}{V2_ACCOUNT_TOKEN}"
-                data = {
-                    "refresh_token": self._refresh_token,
-                    "grant_type": "refresh_token",
-                }
-                
-                resp = self._session.post(url, json=data, timeout=30)
-                result = resp.json()
-                
-                if "access_token" not in result:
-                    code = result.get("code", "Unknown")
-                    message = result.get("message", "")
-                    logger.error(f"[Aliyun] 刷新 token 失败: {code} - {message}")
+
+            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+            with token_refresh_lock_context("aliyun", getattr(self, "_account_name", None)) as latest_cfg:
+                # 跨进程双检：若其他 worker 刚刷新并落库了更新的 access_token / refresh_token，直接采用
+                if isinstance(latest_cfg, dict):
+                    db_refresh = str(latest_cfg.get("refresh_token") or "").strip()
+                    db_access = str(latest_cfg.get("access_token") or "").strip()
+                    cur_access = str(getattr(self._token, "access_token", "") or "").strip() if self._token else ""
+                    if db_access and db_access != cur_access and (db_refresh != self._refresh_token or not cur_access):
+                        self._token = AliyunToken(latest_cfg)
+                        if db_refresh:
+                            self._refresh_token = db_refresh
+                        self._session.headers["Authorization"] = f"Bearer {self._token.access_token}"
+                        logger.info("[Aliyun] 检测到同账号已被其他进程刷新，直接复用最新令牌")
+                        return True
+                    if db_refresh and db_refresh != self._refresh_token:
+                        self._refresh_token = db_refresh
+
+                try:
+                    # 使用 /v2/account/token 端点，与 aligo 保持一致
+                    url = f"{API_HOST}{V2_ACCOUNT_TOKEN}"
+                    data = {
+                        "refresh_token": self._refresh_token,
+                        "grant_type": "refresh_token",
+                    }
+
+                    resp = self._session.post(url, json=data, timeout=30)
+                    result = resp.json()
+
+                    if "access_token" not in result:
+                        code = result.get("code", "Unknown")
+                        message = result.get("message", "")
+                        logger.error(f"[Aliyun] 刷新 token 失败: {code} - {message}")
+                        return False
+
+                    # 更新 token
+                    self._token = AliyunToken(result)
+                    if self._token.refresh_token:
+                        self._refresh_token = self._token.refresh_token
+
+                    # 更新 session 的 Authorization header
+                    self._session.headers["Authorization"] = f"Bearer {self._token.access_token}"
+
+                    # access_token 与轮转后的 refresh_token 一并落库，重启后可直接复用
+                    self._save_refresh_token()
+
+                    logger.info(f"[Aliyun] Token 刷新成功，用户: {self._token.nick_name}")
+                    return True
+
+                except Exception as e:
+                    logger.error(f"[Aliyun] 刷新 token 异常: {e}")
                     return False
-                
-                # 更新 token
-                self._token = AliyunToken(result)
-                if self._token.refresh_token:
-                    self._refresh_token = self._token.refresh_token
-
-                # 更新 session 的 Authorization header
-                self._session.headers["Authorization"] = f"Bearer {self._token.access_token}"
-
-                # access_token 与轮转后的 refresh_token 一并落库，重启后可直接复用
-                self._save_refresh_token()
-                
-                logger.info(f"[Aliyun] Token 刷新成功，用户: {self._token.nick_name}")
-                return True
-                
-            except Exception as e:
-                logger.error(f"[Aliyun] 刷新 token 异常: {e}")
-                return False
 
     def _save_refresh_token(self):
         """持久化最新 token（由启动时注入的 DB saver 写回 drive_accounts）"""
@@ -1135,6 +1153,18 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "code": 1,
                     "message": self._get_error_message(data.get("code")),
                 }
+            # v2.41.4: 对齐 move_files 校验 ADRIVE_V2_BATCH 逐条 responses 状态码，杜绝删失败返回 code=0 假成功
+            responses = data.get("responses")
+            if isinstance(responses, list) and responses:
+                for item in responses:
+                    if not isinstance(item, dict):
+                        continue
+                    status = int(item.get("status") or 0)
+                    if status < 200 or status >= 300:
+                        item_body = item.get("body") if isinstance(item.get("body"), dict) else {}
+                        err_code = item_body.get("code") or f"HTTP {status}"
+                        err_msg = item_body.get("message") or self._get_error_message(str(err_code))
+                        return {"code": 1, "message": f"删除失败: {err_msg}", "data": data}
             
             return {"code": 0, "message": "success"}
         except Exception as e:

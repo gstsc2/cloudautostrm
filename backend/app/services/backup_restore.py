@@ -29,7 +29,6 @@ from app.models.monitor_source import MonitorSource
 from app.models.notification_setting import NotificationSetting
 from app.models.refresh_token import RefreshToken
 from app.models.system_config import SystemConfig
-from app.models.workflow import Workflow
 from app.services import operation_logs, quota_scheduler
 
 logger = logging.getLogger(__name__)
@@ -42,7 +41,6 @@ _DECLARATIVE_CONFIG_SECTIONS: tuple[str, ...] = (
     "monitor_sources",
     "monitor_organize_tasks",
     "category_rules",
-    "workflows",
     "media_targets",
     "notification_channels",
 )
@@ -170,7 +168,6 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     rules = list(
         db.scalars(select(CategoryRule).order_by(CategoryRule.media_type.asc(), CategoryRule.sort_order.asc(), CategoryRule.id.asc())).all()
     )
-    workflows = list(db.scalars(select(Workflow).order_by(Workflow.id.asc())).all())
     targets = list(db.scalars(select(ExternalMediaTarget).order_by(ExternalMediaTarget.id.asc())).all())
     notifs = list(db.scalars(select(NotificationSetting).order_by(NotificationSetting.id.asc())).all())
     sys_cfgs = {
@@ -226,21 +223,6 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
                 "match_json": r.match_json,
             }
             for r in rules
-        ],
-        "workflows": [
-            {
-                "name": w.name,
-                "description": w.description,
-                "enabled": bool(w.enabled),
-                "trigger_type": w.trigger_type,
-                "crontab": w.crontab,
-                "timezone": w.timezone,
-                "hook_task_uids_json": w.hook_task_uids_json,
-                "hook_require_new_files": bool(w.hook_require_new_files),
-                "on_failure": w.on_failure,
-                "steps_json": w.steps_json,
-            }
-            for w in workflows
         ],
         "media_targets": [
             {
@@ -339,46 +321,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     )
                 )
 
-    # 3. 工作流（按 name 幂等合并）
-    existing_wfs = {w.name: w for w in db.scalars(select(Workflow)).all()}
-    import uuid
-
-    for item in config.get("workflows") or []:
-        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
-            continue
-        name = str(item["name"]).strip()
-        steps_json = str(item.get("steps_json") or "[]")
-        if name in existing_wfs:
-            row = existing_wfs[name]
-            if row.steps_json != steps_json or bool(row.enabled) != bool(item.get("enabled", True)):
-                diff["workflows"]["update"] += 1
-                if not dry_run:
-                    row.steps_json = steps_json
-                    row.enabled = bool(item.get("enabled", True))
-                    row.crontab = item.get("crontab")
-                    row.on_failure = str(item.get("on_failure") or row.on_failure or "stop")
-            else:
-                diff["workflows"]["unchanged"] += 1
-        else:
-            diff["workflows"]["create"] += 1
-            if not dry_run:
-                db.add(
-                    Workflow(
-                        uid=uuid.uuid4().hex,
-                        name=name,
-                        description=item.get("description"),
-                        enabled=bool(item.get("enabled", True)),
-                        trigger_type=str(item.get("trigger_type") or "manual"),
-                        crontab=item.get("crontab"),
-                        timezone=str(item.get("timezone") or "Asia/Shanghai"),
-                        hook_task_uids_json=item.get("hook_task_uids_json"),
-                        hook_require_new_files=bool(item.get("hook_require_new_files", True)),
-                        on_failure=str(item.get("on_failure") or "stop"),
-                        steps_json=steps_json,
-                    )
-                )
-
-    # 4. R2-97: 监控整理任务（按 name 幂等合并，依赖 monitor_sources）
+    # 3. R2-97: 监控整理任务（按 name 幂等合并，依赖 monitor_sources）
     if not dry_run:
         db.flush()
     src_by_name = {s.name: s for s in db.scalars(select(MonitorSource)).all()}
@@ -835,7 +778,6 @@ def _inspect_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
         "drive_accounts",
         "monitor_sources",
         "monitor_organize_tasks",
-        "workflows",
         "operation_logs",
         "playback_records",
     )

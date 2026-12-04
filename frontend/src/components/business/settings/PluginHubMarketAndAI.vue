@@ -249,24 +249,29 @@ async function handleInstallAICode() {
 <template>
   <!-- 扩展市场主体视图 -->
   <div v-if="showMarket" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 shadow-sm">
-      <div class="flex flex-1 items-center gap-2 min-w-[220px]">
-        <Store class="h-4 w-4 text-[hsl(var(--primary))] shrink-0" />
-        <Input
-          v-model="marketSearch"
-          placeholder="搜索市场插件名称、分类或标签..."
-          class="h-8 max-w-sm text-xs"
-        />
-      </div>
-      <div class="flex items-center gap-2">
-        <Button variant="outline" size="sm" @click="emit('update:sourcesModalOpen', true)">
-          <Globe class="mr-1 h-3.5 w-3.5" />
-          GitHub 插件源（{{ catalog?.sources_count ?? 0 }}）
-        </Button>
-        <Button variant="outline" size="sm" :disabled="catalogLoading" @click="loadCatalog">
-          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': catalogLoading }" />
-          刷新清单
-        </Button>
+    <div class="space-y-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 shadow-sm">
+      <p class="text-xs text-[hsl(var(--muted-foreground))]">
+        从内置官方清单或自定义 GitHub 仓库浏览并一键安装扩展插件；安装前系统会自动执行 AST 安全静态审计，拦截危险导入与主进程越权调用。
+      </p>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-1 items-center gap-2 min-w-[220px]">
+          <Store class="h-4 w-4 text-[hsl(var(--primary))] shrink-0" />
+          <Input
+            v-model="marketSearch"
+            placeholder="搜索市场插件名称、分类或标签..."
+            class="h-8 max-w-sm text-xs"
+          />
+        </div>
+        <div class="flex items-center gap-2">
+          <Button variant="outline" size="sm" @click="emit('update:sourcesModalOpen', true)">
+            <Globe class="mr-1 h-3.5 w-3.5" />
+            GitHub 插件源（{{ catalog?.sources_count ?? 0 }}）
+          </Button>
+          <Button variant="outline" size="sm" :disabled="catalogLoading" @click="loadCatalog">
+            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': catalogLoading }" />
+            刷新清单
+          </Button>
+        </div>
       </div>
     </div>
 

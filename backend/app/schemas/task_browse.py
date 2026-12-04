@@ -22,6 +22,8 @@ class SharePreviewIn(BaseModel):
     startfid: str | None = Field(default=None, max_length=128)
     tmdb_id: int | None = None
     tmdb_media_type: str | None = Field(default=None, max_length=16)
+    variety_episode_mode: str | None = Field(default=None, max_length=32)
+    variety_extra_policy: str | None = Field(default=None, max_length=32)
 
 
 class SharePreviewItemOut(BaseModel):

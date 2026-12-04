@@ -118,6 +118,7 @@ declare module 'vue' {
     SyncTaskCard: typeof import('./components/business/sync/SyncTaskCard.vue')['default']
     SystemMaintenanceSection: typeof import('./components/business/settings/system/SystemMaintenanceSection.vue')['default']
     TaskCard: typeof import('./components/business/drama/TaskCard.vue')['default']
+    TaskExecutionLogDialog: typeof import('./components/business/drama/TaskExecutionLogDialog.vue')['default']
     TaskListRow: typeof import('./components/business/drama/TaskListRow.vue')['default']
     ThoroughDeleteDialog: typeof import('./components/business/organize/ThoroughDeleteDialog.vue')['default']
     ThreeWayReconcileCard: typeof import('./components/business/settings/ThreeWayReconcileCard.vue')['default']

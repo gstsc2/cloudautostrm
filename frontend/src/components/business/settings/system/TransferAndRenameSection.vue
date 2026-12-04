@@ -271,6 +271,12 @@ onMounted(() => void loadPolicies())
 
 <template>
   <div class="space-y-4">
+    <div>
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">识别与命名中心</h2>
+      <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+        全站统一配置片名纠正词表、电影/剧集输出命名模板，以及综艺槽位与特别篇（Season 00）归类策略；追剧转存、监控整理与手动整理共用本套规则。
+      </p>
+    </div>
     <!-- 统一 3 步顶栏 -->
     <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.7)] px-4 py-2.5 text-xs">
       <div class="inline-flex flex-wrap items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1">

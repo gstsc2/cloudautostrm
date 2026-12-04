@@ -7,7 +7,7 @@ import { previewTaskTransferPlan, triggerTaskAutoSearch, type TaskTransferPlanRe
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
 import { useQueryClient } from '@tanstack/vue-query'
-import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, BookmarkPlus, RefreshCw } from 'lucide-vue-next'
+import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, RefreshCw } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
@@ -21,11 +21,11 @@ const emit = defineEmits<{
   'run-once': [task: TaskItem]
   edit: [task: TaskItem]
   clone: [task: TaskItem]
-  'save-template': [task: TaskItem]
   delete: [task: TaskItem]
   'toggle-status': [task: TaskItem]
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
+  'view-logs': [task: TaskItem]
 }>()
 
 function truncate(str: string | undefined | null, len = 40) {
@@ -46,11 +46,26 @@ function formatTime(dateStr: string | undefined | null) {
   }
 }
 
-/** 季集编号格式化：S01E08，季/集缺失时返回 '-' */
+/** 季集编号格式化：普通剧集 S01E08，综艺日期/槽位编码（如 120440 / 20261204）自动转人类可读期号 */
 function formatEpisode(season?: number | null, episode?: number | null) {
   const sn = Number(season)
   const ep = Number(episode)
   if (!Number.isFinite(sn) || sn <= 0 || !Number.isFinite(ep) || ep <= 0) return '-'
+  if (ep >= 10000000 && ep <= 29991231) {
+    const y = Math.floor(ep / 10000)
+    const m = Math.floor((ep % 10000) / 100)
+    const d = ep % 100
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+  if (ep >= 10100 && ep <= 123199) {
+    const m = Math.floor(ep / 10000)
+    const d = Math.floor((ep % 10000) / 100)
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `S${String(sn).padStart(2, '0')} · ${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}期`
+    }
+  }
   return `S${String(sn).padStart(2, '0')}E${String(ep).padStart(2, '0')}`
 }
 
@@ -352,10 +367,19 @@ async function handleAutoSearchNow() {
 
     <!-- 最近执行 + 操作 -->
     <footer class="drama-card__foot">
-      <span class="drama-card__exec" :class="`drama-card__exec--${lastExecTone}`" :title="lastExecTitle">
+      <button
+        type="button"
+        class="drama-card__exec group inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 -ml-1.5 text-left transition hover:bg-[hsl(var(--accent)/0.85)] cursor-pointer"
+        :class="`drama-card__exec--${lastExecTone}`"
+        :title="`${lastExecTitle}\n点击查看追剧执行日志、转存明细与跳过/失败原因`"
+        @click.stop="emit('view-logs', task)"
+      >
         <History class="h-3.5 w-3.5 shrink-0" />
         <span class="truncate">{{ lastExecLabel }}</span>
-      </span>
+        <span class="shrink-0 rounded bg-[hsl(var(--muted)/0.9)] px-1 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))] transition group-hover:bg-[hsl(var(--primary)/0.14)] group-hover:text-[hsl(var(--primary))]">
+          日志
+        </span>
+      </button>
       <div class="drama-card__actions flex flex-wrap items-center gap-1">
         <!-- F-064 / F-073 / R2-124: 立即执行一次全网盘自动搜源回填/换链 -->
         <button
@@ -415,16 +439,6 @@ async function handleAutoSearchNow() {
         >
           <Copy class="h-3.5 w-3.5" />
           <span class="max-md:text-[10px] max-md:leading-none">克隆</span>
-        </button>
-        <button
-          type="button"
-          class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
-          aria-label="另存为模板"
-          title="另存为模板"
-          @click="emit('save-template', task)"
-        >
-          <BookmarkPlus class="h-3.5 w-3.5" />
-          <span class="max-md:text-[10px] max-md:leading-none">模板</span>
         </button>
         <button
           type="button"

@@ -134,6 +134,8 @@ export async function previewShare(payload: {
   startfid?: string | null
   tmdb_id?: number | null
   tmdb_media_type?: string | null
+  variety_episode_mode?: string | null
+  variety_extra_policy?: string | null
 }) {
   const { data } = await http.post<SharePreviewResponse>('/tasks/share/preview', payload)
   return data
@@ -261,6 +263,52 @@ export async function batchDramaTasksAction(action: 'enable' | 'pause' | 'delete
     failed: Array<{ id: number; error: string }>
     total: number
   }>('/tasks/batch', { action, task_ids: taskIds }, { headers: { 'X-Silent-Toast': '1' } })
+  return data
+}
+
+export type TaskExecutionLogEntry = {
+  id: number
+  seq: number
+  ts: string
+  kind: string
+  level: string
+  stage?: string | null
+  message: string
+  data_json?: string | null
+}
+
+export type TaskExecutionFileItem = {
+  id: number
+  execution_id: number
+  task_id: number
+  origin_name: string
+  target_name?: string | null
+  saved_fid?: string | null
+  relative_dir?: string | null
+  file_size: number
+  status: string
+  reason?: string | null
+  created_at: string
+}
+
+export async function fetchTaskExecutions(taskId: number, limit = 20) {
+  const { data } = await http.get<TaskExecutionItem[]>(`/tasks/${taskId}/executions`, {
+    params: { limit },
+  })
+  return data
+}
+
+export async function fetchTaskExecutionLogs(executionId: number, params?: { level?: string; limit?: number }) {
+  const { data } = await http.get<TaskExecutionLogEntry[]>(`/infra/task-executions/${executionId}/logs`, {
+    params: { limit: params?.limit ?? 300, level: params?.level || undefined, auto_backfill: true },
+  })
+  return data
+}
+
+export async function fetchTaskExecutionFiles(executionId: number, params?: { status?: string; limit?: number }) {
+  const { data } = await http.get<TaskExecutionFileItem[]>(`/infra/task-executions/${executionId}/files`, {
+    params: { limit: params?.limit ?? 200, status: params?.status || undefined },
+  })
   return data
 }
 

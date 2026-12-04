@@ -94,6 +94,32 @@ def _run_sync_pipeline(
         try:
             cfg = load_effective_strm_config(db)
             if bool(cfg.get("strm_enabled")) and str(cfg.get("strm_prefix_url") or "").strip():
+                # v2.41.4 P0-4: 云端移动/回滚后 lsdir_cache 已被失效，必须先定向回刷变动目录再重建 STRM，
+                # 否则旧 .strm 被删、新目录不在缓存里也生成不出新 .strm
+                if account_id and touched_paths:
+                    refresh_dirs = _derive_refresh_dirs(touched_paths)
+                    if refresh_dirs:
+                        try:
+                            from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+
+                            for rdir in refresh_dirs[:6]:
+                                refresh_drive_account_lsdir_paths(
+                                    int(account_id),
+                                    savepath=rdir,
+                                    source=f"{trigger}.pre_strm_refresh",
+                                    recursive_savepath=False,
+                                    allow_static_path_rescan=True,
+                                    wait_if_busy=True,
+                                    max_wait_seconds=30.0,
+                                    trigger_strm=False,
+                                )
+                        except Exception as ref_exc:
+                            logger.warning(
+                                "media_sync_hooks pre-strm lsdir refresh failed trigger=%s account_id=%s: %s",
+                                trigger,
+                                account_id,
+                                ref_exc,
+                            )
                 res = maybe_auto_generate_dl302_strm(db, source=trigger)
                 out["strm_rebuilt"] = bool((res or {}).get("ok", True))
         except Exception as exc:

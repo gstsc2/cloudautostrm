@@ -10,6 +10,7 @@ import {
   ChevronsDown,
   ChevronsUp,
   GripHorizontal,
+  ImagePlus,
   Loader2,
   Maximize2,
   MessageSquarePlus,
@@ -73,6 +74,153 @@ const sending = ref(false)
 const decidingApprovalId = ref<number | null>(null)
 const inputText = ref('')
 const sidePanel = ref<'none' | 'settings' | 'tools'>('none')
+
+// v2.41.3: 多模态图片上传 / 粘贴 / 拖拽 + 灯箱预览（最多 3 张，客户端适度压缩）
+const MAX_PENDING_IMAGES = 3
+const pendingImages = ref<Array<{ id: string; dataUrl: string; name: string }>>([])
+const imageFileInputRef = ref<HTMLInputElement | null>(null)
+const isDragOver = ref(false)
+const lightboxImage = ref<string | null>(null)
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('读取图片失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function compressImageFile(file: File): Promise<string> {
+  const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+  const mime = (file.type || '').toLowerCase()
+  if (!allowedTypes.has(mime)) {
+    throw new Error('仅支持 PNG / JPG / WEBP / GIF 图片')
+  }
+  const rawUrl = await readFileAsDataUrl(file)
+  // GIF 保留原图避免丢帧；小于 450KB 的原图直接保留清晰度
+  if (mime === 'image/gif' || file.size <= 450 * 1024) {
+    if (file.size > 3.8 * 1024 * 1024) {
+      throw new Error('单张图片不能超过 4 MB')
+    }
+    return rawUrl
+  }
+  return await new Promise<string>((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const maxSide = 1600
+        let w = img.naturalWidth || img.width
+        let h = img.naturalHeight || img.height
+        if (w > maxSide || h > maxSide) {
+          if (w >= h) {
+            h = Math.max(1, Math.round((h * maxSide) / w))
+            w = maxSide
+          } else {
+            w = Math.max(1, Math.round((w * maxSide) / h))
+            h = maxSide
+          }
+        }
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          resolve(rawUrl)
+          return
+        }
+        ctx.drawImage(img, 0, 0, w, h)
+        const outMime = mime === 'image/png' ? 'image/jpeg' : mime
+        const compressed = canvas.toDataURL(outMime, 0.82)
+        resolve(compressed.length < rawUrl.length ? compressed : rawUrl)
+      } catch {
+        resolve(rawUrl)
+      }
+    }
+    img.onerror = () => resolve(rawUrl)
+    img.src = rawUrl
+  })
+}
+
+async function addImageFiles(files: FileList | File[] | null | undefined) {
+  if (!files || !files.length) return
+  const list = Array.from(files).filter((f) => f.type.startsWith('image/'))
+  if (!list.length) {
+    toast.info('请选择 PNG / JPG / WEBP / GIF 图片文件')
+    return
+  }
+  const remaining = MAX_PENDING_IMAGES - pendingImages.value.length
+  if (remaining <= 0) {
+    toast.info(`单条消息最多附带 ${MAX_PENDING_IMAGES} 张图片`)
+    return
+  }
+  const picked = list.slice(0, remaining)
+  if (list.length > remaining) {
+    toast.info(`超出上限，已自动截取前 ${remaining} 张图片`)
+  }
+  for (const file of picked) {
+    try {
+      const dataUrl = await compressImageFile(file)
+      pendingImages.value = [
+        ...pendingImages.value,
+        {
+          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          dataUrl,
+          name: file.name || '截图.png',
+        },
+      ]
+    } catch (err: any) {
+      toast.error(err?.message || '处理图片失败')
+    }
+  }
+}
+
+function triggerImagePicker() {
+  imageFileInputRef.value?.click()
+}
+
+function onImageFileChange(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  if (input?.files?.length) {
+    void addImageFiles(input.files)
+  }
+  if (input) input.value = ''
+}
+
+function removePendingImage(id: string) {
+  pendingImages.value = pendingImages.value.filter((it) => it.id !== id)
+}
+
+function onTextareaPaste(ev: ClipboardEvent) {
+  const items = ev.clipboardData?.items
+  if (!items || !items.length) return
+  const imageFiles: File[] = []
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (it.kind === 'file' && it.type.startsWith('image/')) {
+      const f = it.getAsFile()
+      if (f) imageFiles.push(f)
+    }
+  }
+  if (imageFiles.length > 0) {
+    ev.preventDefault()
+    void addImageFiles(imageFiles)
+  }
+}
+
+function onChatDrop(ev: DragEvent) {
+  isDragOver.value = false
+  const files = ev.dataTransfer?.files
+  if (files && files.length > 0) {
+    void addImageFiles(files)
+  }
+}
+
+function messageImages(msg: AgentMessageItem): string[] {
+  const raw = (msg.meta as any)?.images
+  if (!Array.isArray(raw)) return []
+  return raw.filter((x): x is string => typeof x === 'string' && x.startsWith('data:image/'))
+}
 const expandedTools = ref<Record<number, boolean>>({})
 const chatScrollRef = ref<HTMLElement | null>(null)
 const scrubTrackRef = ref<HTMLElement | null>(null)
@@ -466,42 +614,47 @@ async function handleDeleteSession(id: number) {
 
 async function handleSend(overrideText?: string) {
   const text = (overrideText ?? inputText.value).trim()
-  if (!text || sending.value) return
+  const attached = overrideText ? [] : pendingImages.value.map((it) => it.dataUrl)
+  if ((!text && attached.length === 0) || sending.value) return
   if (!settings.value?.available) {
     sidePanel.value = 'settings'
     toast.error('请先完成大模型 API 配置并保存')
     return
   }
 
+  const displayText = text || '请帮我分析这张图片。'
   sending.value = true
   try {
     let sid = currentSessionId.value
     if (!sid) {
-      const created = await createAgentSession(text.slice(0, 32))
+      const created = await createAgentSession(displayText.slice(0, 32))
       sessions.value = [created, ...sessions.value]
       sid = created.id
       currentSessionId.value = sid
       activeSessionId.value = sid
     }
-    if (!overrideText) inputText.value = ''
-    // 乐观展示用户消息
+    if (!overrideText) {
+      inputText.value = ''
+      pendingImages.value = []
+    }
+    // 乐观展示用户消息（含图片缩略图）
     messages.value = [
       ...messages.value,
       {
         id: -Date.now(),
         session_id: sid,
         role: 'user',
-        content: text,
+        content: displayText,
         tool_calls: null,
         tool_name: null,
         tool_call_id: null,
-        meta: null,
+        meta: attached.length > 0 ? { images: attached, image_count: attached.length } : null,
         created_at: new Date().toISOString(),
       },
     ]
     await scrollToBottom()
 
-    const resp = await sendAgentChat(sid, text)
+    const resp = await sendAgentChat(sid, text, attached)
     messages.value = resp.messages || []
     approvals.value = resp.approvals || []
     // 更新左侧会话标题与待审批计数
@@ -592,9 +745,17 @@ watch(
   { deep: false },
 )
 
-onMounted(() => void loadBootstrap())
+function onWindowResize() {
+  refreshScrubMetrics()
+}
+
+onMounted(() => {
+  void loadBootstrap()
+  window.addEventListener('resize', onWindowResize)
+})
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', onWindowResize)
   if (scrollRafId !== null) {
     window.cancelAnimationFrame(scrollRafId)
     scrollRafId = null
@@ -605,8 +766,11 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="flex min-h-0 flex-1 overflow-hidden"
-    :class="props.mode === 'page' ? 'h-[calc(100vh-118px)] rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.75)] shadow-xl backdrop-blur-xl' : 'h-full flex-col'"
+    class="flex h-full min-h-0 flex-1 overflow-hidden"
+    :class="props.mode === 'page' ? 'rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.75)] shadow-xl backdrop-blur-xl' : 'flex-col'"
+    @dragover.prevent="isDragOver = true"
+    @dragleave.self="isDragOver = false"
+    @drop.prevent="onChatDrop"
   >
     <!-- 左侧会话列表（仅独立页面桌面端显示） -->
     <aside
@@ -849,8 +1013,24 @@ onBeforeUnmount(() => {
             >
               <!-- 用户消息 -->
               <div v-if="msg.role === 'user'" class="flex justify-end">
-                <div class="max-w-[85%] rounded-2xl rounded-tr-sm bg-[hsl(var(--primary))] px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--primary-foreground))] shadow-sm whitespace-pre-wrap break-words">
-                  {{ msg.content }}
+                <div class="max-w-[85%] space-y-2 rounded-2xl rounded-tr-sm bg-[hsl(var(--primary))] px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--primary-foreground))] shadow-sm">
+                  <div v-if="messageImages(msg).length" class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="(imgUrl, imgIdx) in messageImages(msg)"
+                      :key="imgIdx"
+                      type="button"
+                      class="group relative overflow-hidden rounded-lg border border-white/20 bg-black/15 cursor-zoom-in"
+                      title="点击放大查看"
+                      @click="lightboxImage = imgUrl"
+                    >
+                      <img
+                        :src="imgUrl"
+                        alt="用户上传图片"
+                        class="h-20 w-20 object-cover transition group-hover:scale-105"
+                      />
+                    </button>
+                  </div>
+                  <div v-if="msg.content" class="whitespace-pre-wrap break-words">{{ msg.content }}</div>
                 </div>
               </div>
 
@@ -1073,9 +1253,58 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 底部输入框 -->
-        <div class="border-t border-[hsl(var(--border)/0.7)] bg-[hsl(var(--card)/0.65)] p-3">
+        <!-- 底部输入框（支持图片上传 / Ctrl+V 粘贴截图 / 拖拽上传） -->
+        <div
+          class="border-t border-[hsl(var(--border)/0.7)] bg-[hsl(var(--card)/0.65)] p-3 transition-colors"
+          :class="isDragOver ? 'ring-2 ring-inset ring-[var(--apple-gold)] bg-[var(--apple-gold-soft)]/30' : ''"
+        >
+          <!-- 待发图片预览条 -->
+          <div v-if="pendingImages.length > 0" class="mb-2 flex flex-wrap items-center gap-2">
+            <div
+              v-for="img in pendingImages"
+              :key="img.id"
+              class="group relative h-14 w-14 overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)]"
+            >
+              <img
+                :src="img.dataUrl"
+                :alt="img.name"
+                class="h-full w-full object-cover cursor-zoom-in"
+                @click="lightboxImage = img.dataUrl"
+              />
+              <button
+                type="button"
+                class="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-rose-600 cursor-pointer"
+                title="移除图片"
+                @click="removePendingImage(img.id)"
+              >
+                <X :size="10" />
+              </button>
+            </div>
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              已附带 {{ pendingImages.length }} / {{ MAX_PENDING_IMAGES }} 张图（支持 Ctrl+V 粘贴或拖拽）
+            </span>
+          </div>
+
+          <input
+            ref="imageFileInputRef"
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            class="hidden"
+            @change="onImageFileChange"
+          />
+
           <div class="flex items-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              class="h-11 w-11 shrink-0 rounded-xl p-0"
+              :disabled="sending || pendingApprovals.length > 0 || pendingImages.length >= MAX_PENDING_IMAGES"
+              title="上传图片（最多 3 张，也可直接 Ctrl+V 粘贴截图或拖入图片）"
+              @click="triggerImagePicker"
+            >
+              <ImagePlus :size="16" />
+            </Button>
             <textarea
               v-model="inputText"
               rows="2"
@@ -1083,14 +1312,15 @@ onBeforeUnmount(() => {
               :placeholder="
                 pendingApprovals.length > 0
                   ? '请先处理上方待确认操作卡片后再继续提问...'
-                  : '输入指令，如：帮我刮削韩剧目录的 NFO / 预览夸克媒体库重命名（Enter 发送，Shift+Enter 换行）'
+                  : '输入指令，或上传 / Ctrl+V 粘贴报错与网盘截图（Enter 发送，Shift+Enter 换行）'
               "
               class="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground)/0.7)] focus:border-[var(--apple-gold)] focus:outline-none disabled:opacity-60"
+              @paste="onTextareaPaste"
               @keydown.enter.exact.prevent="handleSend()"
             />
             <Button
               class="h-11 shrink-0 rounded-xl px-4"
-              :disabled="sending || !inputText.trim() || pendingApprovals.length > 0"
+              :disabled="sending || (!inputText.trim() && pendingImages.length === 0) || pendingApprovals.length > 0"
               @click="handleSend()"
             >
               <Loader2 v-if="sending" :size="15" class="animate-spin" />
@@ -1100,5 +1330,28 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </div>
+
+    <!-- 图片灯箱放大预览 -->
+    <Teleport to="body">
+      <div
+        v-if="lightboxImage"
+        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+        @click="lightboxImage = null"
+      >
+        <button
+          type="button"
+          class="absolute right-4 top-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 cursor-pointer"
+          @click.stop="lightboxImage = null"
+        >
+          <X :size="18" />
+        </button>
+        <img
+          :src="lightboxImage"
+          alt="大图预览"
+          class="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+          @click.stop
+        />
+      </div>
+    </Teleport>
   </div>
 </template>

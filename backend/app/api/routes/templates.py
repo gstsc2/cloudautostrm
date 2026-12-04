@@ -45,7 +45,6 @@ class ItemTemplateCreateIn(BaseModel):
     from_task_id: int | None = None
     from_source_id: int | None = None
     from_organize_task_id: int | None = None
-    from_workflow_id: int | None = None
 
 
 class ItemTemplateInstantiateIn(BaseModel):
@@ -60,7 +59,7 @@ class ItemTemplateInstantiateIn(BaseModel):
 
 def _summary_out(row: ItemTemplate) -> ItemTemplateSummaryOut:
     parsed = tpl_service.parse_template_payload(row)
-    sections = [k for k in ("drama_task", "monitor_source", "organize_task", "workflow") if isinstance(parsed.get(k), dict)]
+    sections = [k for k in ("drama_task", "monitor_source", "organize_task") if isinstance(parsed.get(k), dict)]
     return ItemTemplateSummaryOut(
         id=row.id,
         uid=row.uid,
@@ -75,7 +74,7 @@ def _summary_out(row: ItemTemplate) -> ItemTemplateSummaryOut:
 
 def _detail_out(row: ItemTemplate) -> ItemTemplateDetailOut:
     parsed = tpl_service.parse_template_payload(row)
-    sections = [k for k in ("drama_task", "monitor_source", "organize_task", "workflow") if isinstance(parsed.get(k), dict)]
+    sections = [k for k in ("drama_task", "monitor_source", "organize_task") if isinstance(parsed.get(k), dict)]
     return ItemTemplateDetailOut(
         id=row.id,
         uid=row.uid,
@@ -116,7 +115,7 @@ def create_item_template(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id / from_workflow_id 反推配置。"""
+    """新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id 反推配置。"""
     row = tpl_service.create_template(
         db,
         name=payload.name,
@@ -125,7 +124,6 @@ def create_item_template(
         from_task_id=payload.from_task_id,
         from_source_id=payload.from_source_id,
         from_organize_task_id=payload.from_organize_task_id,
-        from_workflow_id=payload.from_workflow_id,
     )
     audit.write_audit_log(
         db,

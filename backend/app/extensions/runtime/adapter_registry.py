@@ -55,6 +55,9 @@ class AdapterRegistry:
         "302Path",
         "family_id",
         "recycle_password",
+        "default_transfer_dir",
+        "default_library_root",
+        "dl2_weight",
     }
     _ALT_CREDENTIAL_KEYS = (
         "refresh_token",
@@ -176,6 +179,8 @@ class AdapterRegistry:
         if meta.get("config_format") == "kv":
             parts: list[str] = []
             for key, value in payload.items():
+                if key in {"default_transfer_dir", "default_library_root", "dl2_weight"}:
+                    continue
                 if not cls._keep_value(value):
                     continue
                 parts.append(f"{key}={str(value).strip() if not isinstance(value, bool) else str(value)}")

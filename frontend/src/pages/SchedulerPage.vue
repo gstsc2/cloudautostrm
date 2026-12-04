@@ -38,7 +38,7 @@ onMounted(() => void loadCalendar())
   <div class="flex h-full flex-col">
     <PageHeader
       title="调度日历与错峰视图"
-      subtitle="查看未来 24 小时全部定时任务（APScheduler / 工作流 / 追剧与探活）的触发密度、同分钟冲突告警与历史耗时"
+      subtitle="查看未来 24 小时全部定时任务（追剧、监控整理、网盘探活、日报与系统维护）的触发密度、同分钟冲突告警与历史耗时"
       :icon="CalendarClock"
     >
       <template #actions>

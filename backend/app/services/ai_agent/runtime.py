@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
+import binascii
 import json
 import logging
 import re
@@ -31,7 +33,66 @@ from app.services.ai_agent.tools import (
 logger = logging.getLogger(__name__)
 
 _MAX_HISTORY_MESSAGES = 30
+_MAX_CHAT_IMAGES = 3
+_MAX_CHAT_IMAGE_BYTES = 4 * 1024 * 1024  # 单张解码上限 4 MiB 防 OOM
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$",
+    re.I,
+)
 _JSON_TOOL_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+def validate_chat_images(raw_images: list[str] | None) -> list[str]:
+    """v2.41.3: 严格校验用户上传的 base64 图片（白名单 MIME + 解码体积 ≤ 4 MiB + 最多 3 张）。"""
+    if not raw_images:
+        return []
+    if not isinstance(raw_images, list):
+        raise bad_request("VALIDATION_ERROR", "images 参数格式无效")
+    if len(raw_images) > _MAX_CHAT_IMAGES:
+        raise bad_request("VALIDATION_ERROR", f"单条消息最多附带 {_MAX_CHAT_IMAGES} 张图片")
+    cleaned: list[str] = []
+    for idx, item in enumerate(raw_images, 1):
+        uri = str(item or "").strip()
+        if not uri:
+            continue
+        m = _DATA_IMAGE_URI_RE.match(uri)
+        if not m:
+            raise bad_request(
+                "VALIDATION_ERROR",
+                f"第 {idx} 张图片格式不受支持，仅允许 PNG / JPG / WEBP / GIF 图片",
+            )
+        mime = m.group(1).lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        b64_compact = re.sub(r"\s+", "", m.group(2))
+        if len(b64_compact) > int(_MAX_CHAT_IMAGE_BYTES * 4 / 3) + 16:
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 张图片超过 4 MB 上限，请压缩后再试")
+        try:
+            decoded = base64.b64decode(b64_compact, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 张图片编码损坏，无法解析") from exc
+        if not decoded:
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 张图片内容为空")
+        if len(decoded) > _MAX_CHAT_IMAGE_BYTES:
+            raise bad_request("VALIDATION_ERROR", f"第 {idx} 张图片超过 4 MB 上限，请压缩后再试")
+        cleaned.append(f"data:{mime};base64,{b64_compact}")
+    return cleaned
+
+
+def _resolve_multimodal_model(db: Session, cfg: AgentConfig, *, has_images: bool) -> str:
+    """带图消息优先使用已配置的视觉模型（vision_model），未单独配置则沿用当前会话模型。"""
+    if not has_images:
+        return cfg.effective_model
+    try:
+        from app.services.monitor_organize.ai_provider import load_ai_config
+
+        shared = load_ai_config(db)
+        vm = str(getattr(shared, "vision_model", "") or "").strip()
+        if vm and (cfg.use_shared_ai_config or cfg.effective_source == "shared_ai"):
+            return vm
+    except Exception as exc:
+        logger.debug("解析共享 vision_model 失败，回落当前模型: %s", exc)
+    return cfg.effective_model
 
 
 def _utc_iso(dt: datetime | None) -> str | None:
@@ -369,7 +430,15 @@ def _build_system_prompt(cfg: AgentConfig, *, fallback_json_mode: bool = False, 
     return base
 
 
-def _build_openai_messages(db: Session, session_id: int, system_prompt: str, *, include_tool_roles: bool = True) -> list[dict[str, Any]]:
+def _build_openai_messages(
+    db: Session,
+    session_id: int,
+    system_prompt: str,
+    *,
+    include_tool_roles: bool = True,
+    attach_images_for_msg_id: int | None = None,
+    active_images: list[str] | None = None,
+) -> list[dict[str, Any]]:
     rows = (
         db.execute(
             select(AgentMessage)
@@ -389,7 +458,18 @@ def _build_openai_messages(db: Session, session_id: int, system_prompt: str, *, 
             # UI 提示气泡不送入 LLM 上下文，保证 tool 消息严格紧跟带 tool_calls 的 assistant 消息
             continue
         if role == "user":
-            messages.append({"role": "user", "content": row.content or ""})
+            user_text = row.content or ""
+            # 仅当前轮携带真实图片 base64，历史轮次不重复传大图防止 Token 暴涨
+            if attach_images_for_msg_id is not None and int(row.id) == int(attach_images_for_msg_id) and active_images:
+                parts: list[dict[str, Any]] = [{"type": "text", "text": user_text or "请帮我分析这张图片。"}]
+                for img_uri in active_images:
+                    parts.append({"type": "image_url", "image_url": {"url": img_uri}})
+                messages.append({"role": "user", "content": parts})
+            else:
+                hist_img_cnt = int(meta.get("image_count") or 0) if isinstance(meta, dict) else 0
+                if hist_img_cnt > 0:
+                    user_text = f"{user_text}\n[附带了 {hist_img_cnt} 张历史图片]" if user_text else f"[附带了 {hist_img_cnt} 张历史图片]"
+                messages.append({"role": "user", "content": user_text})
         elif role == "assistant":
             tc = _safe_json_loads(row.tool_calls_json, None)
             if include_tool_roles and isinstance(tc, list) and tc:
@@ -459,15 +539,18 @@ def _call_llm_completion(
     messages: list[dict[str, Any]],
     tools_schema: list[dict[str, Any]],
     session_id: str | None = None,
+    model_override: str | None = None,
+    has_images: bool = False,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any], bool]:
     """调用 OpenAI 兼容接口（自动适配 `/chat/completions`、`/responses`、`/messages` 及 OpenCode Go 会话头），返回 (content, tool_calls, usage_meta, used_fallback)。"""
     from app.services.monitor_organize.ai_provider import post_openai_compatible
 
+    eff_model = str(model_override or "").strip() or cfg.effective_model
     started = time.monotonic()
     data, err, meta_info = post_openai_compatible(
         base_url=cfg.effective_base_url,
         api_key=cfg.effective_api_key,
-        model=cfg.effective_model,
+        model=eff_model,
         messages=messages,
         timeout=cfg.timeout,
         temperature=cfg.temperature,
@@ -487,7 +570,7 @@ def _call_llm_completion(
         data, err, meta_info = post_openai_compatible(
             base_url=cfg.effective_base_url,
             api_key=cfg.effective_api_key,
-            model=cfg.effective_model,
+            model=eff_model,
             messages=fb_msgs,
             timeout=cfg.timeout,
             temperature=cfg.temperature,
@@ -499,10 +582,17 @@ def _call_llm_completion(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if data is None:
-        raise bad_request(
-            "AI_AGENT_UPSTREAM_ERROR",
-            err or f"大模型接口返回 HTTP {meta_info.get('status_code') or 0}",
-        )
+        err_text = str(err or f"大模型接口返回 HTTP {meta_info.get('status_code') or 0}")
+        err_low = err_text.lower()
+        if has_images and any(
+            k in err_low
+            for k in ("image", "vision", "multimodal", "content must be a string", "unsupported content type", "image_url")
+        ):
+            raise bad_request(
+                "AI_AGENT_UPSTREAM_ERROR",
+                f"当前模型（{eff_model}）暂不支持直接看图，请在「设置 → AI 模型配置」切换多模态模型或填写视觉模型（vision_model）。原始错误：{err_text[:200]}",
+            )
+        raise bad_request("AI_AGENT_UPSTREAM_ERROR", err_text)
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
         raise bad_request("AI_AGENT_UPSTREAM_ERROR", "大模型返回结果缺少 choices")
@@ -514,7 +604,7 @@ def _call_llm_completion(
         if tool_calls:
             content = ""
     meta = {
-        "model": str(data.get("model") or cfg.effective_model),
+        "model": str(data.get("model") or eff_model),
         "latency_ms": elapsed_ms,
         "usage": data.get("usage") if isinstance(data.get("usage"), dict) else None,
         "fallback_json_mode": used_fallback,
@@ -541,13 +631,17 @@ def _run_agent_loop(
     current: CurrentUser,
     sess: AgentSession,
     cfg: AgentConfig,
+    *,
+    active_user_msg_id: int | None = None,
+    active_images: list[str] | None = None,
 ) -> dict[str, Any]:
     tools_schema = get_openai_tools_for_user(current)
-    system_prompt = _build_system_prompt(cfg)
     created_messages: list[AgentMessage] = []
     created_approvals: list[AgentActionApproval] = []
     steps_used = 0
     fallback_mode = False
+    turn_has_images = bool(active_images)
+    turn_model = _resolve_multimodal_model(db, cfg, has_images=turn_has_images)
 
     while steps_used < cfg.max_tool_steps:
         steps_used += 1
@@ -556,6 +650,8 @@ def _run_agent_loop(
             int(sess.id),
             _build_system_prompt(cfg, fallback_json_mode=fallback_mode, tools_schema=tools_schema),
             include_tool_roles=not fallback_mode,
+            attach_images_for_msg_id=active_user_msg_id if turn_has_images else None,
+            active_images=active_images if turn_has_images else None,
         )
         # 写锁红线：发起 LLM HTTP 网络调用前提交并释放数据库事务
         db.commit()
@@ -564,6 +660,8 @@ def _run_agent_loop(
             messages=messages,
             tools_schema=[] if fallback_mode else tools_schema,
             session_id=f"cloudautostrm-agent-{int(sess.id)}",
+            model_override=turn_model,
+            has_images=turn_has_images,
         )
         if used_fb:
             fallback_mode = True
@@ -724,10 +822,14 @@ def send_chat_message(
     *,
     session_id: int,
     content: str,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     text = str(content or "").strip()
-    if not text:
-        raise bad_request("AI_AGENT_EMPTY_MESSAGE", "消息内容不能为空")
+    cleaned_images = validate_chat_images(images)
+    if not text and not cleaned_images:
+        raise bad_request("AI_AGENT_EMPTY_MESSAGE", "消息内容与图片不能同时为空")
+    if not text and cleaned_images:
+        text = "请帮我分析这张图片。"
     cfg = load_agent_config(db)
     if not cfg.enabled:
         raise bad_request("AI_AGENT_DISABLED", "AI 智能体功能未启用，请先在智能体设置中开启")
@@ -757,15 +859,29 @@ def send_chat_message(
 
     if sess.title == "新对话":
         sess.title = text.replace("\n", " ")[:40]
+    user_meta = (
+        json.dumps({"images": cleaned_images, "image_count": len(cleaned_images)}, ensure_ascii=False)
+        if cleaned_images
+        else None
+    )
     user_msg = AgentMessage(
         session_id=int(sess.id),
         role="user",
         content=text,
+        meta_json=user_meta,
     )
     db.add(user_msg)
     sess.updated_at = datetime.utcnow()
     db.commit()
-    return _run_agent_loop(db, current, sess, cfg)
+    db.refresh(user_msg)
+    return _run_agent_loop(
+        db,
+        current,
+        sess,
+        cfg,
+        active_user_msg_id=int(user_msg.id),
+        active_images=cleaned_images,
+    )
 
 
 def approve_action(

@@ -19,17 +19,26 @@ from sqlalchemy.orm import Session
 from app.core.settings import get_settings
 from app.models.system_config import SystemConfig
 from app.services.notifications import legacy_notify
-from app.services.notifications.settings import get_or_create_notification_setting, load_notification_config
+from app.services.notifications.settings import get_runtime_notification_config
 
 logger = logging.getLogger(__name__)
 
 NOTIFY_TEMPLATES_KEY = "notification_templates"
+
+# v2.41.4: 早期版本默认精简模板签名 —— 若用户库中仍为原封不动的旧默认串，自动平滑升级到富文本默认模板（绝不覆盖用户手动修改过的模板）
+_LEGACY_DEFAULT_SIGNATURES: dict[str, tuple[str, str]] = {
+    "drama_saved": ("🎬 追剧更新通知", "{task_name} 新增转存 {count} 个文件"),
+    "organize_done": ("📦 媒体整理完成", "{task_name} 成功 {applied} / 跳过 {skipped} / 冗余 {redundant}"),
+    "task_done": ("🎬 追剧更新：{task_name}", "{task_name} 完成转存，新增 {count} 个文件"),
+}
 
 DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
     "quiet_hours_enabled": False,
     "quiet_start": "23:00",
     "quiet_end": "07:00",
     "aggregate_window_s": 0,
+    "daily_digest_enabled": True,
+    "daily_digest_time": "21:30",
     "events": {
         "drama_saved": {
             "enabled": True,
@@ -99,8 +108,8 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
                 "{% if overview %}简介：{overview}{% endif %}"
             ),
         },
-        "workflow_failed": {"enabled": True, "label": "工作流执行失败", "title": "⚠️ 工作流异常告警", "body": "工作流 {workflow_name} 执行失败：{error}"},
         "library_health_weekly": {"enabled": True, "label": "媒体库健康周报", "title": "📊 {task_name}", "body": "{reason}"},
+        "daily_subscription_digest": {"enabled": True, "label": "每日订阅与入库日报", "title": "{task_name}", "body": "{reason}"},
         "reconcile_partial": {"enabled": True, "label": "三方对账异常", "title": "⚠️ 三方对账异常", "body": "{reason}"},
         "strm_broken": {"enabled": True, "label": "STRM 死链巡检告警", "title": "🔗 STRM 巡检发现坏链", "body": "巡检 {checked} 个文件，发现 {broken} 个异常链接"},
         "account_offline": {"enabled": True, "label": "网盘账号失效", "title": "🔑 网盘凭据异常", "body": "账号 {account_name} 探测失败，请及时重新扫码"},
@@ -154,14 +163,34 @@ def load_notify_templates(db: Session) -> dict[str, Any]:
         try:
             saved = json.loads(row.config_json)
             if isinstance(saved, dict):
-                for k in ("quiet_hours_enabled", "quiet_start", "quiet_end", "aggregate_window_s"):
+                for k in (
+                    "quiet_hours_enabled",
+                    "quiet_start",
+                    "quiet_end",
+                    "aggregate_window_s",
+                    "daily_digest_enabled",
+                    "daily_digest_time",
+                ):
                     if k in saved:
                         merged[k] = saved[k]
                 if isinstance(saved.get("events"), dict):
                     events = dict(merged["events"])
                     for ek, ev in saved["events"].items():
                         if isinstance(ev, dict):
-                            events[ek] = {**(events.get(ek) or {}), **ev}
+                            default_ev = events.get(ek) or {}
+                            legacy_sig = _LEGACY_DEFAULT_SIGNATURES.get(ek)
+                            if (
+                                legacy_sig is not None
+                                and str(ev.get("title") or "").strip() == legacy_sig[0]
+                                and str(ev.get("body") or "").strip() == legacy_sig[1]
+                            ):
+                                # 存量库中仍是未改过的旧版精简默认模板：平滑升级到新版富文本模板（保留用户开关状态）
+                                upgraded = dict(default_ev)
+                                if "enabled" in ev:
+                                    upgraded["enabled"] = bool(ev.get("enabled"))
+                                events[ek] = upgraded
+                            else:
+                                events[ek] = {**default_ev, **ev}
                     merged["events"] = events
         except Exception as exc:
             logger.debug("解析通知模板配置失败，回退默认配置: %s", exc)
@@ -600,8 +629,7 @@ def flush_pending_notifications(
     with _PENDING_LOCK:
         if not _PENDING:
             return 0
-    item = get_or_create_notification_setting(db)
-    config = load_notification_config(item)
+    config = get_runtime_notification_config(db)
     templates = load_notify_templates(db)
     if not force and _is_in_quiet_hours(config, now_dt=now_dt, templates=templates):
         return 0
@@ -671,6 +699,7 @@ def _write_notify_op_log(
     target_id: str | None = None,
     target_name: str = "",
     summary: str = "",
+    detail: dict[str, Any] | None = None,
 ) -> None:
     try:
         from app.services import operation_logs
@@ -685,6 +714,7 @@ def _write_notify_op_log(
             target_id=target_id,
             target_name=str(target_name or "")[:128],
             summary=str(summary or "")[:400],
+            detail=detail,
         )
     except Exception:
         logger.debug("写入通知运行日志失败", exc_info=True)
@@ -730,8 +760,7 @@ def send_runtime(
 
     if not eff_content:
         return []
-    item = get_or_create_notification_setting(db)
-    config = load_notification_config(item)
+    config = get_runtime_notification_config(db)
 
     if not bypass_quiet_hours:
         if _is_in_quiet_hours(config, now_dt=now_dt, templates=templates):
@@ -794,7 +823,13 @@ def send_runtime(
             except Exception as wp_exc:
                 logger.warning("Web Push 通知发送异常: %s", wp_exc)
                 results.append({"channel": "webpush", "ok": False, "error": str(wp_exc)[:160]})
-        ok_cnt = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+        ok_channels = [str(r.get("channel") or "unknown") for r in results if isinstance(r, dict) and r.get("ok")]
+        fail_channels = [
+            f"{r.get('channel') or 'unknown'}({str(r.get('error') or 'err')[:80]})"
+            for r in results
+            if isinstance(r, dict) and not r.get("ok")
+        ]
+        ok_cnt = len(ok_channels)
         _write_notify_op_log(
             db,
             action="send",
@@ -802,6 +837,12 @@ def send_runtime(
             target_id=str(event_key or "") or None,
             target_name=eff_title,
             summary=f"通知发送：{eff_title[:60]}（成功 {ok_cnt}/{len(results)} 渠道）",
+            detail={
+                "ok_count": ok_cnt,
+                "total": len(results),
+                "ok_channels": ok_channels,
+                "failed": fail_channels,
+            },
         )
         return results
     except Exception:

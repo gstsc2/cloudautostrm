@@ -426,6 +426,8 @@ def _get_cache_row(db: Session, *, media_type: MediaType, tmdb_id: int, language
 
 
 def _try_acquire_refresh_lock(db: Session, *, row_id: int, now: datetime) -> bool:
+    from app.db.session import with_db_retry
+
     deadline = now - _lock_timeout
     stmt = (
         update(TMDBMediaCache)
@@ -439,16 +441,28 @@ def _try_acquire_refresh_lock(db: Session, *, row_id: int, now: datetime) -> boo
         )
         .values(refresh_in_progress=True, refresh_started_at=now)
     )
-    res = db.execute(stmt)
-    return bool(getattr(res, "rowcount", 0))
+
+    def _op() -> bool:
+        res = db.execute(stmt)
+        acquired = bool(getattr(res, "rowcount", 0))
+        if acquired:
+            db.commit()
+        return acquired
+
+    return with_db_retry(db, _op, attempts=4, base_delay=0.2, module="tmdb_cache", action="acquire_lock")
 
 
 def _release_refresh_lock(db: Session, *, row_id: int) -> None:
-    db.execute(
-        update(TMDBMediaCache)
-        .where(TMDBMediaCache.id == row_id)
-        .values(refresh_in_progress=False, refresh_started_at=None)
-    )
+    from app.db.session import with_db_retry
+
+    def _op() -> None:
+        db.execute(
+            update(TMDBMediaCache)
+            .where(TMDBMediaCache.id == row_id)
+            .values(refresh_in_progress=False, refresh_started_at=None)
+        )
+
+    with_db_retry(db, _op, attempts=4, base_delay=0.2, module="tmdb_cache", action="release_lock")
 
 
 def refresh_tmdb_detail_sync(

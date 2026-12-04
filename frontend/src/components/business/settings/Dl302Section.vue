@@ -861,6 +861,9 @@ async function loadPage() {
     const [driverData, configData] = await Promise.all([fetchDL302SupportedDrivers(), fetchDL302Config()])
     drivers.value = driverData
     applyConfig(configData)
+    if (!strmSummary.enabled && !String(route.query.sub || '').trim()) {
+      selectStrmSubTab('config')
+    }
     startPoller()
   } catch (e) {
     toast.error(extractErrorMessage(e, '加载失败'))
@@ -1201,6 +1204,30 @@ async function saveStrm() {
     toast.success('STRM 设置已保存')
   } catch (e) {
     toast.error(extractErrorMessage(e, '保存失败'))
+  } finally {
+    savingStrm.value = false
+  }
+}
+async function quickEnableStrm() {
+  if (!canWrite.value || savingStrm.value) return
+  savingStrm.value = true
+  try {
+    const autoPrefix = form.strm_prefix_url.trim() || (typeof window !== 'undefined' ? window.location.origin : '')
+    const data = await patchDL302Config({
+      strm_enabled: true,
+      strm_mode: form.strm_mode,
+      strm_layout: form.strm_layout,
+      strm_root_dir: form.strm_root_dir.trim() || '/strm',
+      strm_prefix_url: autoPrefix || null,
+      strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
+      strm_source_priority: form.strm_source_priority,
+    })
+    applyConfig(data)
+    toast.success('已开启全局 STRM 生成', {
+      description: '后续扫描/整理入库时将自动生成 .strm 文件，也可直接点击「立即生成 STRM」。',
+    })
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '开启 STRM 失败'))
   } finally {
     savingStrm.value = false
   }
@@ -2384,7 +2411,12 @@ onBeforeUnmount(() => {
 
         <!-- Driver groups -->
         <div class="space-y-5">
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">驱动账号</h3>
+          <div>
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">驱动账号</h3>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              按账号配置 STRM/CAS 扫描路径并触发批量或单作品 CAS 清单生成；日常使用普通 STRM + 302 播放时无需手动生成 CAS。
+            </p>
+          </div>
           <div v-if="!drivers.length" class="rounded-xl border border-dashed border-[hsl(var(--border))] py-12 text-center text-sm text-[hsl(var(--muted-foreground))]">暂无支持 302 的驱动账号</div>
           <div v-for="driver in drivers.filter(d => d.code !== 'guangya')" :key="driver.code" class="space-y-3">
             <div class="flex flex-wrap items-center gap-2">
@@ -2513,6 +2545,9 @@ onBeforeUnmount(() => {
 
       <!-- ================= 反代设置 ================= -->
       <div v-show="activeTab === 'proxy' || (props.mode === 'policy' && policySubTab === 'proxy')" class="grid w-full grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        <div class="xl:col-span-12 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
+          普通 STRM + 302 直链播放无需配置反代目标；仅在使用 Emby/Jellyfin 透明 302 劫持反代（8097 端口）或旧版 CAS 迁移时按需开启。
+        </div>
         <div class="xl:col-span-7">
         <!-- 多目标反代列表 -->
         <SettingCard title="反代目标" description="配置多个反代目标，每个系统独立端口和处理方式" :icon="Server">
@@ -2611,13 +2646,22 @@ onBeforeUnmount(() => {
       <div v-show="activeTab === 'strm'" class="space-y-5">
         <!-- metrics -->
         <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div class="glass-tile">
+          <button
+            type="button"
+            class="glass-tile text-left transition hover:border-[hsl(var(--primary)/0.5)] cursor-pointer"
+            :class="!strmSummary.enabled ? 'border-amber-500/40 bg-amber-500/[0.06]' : ''"
+            title="点击直达「STRM 开关与配置」"
+            @click="selectStrmSubTab('config')"
+          >
             <div class="glass-tile__top">
               <span class="glass-tile__emoji">📡</span>
               <span class="glass-tile__label">生成状态</span>
             </div>
-            <div class="glass-tile__value" :class="strmSummary.enabled ? 'text-green-600 dark:text-green-400' : ''">{{ strmSummary.enabled ? '开启' : '关闭' }}</div>
-          </div>
+            <div class="glass-tile__value flex items-baseline gap-1.5" :class="strmSummary.enabled ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'">
+              <span>{{ strmSummary.enabled ? '开启' : '未开启' }}</span>
+              <span v-if="!strmSummary.enabled" class="text-[11px] font-normal opacity-80">点此配置</span>
+            </div>
+          </button>
           <div class="glass-tile">
             <div class="glass-tile__top">
               <span class="glass-tile__emoji">⚙️</span>
@@ -2638,6 +2682,33 @@ onBeforeUnmount(() => {
               <span class="glass-tile__label">已生成文件</span>
             </div>
             <div class="glass-tile__value">{{ strmSummary.generated_file_count }}</div>
+          </div>
+        </div>
+
+        <!-- v2.41.5: 全局 STRM 必选总开关未开启醒目引导横幅 -->
+        <div
+          v-if="!loading && !strmSummary.enabled"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <div class="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div class="space-y-0.5">
+              <div class="font-semibold">
+                全局 STRM 生成总开关尚未开启（必选项），当前不会自动生成 .strm 文件
+              </div>
+              <p class="opacity-90">
+                仅配置网盘媒体目录还不够，需开启下方「开启生成 STRM」开关，系统才会自动生成供 Emby / Jellyfin 刮削播放的 .strm 文件。
+              </p>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <Button v-if="canWrite" size="sm" :disabled="savingStrm" @click="quickEnableStrm">
+              <Zap class="mr-1 h-3.5 w-3.5" />
+              {{ savingStrm ? '开启中...' : '一键开启 STRM' }}
+            </Button>
+            <Button v-if="strmSubTab !== 'config'" size="sm" variant="outline" @click="selectStrmSubTab('config')">
+              查看开关与配置
+            </Button>
           </div>
         </div>
 
@@ -2685,9 +2756,15 @@ onBeforeUnmount(() => {
               @click="selectStrmGroup('config_group')"
             >
               <FileCode2 class="h-3.5 w-3.5" />
-              设置与地址迁移
+              STRM 开关与配置
               <span
-                v-if="prefixAudit?.mismatch"
+                v-if="!loading && !strmSummary.enabled"
+                class="ml-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:text-amber-300"
+              >
+                未开启
+              </span>
+              <span
+                v-else-if="prefixAudit?.mismatch"
                 class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-500"
                 title="检测到播放地址前缀不一致"
               />
@@ -3111,10 +3188,18 @@ onBeforeUnmount(() => {
             </a>
           </template>
           <!-- toggles -->
-          <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+          <div
+            class="flex items-start justify-between gap-4 rounded-lg p-3 transition"
+            :class="!form.strm_enabled ? 'border border-amber-500/40 bg-amber-500/10' : 'bg-[hsl(var(--muted))]/40'"
+          >
             <div class="min-w-0">
-              <div class="text-sm font-medium text-[hsl(var(--foreground))]">开启生成 STRM</div>
-              <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">扫描/缓存巡检完成时自动对账生成，默认复用各账号 STRM 扫描路径，为空回退到缓存路径。缺少源路径账号：{{ strmSummary.path_missing_account_count }}。</p>
+              <div class="flex flex-wrap items-center gap-2 text-sm font-medium text-[hsl(var(--foreground))]">
+                <span>开启生成 STRM</span>
+                <span class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                  必选项
+                </span>
+              </div>
+              <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">扫描/缓存巡检与整理入库完成时自动对账生成 .strm，默认复用各账号 STRM 扫描路径，为空回退到缓存路径。缺少源路径账号：{{ strmSummary.path_missing_account_count }}。</p>
             </div>
             <ToggleSwitch v-model="form.strm_enabled" :disabled="!canWrite" />
           </div>

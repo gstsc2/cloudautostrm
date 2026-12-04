@@ -273,9 +273,14 @@ onMounted(() => void loadAll())
     <!-- 1. 磁力搜索源配置（Torznab / 磁力 RSS） -->
     <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2 text-sm font-semibold">
-          <Magnet class="h-4 w-4 text-primary" />
-          磁力搜索源配置（Torznab / 磁力 RSS，全局搜索与自动订阅共用）
+        <div>
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <Magnet class="h-4 w-4 text-primary" />
+            磁力搜索源配置（Torznab / 磁力 RSS，全局搜索与自动订阅共用）
+          </div>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            Torznab 用于对接自建 Prowlarr / Jackett 聚合索引站，磁力 RSS 用于直接订阅公开动漫/影视种子源，配置后可供下方自动订阅与全局搜索使用。
+          </p>
         </div>
         <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
@@ -332,7 +337,12 @@ onMounted(() => void loadAll())
 
     <!-- 2. 磁力搜索订阅列表 -->
     <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
-      <div class="text-sm font-semibold">115 磁力搜索自动订阅（每 30 分钟自动巡检去重提交离线）</div>
+      <div>
+        <div class="text-sm font-semibold">115 磁力搜索自动订阅（每 30 分钟自动巡检去重提交离线）</div>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+          按关键词定期检索已启用的磁力源，通过包含/排除正则与最小体积过滤后自动去重提交 115 离线；建议先点「预演」确认命中结果再正式执行。
+        </p>
+      </div>
       <div class="grid gap-2 sm:grid-cols-4">
         <Input v-model="newSub.name" placeholder="订阅名称（如：新番 4K）" class="text-xs" />
         <Input v-model="newSub.keyword" placeholder="搜索关键词（必填）" class="text-xs" />
@@ -416,9 +426,14 @@ onMounted(() => void loadAll())
     <!-- 3. 115 离线广告文件智能过滤 -->
     <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2 text-sm font-semibold">
-          <Filter class="h-4 w-4 text-amber-500" />
-          115 离线下载广告文件智能过滤（离线完成后、整理入库前自动执行）
+        <div>
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <Filter class="h-4 w-4 text-amber-500" />
+            115 离线下载广告文件智能过滤（离线完成后、整理入库前自动执行）
+          </div>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            自动识别并清理离线包里夹带的博彩宣传视频、网址快捷方式与过小样本文件，仅作用于离线任务目录，绝不误删正常字幕与 NFO。
+          </p>
         </div>
         <div class="flex items-center gap-2 text-xs">
           <span>自动清洗</span>

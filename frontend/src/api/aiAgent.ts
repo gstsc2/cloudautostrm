@@ -167,10 +167,14 @@ export async function deleteAgentSession(sessionId: number) {
   return data
 }
 
-export async function sendAgentChat(sessionId: number, content: string) {
+export async function sendAgentChat(sessionId: number, content: string, images?: string[]) {
+  const payload: { content: string; images?: string[] } = { content }
+  if (images && images.length > 0) {
+    payload.images = images
+  }
   const { data } = await http.post<AgentChatResponse>(
     `/ai-agent/sessions/${sessionId}/chat`,
-    { content },
+    payload,
     { timeout: 180000 },
   )
   return data

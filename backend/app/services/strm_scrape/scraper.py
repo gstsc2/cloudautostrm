@@ -534,7 +534,12 @@ def scrape_items(
                 _PROGRESS["scraped"] = scraped
                 _PROGRESS["skipped"] = skipped
                 _PROGRESS["failed"] = failed
-        db.flush()
+            # v2.41.4: 逐条短事务提交，避免刮削循环中持续持有 SQLite 写锁做 TMDB/海报 HTTP 引发全站 DB_BUSY
+            try:
+                db.commit()
+            except Exception as commit_exc:
+                logger.warning("strm_scrape 单条提交失败，已回滚继续 rel=%s err=%s", row.rel_path, commit_exc)
+                db.rollback()
     finally:
         with _STATE_LOCK:
             _PROGRESS["running"] = False

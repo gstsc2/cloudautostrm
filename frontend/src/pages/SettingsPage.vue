@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
   FileSearch,
-  FolderCog,
+  FolderTree,
   Globe,
   Puzzle,
   Search,
@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
-import MonitorTasksSettingsSection from '@/components/business/settings/system/MonitorTasksSettingsSection.vue'
+import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
 import TransferAndRenameSection from '@/components/business/settings/system/TransferAndRenameSection.vue'
 import Dl302PolicySettingsSection from '@/components/business/settings/system/Dl302PolicySettingsSection.vue'
 import MediaLibrarySettingsSection from '@/components/business/settings/system/MediaLibrarySettingsSection.vue'
@@ -43,10 +43,10 @@ type SearchShortcut = {
 
 const TABS: SettingsTab[] = [
   {
-    key: 'monitor_tasks',
-    label: '目录与监控',
-    icon: markRaw(FolderCog),
-    component: markRaw(MonitorTasksSettingsSection),
+    key: 'category_rules',
+    label: '分类规则',
+    icon: markRaw(FolderTree),
+    component: markRaw(CategoryRulesSection),
   },
   {
     key: 'magic_regex',
@@ -94,27 +94,11 @@ const TABS: SettingsTab[] = [
 
 const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
-    id: 'monitor_tasks',
-    label: '监控目录与整理任务',
-    tabLabel: '目录与监控',
-    section: 'monitor_tasks',
-    keywords: ['目录', '监控', '整理', '存储', '网盘', '路径', '目标库'],
-  },
-  {
-    id: 'monitor_rules',
-    label: '影视分类规则',
-    tabLabel: '目录与监控',
-    section: 'monitor_tasks',
-    sub: 'rules',
-    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', 'category'],
-  },
-  {
-    id: 'monitor_sources',
-    label: '底层监控源管理',
-    tabLabel: '目录与监控',
-    section: 'monitor_tasks',
-    sub: 'sources',
-    keywords: ['监控源', '独立监控源', '轮询', 'source'],
+    id: 'category_rules',
+    label: '影视分类规则（电影 / 剧集二级分流）',
+    tabLabel: '分类规则',
+    section: 'category_rules',
+    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', '二级分类', 'category'],
   },
   {
     id: 'magic_regex',
@@ -269,7 +253,16 @@ const searchQuery = ref('')
 const searchOpen = ref(false)
 
 function redirectMovedSection(value: unknown): boolean {
-  const target = MOVED_SECTIONS[String(value || '')]
+  const key = String(value || '')
+  if (key === 'monitor_tasks') {
+    if (String(route.query.sub || '') === 'rules') {
+      void router.replace({ path: route.path, query: { section: 'category_rules' } })
+      return true
+    }
+    void router.replace('/organize/directories')
+    return true
+  }
+  const target = MOVED_SECTIONS[key]
   if (!target) return false
   void router.replace(target)
   return true
@@ -278,7 +271,7 @@ function redirectMovedSection(value: unknown): boolean {
 function resolveTabKey(value: unknown): string {
   const key = String(value || '')
   if (LEGACY_SECTION_MAP[key]) return LEGACY_SECTION_MAP[key].section
-  return validKeys.has(key) ? key : 'monitor_tasks'
+  return validKeys.has(key) ? key : 'category_rules'
 }
 
 redirectMovedSection(route.query.section)
@@ -332,7 +325,7 @@ const matchedShortcuts = computed(() => {
   <div class="flex h-full flex-col">
     <PageHeader
       title="系统设置"
-      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理目录监控、识别命名、302 播放、媒体库、通知与系统运维"
+      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理分类规则、识别命名、302 播放、媒体库、通知与系统运维"
       :icon="Settings"
     />
 

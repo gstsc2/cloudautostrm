@@ -34,7 +34,8 @@ class AgentSessionCreateIn(BaseModel):
 
 
 class AgentChatIn(BaseModel):
-    content: str = Field(min_length=1, max_length=8000)
+    content: str = Field(default="", max_length=8000)
+    images: list[str] = Field(default_factory=list, max_length=3)
 
 
 class AgentApprovalRejectIn(BaseModel):

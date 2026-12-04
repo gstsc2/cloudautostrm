@@ -19,6 +19,8 @@ export interface SharePreviewContext {
   tmdb_id?: number | null
   tmdb_media_type?: string | null
   account_name?: string | null
+  variety_episode_mode?: string | null
+  variety_extra_policy?: string | null
 }
 
 /** 预览详情弹窗底部直达动作（如：替换主链接 / 添加到备用链接） */
@@ -95,6 +97,7 @@ const page = ref(1)
 const dirStack = ref<{ pdir_fid: string; name: string }[]>([])
 const forcedRoot = ref(false)
 const passcodeInput = ref('')
+const passcodeDirty = ref(false)
 const selectedFids = ref<Set<string>>(new Set())
 
 const selectableFileItems = computed(() =>
@@ -245,6 +248,8 @@ function buildParams(overrides: Record<string, any> = {}) {
     startfid: ctx.startfid || undefined,
     tmdb_id: ctx.tmdb_id ?? undefined,
     tmdb_media_type: ctx.tmdb_media_type || undefined,
+    variety_episode_mode: ctx.variety_episode_mode || undefined,
+    variety_extra_policy: ctx.variety_extra_policy || undefined,
     ...overrides,
   }
 }
@@ -263,7 +268,10 @@ async function loadDir(pdirFid?: string, opts: { emitLoaded?: boolean } = {}) {
     total.value = list.length
     page.value = 1
     const usedCode = passcodeInput.value.trim()
-    if (usedCode) emit('passcode-applied', usedCode)
+    if (usedCode && passcodeDirty.value) {
+      emit('passcode-applied', usedCode)
+      passcodeDirty.value = false
+    }
     if (opts.emitLoaded) emit('loaded', list)
   } catch (e: any) {
     error.value = e?.message || '预览失败'
@@ -326,6 +334,14 @@ function triggerShareAction(key: string) {
 const hasFooterActions = computed(() => Boolean((props.shareActions && props.shareActions.length) || props.showSelectToggle))
 
 watch(
+  () => props.shareurl,
+  () => {
+    passcodeInput.value = ''
+    passcodeDirty.value = false
+  },
+)
+
+watch(
   () => props.visible,
   (val) => {
     if (val) {
@@ -335,7 +351,12 @@ watch(
       dirStack.value = []
       forcedRoot.value = false
       error.value = ''
+      passcodeInput.value = ''
+      passcodeDirty.value = false
       loadDir(undefined, { emitLoaded: true })
+    } else {
+      passcodeInput.value = ''
+      passcodeDirty.value = false
     }
   },
 )
@@ -372,6 +393,7 @@ watch(
           <div class="flex-1" />
           <input
             v-model="passcodeInput"
+            @input="passcodeDirty = true"
             type="text"
             maxlength="32"
             placeholder="访问码（可选）"
@@ -381,6 +403,13 @@ watch(
           <Button v-if="!readonly" size="sm" variant="default" @click="pickCurrentFolder" :disabled="!dirStack.length && !forcedRoot">
             使用当前文件夹
           </Button>
+        </div>
+        <!-- v2.41.4: 未绑定 TMDB 且未设自定义正则时提示为何显示原文件名 -->
+        <div
+          v-if="!hasPattern && !previewContext?.tmdb_id"
+          class="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/8 px-5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+        >
+          <span>💡 当前未绑定 TMDB 且未启用正则预设，预览将显示原文件名；在创建弹窗顶部搜索并绑定 TMDB 后，即可按全站与综艺策略实时预览规范重命名。</span>
         </div>
         <!-- Table Header -->
         <div

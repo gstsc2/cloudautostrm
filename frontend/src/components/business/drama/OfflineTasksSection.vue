@@ -203,10 +203,15 @@ onMounted(() => {
     <!-- 创建离线磁力任务表单 -->
     <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-xs space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <Magnet class="h-4.5 w-4.5 text-amber-500" />
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">新建 115 离线下载任务</h3>
-          <Badge variant="outline" class="text-[11px]">支持磁力与 HTTP(S)/ed2k/FTP 直链 · 每 5 分钟自动轮询</Badge>
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Magnet class="h-4.5 w-4.5 text-amber-500" />
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">新建 115 离线下载任务</h3>
+            <Badge variant="outline" class="text-[11px]">支持磁力与 HTTP(S)/ed2k/FTP 直链 · 每 5 分钟自动轮询</Badge>
+          </div>
+          <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+            提交至 115 云端离线后每 5 分钟自动查询进度；若保存目录已配置监控整理任务，下载完成将自动唤醒识别入库并清理广告小文件。
+          </p>
         </div>
         <Button size="sm" variant="outline" :disabled="polling || loading" @click="handlePollAll">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="polling ? 'animate-spin' : ''" />

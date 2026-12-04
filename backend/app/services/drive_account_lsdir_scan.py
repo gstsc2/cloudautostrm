@@ -80,6 +80,49 @@ def _with_lock_retry(fn, *, attempts: int = 4, base_delay: float = 0.4):
 
 _running_accounts: set[int] = set()
 _running_accounts_lock = threading.Lock()
+# v2.42.0: 追剧后定向缓存刷新遇忙不丢弃，暂存队列待当前扫描完成后自动补刷
+_pending_targeted_scans: dict[int, list[dict[str, Any]]] = {}
+
+
+def _drain_pending_targeted_scan(account_id: int) -> bool:
+    """扫描结束后若该账号有遇忙排队的定向刷新，立即拉起下一批补刷。"""
+    account_key = int(account_id)
+    next_job: dict[str, Any] | None = None
+    with _running_accounts_lock:
+        if account_key in _running_accounts:
+            return False
+        q = _pending_targeted_scans.get(account_key)
+        if not q:
+            return False
+        next_job = q.pop(0)
+        if not q:
+            _pending_targeted_scans.pop(account_key, None)
+        _running_accounts.add(account_key)
+
+    if next_job is None:
+        return False
+    refresh_status.mark_queued(
+        account_key,
+        kind=refresh_status.KIND_TARGETED,
+        source=str(next_job.get("source") or "queued_drain"),
+        savepath=str(next_job.get("savepath") or "/"),
+        target_dirs=len(next_job.get("relative_dir_paths") or []),
+    )
+    threading.Thread(
+        target=_scan_drive_account_targeted_worker,
+        args=(
+            account_key,
+            str(next_job.get("source") or "queued_drain"),
+            str(next_job.get("savepath") or "/"),
+            list(next_job.get("relative_dir_paths") or []),
+            bool(next_job.get("recursive_savepath")),
+            bool(next_job.get("allow_static_path_rescan")),
+            bool(next_job.get("include_static_base")),
+        ),
+        name=f"drive-account-lsdir-targeted-drain-{account_key}",
+        daemon=True,
+    ).start()
+    return True
 _last_request_at: dict[int, float] = {}
 _last_request_lock = threading.Lock()
 
@@ -518,13 +561,37 @@ def trigger_drive_account_lsdir_targeted_scan(
 
     with _running_accounts_lock:
         if account_key in _running_accounts:
+            queue_list = _pending_targeted_scans.setdefault(account_key, [])
+            rel_tuple = tuple(sorted(str(x or "") for x in (relative_dir_paths or [])))
+            dedup = (normalized_savepath, rel_tuple, bool(recursive_savepath))
+            already = any(
+                (
+                    item.get("savepath"),
+                    tuple(sorted(item.get("relative_dir_paths") or [])),
+                    bool(item.get("recursive_savepath")),
+                )
+                == dedup
+                for item in queue_list
+            )
+            if not already and len(queue_list) < 16:
+                queue_list.append(
+                    {
+                        "savepath": normalized_savepath,
+                        "relative_dir_paths": [str(item or "") for item in (relative_dir_paths or [])],
+                        "source": str(source or ""),
+                        "recursive_savepath": bool(recursive_savepath),
+                        "allow_static_path_rescan": bool(allow_static_path_rescan),
+                        "include_static_base": bool(include_static_base),
+                    }
+                )
             logger.info(
-                "drive account lsdir targeted scan skipped: already running account_id=%s source=%s savepath=%s",
+                "drive account lsdir targeted scan queued behind active scan account_id=%s source=%s savepath=%s pending=%s",
                 account_key,
                 source,
                 normalized_savepath,
+                len(queue_list),
             )
-            return False
+            return True
         _running_accounts.add(account_key)
 
     refresh_status.mark_queued(
@@ -938,6 +1005,7 @@ def refresh_drive_account_lsdir_paths(
             error=scan_error,
             started_at=started_at,
         )
+        _drain_pending_targeted_scan(account_key)
         logger.info(
             "drive account lsdir sync targeted scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s target_paths=%s",
             account_key,
@@ -1286,6 +1354,7 @@ def _scan_drive_account_worker(account_id: int, source: str) -> None:
             error=scan_error,
             started_at=started_at,
         )
+        _drain_pending_targeted_scan(int(account_id))
         logger.info(
             "drive account lsdir scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s",
             account_id,
@@ -1432,6 +1501,7 @@ def _scan_drive_account_targeted_worker(
             error=scan_error,
             started_at=started_at,
         )
+        _drain_pending_targeted_scan(int(account_id))
         logger.info(
             "drive account lsdir targeted scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s target_paths=%s",
             account_id,

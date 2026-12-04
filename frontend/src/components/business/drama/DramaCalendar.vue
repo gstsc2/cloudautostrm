@@ -571,6 +571,9 @@ const totalShows = computed(() => schedules.value.length)
           · {{ viewMode === 'week' ? weekLabel : monthTitle }} · 在追 {{ totalShows }} 部
         </span>
       </div>
+      <p class="w-full text-xs text-[hsl(var(--muted-foreground))]">
+        按 TMDB 首播与更新日自动排布当前已启用的追剧任务，点击具体剧目可快速查看进度或触发一次转存。
+      </p>
 
       <div class="flex items-center gap-2">
         <!-- Apple Segmented View Switch -->

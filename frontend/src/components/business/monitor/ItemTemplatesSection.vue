@@ -319,7 +319,6 @@ onMounted(() => {
                     <th class="px-2.5 py-2">追剧ID</th>
                     <th class="px-2.5 py-2">源ID</th>
                     <th class="px-2.5 py-2">整理ID</th>
-                    <th class="px-2.5 py-2">工作流ID / Cron</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -329,10 +328,6 @@ onMounted(() => {
                     <td class="px-2.5 py-1.5 font-mono">{{ c.task_id ?? '—' }}</td>
                     <td class="px-2.5 py-1.5 font-mono">{{ c.source_id ?? '—' }}</td>
                     <td class="px-2.5 py-1.5 font-mono">{{ c.organize_task_id ?? '—' }}</td>
-                    <td class="px-2.5 py-1.5 font-mono">
-                      {{ c.workflow_id ?? '—' }}
-                      <span v-if="c.crontab" class="ml-1 text-[hsl(var(--muted-foreground))]">({{ c.crontab }})</span>
-                    </td>
                   </tr>
                 </tbody>
               </table>

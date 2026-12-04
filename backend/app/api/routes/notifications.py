@@ -7,7 +7,7 @@ import secrets
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -324,6 +324,8 @@ class NotificationTemplatesUpdateIn(BaseModel):
     quiet_start: str = Field(default="23:00", max_length=16)
     quiet_end: str = Field(default="07:00", max_length=16)
     aggregate_window_s: int = Field(default=0, ge=0, le=3600)
+    daily_digest_enabled: bool = True
+    daily_digest_time: str = Field(default="21:30", max_length=16)
     events: dict[str, dict[str, object]] = Field(default_factory=dict)
 
 
@@ -378,7 +380,7 @@ def put_notification_templates(
     for ev_key, ev_val in events.items():
         if not isinstance(ev_val, dict):
             continue
-        for field_name in ("title", "content"):
+        for field_name in ("title", "body", "content"):
             tpl_str = str(ev_val.get(field_name) or "")
             unknown_vars = find_unknown_template_vars(tpl_str)
             if unknown_vars:
@@ -401,4 +403,82 @@ def put_notification_templates(
         success=True,
     )
     db.commit()
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        task_scheduler_manager.apply_daily_digest_job(data)
+    except Exception as sched_exc:
+        logger.debug("热重载每日订阅日报调度跳过: %s", sched_exc)
     return {**data, "warnings": warnings}
+
+
+@router.post("/templates/reset", dependencies=[Depends(require_permissions(NOTIFY_WRITE))])
+def post_reset_notification_templates(
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.41.4: 一键恢复全部事件为最新富文本默认模板（保留夜间免打扰与每日日报开关时间）。"""
+    current_cfg = load_notify_templates(db)
+    reset_data = json.loads(json.dumps(_DEFAULT_NOTIFY_TEMPLATES, ensure_ascii=False))
+    for k in (
+        "quiet_hours_enabled",
+        "quiet_start",
+        "quiet_end",
+        "aggregate_window_s",
+        "daily_digest_enabled",
+        "daily_digest_time",
+    ):
+        if k in current_cfg:
+            reset_data[k] = current_cfg[k]
+    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == _NOTIFY_TEMPLATES_KEY)).scalars().first()
+    serialized = json.dumps(reset_data, ensure_ascii=False)
+    if row is None:
+        row = SystemConfig(config_key=_NOTIFY_TEMPLATES_KEY, config_json=serialized)
+        db.add(row)
+    else:
+        row.config_json = serialized
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="notify.templates.reset",
+        target_type="system_config",
+        target_id=_NOTIFY_TEMPLATES_KEY,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return reset_data
+
+
+@router.post("/daily-digest/send", dependencies=[Depends(require_permissions(NOTIFY_WRITE))])
+def post_send_daily_subscription_digest(
+    request: Request,
+    preview_only: bool = Query(False),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.41.4: 手动预览或立即推送今日订阅与入库汇总日报。"""
+    from app.services.notifications.daily_digest import (
+        build_daily_subscription_digest,
+        send_daily_subscription_digest,
+    )
+
+    if preview_only:
+        title, body, stats = build_daily_subscription_digest(db)
+        return {"ok": True, "preview": True, "title": title, "body": body, "stats": stats}
+    res = send_daily_subscription_digest(db, trigger="manual", force=True)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="notify.daily_digest.send",
+        target_type="notification",
+        target_id="daily_subscription_digest",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=f"sent={res.get('sent', 0)}/{res.get('total_channels', 0)}",
+    )
+    db.commit()
+    return res

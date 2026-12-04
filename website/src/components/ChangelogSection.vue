@@ -6,6 +6,52 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.41.7',
+    tag: '彻底移除工作流编排前后端全栈 · 幂等迁移清表 · 吞错基线收紧至 160',
+    title: '彻底移除工作流编排前后端全栈 + Alembic 幂等迁移清理 4 张表 + 吞错基线收紧至 160（OpenAPI 437 路由）',
+    highlights: [
+      '删除 workflows 全栈路由/模型/引擎/锁及全仓 12 处旁路引用（包含 2 个冗余 AI 工具），静默吞错基线由 174 永久收紧至 160（减少 14 处）',
+      '新增单一 Alembic head 20260913_drop_workflows_tables（幂等清理 workflows/workflow_runs/workflow_run_steps/workflow_task_locks 4 张表并支持完整 downgrade）',
+      '更新 OnboardingTour.vue 新手引导与 OpenAPI 类型 api.gen.ts（437 paths）',
+    ],
+  },
+  {
+    version: 'v2.41.6',
+    tag: '「监控与整理目录」迁入顶栏「整理」·「分类规则」置入系统设置首位',
+    title: '下线工作流编排前端入口 + 新增 OrganizeDirectoriesPage（/organize/directories）+ 系统设置首位升级为「分类规则」（零新迁移）',
+    highlights: [
+      '下线 WorkflowsPage.vue 并保持 3/3/3/3 导航对称，/workflows 自动重定向至 /organize/directories；原系统设置「目录与监控」迁入顶栏「整理 → 监控与整理目录」',
+      'SettingsPage 首位直接展示「分类规则」（section=category_rules），旧书签 /settings?section=monitor_tasks 自动分流跳转',
+    ],
+  },
+  {
+    version: 'v2.41.5',
+    tag: 'STRM 必选总开关引导 · 追剧左下角执行日志 · 综艺进度条 · 单一命名入口',
+    title: 'STRM 必选总开关跨页联动提醒 + 追剧卡片左下角执行日志弹窗 + 综艺槽位/日期人性化展示 + 追剧命名入口合并（零新迁移）',
+    highlights: [
+      'Dl302Section「STRM 开关与配置」新增未开启横幅与「一键开启 STRM」，DriveAccounts/MonitorTasks 同步增加跨页提醒；CreateTaskSheet 收敛为唯一「命名方式」主下拉框',
+      '新增 GET /api/tasks/{task_id}/executions 与 TaskExecutionLogDialog.vue，追剧卡片与列表左下角点击即可查看最近 20 次时间线、逐文件明细与步骤日志；formatEpisode() 人性化展示 MMDDXX/YYYYMMDD 综艺期号',
+    ],
+  },
+  {
+    version: 'v2.41.4',
+    tag: 'P0 防截断/防误删 · 移动 139 60s 假卡死根治 · 通知日报 · Season 00 反查',
+    title: 'P0 稳定性/防误删全闭环 + 移动云盘 60 秒假卡死根治 + 通知全链路与每日订阅日报 + 特别篇 Season 00 反查 TMDB + 19 处前端说明补齐（零新迁移）',
+    highlights: [
+      'OperationLog.detail_json 改结构化二分裁剪防 500；cloud139_adapter.py 转存前快照目录彻底根治 60s 假卡死；刮削与 TMDB 锁接入短事务/重试消除 database is locked',
+      'dl302_strm/applier/organize_records 补齐跨账号/空缓存防误删与支持移动前置校验；接通 sub_added/sub_completed 与每日 21:30 订阅日报；Season 00 三级反查 TMDB 官方剧集表并补齐全站 19 处说明',
+    ],
+  },
+  {
+    version: 'v2.41.3',
+    tag: 'P0 SQLite 写锁根治 · 账号默认转存/媒体库目录 · AI 多模态看图 · 提取码隔离',
+    title: 'P0 监控整理 SQLite 写锁根治 + 网盘账号独立默认转存/媒体库目录 + 追剧提取码隔离与双胶囊路径推荐 + AI 助手多模态上传图片（零新迁移）',
+    highlights: [
+      'monitor_organize/runner.py 全面切换短事务提交（写锁降至 <5ms），/api/auth/login|refresh 接入 with_db_retry，根治批量整理触发 503 DB_BUSY',
+      'DriveAccount 新增 default_transfer_dir 与 default_library_root；追剧弹窗彻底隔离提取码并改「落转存目录 / 直达媒体库」双胶囊推荐；AI 助手支持拖拽/粘贴截图多模态识片',
+    ],
+  },
+  {
     version: 'v2.41.2',
     tag: '手动整理目的路径严格同账号隔离 · 云盘防误填本地路径护栏',
     title: '手动整理目的路径严格同账号隔离 + 云盘防误填本地/宿主机路径双向护栏热更（零新迁移）',
@@ -478,7 +524,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.41.2）
+                更新记录（最新 v2.41.7）
               </h2>
             </div>
             <button

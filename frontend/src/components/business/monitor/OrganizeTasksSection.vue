@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { BookmarkPlus, ChevronDown, ChevronUp, Copy, FolderOpen, History, ListChecks, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
-
-import { createItemTemplate } from '@/api/opsCenter'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { ChevronDown, ChevronUp, Copy, FolderOpen, History, ListChecks, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
 
 import {
   applyOrganizeTask,
@@ -379,6 +377,32 @@ async function loadTasks() {
   }
 }
 
+function getAccountDefaultDirs(accountName: string): { transferDir: string; libraryRoot: string } {
+  const clean = String(accountName || '').trim()
+  if (!clean) return { transferDir: '', libraryRoot: '' }
+  const acc = (driveAccounts.value || []).find((a) => a.name === clean)
+  const cfg = (acc?.config || {}) as Record<string, any>
+  return {
+    transferDir: String(cfg.default_transfer_dir || '').trim(),
+    libraryRoot: String(cfg.default_library_root || '').trim(),
+  }
+}
+
+watch(
+  () => taskDialog.sourceForm.account_name,
+  (nextAcc, prevAcc) => {
+    if (!taskDialog.visible || taskDialog.isEdit || taskDialog.sourceForm.source_type === 'local') return
+    const prevDefaults = getAccountDefaultDirs(prevAcc || '')
+    const nextDefaults = getAccountDefaultDirs(nextAcc || '')
+    if ((!taskDialog.sourceForm.dir_path || taskDialog.sourceForm.dir_path === prevDefaults.transferDir) && nextDefaults.transferDir) {
+      taskDialog.sourceForm.dir_path = nextDefaults.transferDir
+    }
+    if ((!taskDialog.form.target_root || taskDialog.form.target_root === prevDefaults.libraryRoot) && nextDefaults.libraryRoot) {
+      taskDialog.form.target_root = nextDefaults.libraryRoot
+    }
+  },
+)
+
 function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.isEdit = Boolean(row)
   taskDialog.id = row?.id || 0
@@ -390,9 +414,12 @@ function openTaskDialog(row?: OrganizeTaskItem) {
       : boundSource?.source_type === 'offline'
         ? 'offline'
         : 'account'
-  taskDialog.sourceForm.account_name =
-    boundSource?.account_name || (row ? '' : String(availableDriveAccounts.value[0]?.name || ''))
-  taskDialog.sourceForm.dir_path = boundSource?.dir_path || ''
+  const initAccName = boundSource?.account_name || (row ? '' : String(availableDriveAccounts.value[0]?.name || ''))
+  const accDefaults = !row && taskDialog.sourceForm.source_type !== 'local'
+    ? getAccountDefaultDirs(initAccName)
+    : { transferDir: '', libraryRoot: '' }
+  taskDialog.sourceForm.account_name = initAccName
+  taskDialog.sourceForm.dir_path = boundSource?.dir_path || accDefaults.transferDir || ''
   taskDialog.sourceForm.recursive = boundSource ? Boolean(boundSource.recursive) : true
   taskDialog.sourceForm.poll_seconds = boundSource ? Number(boundSource.poll_seconds) : 600
   taskDialog.sourceForm.settle_scans = boundSource ? Number(boundSource.settle_scans ?? 0) : 0
@@ -400,7 +427,7 @@ function openTaskDialog(row?: OrganizeTaskItem) {
 
   taskDialog.form.name = row?.name || ''
   taskDialog.form.source_id = row?.source_id ?? (sources.value[0]?.id ?? null)
-  taskDialog.form.target_root = row?.target_root || ''
+  taskDialog.form.target_root = row?.target_root || accDefaults.libraryRoot || ''
   taskDialog.form.mode = row?.mode === 'apply' ? 'apply' : 'dry_run'
   taskDialog.form.conflict_policy = (row?.conflict_policy as 'skip' | 'replace' | 'coexist' | 'redundant') || 'skip'
   const rc = row?.redundant_config || {}
@@ -577,15 +604,6 @@ async function handleCloneTask(row: OrganizeTaskItem) {
   }
 }
 
-async function handleSaveOrganizeTemplate(row: OrganizeTaskItem) {
-  try {
-    const tpl = await createItemTemplate({ from_organize_task_id: row.id })
-    toast.success(`已另存为套装模板「${tpl.name}」`, { description: '可在「任务模板」页签一键新建 N 份' })
-  } catch (error) {
-    toast.error(extractErrorMessage(error, '另存为模板失败'))
-  }
-}
-
 // v2.39.13: MP v2 图 2 风格多列可折叠目录卡片展开态集合（默认前 2 张展开，其余折叠）
 const expandedCardIds = ref<Set<number>>(new Set())
 function isCardExpanded(id: number, idx: number): boolean {
@@ -707,8 +725,11 @@ function openCreateWithPreset(preset: {
   taskDialog.sourceForm.source_type = preset.source_type
   if (preset.source_type === 'local') {
     taskDialog.sourceForm.account_name = ''
+    taskDialog.form.target_root = ''
   } else if (preset.account_name) {
     taskDialog.sourceForm.account_name = preset.account_name
+    const d = getAccountDefaultDirs(preset.account_name)
+    if (d.libraryRoot) taskDialog.form.target_root = d.libraryRoot
   }
   taskDialog.sourceForm.dir_path = preset.dir_path || '/'
   if (!taskDialog.form.name && preset.name) {
@@ -937,15 +958,6 @@ defineExpose({
               @click="handleCloneTask(row)"
             >
               <Copy class="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-              title="另存为模板"
-              :disabled="!canWrite"
-              @click="handleSaveOrganizeTemplate(row)"
-            >
-              <BookmarkPlus class="h-3.5 w-3.5" />
             </button>
             <button
               type="button"

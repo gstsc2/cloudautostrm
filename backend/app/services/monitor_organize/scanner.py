@@ -304,6 +304,14 @@ def walk_local_videos(
     for current, dirnames, filenames in os.walk(root):
         if not recursive:
             dirnames[:] = []
+        else:
+            # v2.41.4: 对齐云盘 walk_videos 原盘保护 —— 若当前目录含 BDMV / VIDEO_TS，整棵跳过防拆散 m2ts/vob
+            lower_dirs = {str(d).strip().lower() for d in dirnames if str(d).strip()}
+            if lower_dirs & {"bdmv", "video_ts"}:
+                logger.info("本地扫描检测到蓝光/DVD 原盘目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", current)
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames if str(d).strip().lower() not in BLURAY_DVD_DISC_DIRS]
         dirnames.sort()
         dirs_scanned += 1
         if dirs_scanned > limit_dirs:

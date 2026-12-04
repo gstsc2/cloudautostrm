@@ -59,7 +59,9 @@ const tocGroups: TocGroup[] = [
     label: '整理与媒体库健康',
     emoji: '🧹',
     children: [
-      { id: 'monitor-classify', label: '监控分类规则与库内重整' },
+      { id: 'identify-words', label: '片名纠正（5 种规则用法）' },
+      { id: 'file-manager-organize', label: '目录浏览、一键整理/刮削与回滚' },
+      { id: 'monitor-classify', label: '监控目录与分类规则' },
       { id: 'library-health', label: '媒体库健康分档巡检与 Emby 对账' },
     ],
   },
@@ -786,18 +788,52 @@ const cronExamples = [
           <div class="h-px flex-1 bg-[hsl(var(--border))]" />
         </div>
 
+        <section id="identify-words" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🏷️ 片名纠正（5 种规则怎么选，全站追剧与整理共享）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('identify-words')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <p class="mb-3 text-sm text-[hsl(var(--muted-foreground))]">
+            在「系统设置 → 识别与命名中心 → 片名纠正」中配置，同时作用于父目录与文件名，追剧转存、监控整理与手动整理全站共享（命中后自动跳过 AI 兜底，省 Token）。
+          </p>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">屏蔽词</strong>：直接删除文件名/目录里的广告、水印与推广字样（如 <code class="rounded bg-[hsl(var(--muted))] px-1">抢鲜版</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">无水印</code>）。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">片名替换（左填错词 → 右填正名）</strong>：用于把谐音防和谐目录或简称替换为官方标准中文片名，例如左栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">厚毁/油期-</code>、右栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">后会友期</code>；注意右栏留空会直接删掉原词。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">正则替换</strong>：批量清洗带规律的前后缀，如左栏 <code class="rounded bg-[hsl(var(--muted))] px-1">【[^】]{1,40}】</code>、右栏留空即可清空所有中文方括号推广前缀。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">直绑 TMDB</strong>：同名撞车或顽固错配时，输入命中关键词并点「搜片」回填 TMDB ID（可选锁定季号），命中即 100% 秒认不走搜索与 AI。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">集号偏移</strong>：长篇番剧跨季用绝对集号（如第 13 集实际为 S02E01）时，填片名关键词与偏移量 <code class="rounded bg-[hsl(var(--muted))] px-1">-12</code> 自动校准。</li>
+          </ul>
+        </section>
+
+        <section id="file-manager-organize" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            📂 目录浏览、文件夹一键整理 / 刮削与一键回滚
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('file-manager-organize')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
+            <li><strong class="text-[hsl(var(--foreground))]">直接针对文件夹一键整理</strong>：在「文件管理 → 目录浏览与整理」中，点击任意云盘或本地文件夹行右侧的 <strong>「整理」</strong>（或底部多选批量整理），系统会零风控自动递归展开子目录内的视频文件并预览重命名与归档路径。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">目标库严格同账号绑定 + 可视化选目录</strong>：抽屉内「目的路径」优先列出当前网盘账号自身配置的「默认媒体库根目录 / 默认转存目录」及同账号监控目标库，支持点「选目录」零风控树状点选，且严格禁止跨账号串台或误填本地盘符路径。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">单次自定义模板与综艺编集覆写</strong>：每次手动整理均可临时覆写命名模板（跟随全局 / 标准 / MP 多版本保留 HDR·DV / 魔法正则 / 自定义）与综艺编集策略（<code class="rounded bg-[hsl(var(--muted))] px-1">date_seq</code> 按发布时间连续独立编集、<code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> Emby 4 位槽位、<code class="rounded bg-[hsl(var(--muted))] px-1">keep_name</code> 仅移目录保原名）。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">一键刮削（MP v2 风格）</strong>：点击文件夹行 <strong>「刮削」</strong> 可直接搜索绑定 TMDB ID，一键为云盘对应 STRM 目录或本地媒体目录写入 <code class="rounded bg-[hsl(var(--muted))] px-1">tvshow.nfo</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">movie.nfo</code> 与海报。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">异步进度条与整理历史 / 一键回滚</strong>：超过 15 个文件自动切后台异步执行并顶部实时显示进度条与「停止」按钮；点击右上角 <strong>「整理历史 / 回滚」</strong> 可查看云盘与本地每批整理记录并一键还原原文件名与原目录（同步联动刷新 STRM）。</li>
+          </ul>
+        </section>
+
         <section id="monitor-classify" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🗂️ 默认分类规则与库内重整
+            🗂️ 监控与整理目录 &amp; 默认分类规则
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('monitor-classify')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理任务</strong>管「增量新文件」（持续监控源目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>库内重整</strong>管「已入库老目录」（修复命名混乱、同剧分家、指定文件夹重命名/移动/定向重刮削，或存量综艺一键槽位重编）；<strong>媒体库与刮削 → NFO 刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">计划校对（原整理看板）与「任务模板」vs「工作流」</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先在「整理任务」点「生成计划」，再到<strong>「计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后回「整理任务」点「执行」。<strong>「工作流」</strong>是会定时/触发自动串联执行的流水线，而「规则与工具 → <strong>任务模板</strong>」只是一份静态配置蓝图（本身不运行），用于套用官方 5 套配置或批量复制 1~20 份同类任务。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削 → NFO 刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">计划校对与原生联动</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先点「生成计划」，再到<strong>「整理记录 / 计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后执行落盘；常规「追剧转存 → 整理 → STRM → NFO → 刷库 → 通知」均由系统原生主链路自动完成。</li>
             <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">库内重整与路径先验解锁</strong>：支持先「生成预览差异」再后台分批应用，内置单任务并发控制与频控退避、实时进度轮询及一键回滚；针对历史落入「未分类」目录的作品，勾选忽略路径先验（<code class="rounded bg-[hsl(var(--muted))] px-1">ignore_path_prior</code>）即可按 TMDB 重新归入正确分类。</li>
           </ul>
         </section>
 

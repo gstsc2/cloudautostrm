@@ -2,7 +2,9 @@
 import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone } from 'lucide-vue-next'
+import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, ChevronRight, Loader2 } from 'lucide-vue-next'
+import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
+import type { StorageEntryItem } from '@/types/organizeHub'
 import {
   fetchCloud189Families,
   fetchDriveAccountReferences,
@@ -61,11 +63,107 @@ const state = reactive({
   is_default: false,
   priority: 100,
   dl2_weight: 100,
+  default_transfer_dir: '',
+  default_library_root: '',
   capacity_warning_threshold: 85,
   step: 'pick' as 'pick' | 'config',
   driveKeyword: '',
 })
 const renameRefsHint = ref('')
+
+// v2.41.3: 账号默认业务目录可视化点选器（编辑态直接零风控浏览本账号目录树）
+const dirPicker = reactive({
+  open: false,
+  targetField: 'default_transfer_dir' as 'default_transfer_dir' | 'default_library_root',
+  loading: false,
+  error: '',
+  sourceKey: '',
+  currentPath: '/',
+  items: [] as StorageEntryItem[],
+  fromCache: false,
+})
+
+const dirPickerBreadcrumbs = computed(() => {
+  const cur = String(dirPicker.currentPath || '/').trim() || '/'
+  if (cur === '/') return [{ name: '根目录', path: '/' }]
+  const segs = cur.split('/').filter(Boolean)
+  const out = [{ name: '根目录', path: '/' }]
+  let acc = ''
+  for (const s of segs) {
+    acc += `/${s}`
+    out.push({ name: s, path: acc })
+  }
+  return out
+})
+
+async function loadDirPickerPath(path: string, refresh = false) {
+  if (!dirPicker.sourceKey) return
+  dirPicker.loading = true
+  dirPicker.error = ''
+  try {
+    const res = await browseStorageDir({
+      source_key: dirPicker.sourceKey,
+      path: path || '/',
+      refresh,
+    })
+    dirPicker.currentPath = res.path || path || '/'
+    dirPicker.items = (res.items || []).filter((it) => it.is_dir)
+    dirPicker.fromCache = Boolean(res.from_cache)
+  } catch (e: any) {
+    if (path && path !== '/') {
+      try {
+        const rootRes = await browseStorageDir({ source_key: dirPicker.sourceKey, path: '/', refresh: false })
+        dirPicker.currentPath = rootRes.path || '/'
+        dirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
+        dirPicker.fromCache = Boolean(rootRes.from_cache)
+        dirPicker.error = `原目录「${path}」不存在，已回退到根目录`
+        return
+      } catch {
+        // fall through to show error
+      }
+    }
+    dirPicker.error = extractErrorMessage(e, '读取云盘目录失败')
+    dirPicker.items = []
+  } finally {
+    dirPicker.loading = false
+  }
+}
+
+async function openDirPicker(field: 'default_transfer_dir' | 'default_library_root') {
+  if (!props.editAccount?.id) {
+    toast.info('新建账号请先保存登录后再使用目录树点选，现在可直接手动输入路径（如 /转存目录）')
+    return
+  }
+  dirPicker.targetField = field
+  dirPicker.open = true
+  dirPicker.loading = true
+  dirPicker.error = ''
+  dirPicker.items = []
+  try {
+    const sources = await fetchStorageSources()
+    const matched = sources.find(
+      (s) => s.storage_kind === 'cloud' && (s.account_id === props.editAccount?.id || s.account_name === props.editAccount?.name),
+    )
+    if (!matched) {
+      dirPicker.sourceKey = ''
+      dirPicker.error = '未找到该账号的存储源，请确认账号已启用并成功探测登录'
+      dirPicker.loading = false
+      return
+    }
+    dirPicker.sourceKey = matched.source_key
+    const initialPath = String(state[field] || '/').trim() || '/'
+    await loadDirPickerPath(initialPath, false)
+  } catch (e) {
+    dirPicker.error = extractErrorMessage(e, '加载账号存储源失败')
+    dirPicker.loading = false
+  }
+}
+
+function confirmDirPicker(chosen?: string) {
+  const val = String(chosen || dirPicker.currentPath || '/').trim()
+  state[dirPicker.targetField] = val === '/' ? '/' : val.replace(/\/+$/, '')
+  dirPicker.open = false
+}
 
 const filteredDriveTypes = computed(() => {
   const kw = state.driveKeyword.trim().toLowerCase()
@@ -567,6 +665,8 @@ function syncState() {
     const rawW = loadedConfig.dl2_weight
     const parsedW = rawW === undefined || rawW === null || rawW === '' ? 100 : Number(rawW)
     state.dl2_weight = Number.isFinite(parsedW) ? Math.max(0, Math.min(100, Math.round(parsedW))) : 100
+    state.default_transfer_dir = String(loadedConfig.default_transfer_dir || '').trim()
+    state.default_library_root = String(loadedConfig.default_library_root || '').trim()
     state.capacity_warning_threshold = props.editAccount.capacity_warning_threshold || 85
     return
   }
@@ -578,6 +678,8 @@ function syncState() {
   state.is_default = false
   state.priority = 100
   state.dl2_weight = 100
+  state.default_transfer_dir = ''
+  state.default_library_root = ''
   state.capacity_warning_threshold = 85
 }
 
@@ -663,6 +765,8 @@ function handleSubmit() {
   const dl2Weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 100
   const submitConfig = cloneConfig(state.configData)
   submitConfig.dl2_weight = dl2Weight
+  submitConfig.default_transfer_dir = String(state.default_transfer_dir || '').trim()
+  submitConfig.default_library_root = String(state.default_library_root || '').trim()
   for (const k of MULTI_ROOT_PATH_KEYS) {
     if (k in submitConfig) {
       submitConfig[k] = parseMultiRootForSubmit(submitConfig[k])
@@ -875,6 +979,67 @@ function handleSubmit() {
                   />
                   设为同网盘默认
                 </label>
+              </div>
+            </div>
+
+            <!-- v2.41.3: 默认业务目录（彻底解耦对监控任务的依赖，全站追剧/手动整理/新建监控统一复用） -->
+            <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.2)] p-4">
+              <div>
+                <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">默认业务目录（选填 · 全站复用）</h4>
+                <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+                  一次配置后，追剧保存路径推荐、文件管理「手动整理」目标库下拉、新建监控整理任务均优先自动使用此处目录，不再依赖是否建过监控任务。
+                </p>
+              </div>
+              <div class="grid gap-4 sm:grid-cols-2">
+                <div class="space-y-1.5">
+                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认转存目录</label>
+                  <div class="flex items-center gap-1.5">
+                    <Input
+                      v-model="state.default_transfer_dir"
+                      placeholder="例如：/转存目录"
+                      class="h-9 text-xs font-mono"
+                    />
+                    <Button
+                      v-if="isEditing"
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-9 shrink-0 px-2.5 text-xs"
+                      @click="openDirPicker('default_transfer_dir')"
+                    >
+                      <FolderOpen class="mr-1 h-3.5 w-3.5" />
+                      选目录
+                    </Button>
+                  </div>
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    新建追剧任务默认落此目录下（如 <code>/转存目录/剧名 (年份)</code>），便于交给监控整理。
+                  </p>
+                </div>
+
+                <div class="space-y-1.5">
+                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认媒体库根目录</label>
+                  <div class="flex items-center gap-1.5">
+                    <Input
+                      v-model="state.default_library_root"
+                      placeholder="例如：/媒体库 或 /影视"
+                      class="h-9 text-xs font-mono"
+                    />
+                    <Button
+                      v-if="isEditing"
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-9 shrink-0 px-2.5 text-xs"
+                      @click="openDirPicker('default_library_root')"
+                    >
+                      <FolderOpen class="mr-1 h-3.5 w-3.5" />
+                      选目录
+                    </Button>
+                  </div>
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    手动整理目标库下拉预设与追剧「直达媒体库」胶囊直接读取此目录。
+                  </p>
+                </div>
               </div>
             </div>
 
@@ -1219,6 +1384,93 @@ function handleSubmit() {
         </div>
       </div>
     </Transition>
+
+    <!-- v2.41.3: 账号默认目录可视化点选弹窗（严格限定在当前账号内） -->
+    <div
+      v-if="dirPicker.open"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      @click.self="dirPicker.open = false"
+    >
+      <div class="flex max-h-[76vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+        <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
+          <div class="flex items-center gap-2 min-w-0">
+            <FolderOpen class="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
+            <h4 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
+              选择{{ dirPicker.targetField === 'default_transfer_dir' ? '默认转存目录' : '默认媒体库根目录' }}
+            </h4>
+            <span v-if="dirPicker.sourceKey" class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+              {{ dirPicker.fromCache ? '缓存 0 风控' : '实时' }}
+            </span>
+          </div>
+          <div class="flex items-center gap-1">
+            <Button
+              v-if="dirPicker.sourceKey"
+              type="button"
+              size="sm"
+              variant="ghost"
+              class="h-7 px-2 text-xs"
+              :disabled="dirPicker.loading"
+              @click="loadDirPickerPath(dirPicker.currentPath, true)"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': dirPicker.loading }" />
+            </Button>
+            <Button type="button" size="sm" variant="ghost" class="h-7 w-7 p-0" @click="dirPicker.open = false">
+              <X class="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/.25)] px-4 py-2 text-xs">
+          <template v-for="(bc, idx) in dirPickerBreadcrumbs" :key="bc.path">
+            <ChevronRight v-if="idx > 0" class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 hover:bg-[hsl(var(--accent))] cursor-pointer"
+              :class="idx === dirPickerBreadcrumbs.length - 1 ? 'font-semibold text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))]'"
+              @click="loadDirPickerPath(bc.path, false)"
+            >
+              {{ bc.name }}
+            </button>
+          </template>
+        </div>
+
+        <div class="flex-1 overflow-y-auto px-4 py-3 space-y-1.5">
+          <div v-if="dirPicker.error" class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {{ dirPicker.error }}
+          </div>
+          <div v-if="dirPicker.loading" class="flex items-center justify-center py-8 text-xs text-[hsl(var(--muted-foreground))]">
+            <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+            读取目录中…
+          </div>
+          <div v-else-if="!dirPicker.items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
+            当前目录下暂无子文件夹，可直接点下方「使用当前目录」
+          </div>
+          <button
+            v-for="item in dirPicker.items"
+            :key="item.path"
+            type="button"
+            class="flex w-full items-center justify-between rounded-lg border border-transparent px-3 py-2 text-left text-xs hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/.45)] cursor-pointer"
+            @click="loadDirPickerPath(item.path, false)"
+          >
+            <span class="flex items-center gap-2 min-w-0">
+              <Folder class="h-4 w-4 shrink-0 text-amber-500" />
+              <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
+            </span>
+            <ChevronRight class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+          </button>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-4 py-3">
+          <span class="truncate font-mono text-xs text-[hsl(var(--muted-foreground))]">{{ dirPicker.currentPath }}</span>
+          <div class="flex items-center gap-2 shrink-0">
+            <Button type="button" size="sm" variant="outline" @click="dirPicker.open = false">取消</Button>
+            <Button type="button" size="sm" :disabled="!dirPicker.sourceKey" @click="confirmDirPicker(dirPicker.currentPath)">
+              使用当前目录
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
   </Teleport>
 </template>
 

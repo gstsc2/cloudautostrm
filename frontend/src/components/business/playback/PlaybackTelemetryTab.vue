@@ -102,6 +102,9 @@ onMounted(load)
 
 <template>
   <div class="space-y-4">
+    <p class="text-xs text-[hsl(var(--muted-foreground))]">
+      汇总指定时间窗内通过本站 302 直链/反代播放的总次数、趋势与热门影片；点击「采集 302 日志」可立即补采最新播放记录，详细首帧延迟请切至「播放质量」。
+    </p>
     <!-- 工具条：时间窗口 + 采集 / 清理 / 刷新 -->
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="inline-flex rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.7)] p-0.5 text-xs">

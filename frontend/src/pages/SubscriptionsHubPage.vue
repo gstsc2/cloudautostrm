@@ -663,7 +663,10 @@ onMounted(loadTab)
 
       <!-- F-064c: TMDB 榜单 / 片单 / 人物订阅 -->
       <template v-else-if="activeTab === 'tmdb'">
-        <div v-if="canWrite" class="space-y-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
+        <div v-if="canWrite" class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
+          <p class="text-xs text-[hsl(var(--muted-foreground))]">
+            按 TMDB 热门高分条件、公开片单（浏览器 URL 中的 List ID）或演员/导演作品集（Person ID）自动同步片目；开启「自动建任务」后命中新片会自动创建追剧并进入自动搜源。
+          </p>
           <div class="flex flex-wrap items-end gap-2">
             <div class="space-y-1">
               <label class="text-[11px] text-[hsl(var(--muted-foreground))]">订阅名称</label>
@@ -736,10 +739,15 @@ onMounted(loadTab)
 
       <!-- MoviePilot 订阅 -->
       <template v-else-if="activeTab === 'moviepilot'">
-        <div v-if="canWrite" class="flex flex-wrap items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
-          <Input v-model="mpPull.base_url" class="w-64" placeholder="MoviePilot 地址，如 http://192.168.1.10:3000" />
-          <Input v-model="mpPull.api_token" type="password" class="w-56" placeholder="API Token" />
-          <Button size="sm" @click="handlePullMP">立即拉取订阅</Button>
+        <div v-if="canWrite" class="space-y-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
+          <p class="text-xs text-[hsl(var(--muted-foreground))]">
+            拉取已有 MoviePilot 实例的订阅列表并转为本站网盘追剧任务；API Token 可在 MoviePilot「设定 → 基础 → API_TOKEN」中查看。
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <Input v-model="mpPull.base_url" class="w-64" placeholder="MoviePilot 地址，如 http://192.168.1.10:3000" />
+            <Input v-model="mpPull.api_token" type="password" class="w-56" placeholder="API Token" />
+            <Button size="sm" @click="handlePullMP">立即拉取订阅</Button>
+          </div>
         </div>
         <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!mpSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 MoviePilot 订阅记录</div>

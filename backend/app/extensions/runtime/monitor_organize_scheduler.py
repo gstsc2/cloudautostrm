@@ -29,45 +29,53 @@ def job_id_for(source_id: int) -> str:
 
 
 def run_monitor_source(source_id: int) -> None:
-    """到点执行：扫描一个监控源，并跑该源下启用的整理任务。"""
+    """到点执行：按源下启用的整理任务执行（避免先全扫一次再由 run_task 二扫击穿 settle_scans）。"""
+    from app.services import quota_scheduler
     from app.services.monitor_organize import runner, scanner
 
     with SessionLocal() as db:
+        if quota_scheduler.is_scheduler_paused(db):
+            logger.info("全局调度已暂停，跳过监控源定时轮询 source_id=%s", source_id)
+            return
         source = db.get(MonitorSource, source_id)
         if source is None or not source.enabled:
             logger.info("监控源已删除或停用，跳过 source_id=%s", source_id)
             return
         try:
-            # 与手动触发保持同一套取适配器逻辑：local 源走 LocalAdapter，
-            # account 源走网盘账号适配器（否则本地源定时跑到点必报「无法访问监控目录」）
             adapter = runner.get_source_adapter(db, source)
             if adapter is None:
                 source.last_error = f"取不到适配器（源类型 {getattr(source, 'source_type', 'account')}）：{source.dir_path}"
                 db.commit()
                 return
-            root_fid = None
-            if not scanner.is_local_source(source):
-                root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
-                if not root_fid:
-                    source.last_error = f"无法访问监控目录：{source.dir_path}"
-                    db.commit()
-                    return
-            outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
-            db.commit()
-            logger.info(
-                "监控源扫描完成 source_id=%s 文件=%s 新增=%s 变化=%s",
-                source_id,
-                outcome.scanned_files,
-                len(outcome.new_files),
-                len(outcome.changed_files),
-            )
 
-            tasks = db.scalars(
-                select(MonitorOrganizeTask).where(
-                    MonitorOrganizeTask.source_id == source_id,
-                    MonitorOrganizeTask.enabled.is_(True),
+            tasks = list(
+                db.scalars(
+                    select(MonitorOrganizeTask).where(
+                        MonitorOrganizeTask.source_id == source_id,
+                        MonitorOrganizeTask.enabled.is_(True),
+                    )
+                ).all()
+            )
+            if not tasks:
+                # 仅在没有启用整理任务时做一次纯目录指纹扫描
+                root_fid = None
+                if not scanner.is_local_source(source):
+                    root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
+                    if not root_fid:
+                        source.last_error = f"无法访问监控目录：{source.dir_path}"
+                        db.commit()
+                        return
+                outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
+                db.commit()
+                logger.info(
+                    "监控源纯扫描完成 source_id=%s 文件=%s 新增=%s 变化=%s",
+                    source_id,
+                    outcome.scanned_files,
+                    len(outcome.new_files),
+                    len(outcome.changed_files),
                 )
-            ).all()
+                return
+
             for task in tasks:
                 if runner.is_task_running(task.id):
                     logger.info("整理任务正在运行中，跳过本次定时触发 task_id=%s", task.id)

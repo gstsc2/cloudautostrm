@@ -1,9 +1,10 @@
 from __future__ import annotations
+from contextlib import contextmanager
 import json
 import logging
 import os
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -134,6 +135,74 @@ def make_config_saver(drive_type: str):
         return persist_adapter_runtime_config(drive_type, account_name, value)
 
     return saver
+
+
+@contextmanager
+def token_refresh_lock_context(
+    drive_type: str,
+    account_name: str | None = None,
+    *,
+    ttl_seconds: float = 30.0,
+    wait_seconds: float = 5.0,
+) -> Iterator[dict[str, Any] | None]:
+    """v2.42.0 前置跨进程 OAuth 刷新锁（在发起上游刷新 HTTP 请求前加锁并回读最新 DB 凭据）。
+
+    yield 值：
+    - 若定位到账号且读取成功，返回当前 DB 最新解析后的 config dict（供适配器双检是否已被其他 worker 刷新）；
+    - 若数据库不可用或未定位到账号，降级 yield None（不阻塞单测或离线场景）。
+    """
+    dt = str(drive_type or "").strip()
+    name = str(account_name or "").strip()
+    if not dt:
+        yield None
+        return
+
+    owner = f"refresh:{os.getpid()}:{threading.get_ident()}"
+    account_id: int | None = None
+    lock_acquired = False
+    latest_cfg: dict[str, Any] | None = None
+
+    try:
+        with SessionLocal() as db:
+            rows = db.execute(select(DriveAccount).where(DriveAccount.drive_type == dt)).scalars().all()
+            account = next((r for r in rows if name and str(r.name or "") == name), None)
+            if account is None and not name and len(rows) == 1:
+                account = rows[0]
+            if account is not None:
+                account_id = int(account.id)
+                try:
+                    lock_acquired = acquire_token_lock_with_wait(
+                        db,
+                        account_id=account_id,
+                        owner=owner,
+                        ttl_seconds=ttl_seconds,
+                        wait_seconds=wait_seconds,
+                    )
+                    if lock_acquired:
+                        db.commit()
+                except OperationalError:
+                    db.rollback()
+                except Exception as lock_exc:
+                    db.rollback()
+                    logger.debug("[credential_store] 前置刷新锁降级 drive_type=%s err=%s", dt, lock_exc)
+                # 持锁后回读最新 DB 凭据（双检：若前序 worker 刚刷新过则可直接复用）
+                db.expire_all()
+                fresh = db.get(DriveAccount, account_id)
+                if fresh is not None:
+                    latest_cfg = AdapterRegistry.parse_config_json(dt, fresh.config_json, fresh.cookie)
+    except Exception as exc:
+        logger.debug("[credential_store] 前置刷新锁初始化降级 drive_type=%s err=%s", dt, exc)
+
+    try:
+        yield latest_cfg
+    finally:
+        if lock_acquired and account_id is not None:
+            try:
+                with SessionLocal() as rel_db:
+                    release_token_lock(rel_db, account_id=account_id, owner=owner)
+                    rel_db.commit()
+            except Exception as rel_exc:
+                logger.debug("[credential_store] 释放前置刷新锁异常 account_id=%s err=%s", account_id, rel_exc)
 
 
 def install_adapter_config_savers() -> None:

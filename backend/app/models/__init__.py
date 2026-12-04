@@ -50,8 +50,6 @@ from app.models.tmdb_media_cache import TMDBMediaCache
 from app.models.tmdb_search_cache import TMDBSearchCache
 from app.models.ui_ack_state import UiAckState
 from app.models.user import User
-from app.models.workflow import Workflow, WorkflowRun, WorkflowRunStep
-from app.models.workflow_lock import WorkflowTaskLock
 from app.models.resource_search_source import ResourceSearchSource
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
@@ -138,8 +136,4 @@ __all__ = [
     "SyncPluginDefinition",
     "TelegramBotSession",
     "TelegramBotState",
-    "Workflow",
-    "WorkflowRun",
-    "WorkflowRunStep",
-    "WorkflowTaskLock",
 ]

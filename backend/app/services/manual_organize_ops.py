@@ -146,11 +146,40 @@ def get_manual_organize_options(db: Session) -> dict[str, Any]:
     presets: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
+    # 0) v2.41.3: 优先读取各网盘账号自身配置的「默认媒体库根目录」与「默认转存目录」（彻底解耦监控任务依赖）
+    from app.services.drive_accounts import resolve_drive_account_config
+
+    all_accounts = db.execute(select(DriveAccount).order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())).scalars().all()
+    accounts_by_name = {str(a.name): a for a in all_accounts if getattr(a, "name", None)}
+    for acc in all_accounts:
+        acc_name = str(getattr(acc, "name", "") or "").strip()
+        if not acc_name:
+            continue
+        cfg = resolve_drive_account_config(acc)
+        for cfg_key, tag, src_tag in (
+            ("default_library_root", "默认媒体库", "account_library"),
+            ("default_transfer_dir", "默认转存目录", "account_transfer"),
+        ):
+            p = _norm_path(cfg.get(cfg_key) or "")
+            if not p or p == "/":
+                continue
+            key = f"cloud|{acc_name}|{p.lower()}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            presets.append(
+                {
+                    "label": f"{acc_name} {tag}（{p}）",
+                    "path": p,
+                    "storage_kind": "cloud",
+                    "account_id": int(acc.id),
+                    "account_name": acc_name,
+                    "source": src_tag,
+                }
+            )
+
     # 1) 监控整理任务已配置的 target_root
     sources_by_id = {int(s.id): s for s in db.execute(select(MonitorSource)).scalars().all()}
-    accounts_by_name = {
-        str(a.name): a for a in db.execute(select(DriveAccount)).scalars().all() if getattr(a, "name", None)
-    }
     tasks = db.execute(select(MonitorOrganizeTask).order_by(MonitorOrganizeTask.id.asc())).scalars().all()
     for t in tasks:
         tr = _norm_path(getattr(t, "target_root", "") or "")
@@ -158,7 +187,7 @@ def get_manual_organize_options(db: Session) -> dict[str, Any]:
             continue
         src = sources_by_id.get(int(t.source_id)) if getattr(t, "source_id", None) else None
         src_type = str(getattr(src, "source_type", "account") or "account").strip().lower()
-        is_local = src_type in ("local", "offline")
+        is_local = src_type == "local"
         acc_name = "" if is_local else str(getattr(src, "account_name", "") or "")
         acc = accounts_by_name.get(acc_name)
         storage_kind = "local" if is_local else "cloud"
@@ -247,15 +276,28 @@ def _expand_cloud_dir_live(adapter: Any, dir_path: str, *, dir_fid: str = "", ca
     while queue and len(found) < cap:
         cur_fid, cur_path, depth = queue.popleft()
         try:
-            entries = adapter.ls_dir(cur_fid, max_items=500) or []
+            raw_resp = adapter.ls_dir(cur_fid, max_items=500)
         except Exception as exc:
             logger.warning("expand_cloud_dir_live ls_dir failed path=%s err=%s", cur_path, exc)
             continue
+        # v2.41.4 P0-3: 兼容真实网盘适配器返回 dict {"code":0,"data":{"list":[...]}} 与单测直接返回 list
+        if isinstance(raw_resp, list):
+            entries = raw_resp
+        elif isinstance(raw_resp, dict):
+            data_obj = raw_resp.get("data")
+            if isinstance(data_obj, dict):
+                entries = data_obj.get("list") or data_obj.get("items") or []
+            elif isinstance(data_obj, list):
+                entries = data_obj
+            else:
+                entries = raw_resp.get("list") or raw_resp.get("items") or []
+        else:
+            entries = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             ename = str(entry.get("file_name") or entry.get("name") or "").strip()
-            efid = str(entry.get("fid") or entry.get("file_id") or "").strip()
+            efid = str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id") or "").strip()
             if not ename:
                 continue
             is_dir = bool(entry.get("dir") or entry.get("is_dir"))
@@ -836,6 +878,7 @@ def rollback_organize_batch(
     failed = 0
     errors: list[str] = []
     touched_paths: list[str] = []
+    rollback_dir_cache: dict[str, str] = {}
 
     for mv in reversed(moves):
         if not isinstance(mv, dict):
@@ -884,12 +927,18 @@ def rollback_organize_batch(
                 origin_dir = origin_path.rsplit("/", 1)[0] or "/"
                 target_dir = target_path.rsplit("/", 1)[0] or "/"
                 if target_dir != origin_dir:
-                    orig_dir_fid = applier.ensure_dir_path(adapter, origin_dir, {})
+                    if getattr(adapter, "supports_move", True) is False:
+                        raise ValueError("该网盘不支持移动，无法回滚目录迁移")
+                    orig_dir_fid = applier.ensure_dir_path(adapter, origin_dir, rollback_dir_cache)
                     if not orig_dir_fid:
                         raise ValueError(f"云盘还原目录失败：{origin_dir}")
-                    adapter.move_files([fid], orig_dir_fid)
+                    mresp = adapter.move_files([fid], orig_dir_fid)
+                    if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
+                        raise ValueError(f"云盘回滚移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
                 if origin_name and target_name != origin_name:
-                    adapter.rename(fid, origin_name)
+                    rresp = adapter.rename(fid, origin_name)
+                    if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
+                        raise ValueError(f"云盘回滚重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
                 restored += 1
                 touched_paths.extend([target_path, origin_path])
             except Exception as exc:

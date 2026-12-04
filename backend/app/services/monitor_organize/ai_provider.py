@@ -652,6 +652,82 @@ def _needs_responses_endpoint(status_code: int, err_lower: str, base_url: str) -
     return False
 
 
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$",
+    re.I,
+)
+
+
+def _parse_data_image_uri(url: str) -> tuple[str, str] | None:
+    m = _DATA_IMAGE_URI_RE.match(str(url or "").strip())
+    if not m:
+        return None
+    mime = m.group(1).lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    b64 = re.sub(r"\s+", "", m.group(2))
+    return mime, b64
+
+
+def _openai_content_to_responses_parts(content: Any) -> str | list[dict[str, Any]]:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return json.dumps(content, ensure_ascii=False) if content else ""
+    parts: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype in ("text", "input_text"):
+            t = str(block.get("text") or "")
+            if t:
+                parts.append({"type": "input_text", "text": t})
+        elif btype == "image_url":
+            iu = block.get("image_url")
+            url = str(iu.get("url") if isinstance(iu, dict) else (iu or "")).strip()
+            if url:
+                parts.append({"type": "input_image", "image_url": url})
+        elif btype == "input_image" and block.get("image_url"):
+            parts.append({"type": "input_image", "image_url": str(block.get("image_url"))})
+    return parts if parts else ""
+
+
+def _openai_content_to_anthropic_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        t = content.strip()
+        return [{"type": "text", "text": t}] if t else []
+    if not isinstance(content, list):
+        raw = json.dumps(content, ensure_ascii=False) if content else ""
+        return [{"type": "text", "text": raw}] if raw else []
+    blocks: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype in ("text", "input_text"):
+            t = str(block.get("text") or "").strip()
+            if t:
+                blocks.append({"type": "text", "text": t})
+        elif btype in ("image_url", "input_image"):
+            iu = block.get("image_url")
+            url = str(iu.get("url") if isinstance(iu, dict) else (iu or "")).strip()
+            if not url:
+                continue
+            parsed_data = _parse_data_image_uri(url)
+            if parsed_data is not None:
+                mime, b64 = parsed_data
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": mime, "data": b64},
+                    }
+                )
+            else:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
 def _messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     """将标准 OpenAI chat messages 转换为 OpenAI Responses API 的 (instructions, input)。"""
     system_parts: list[str] = []
@@ -702,7 +778,11 @@ def _messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[str, l
                         }
                     )
             continue
-        items.append({"role": "user", "content": text})
+        if isinstance(content, list):
+            parts = _openai_content_to_responses_parts(content)
+            items.append({"role": "user", "content": parts if parts else text})
+        else:
+            items.append({"role": "user", "content": text})
     return "\n\n".join(system_parts), items
 
 
@@ -862,6 +942,19 @@ def _messages_to_anthropic_payload(
             # Anthropic 拒绝空 text 块；无有效文本且无 tool_use 时跳过该空 assistant 轮次
             if blocks:
                 out_msgs.append({"role": "assistant", "content": blocks})
+            continue
+        if isinstance(content, list):
+            user_blocks = _openai_content_to_anthropic_blocks(content) or [{"type": "text", "text": "ping"}]
+            if out_msgs and out_msgs[-1].get("role") == "user":
+                prev_content = out_msgs[-1].get("content")
+                if isinstance(prev_content, list):
+                    prev_content.extend(user_blocks)
+                elif isinstance(prev_content, str) and prev_content.strip():
+                    out_msgs[-1]["content"] = [{"type": "text", "text": prev_content}, *user_blocks]
+                else:
+                    out_msgs[-1]["content"] = user_blocks
+            else:
+                out_msgs.append({"role": "user", "content": user_blocks})
             continue
         user_text = text.strip() or "ping"
         if out_msgs and out_msgs[-1].get("role") == "user":

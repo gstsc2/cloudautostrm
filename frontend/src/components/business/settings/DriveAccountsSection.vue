@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { fetchDL302Config } from '@/api/dl302'
 import { Button } from '@/components/ui/button'
 import { parseServerDate } from '@/lib/datetime'
 import { Badge } from '@/components/ui/badge'
@@ -75,6 +76,16 @@ import type { DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCach
 
 const router = useRouter()
 const { toast } = useToast()
+const strmGlobalEnabled = ref<boolean | null>(null)
+onMounted(() => {
+  fetchDL302Config()
+    .then((cfg) => {
+      strmGlobalEnabled.value = Boolean(cfg?.strm_enabled)
+    })
+    .catch(() => {
+      strmGlobalEnabled.value = null
+    })
+})
 const fileTrashDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
   open: false,
   account: null,
@@ -795,6 +806,23 @@ async function saveScheduler() {
       </div>
     </div>
 
+    <!-- v2.41.5: 跨页联动提醒（配好网盘目录但全局 STRM 必选总开关尚未开启） -->
+    <div
+      v-if="strmGlobalEnabled === false && (accounts?.length || 0) > 0"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+    >
+      <div class="flex items-start gap-2 min-w-0">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div class="space-y-0.5">
+          <div class="font-semibold">全局「STRM 生成总开关」尚未开启（必选项）</div>
+          <p class="opacity-90">仅配置网盘账号与媒体目录不会自动输出 .strm 文件，请前往开启 STRM 总开关。</p>
+        </div>
+      </div>
+      <Button size="sm" variant="outline" class="shrink-0" @click="router.push('/drives/strm?sub=config')">
+        前往开启 STRM
+      </Button>
+    </div>
+
     <!-- Summary metrics -->
     <div class="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
       <div class="glass-tile">
@@ -870,9 +898,14 @@ async function saveScheduler() {
 
     <!-- Probe scheduler -->
     <div class="mb-6 rounded-lg border border-[hsl(var(--border))] p-4">
-      <div class="mb-3 flex items-center gap-2">
-        <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-        <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">自动探测 / 签到调度</h3>
+      <div class="mb-3">
+        <div class="flex items-center gap-2">
+          <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">自动探测 / 签到调度</h3>
+        </div>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+          按 Crontab 定时校验网盘 Cookie/令牌有效性、刷新可用容量快照，并对支持每日签到的网盘自动执行签到；勾选「仅启用账号」可跳过已停用账号。
+        </p>
       </div>
       <div v-if="schedulerLoading" class="flex flex-wrap gap-3">
         <Skeleton class="h-9 w-40 rounded-md" />

@@ -3999,6 +3999,26 @@ export interface paths {
         patch: operations["patch_notification_config_api_notifications_config_patch"];
         trace?: never;
     };
+    "/api/notifications/daily-digest/send": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Send Daily Subscription Digest
+         * @description v2.41.4: 手动预览或立即推送今日订阅与入库汇总日报。
+         */
+        post: operations["post_send_daily_subscription_digest_api_notifications_daily_digest_send_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications/internal/runtime": {
         parameters: {
             query?: never;
@@ -4034,6 +4054,26 @@ export interface paths {
          */
         put: operations["put_notification_templates_api_notifications_templates_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/templates/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Reset Notification Templates
+         * @description v2.41.4: 一键恢复全部事件为最新富文本默认模板（保留夜间免打扰与每日日报开关时间）。
+         */
+        post: operations["post_reset_notification_templates_api_notifications_templates_reset_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7020,6 +7060,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{task_id}/executions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Task Executions
+         * @description 返回单个追剧任务的近期执行记录（供追剧卡片左下角日志弹窗使用）。
+         */
+        get: operations["get_task_executions_api_tasks__task_id__executions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{task_id}/plan-transfer": {
         parameters: {
             query?: never;
@@ -7688,7 +7748,7 @@ export interface paths {
         put?: never;
         /**
          * Create Item Template
-         * @description 新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id / from_workflow_id 反推配置。
+         * @description 新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id 反推配置。
          */
         post: operations["create_item_template_api_templates_post"];
         delete?: never;
@@ -8000,208 +8060,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Workflows */
-        get: operations["list_workflows_api_workflows_get"];
-        put?: never;
-        /** Create Workflow */
-        post: operations["create_workflow_api_workflows_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Workflow */
-        get: operations["get_workflow_api_workflows__workflow_id__get"];
-        /** Update Workflow */
-        put: operations["update_workflow_api_workflows__workflow_id__put"];
-        post?: never;
-        /** Delete Workflow */
-        delete: operations["delete_workflow_api_workflows__workflow_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}/clone": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Clone Workflow
-         * @description v2.9.0: 一键克隆工作流（默认停用并生成新 uid 与独立 webhook_token）。
-         */
-        post: operations["clone_workflow_api_workflows__workflow_id__clone_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}/rotate-token": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rotate Webhook Token
-         * @description 生成或轮换工作流 Webhook 密钥（仅此响应返回一次明文）。
-         */
-        post: operations["rotate_webhook_token_api_workflows__workflow_id__rotate_token_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Run Workflow Now */
-        post: operations["run_workflow_now_api_workflows__workflow_id__run_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Workflow Runs */
-        get: operations["list_workflow_runs_api_workflows__workflow_id__runs_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/{workflow_id}/stop": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Stop Workflow Now */
-        post: operations["stop_workflow_now_api_workflows__workflow_id__stop_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/check-conflicts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Check Workflow Conflicts
-         * @description v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险（O-4: 同步执行步骤参数校验）。
-         */
-        post: operations["check_workflow_conflicts_api_workflows_check_conflicts_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/modules": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Modules */
-        get: operations["get_modules_api_workflows_modules_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/runs/{run_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Workflow Run Detail */
-        get: operations["get_workflow_run_detail_api_workflows_runs__run_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/webhook/{uid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Trigger Workflow Webhook
-         * @description 外部 Webhook 触发工作流（强制校验 `X-Workflow-Token` 或 `?token=`，恒定时间比对）。
-         */
-        post: operations["trigger_workflow_webhook_api_workflows_webhook__uid__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -8231,8 +8089,13 @@ export interface components {
         };
         /** AgentChatIn */
         AgentChatIn: {
-            /** Content */
+            /**
+             * Content
+             * @default
+             */
             content: string;
+            /** Images */
+            images?: string[];
         };
         /** AgentSessionCreateIn */
         AgentSessionCreateIn: {
@@ -11411,8 +11274,6 @@ export interface components {
             from_source_id?: number | null;
             /** From Task Id */
             from_task_id?: number | null;
-            /** From Workflow Id */
-            from_workflow_id?: number | null;
             /** Name */
             name?: string | null;
             /** Payload */
@@ -13069,6 +12930,16 @@ export interface components {
              * @default 0
              */
             aggregate_window_s: number;
+            /**
+             * Daily Digest Enabled
+             * @default true
+             */
+            daily_digest_enabled: boolean;
+            /**
+             * Daily Digest Time
+             * @default 21:30
+             */
+            daily_digest_time: string;
             /** Events */
             events?: {
                 [key: string]: {
@@ -15124,6 +14995,10 @@ export interface components {
             tmdb_media_type?: string | null;
             /** Update Subdir */
             update_subdir?: string | null;
+            /** Variety Episode Mode */
+            variety_episode_mode?: string | null;
+            /** Variety Extra Policy */
+            variety_extra_policy?: string | null;
         };
         /** SharePreviewItemOut */
         SharePreviewItemOut: {
@@ -17316,270 +17191,6 @@ export interface components {
             buttons?: {
                 [key: string]: unknown;
             }[] | null;
-        };
-        /** WorkflowConflictCheckIn */
-        WorkflowConflictCheckIn: {
-            /** Crontab */
-            crontab?: string | null;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Steps */
-            steps?: components["schemas"]["WorkflowStepConfig"][];
-            /**
-             * Trigger Type
-             * @default manual
-             * @enum {string}
-             */
-            trigger_type: "cron" | "drama_hook" | "webhook" | "manual";
-        };
-        /** WorkflowConflictOut */
-        WorkflowConflictOut: {
-            /** Affected Tasks */
-            affected_tasks?: string[];
-            /**
-             * Code
-             * @enum {string}
-             */
-            code: "monitor_poll_overlap" | "post_actions_duplicate" | "mode_override_plan";
-            /** Message */
-            message: string;
-            /** Overlapping Actions */
-            overlapping_actions?: string[];
-            /**
-             * Severity
-             * @default warning
-             * @enum {string}
-             */
-            severity: "warning" | "info";
-            /** Step Index */
-            step_index?: number | null;
-            /** Suggestion */
-            suggestion: string;
-            /** Title */
-            title: string;
-        };
-        /** WorkflowCreateIn */
-        WorkflowCreateIn: {
-            /** Crontab */
-            crontab?: string | null;
-            /** Description */
-            description?: string | null;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /**
-             * Hook Require New Files
-             * @default true
-             */
-            hook_require_new_files: boolean;
-            /** Hook Task Uids */
-            hook_task_uids?: string[];
-            /** Name */
-            name: string;
-            /**
-             * On Failure
-             * @default stop
-             * @enum {string}
-             */
-            on_failure: "stop" | "continue";
-            /** Steps */
-            steps: components["schemas"]["WorkflowStepConfig"][];
-            /**
-             * Timezone
-             * @default Asia/Shanghai
-             */
-            timezone: string;
-            /**
-             * Trigger Type
-             * @default manual
-             * @enum {string}
-             */
-            trigger_type: "cron" | "drama_hook" | "webhook" | "manual";
-        };
-        /** WorkflowModuleMetaOut */
-        WorkflowModuleMetaOut: {
-            /** Category */
-            category: string;
-            /** Config Hints */
-            config_hints?: {
-                [key: string]: string;
-            }[];
-            /** Description */
-            description: string;
-            /** Key */
-            key: string;
-            /** Label */
-            label: string;
-        };
-        /** WorkflowOut */
-        WorkflowOut: {
-            /** Conflicts */
-            conflicts?: components["schemas"]["WorkflowConflictOut"][];
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /** Crontab */
-            crontab?: string | null;
-            /** Description */
-            description?: string | null;
-            /** Enabled */
-            enabled: boolean;
-            /** Hook Require New Files */
-            hook_require_new_files: boolean;
-            /** Hook Task Uids */
-            hook_task_uids?: string[];
-            /** Id */
-            id: number;
-            /** Last Run At */
-            last_run_at?: string | null;
-            /** Last Status */
-            last_status?: string | null;
-            /** Name */
-            name: string;
-            /** On Failure */
-            on_failure: string;
-            /**
-             * Running
-             * @default false
-             */
-            running: boolean;
-            /** Steps */
-            steps?: components["schemas"]["WorkflowStepConfig"][];
-            /** Timezone */
-            timezone: string;
-            /** Trigger Type */
-            trigger_type: string;
-            /** Uid */
-            uid: string;
-            /**
-             * Updated At
-             * Format: date-time
-             */
-            updated_at: string;
-            /** Webhook Token */
-            webhook_token?: string | null;
-        };
-        /** WorkflowRunDetailOut */
-        WorkflowRunDetailOut: {
-            /** Duration Ms */
-            duration_ms: number;
-            /** Finished At */
-            finished_at?: string | null;
-            /** Id */
-            id: number;
-            /** Run Uid */
-            run_uid: string;
-            /**
-             * Started At
-             * Format: date-time
-             */
-            started_at: string;
-            /** Status */
-            status: string;
-            /** Steps */
-            steps?: components["schemas"]["WorkflowRunStepOut"][];
-            /** Summary */
-            summary?: string | null;
-            /** Trigger Source */
-            trigger_source: string;
-            /** Workflow Id */
-            workflow_id: number;
-        };
-        /** WorkflowRunOut */
-        WorkflowRunOut: {
-            /** Duration Ms */
-            duration_ms: number;
-            /** Finished At */
-            finished_at?: string | null;
-            /** Id */
-            id: number;
-            /** Run Uid */
-            run_uid: string;
-            /**
-             * Started At
-             * Format: date-time
-             */
-            started_at: string;
-            /** Status */
-            status: string;
-            /** Summary */
-            summary?: string | null;
-            /** Trigger Source */
-            trigger_source: string;
-            /** Workflow Id */
-            workflow_id: number;
-        };
-        /** WorkflowRunStepOut */
-        WorkflowRunStepOut: {
-            /** Detail */
-            detail?: unknown;
-            /** Duration Ms */
-            duration_ms: number;
-            /** Finished At */
-            finished_at?: string | null;
-            /** Id */
-            id: number;
-            /** Message */
-            message?: string | null;
-            /** Module */
-            module: string;
-            /** Seq */
-            seq: number;
-            /**
-             * Started At
-             * Format: date-time
-             */
-            started_at: string;
-            /** Status */
-            status: string;
-            /** Step Name */
-            step_name: string;
-        };
-        /** WorkflowStepConfig */
-        WorkflowStepConfig: {
-            /** Config */
-            config?: {
-                [key: string]: unknown;
-            };
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Module */
-            module: string;
-            /** Name */
-            name?: string | null;
-        };
-        /** WorkflowUpdateIn */
-        WorkflowUpdateIn: {
-            /** Crontab */
-            crontab?: string | null;
-            /** Description */
-            description?: string | null;
-            /** Enabled */
-            enabled?: boolean | null;
-            /** Hook Require New Files */
-            hook_require_new_files?: boolean | null;
-            /** Hook Task Uids */
-            hook_task_uids?: string[] | null;
-            /** Name */
-            name?: string | null;
-            /** On Failure */
-            on_failure?: ("stop" | "continue") | null;
-            /** Steps */
-            steps?: components["schemas"]["WorkflowStepConfig"][] | null;
-            /** Timezone */
-            timezone?: string | null;
-            /** Trigger Type */
-            trigger_type?: ("cron" | "drama_hook" | "webhook" | "manual") | null;
         };
     };
     responses: never;
@@ -24986,6 +24597,37 @@ export interface operations {
             };
         };
     };
+    post_send_daily_subscription_digest_api_notifications_daily_digest_send_post: {
+        parameters: {
+            query?: {
+                preview_only?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_internal_runtime_notification_api_notifications_internal_runtime_post: {
         parameters: {
             query?: never;
@@ -25068,6 +24710,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_reset_notification_templates_api_notifications_templates_reset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };
@@ -30946,6 +30608,39 @@ export interface operations {
             };
         };
     };
+    get_task_executions_api_tasks__task_id__executions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                task_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskExecutionOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_task_plan_transfer_api_tasks__task_id__plan_transfer_post: {
         parameters: {
             query?: never;
@@ -32862,438 +32557,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_workflows_api_workflows_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowOut"][];
-                };
-            };
-        };
-    };
-    create_workflow_api_workflows_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WorkflowCreateIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_workflow_api_workflows__workflow_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_workflow_api_workflows__workflow_id__put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WorkflowUpdateIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_workflow_api_workflows__workflow_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    clone_workflow_api_workflows__workflow_id__clone_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    rotate_webhook_token_api_workflows__workflow_id__rotate_token_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_workflow_now_api_workflows__workflow_id__run_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunDetailOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_workflow_runs_api_workflows__workflow_id__runs_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunOut"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    stop_workflow_now_api_workflows__workflow_id__stop_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                workflow_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    check_workflow_conflicts_api_workflows_check_conflicts_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WorkflowConflictCheckIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowConflictOut"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_modules_api_workflows_modules_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowModuleMetaOut"][];
-                };
-            };
-        };
-    };
-    get_workflow_run_detail_api_workflows_runs__run_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunDetailOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    trigger_workflow_webhook_api_workflows_webhook__uid__post: {
-        parameters: {
-            query?: {
-                token?: string | null;
-            };
-            header?: {
-                "X-Workflow-Token"?: string | null;
-            };
-            path: {
-                uid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    [key: string]: unknown;
-                } | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunDetailOut"];
                 };
             };
             /** @description Validation Error */

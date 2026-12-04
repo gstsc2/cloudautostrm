@@ -518,8 +518,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         return {"supported": True, "ok": True, "reward": total_points, "message": message, "raw": raw}
 
     # ==================== 文件列表操作 ====================
-    def _api_list(self, remotepath: str) -> Dict:
-        """调用文件列表 API"""
+    def _api_list(self, remotepath: str, *, page: int = 1, num: int = 200) -> Dict:
+        """调用文件列表 API（v2.41.4 支持翻页）。"""
 
         url = PanNode.url(PanNode.FILE)
         params = {
@@ -530,13 +530,14 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             "dp-logid": '81153300882182800128',
             "order": "time",
             "desc": "1",
-            "num": "200",
-            "page": "1",
+            "num": str(max(1, min(int(num or 200), 1000))),
+            "page": str(max(1, int(page or 1))),
             "dir": remotepath,
         }
         resp = self._request("POST", url, params=params)
-        logger.debug(f"[Baidu] _api_list url={url} params={params},resp={self._check_response(resp.json())}")
-        return self._check_response(resp.json())
+        parsed = self._check_response(resp.json())
+        logger.debug(f"[Baidu] _api_list url={url} params={params},resp={parsed}")
+        return parsed
 
     def _api_makedir(self, directory: str) -> Dict:
         """调用创建目录 API"""
@@ -1080,33 +1081,51 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
         try:
             remote_path = self._resolve_fid_to_path(str(pdir_fid) if pdir_fid else "0")
-            info = self._api_list(remote_path)
-
-            if info.get("errno"):
-                return {
-                    "code": info.get("errno"),
-                    "message": self._get_error_message(info.get("errno")),
-                    "data": {"list": []},
-                }
-
+            page_size = 200
+            max_pages = 50  # 最多拉取 10,000 条防死循环
+            target_limit = int(max_items) if int(max_items or 0) > 0 else 0
             file_list = []
-            for item in info.get("list", []):
-                fs_id = str(item.get("fs_id", ""))
-                path = item.get("path", "")
-                server_filename = path.split("/")[-1]
-                is_dir = item.get("isdir") == 1
+            seen_paths: set[str] = set()
 
-                file_info = {
-                    "fid": path,  # 使用 path 作为 fid
-                    "file_name": server_filename,
-                    "file_type": 0 if is_dir else 1,
-                    "dir": is_dir,
-                    "size": item.get("size", 0),
-                    "updated_at": item.get("server_mtime", 0),
-                    "share_fid_token": fs_id,
-                    "path": path,
-                }
-                file_list.append(file_info)
+            for page in range(1, max_pages + 1):
+                info = self._api_list(remote_path, page=page, num=page_size)
+                if info.get("errno"):
+                    if page == 1:
+                        return {
+                            "code": info.get("errno"),
+                            "message": self._get_error_message(info.get("errno")),
+                            "data": {"list": []},
+                        }
+                    break
+                batch = info.get("list") or []
+                if not batch:
+                    break
+                added_in_page = 0
+                for item in batch:
+                    fs_id = str(item.get("fs_id", ""))
+                    path = item.get("path", "")
+                    if path and path in seen_paths:
+                        continue
+                    if path:
+                        seen_paths.add(path)
+                    server_filename = path.split("/")[-1]
+                    is_dir = item.get("isdir") == 1
+                    file_info = {
+                        "fid": path,  # 使用 path 作为 fid
+                        "file_name": server_filename,
+                        "file_type": 0 if is_dir else 1,
+                        "dir": is_dir,
+                        "size": item.get("size", 0),
+                        "updated_at": item.get("server_mtime", 0),
+                        "share_fid_token": fs_id,
+                        "path": path,
+                    }
+                    file_list.append(file_info)
+                    added_in_page += 1
+                    if target_limit and len(file_list) >= target_limit:
+                        break
+                if (target_limit and len(file_list) >= target_limit) or len(batch) < page_size or added_in_page == 0:
+                    break
 
             return {
                 "code": 0,

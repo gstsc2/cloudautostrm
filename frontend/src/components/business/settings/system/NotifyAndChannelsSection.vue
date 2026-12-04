@@ -28,7 +28,9 @@ import { useToast } from '@/composables/useToast'
 import { useTestNotificationMutation } from '@/hooks/mutations/notifications'
 import {
   fetchNotificationTemplates,
+  resetNotificationTemplates,
   saveNotificationTemplates,
+  sendDailySubscriptionDigest,
   type NotifyTemplatesConfig,
 } from '@/api/opsCenter'
 
@@ -78,6 +80,8 @@ function selectTab(tab: NotifyTab) {
 // ─── MP v2 风格通知模板卡片 + 弹窗编辑器 ───────────────────────────
 const templatesLoading = ref(false)
 const savingTemplates = ref(false)
+const resettingTemplates = ref(false)
+const sendingDailyDigest = ref(false)
 const testingEventKey = ref<string | null>(null)
 const notifyTemplates = ref<NotifyTemplatesConfig | null>(null)
 
@@ -341,6 +345,34 @@ async function persistTemplates(successMsg = '通知模板与免打扰设置已�
   }
 }
 
+async function handleResetAllTemplates() {
+  resettingTemplates.value = true
+  try {
+    notifyTemplates.value = await resetNotificationTemplates()
+    toast.success('已全部恢复为新版富文本默认模板（含片名、季集与入库明细）')
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || '恢复默认模板失败')
+  } finally {
+    resettingTemplates.value = false
+  }
+}
+
+async function handleSendDailyDigestNow() {
+  sendingDailyDigest.value = true
+  try {
+    const res = await sendDailySubscriptionDigest(false)
+    if (res.ok) {
+      toast.success(`今日订阅与入库日报已发送（成功 ${res.sent ?? 0}/${res.total_channels ?? 0} 个渠道）`)
+    } else {
+      toast.error('日报推送未命中可用渠道，请先在「推送渠道」配置并启用 Telegram 或企业微信')
+    }
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || '发送今日日报失败')
+  } finally {
+    sendingDailyDigest.value = false
+  }
+}
+
 async function saveEditorModal() {
   if (!notifyTemplates.value) return
   const key = editorState.key
@@ -464,6 +496,17 @@ onMounted(() => {
                 <code class="rounded bg-[hsl(var(--muted))] px-1">{% if 变量 %}...{% endif %}</code>，空变动巡检已自动静默不打扰
               </p>
             </div>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-8 shrink-0 rounded-xl text-xs"
+              :disabled="resettingTemplates"
+              @click="handleResetAllTemplates()"
+            >
+              <Loader2 v-if="resettingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              <RotateCcw v-else class="mr-1.5 h-3.5 w-3.5" />
+              恢复新版富文本默认模板
+            </Button>
           </div>
 
           <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
@@ -523,9 +566,14 @@ onMounted(() => {
 
         <!-- 其他系统告警与巡检事件 -->
         <section v-if="otherEventEntries.length" class="min-w-0 space-y-2.5">
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
-            系统告警与运维事件（{{ otherEventEntries.length }}）
-          </h3>
+          <div>
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+              系统告警与运维事件（{{ otherEventEntries.length }}）
+            </h3>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              在网盘凭据失效、任务/工作流失败、STRM 死链巡检、每日日报与周报完成时按开关触发，点击卡片可自定义文案或发一条测试消息。
+            </p>
+          </div>
           <div class="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             <div
               v-for="entry in otherEventEntries"
@@ -559,6 +607,50 @@ onMounted(() => {
                 <ChevronRight class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- v2.41.4: 每日订阅与入库汇总日报 -->
+        <section class="min-w-0 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-3.5 sm:p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex min-w-0 items-start gap-2">
+              <Sparkles class="mt-0.5 h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
+              <div class="min-w-0">
+                <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">每日订阅与入库汇总日报</h3>
+                <p class="text-xs text-[hsl(var(--muted-foreground))]">
+                  每天定时向已启用的 Telegram / 企业微信等渠道汇总播报：今日新增追剧、转存成功集目、整理入库与 Emby 刷库状态及异常提醒。
+                </p>
+              </div>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-8 rounded-xl text-xs"
+                :disabled="sendingDailyDigest"
+                @click="handleSendDailyDigestNow()"
+              >
+                <Loader2 v-if="sendingDailyDigest" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                <Send v-else class="mr-1.5 h-3.5 w-3.5" />
+                立即推送今日日报
+              </Button>
+              <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="savingTemplates" @click="persistTemplates('每日订阅日报设置已保存并热生效')">
+                <Loader2 v-if="savingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                <Check v-else class="mr-1.5 h-3.5 w-3.5" />
+                保存日报设置
+              </Button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+            <label class="inline-flex items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 cursor-pointer">
+              <input v-model="notifyTemplates.daily_digest_enabled" type="checkbox" class="rounded" />
+              <span class="font-medium text-[hsl(var(--foreground))]">启用每日定时汇总日报</span>
+            </label>
+            <label class="block min-w-0">
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">每日推送时间（北京时间 HH:MM）</span>
+              <Input v-model="notifyTemplates.daily_digest_time" class="mt-1 h-8 rounded-lg text-xs" placeholder="21:30" />
+            </label>
           </div>
         </section>
 

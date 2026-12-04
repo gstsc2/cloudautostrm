@@ -1253,20 +1253,25 @@ onBeforeUnmount(() => {
       <!-- ================= Tab 3: 系统探针与指标 ================= -->
       <div v-if="activeTab === 'probes'" class="space-y-5">
         <SelfcheckCard :can-write="canWriteTask" />
-        <div class="flex items-center justify-between">
-          <div class="text-sm font-semibold">
-            依赖连通性探针：
-            <span
-              :class="
-                probesOk && probes.every((p) => p.ok) ? 'text-emerald-500' : 'text-amber-500'
-              "
-            >
-              {{
-                probesOk && probes.every((p) => p.ok)
-                  ? '全部健康'
-                  : `存在 ${probes.filter((p) => !p.ok).length || 1} 项异常`
-              }}
-            </span>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-sm font-semibold">
+              依赖连通性探针：
+              <span
+                :class="
+                  probesOk && probes.every((p) => p.ok) ? 'text-emerald-500' : 'text-amber-500'
+                "
+              >
+                {{
+                  probesOk && probes.every((p) => p.ok)
+                    ? '全部健康'
+                    : `存在 ${probes.filter((p) => !p.ok).length || 1} 项异常`
+                }}
+              </span>
+            </div>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              实时检测数据库、网盘网关、TMDB、媒体服务器与内部调度器连通性；点击「重新探测」会绕过缓存强制实测各项延迟。
+            </p>
           </div>
           <Button size="sm" variant="outline" :disabled="probesLoading" @click="loadProbesAndMetrics(true)">
             <RefreshCw class="mr-1 h-3.5 w-3.5" :class="probesLoading ? 'animate-spin' : ''" />

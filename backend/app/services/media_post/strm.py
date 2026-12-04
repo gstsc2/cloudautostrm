@@ -161,6 +161,7 @@ def generate_strm(
     *,
     task: Any = None,
     items: Iterable[Any] | None = None,
+    skip_async_nfo_backfill: bool = False,
 ) -> dict[str, Any]:
     """按前一次整理结果先刷新定向 lsdir 缓存，再生成/增量更新 .strm 文件。
 
@@ -182,7 +183,17 @@ def generate_strm(
             pass
 
     try:
-        result = maybe_auto_generate_dl302_strm(db, source="monitor_organize")
+        import inspect as _inspect
+
+        _sig = _inspect.signature(maybe_auto_generate_dl302_strm)
+        if "skip_async_nfo_backfill" in _sig.parameters:
+            result = maybe_auto_generate_dl302_strm(
+                db,
+                source="monitor_organize",
+                skip_async_nfo_backfill=bool(skip_async_nfo_backfill),
+            )
+        else:
+            result = maybe_auto_generate_dl302_strm(db, source="monitor_organize")
     except Exception as exc:  # 生成失败不能影响整理主流程
         logger.warning("STRM 后处理生成失败：%s", exc, exc_info=True)
         log.append(f"STRM 生成异常：{exc}")

@@ -3,14 +3,12 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
-  BookmarkPlus,
   ChevronDown,
   FolderCog,
   FolderSync,
   FolderTree,
   LayoutGrid,
   ListChecks,
-  Radar,
   RefreshCw,
   ScanSearch,
   Wrench,
@@ -18,27 +16,23 @@ import {
 
 import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
 import IdentifyTestSection from '@/components/business/monitor/IdentifyTestSection.vue'
-import ItemTemplatesSection from '@/components/business/monitor/ItemTemplatesSection.vue'
 import LibraryRepairSection from '@/components/business/tools/LibraryRepairSection.vue'
-import MonitorSourcesSection from '@/components/business/monitor/MonitorSourcesSection.vue'
 import OrganizeBoardSection from '@/components/business/monitor/OrganizeBoardSection.vue'
 import OrganizeTasksSection from '@/components/business/monitor/OrganizeTasksSection.vue'
 import RedundantSection from '@/components/business/monitor/RedundantSection.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
-type TabKey = 'tasks' | 'sources' | 'repair' | 'board' | 'rules' | 'templates' | 'redundant' | 'identify'
+type TabKey = 'tasks' | 'repair' | 'board' | 'rules' | 'redundant' | 'identify'
 
-const PRIMARY_TABS: { key: TabKey; label: string; icon: typeof Radar }[] = [
+const PRIMARY_TABS: { key: TabKey; label: string; icon: typeof ListChecks }[] = [
   { key: 'tasks', label: '监控与整理', icon: ListChecks },
   { key: 'repair', label: '库内重整', icon: FolderSync },
   { key: 'board', label: '计划校对', icon: LayoutGrid },
 ]
 
-const TOOL_TABS: { key: TabKey; label: string; desc: string; icon: typeof Radar }[] = [
-  { key: 'sources', label: '监控源管理', desc: '高级视图：批量查看、扫描或清理独立监控源', icon: Radar },
+const TOOL_TABS: { key: TabKey; label: string; desc: string; icon: typeof ListChecks }[] = [
   { key: 'rules', label: '分类规则', desc: '电影 / 剧集二级目录归类规则', icon: FolderTree },
-  { key: 'templates', label: '任务模板', desc: '可复用的监控与整理套装模板', icon: BookmarkPlus },
   { key: 'redundant', label: '冗余区', desc: '重复或洗版移入的冗余文件清理', icon: Archive },
   { key: 'identify', label: '识别测试', desc: '单文件名测试三阶识别与 TMDB 命中', icon: ScanSearch },
 ]
@@ -111,11 +105,9 @@ watch(
 
 const refreshKeys = reactive<Record<TabKey, number>>({
   tasks: 0,
-  sources: 0,
   repair: 0,
   board: 0,
   rules: 0,
-  templates: 0,
   redundant: 0,
   identify: 0,
 })
@@ -140,7 +132,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
   <div class="flex h-full flex-col">
     <PageHeader
       title="监控整理"
-      subtitle="一站式配置监控目录与自动整理任务，支持库内重整与计划校对；监控源高级视图与规则工具收于「规则与工具」"
+      subtitle="一站式配置监控目录与自动整理任务，支持库内重整、计划校对、分类规则与冗余区清理"
       :icon="FolderCog"
     >
       <template #actions>
@@ -216,9 +208,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <MonitorSourcesSection v-show="activeTab === 'sources'" :key="`sources-${refreshKeys.sources}`" />
         <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
-        <ItemTemplatesSection v-if="activeTab === 'templates'" :key="`templates-${refreshKeys.templates}`" />
         <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
         <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
         <!-- 识别与规则区快捷互通条（对齐规则集中体验：一键横跳全局转存/正则/TMDB 模板） -->

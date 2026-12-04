@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
 import { batchDramaTasksAction, cloneTask, updateTask } from '@/api/tasks'
-import { createItemTemplate, fetchDramaProgressSummary, type DramaProgressSummaryResult } from '@/api/opsCenter'
+import { fetchDramaProgressSummary, type DramaProgressSummaryResult } from '@/api/opsCenter'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
 import TaskListRow from '@/components/business/drama/TaskListRow.vue'
+import TaskExecutionLogDialog from '@/components/business/drama/TaskExecutionLogDialog.vue'
 import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
 import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection.vue'
 import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
@@ -56,6 +57,12 @@ const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const queryClient = useQueryClient()
 const { toast } = useToast()
 const launcher = useDramaTaskLauncher()
+const execLogDialogOpen = ref(false)
+const execLogTarget = ref<TaskItem | null>(null)
+function handleOpenExecLogs(task: TaskItem) {
+  execLogTarget.value = task
+  execLogDialogOpen.value = true
+}
 
 function resolvePageTab(qTab: unknown): 'drama' | 'offline' {
   const t = String(qTab || '')
@@ -583,15 +590,6 @@ async function handleCloneTask(task: TaskItem) {
   }
 }
 
-async function handleSaveTemplate(task: TaskItem) {
-  try {
-    const tpl = await createItemTemplate({ from_task_id: task.id })
-    toast.success(`已另存为模板「${tpl.name}」`, { description: '可在「监控整理 → 任务模板」中批量新建 N 份' })
-  } catch (e: any) {
-    toast.error(e?.message || '另存为模板失败')
-  }
-}
-
 </script>
 
 <template>
@@ -679,9 +677,14 @@ async function handleSaveTemplate(task: TaskItem) {
 
       <!-- Global Scheduler & Transfer Strategy Config -->
       <div class="glass-panel mb-4 px-4 py-3.5">
-        <div class="panel-title mb-3">
-          <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-          全局调度与转存策略
+        <div class="mb-3">
+          <div class="panel-title !mb-0.5">
+            <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+            全局调度与转存策略
+          </div>
+          <p class="text-xs text-[hsl(var(--muted-foreground))]">
+            按 Crontab 周期自动巡检所有已启用的追剧任务；开启「跳过已转存历史」后，已记录过的集数即使被移走/删掉也不会重复转存。
+          </p>
         </div>
         <div v-if="!schedulerData" class="flex flex-wrap gap-3">
           <Skeleton class="h-9 w-40 rounded-full" />
@@ -1043,10 +1046,10 @@ async function handleSaveTemplate(task: TaskItem) {
               :selected="selectedTaskSet.has(task.id)"
               @toggle-select="handleToggleSelectTask"
               @replace-link="handleOpenReplaceLink"
+              @view-logs="handleOpenExecLogs"
               @run-once="handleRunOnceTask"
               @edit="handleEdit"
               @clone="handleCloneTask"
-              @save-template="handleSaveTemplate"
               @delete="handleDeleteConfirm"
               @toggle-status="handleToggleStatus"
             />
@@ -1069,10 +1072,10 @@ async function handleSaveTemplate(task: TaskItem) {
                 :selected="selectedTaskSet.has(task.id)"
                 @toggle-select="handleToggleSelectTask"
                 @replace-link="handleOpenReplaceLink"
+                @view-logs="handleOpenExecLogs"
                 @run-once="handleRunOnceTask"
                 @edit="handleEdit"
                 @clone="handleCloneTask"
-                @save-template="handleSaveTemplate"
                 @delete="handleDeleteConfirm"
                 @toggle-status="handleToggleStatus"
               />
@@ -1113,6 +1116,12 @@ async function handleSaveTemplate(task: TaskItem) {
         <X class="h-3.5 w-3.5" />
       </button>
     </div>
+
+    <!-- v2.41.5: 追剧卡片左下角追剧执行日志弹窗 -->
+    <TaskExecutionLogDialog
+      v-model:open="execLogDialogOpen"
+      :task="execLogTarget"
+    />
 
     <!-- v2.39.13: 失效链接一键重搜换链弹窗 -->
     <ResourceSearchDialog

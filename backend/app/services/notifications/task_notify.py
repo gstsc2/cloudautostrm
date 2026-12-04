@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
@@ -104,3 +105,53 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
         return section, True
 
     return (invalid_section, True) if invalid_section else ("", False)
+
+
+def notify_drama_task_added(db: Any, task: Task) -> list[dict[str, Any]]:
+    """v2.41.4: 新增追剧/订阅任务后发送 `sub_added` 通知。"""
+    from app.services.notifications.sender import send_runtime
+
+    tname = str(getattr(task, "taskname", "") or "").strip()
+    if not tname:
+        return []
+    mt_raw = str(getattr(task, "tmdb_media_type", "") or "").lower()
+    mt_lbl = "电影" if mt_raw == "movie" else ("剧集" if mt_raw == "tv" else "追剧")
+    storage_lbl = str(getattr(task, "account_name", "") or "").strip() or "云盘"
+    savepath = _normalize_savepath(str(getattr(task, "savepath", "") or ""))
+    has_link = bool(str(getattr(task, "shareurl", "") or "").strip())
+    link_hint = "" if has_link else "\n状态：暂未绑定分享链，已进入自动搜源队列"
+    default_title = f"📌 {tname} 已加入追更"
+    default_body = f"类型：{mt_lbl} · 网盘：{storage_lbl}\n目录：{savepath}{link_hint}"
+    return send_runtime(
+        db,
+        default_title,
+        default_body,
+        event_key="sub_added",
+        ctx={
+            "task_name": tname,
+            "title_year": tname,
+            "media_type_label": mt_lbl,
+            "type": mt_lbl,
+            "storage_label": storage_lbl,
+            "save_path": f"{savepath}{link_hint}",
+        },
+    )
+
+
+def notify_drama_task_added_async(task_id: int) -> None:
+    """后台短线程异步推送新增追剧通知，避免阻塞 HTTP 创建接口或持有 SQLite 写锁。"""
+    import threading
+    from app.db.session import SessionLocal
+
+    def _worker() -> None:
+        with SessionLocal() as ndb:
+            try:
+                row = ndb.get(Task, int(task_id))
+                if row is None or str(getattr(row, "task_type", "") or "") != "drama":
+                    return
+                notify_drama_task_added(ndb, row)
+                ndb.commit()
+            except Exception:
+                ndb.rollback()
+
+    threading.Thread(target=_worker, name=f"notify-sub-added-{task_id}", daemon=True).start()

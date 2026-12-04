@@ -39,7 +39,7 @@ from app.services.monitor_organize import applier, identify, identify_words, nam
 
 logger = logging.getLogger(__name__)
 
-_LOCAL_SOURCE_TYPES = {"local", "offline"}
+_LOCAL_SOURCE_TYPES = {"local"}
 
 _DRIVE_TYPE_LABELS: dict[str, str] = {
     "quark": "夸克网盘",
@@ -1086,8 +1086,51 @@ def apply_manual_organize(
     progress_cb: Any = None,
     cancel_event: Any = None,
 ) -> dict[str, Any]:
-    """执行全站统一「手动整理」（支持云端移动/改名+缓存清理，本地移动/硬链/软链/复制，协作停止与回滚批次落账）。"""
+    """执行全站统一「手动整理」（v2.42.0 接入统一账号/目录写协调锁，避免与监控整理/重整/追剧并发踩踏）。"""
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+
     plan_res = _compute_manual_organize_plan(db, payload)
+    storage_kind = plan_res["storage_kind"]
+    acc_name_raw = str(payload.get("account_name") or "").strip()
+    if storage_kind == "cloud" and not acc_name_raw and payload.get("account_id"):
+        acc_row = db.get(DriveAccount, int(payload["account_id"]))
+        if acc_row is not None:
+            acc_name_raw = str(acc_row.name or "").strip()
+    write_key = normalize_account_key(acc_name_raw, is_local=(storage_kind != "cloud"))
+    target_root_raw = _norm_path(payload.get("target_root") or "")
+    src_roots = [
+        _norm_path(os.path.dirname(str(it.get("origin_path") or "")))
+        for it in (plan_res.get("items") or [])[:20]
+        if it.get("origin_path")
+    ]
+    write_paths = [p for p in ([target_root_raw] + src_roots) if p] or ["/"]
+    with acquire_account_write(
+        write_key,
+        paths=write_paths,
+        owner=f"manual_organize:{actor or 'user'}",
+        wait_seconds=120.0,
+    ):
+        return _apply_manual_organize_locked(
+            db,
+            payload,
+            plan_res=plan_res,
+            actor=actor,
+            defer_media_sync=defer_media_sync,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+
+
+def _apply_manual_organize_locked(
+    db: Session,
+    payload: dict[str, Any],
+    *,
+    plan_res: dict[str, Any],
+    actor: str = "",
+    defer_media_sync: bool = False,
+    progress_cb: Any = None,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
     storage_kind = plan_res["storage_kind"]
     action = str(payload.get("action") or "auto").strip().lower()
     account_id = payload.get("account_id")
@@ -1119,6 +1162,8 @@ def apply_manual_organize(
                     }
                 )
                 identify_words.save_global_identify_words(db, existing)
+                # v2.41.3: 沉淀识别词后立即提交释放 SQLite 写锁，避免后续云盘 API 循环期间长期锁库
+                db.commit()
 
     succeeded = 0
     skipped = 0
@@ -1141,6 +1186,7 @@ def apply_manual_organize(
         adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
 
     touched_cloud_paths: list[str] = []
+    cloud_dir_cache: dict[str, str] = {}
     total_items = len(plan_res["items"])
 
     for idx, item in enumerate(plan_res["items"]):
@@ -1205,13 +1251,20 @@ def apply_manual_organize(
                 if not fid:
                     raise ValueError(f"云盘找不到源文件：{item['origin_path']}")
                 origin_dir = item["origin_path"].rsplit("/", 1)[0] or "/"
-                if action != "rename" and item["target_dir"] != origin_dir:
-                    dst_dir_fid = applier.ensure_dir_path(adapter, item["target_dir"], {})
+                need_move = action != "rename" and item["target_dir"] != origin_dir
+                if need_move and getattr(adapter, "supports_move", True) is False:
+                    raise ValueError("该网盘不支持移动，请改用仅重命名或转存直落")
+                if need_move:
+                    dst_dir_fid = applier.ensure_dir_path(adapter, item["target_dir"], cloud_dir_cache)
                     if not dst_dir_fid:
                         raise ValueError(f"云盘创建目标目录失败：{item['target_dir']}")
-                    adapter.move_files([fid], dst_dir_fid)
+                    mresp = adapter.move_files([fid], dst_dir_fid)
+                    if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
+                        raise ValueError(f"云盘移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
                 if item["target_name"] != item["origin_name"]:
-                    adapter.rename(fid, item["target_name"])
+                    rresp = adapter.rename(fid, item["target_name"])
+                    if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
+                        raise ValueError(f"云盘重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
                 touched_cloud_paths.extend([item["origin_path"], item["target_path"]])
                 succeeded += 1
                 moves_log.append(
@@ -1237,6 +1290,8 @@ def apply_manual_organize(
 
     if storage_kind == "cloud" and resolved_acc_id and touched_cloud_paths:
         invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_cloud_paths)
+        # v2.41.3: 清理目录缓存后提交，避免后续刮削/STRM/Emby 刷库等外部网络 I/O 期间持有写锁
+        db.commit()
 
     # 本地整理完成且勾选「刮削元数据」时，当场补刮新落盘视频
     scrape_summary: dict[str, Any] | None = None

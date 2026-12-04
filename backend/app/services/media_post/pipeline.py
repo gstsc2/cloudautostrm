@@ -101,14 +101,19 @@ def _run_step(
     items: Any,
     log: list[str],
     results: dict[str, Any],
+    actions: list[str] | None = None,
 ) -> dict[str, Any]:
     if step == STRM:
         import inspect
 
         sig = inspect.signature(strm_module.generate_strm)
+        kwargs: dict[str, Any] = {}
         if "task" in sig.parameters:
-            return strm_module.generate_strm(db, log, task=task, items=items)
-        return strm_module.generate_strm(db, log)
+            kwargs["task"] = task
+            kwargs["items"] = items
+        if "skip_async_nfo_backfill" in sig.parameters and actions and (NFO in actions):
+            kwargs["skip_async_nfo_backfill"] = True
+        return strm_module.generate_strm(db, log, **kwargs)
     if step == NFO:
         return nfo_module.write_nfo_for_items(
             db,
@@ -206,7 +211,7 @@ def run_post_actions(
 
     for step in actions:
         try:
-            result = _run_step(step, db, task=task, run=run, items=items_list, log=log_lines, results=results)
+            result = _run_step(step, db, task=task, run=run, items=items_list, log=log_lines, results=results, actions=actions)
             if not isinstance(result, dict):
                 result = {"ok": bool(result), "raw": result}
         except Exception as exc:

@@ -31,14 +31,19 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '文件管理', permission: TASK_READ },
       },
       {
+        path: 'organize/directories',
+        name: 'OrganizeDirectories',
+        component: () => import('@/pages/OrganizeDirectoriesPage.vue'),
+        meta: { title: '监控与整理目录', permission: TASK_READ },
+      },
+      {
         path: 'organize-hub',
         redirect: '/organize/files',
       },
       {
+        // v2.41.6: 工作流编排已从前端下线，旧书签平滑跳转至「整理 → 监控与整理目录」
         path: 'workflows',
-        name: 'workflows',
-        component: () => import('@/pages/WorkflowsPage.vue'),
-        meta: { title: '工作流编排', permission: TASK_READ },
+        redirect: '/organize/directories',
       },
       {
         // v2.39.0: 调度日历已并入「运维与日志 → 调度管理」Tab，旧书签自动跳转
@@ -79,8 +84,11 @@ export const appRoutes: RouteRecordRaw[] = [
           if (tab === 'ai') {
             return { path: '/settings', query: { section: 'ai' } }
           }
-          if (tab === 'tasks' || tab === 'rules' || tab === 'sources' || tab === 'templates') {
-            return { path: '/settings', query: { section: 'monitor_tasks', sub: tab } }
+          if (tab === 'rules') {
+            return { path: '/settings', query: { section: 'category_rules' } }
+          }
+          if (tab === 'tasks' || tab === 'sources' || tab === 'templates') {
+            return { path: '/organize/directories' }
           }
           if (tab === 'board') {
             return { path: '/organize/records', query: { status: 'needs_confirm' } }

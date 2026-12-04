@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Literal
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -88,7 +91,7 @@ from app.services.task_stream_runner import (
     stream_run_task_by_payload,
 )
 from app.services.task_transfer_plan import plan_drama_task_transfer
-from app.services.tasks import create_task, delete_task, get_task, set_task_enabled, update_task
+from app.services.tasks import create_task, delete_task, get_task, list_task_executions, set_task_enabled, update_task
 
 router = APIRouter()
 _ORIG_SESSION_LOCAL = SessionLocal
@@ -227,8 +230,15 @@ def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = De
     db.commit()
     db.refresh(task)
     # F-073: 零链接追剧任务创建后立即后台异步自动搜源并回填
-    if str(getattr(task, "task_type", "") or "") == "drama" and not str(getattr(task, "shareurl", "") or "").strip():
-        trigger_async_auto_search_for_task(int(task.id), action="initial_backfill", trigger="auto", task_name=task.taskname)
+    if str(getattr(task, "task_type", "") or "") == "drama":
+        if not str(getattr(task, "shareurl", "") or "").strip():
+            trigger_async_auto_search_for_task(int(task.id), action="initial_backfill", trigger="auto", task_name=task.taskname)
+        try:
+            from app.services.notifications.task_notify import notify_drama_task_added_async
+
+            notify_drama_task_added_async(int(task.id))
+        except Exception as notify_exc:
+            logger.debug("新增追剧通知派发跳过 task_id=%s err=%s", task.id, notify_exc)
     return _task_out(db, task)
 
 
@@ -390,6 +400,21 @@ def post_clone_task(request: Request, task_id: int, current: CurrentUser = Depen
         client_ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+
+
+@router.get(
+    "/{task_id:int}/executions",
+    response_model=list[TaskExecutionOut],
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_task_executions(
+    task_id: int,
+    limit: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+):
+    """返回单个追剧任务的近期执行记录（供追剧卡片左下角日志弹窗使用）。"""
+    rows = list_task_executions(db, task_id, limit=limit)
+    return [_execution_out(item) for item in rows]
 
 
 @router.post("/{task_id:int}/run", response_model=TaskExecutionOut, dependencies=[Depends(require_permissions(TASK_RUN))])

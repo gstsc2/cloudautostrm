@@ -30,7 +30,6 @@ from app.models.operation_log import OperationLog
 from app.models.playback_record import PlaybackRecord
 from app.models.strm_sync_state import StrmSyncState
 from app.models.task import Task
-from app.models.workflow import Workflow, WorkflowRun
 from app.services.background_jobs import background_job_manager
 from app.services.dl302_strm import audit_strm_prefixes, get_dl302_strm_summary
 from app.services.drive_accounts import list_drive_accounts, serialize_drive_account
@@ -139,23 +138,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "failed": int(stats.get("failed") or 0),
         }
 
-    # 3. Workflows
-    wf_total = int(db.execute(select(func.count()).select_from(Workflow)).scalar() or 0)
-    wf_enabled = int(db.execute(select(func.count()).select_from(Workflow).where(Workflow.enabled.is_(True))).scalar() or 0)
-    last_wf_run = db.execute(select(WorkflowRun).order_by(WorkflowRun.id.desc()).limit(1)).scalars().first()
-    last_wf_payload: dict[str, Any] | None = None
-    if last_wf_run is not None:
-        dur_ms = None
-        if last_wf_run.started_at and last_wf_run.finished_at:
-            dur_ms = max(0, int((last_wf_run.finished_at - last_wf_run.started_at).total_seconds() * 1000))
-        last_wf_payload = {
-            "id": int(last_wf_run.id),
-            "status": str(last_wf_run.status or ""),
-            "at": _iso(last_wf_run.finished_at or last_wf_run.started_at),
-            "duration_ms": dur_ms,
-        }
-
-    # 4. Operation logs (window hours)
+    # 3. Operation logs (window hours)
     oplog_total = int(
         db.execute(
             select(func.count()).select_from(OperationLog).where(OperationLog.started_at >= since_naive)
@@ -265,9 +248,6 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
         ).scalar()
         or 0
     )
-    running_wf = int(
-        db.execute(select(func.count()).select_from(WorkflowRun).where(WorkflowRun.status == "running")).scalar() or 0
-    )
 
     hb_snap = task_heartbeat.snapshot_active_tasks()
 
@@ -344,11 +324,6 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "tasks": org_tasks_total,
             "last_run": last_org_payload,
         },
-        "workflows": {
-            "total": wf_total,
-            "enabled": wf_enabled,
-            "last_run": last_wf_payload,
-        },
         "oplogs": {
             "hours": hours,
             "total": oplog_total,
@@ -370,7 +345,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "used_ratio": used_ratio,
         },
         "queue": {
-            "running_tasks": max(running_org + running_wf, int(hb_snap.get("active_count") or 0)),
+            "running_tasks": max(running_org, int(hb_snap.get("active_count") or 0)),
             "pending_retry": 0,
             "active_tasks": hb_snap["tasks"],
             "longest_unbeaten_task": hb_snap["longest_unbeaten_task"],

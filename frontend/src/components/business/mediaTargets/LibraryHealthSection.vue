@@ -222,6 +222,9 @@ onMounted(() => {
           <Activity class="h-4 w-4 text-emerald-500" />
           <span>媒体库健康周报（每周一 08:07 自动扫描并通知）</span>
         </div>
+        <p class="text-xs text-[hsl(var(--muted-foreground))]">
+          只读巡检重复文件、缺集断层、缺 NFO/海报与缺 MediaInfo 等 5 类问题；「预演补齐 / 补齐 MediaInfo」仅补写视频编码时长元数据，不改动原视频。
+        </p>
         <div class="text-xs text-[hsl(var(--muted-foreground))]">
           <template v-if="data?.latest">
             最近扫描：{{ formatTime(data.latest.scanned_at) }} · 目录 <code class="font-mono">{{ data.latest.root }}</code>

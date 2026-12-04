@@ -264,12 +264,22 @@ def pick_coexist_name(name: str, existing: set[str]) -> str:
 
 
 def _delete_fids(adapter: Any, fids: list[str]) -> bool:
-    """冲突策略 replace 使用：优先调适配器 delete 原语，没有就放弃。"""
+    """冲突策略 replace 使用：优先调适配器 delete 原语并校验返回码，失败返回 False。"""
     delete = getattr(adapter, "delete", None)
     if not callable(delete) or not fids:
         return False
     try:
-        delete(fids)
+        resp = delete(fids)
+        if isinstance(resp, dict):
+            code = resp.get("code")
+            if code not in (None, 0):
+                logger.warning("delete 返回失败 fids=%s code=%s msg=%s", fids, code, resp.get("message"))
+                return False
+            if resp.get("ok") is False:
+                logger.warning("delete 返回 ok=False fids=%s resp=%s", fids, resp)
+                return False
+        elif resp is False:
+            return False
         return True
     except Exception as exc:
         logger.warning("delete 失败 fids=%s: %s", fids, exc)
@@ -587,6 +597,15 @@ def execute_item(
             return ApplyOutcome(status="skipped", dest_path=dest_path, message=f"目标目录不存在且禁止新建：{target_dir}")
         return ApplyOutcome(status="failed", dest_path=dest_path, error=f"目标目录不可用：{target_dir}")
 
+    # v2.41.4 P0-2 / R2-128: 必须先校验移动能力位，严禁在不支持移动的网盘上先执行 replace 删目标旧文件或原地改名
+    if not in_place and getattr(adapter, "supports_move", True) is False:
+        return ApplyOutcome(
+            status="unsupported",
+            dest_path=dest_path,
+            message="该网盘不支持移动，请改用转存直落",
+            error="该网盘不支持移动，请改用转存直落",
+        )
+
     entries = _list_entries(adapter, dir_fid)
     existing = {_entry_name(e) for e in entries if not _entry_is_dir(e) and _entry_name(e)}
     if final_name in existing:
@@ -629,40 +648,48 @@ def execute_item(
             dest_path = norm_join(target_dir, final_name)
         elif conflict_policy == "replace":
             old_fids = [
-                str(entry.get("fid"))
+                str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id"))
                 for entry in entries
-                if not _entry_is_dir(entry) and _entry_name(entry) == final_name and entry.get("fid")
+                if not _entry_is_dir(entry)
+                and _entry_name(entry) == final_name
+                and (entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id"))
             ]
             if not _delete_fids(adapter, old_fids):
-                return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 但适配器不支持 delete，已跳过")
-
-    # R2-128: 先校验移动能力位，避免不支持移动的网盘把文件原地改名后却没移动
-    if not in_place and getattr(adapter, "supports_move", True) is False:
-        return ApplyOutcome(
-            status="unsupported",
-            dest_path=dest_path,
-            message="该网盘不支持移动，请改用转存直落",
-            error="该网盘不支持移动，请改用转存直落",
-        )
+                return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
 
     # 先改名再移动：网盘 fid 不变，但本地适配器里 fid 就是路径（改完名会变），所以优先用返回的新 fid
     move_fid = str(fid)
+    renamed_done = False
     if final_name != origin_name:
         try:
             response = _call_with_retry(adapter.rename, fid, final_name, retries=retries)
         except Exception as exc:
             return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败（已重试 {retries} 次）：{exc}")
+        rcode = response.get("code") if isinstance(response, dict) else None
+        if rcode not in (None, 0):
+            rmsg = (response or {}).get("message") if isinstance(response, dict) else ""
+            return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败：code={rcode} {rmsg}")
         data = response.get("data") if isinstance(response, dict) else None
         renamed_fid = (data or {}).get("fid") if isinstance(data, dict) else None
         if renamed_fid:
             move_fid = str(renamed_fid)
+        renamed_done = True
 
     if in_place:
         return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已原地改名为 {final_name}")
 
+    def _rollback_rename_best_effort() -> None:
+        if not renamed_done:
+            return
+        try:
+            _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
+        except Exception as rb_exc:
+            logger.warning("移动失败后回滚原名失败 fid=%s origin=%s err=%s", move_fid, origin_name, rb_exc)
+
     try:
         response = _call_with_retry(adapter.move_files, [move_fid], dir_fid, retries=retries)
     except NotImplementedError:
+        _rollback_rename_best_effort()
         return ApplyOutcome(
             status="unsupported",
             dest_path=dest_path,
@@ -670,10 +697,12 @@ def execute_item(
             error="该网盘不支持移动，请改用转存直落",
         )
     except Exception as exc:
+        _rollback_rename_best_effort()
         return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败（已重试 {retries} 次）：{exc}")
 
     code = response.get("code") if isinstance(response, dict) else None
     if code not in (None, 0):
+        _rollback_rename_best_effort()
         message = (response or {}).get("message") if isinstance(response, dict) else ""
         return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败：code={code} {message}")
 
@@ -685,6 +714,7 @@ def execute_item(
         expected_name=final_name,
     )
     if not verified:
+        _rollback_rename_best_effort()
         return ApplyOutcome(status="failed", dest_path=dest_path, error=verify_err)
 
     return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已移动到 {dest_path}")

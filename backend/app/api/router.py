@@ -53,7 +53,6 @@ from app.api.routes import (
     tmdb_cache,
     tmdb_settings,
     users,
-    workflows,
 )
 
 
@@ -97,7 +96,6 @@ api_router.include_router(subreq.router, prefix="/subreq", tags=["subreq"])
 api_router.include_router(execution_logs_v2.router, prefix="/infra", tags=["infra"])
 api_router.include_router(monitor_organize.router, prefix="/monitor-organize", tags=["monitor-organize"])
 api_router.include_router(organize_hub.router, prefix="/organize-hub", tags=["organize-hub"])
-api_router.include_router(workflows.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(operation_logs.router, prefix="/operation-logs", tags=["operation-logs"])
 api_router.include_router(outbound.router, prefix="/outbound", tags=["outbound"])
 api_router.include_router(quota_scheduler.router, prefix="/scheduler-quota", tags=["scheduler-quota"])

@@ -1398,6 +1398,8 @@ def _preview_library_repair_impl(
                 entry["reason"] = (entry["reason"] + "；" if entry["reason"] else "") + conflict_note
 
     returned_items = flat_items[: max(200, capped_max)]
+    # v2.41.4: 预览落库仅持久化「需要处理/待确认/冲突」的非 same 项，避免 190+ 条无变更 same 项撑爆 detail_json
+    persisted_items = [it for it in returned_items if str(it.get("action") or "") != "same"]
     plan_log = operation_logs.write_operation_log(
         db,
         module="library_repair",
@@ -1423,7 +1425,7 @@ def _preview_library_repair_impl(
             "scrape_overwrite": bool(scrape_overwrite),
             "summary": summary,
             "item_total": len(flat_items),
-            "items": returned_items,
+            "items": persisted_items,
         },
     )
     db.flush()
@@ -1515,7 +1517,12 @@ def apply_library_repair(
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
-        pdetail = json.loads(plan_row.detail_json or "{}")
+        pdetail = operation_logs.safe_load_detail_json(plan_row.detail_json)
+        if pdetail.get("_corrupted") and items is None:
+            raise bad_request(
+                "LIBRARY_REPAIR_PLAN_CORRUPTED",
+                "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用",
+            )
         root_norm = _norm_root(pdetail.get("root") or root_norm)
         plan_target_dir = pdetail.get("target_dir")
         plan_do_scrape = bool(pdetail.get("do_scrape", False))
@@ -1572,9 +1579,21 @@ def apply_library_repair(
     circuit_limit = max(1, int(max_consecutive_failures or _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT))
 
     from app.services import task_heartbeat
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+
+    write_key_pre = normalize_account_key(
+        account_name or (str(db.get(DriveAccount, int(account_id)).name) if account_id and db.get(DriveAccount, int(account_id)) else None),
+        is_local=False,
+    )
+    write_paths_pre = [root_norm] + ([_norm_root(target_dir or plan_target_dir)] if (target_dir or plan_target_dir) else [])
 
     try:
-      with task_heartbeat.start_task(
+      with acquire_account_write(
+          write_key_pre,
+          paths=write_paths_pre,
+          owner=f"library_repair:{root_norm}",
+          wait_seconds=180.0,
+      ), task_heartbeat.start_task(
           f"library_repair:apply:{root_norm}",
           kind="library_repair",
           module="library_repair",
@@ -2199,7 +2218,12 @@ def submit_library_repair_apply_job(
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
-        pdetail = json.loads(plan_row.detail_json or "{}")
+        pdetail = operation_logs.safe_load_detail_json(plan_row.detail_json)
+        if pdetail.get("_corrupted") and items is None:
+            raise bad_request(
+                "LIBRARY_REPAIR_PLAN_CORRUPTED",
+                "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用",
+            )
         root_norm = _norm_root(pdetail.get("root") or root_norm)
         plan_target_dir = pdetail.get("target_dir")
         account_id = account_id or pdetail.get("account_id")
@@ -2351,7 +2375,7 @@ def list_repair_runs(db: Session, *, limit: int = 30) -> list[dict[str, Any]]:
     )
     out: list[dict[str, Any]] = []
     for row in rows:
-        detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+        detail = operation_logs.safe_load_detail_json(row.detail_json)
         out.append(
             {
                 "batch_id": int(row.id),
@@ -2377,7 +2401,7 @@ def get_repair_run_detail(db: Session, batch_id: int) -> dict[str, Any]:
     row = db.get(OperationLog, int(batch_id))
     if row is None or row.module != "library_repair":
         raise not_found("LIBRARY_REPAIR_RUN_NOT_FOUND", "重整批次不存在")
-    detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+    detail = operation_logs.safe_load_detail_json(row.detail_json)
     return {
         "batch_id": int(row.id),
         "action": row.action,
@@ -2395,7 +2419,9 @@ def rollback_library_repair(db: Session, batch_id: int, *, refresh_strm: bool = 
     row = db.get(OperationLog, int(batch_id))
     if row is None or row.module != "library_repair" or row.action != "apply":
         raise not_found("LIBRARY_REPAIR_RUN_NOT_FOUND", "重整执行批次不存在")
-    detail = json.loads(row.detail_json or "{}") if row.detail_json else {}
+    detail = operation_logs.safe_load_detail_json(row.detail_json)
+    if detail.get("_corrupted"):
+        raise bad_request("LIBRARY_REPAIR_LOG_CORRUPTED", "该历史重整批次日志已损坏，无法自动回滚")
     if detail.get("rolled_back"):
         raise bad_request("LIBRARY_REPAIR_ALREADY_ROLLED_BACK", "该重整批次此前已回滚")
     records = list(detail.get("records") or [])

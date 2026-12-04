@@ -65,13 +65,111 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _safe_json(detail: Any) -> str | None:
+_DETAIL_JSON_MAX_BYTES = 60000  # 严守 MySQL TEXT 65535 字节硬上限并留余量，且保证 100% 合法 JSON
+
+
+def safe_load_detail_json(raw: str | None) -> dict[str, Any]:
+    """安全解析 OperationLog.detail_json：兼容历史被截残的旧行，绝不抛 JSONDecodeError 致 500。"""
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except Exception as exc:
+        logger.warning("OperationLog.detail_json 解析失败（可能为历史版本超长截断行）: %s", exc)
+        return {"_corrupted": True, "_raw_preview": str(raw)[:512]}
+
+
+def _json_utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", errors="ignore"))
+
+
+def _shrink_detail_structurally(detail: Any, max_bytes: int) -> str:
+    """结构化裁剪大体积 dict/list，保证输出始终为合法 JSON 且不超过 max_bytes。"""
+    if isinstance(detail, dict):
+        work = dict(detail)
+        # 优先对已知大列表字段做二分裁剪，保留摘要与元数据完整
+        list_keys = [k for k in ("items", "records", "moves", "entries", "files", "results") if isinstance(work.get(k), list)]
+        # 也兜底收集其他任意 list 字段（按元素数量倒序）
+        for k, v in sorted(work.items(), key=lambda kv: len(kv[1]) if isinstance(kv[1], list) else -1, reverse=True):
+            if isinstance(v, list) and k not in list_keys and len(v) > 0:
+                list_keys.append(k)
+        for lk in list_keys:
+            orig_list = work[lk]
+            total_n = len(orig_list)
+            lo, hi = 0, total_n
+            best_kept = 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                work[lk] = orig_list[:mid]
+                work["_truncated"] = True
+                work[f"_{lk}_total"] = total_n
+                work[f"_{lk}_omitted"] = total_n - mid
+                cand = json.dumps(work, ensure_ascii=False, default=str)
+                if _json_utf8_len(cand) <= max_bytes:
+                    best_kept = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            work[lk] = orig_list[:best_kept]
+            work["_truncated"] = True
+            work[f"_{lk}_total"] = total_n
+            work[f"_{lk}_omitted"] = total_n - best_kept
+            cand = json.dumps(work, ensure_ascii=False, default=str)
+            if _json_utf8_len(cand) <= max_bytes:
+                return cand
+        # 若去掉大列表仍超限，裁剪超长字符串字段
+        for k, v in list(work.items()):
+            if isinstance(v, str) and len(v) > 2048:
+                work[k] = v[:2048] + "...(truncated)"
+                work["_truncated"] = True
+        cand = json.dumps(work, ensure_ascii=False, default=str)
+        if _json_utf8_len(cand) <= max_bytes:
+            return cand
+        # 最终保底：保留标量元数据，确保合法 JSON
+        compact = {
+            k: v
+            for k, v in work.items()
+            if isinstance(v, (str, int, float, bool)) or v is None
+        }
+        compact["_truncated"] = True
+        cand2 = json.dumps(compact, ensure_ascii=False, default=str)
+        if _json_utf8_len(cand2) <= max_bytes:
+            return cand2
+        return json.dumps({"_truncated": True, "summary": str(compact.get("summary") or "")[:512]}, ensure_ascii=False)
+    if isinstance(detail, list):
+        total_n = len(detail)
+        lo, hi = 0, total_n
+        best_json = json.dumps({"_truncated": True, "_total": total_n, "items": []}, ensure_ascii=False)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = json.dumps(
+                {"_truncated": True, "_total": total_n, "_omitted": total_n - mid, "items": detail[:mid]},
+                ensure_ascii=False,
+                default=str,
+            )
+            if _json_utf8_len(cand) <= max_bytes:
+                best_json = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best_json
+    return json.dumps({"_truncated": True, "value": str(detail)[:4096]}, ensure_ascii=False)
+
+
+def _safe_json(detail: Any, *, max_bytes: int = _DETAIL_JSON_MAX_BYTES) -> str | None:
     if detail is None:
         return None
     try:
-        return json.dumps(detail, ensure_ascii=False, default=str)[:65535]
-    except Exception:
-        return str(detail)[:4096]
+        raw = json.dumps(detail, ensure_ascii=False, default=str)
+        if _json_utf8_len(raw) <= max_bytes:
+            return raw
+        return _shrink_detail_structurally(detail, max_bytes)
+    except Exception as exc:
+        logger.debug("OperationLog detail_json 序列化异常，回退文本包装: %s", exc)
+        return json.dumps({"_serialization_fallback": True, "value": str(detail)[:4096]}, ensure_ascii=False)
 
 
 class OperationRunHandle:
@@ -469,7 +567,6 @@ def list_running_operations(db: Session) -> dict[str, Any]:
     """F-076: 零写库实时聚合 5 个运行态来源（内存心跳 / 监控整理 / 工作流 / 库内重整 / 调度器）。"""
     from app.models.monitor_organize_run import MonitorOrganizeRun
     from app.models.monitor_organize_task import MonitorOrganizeTask
-    from app.models.workflow import Workflow, WorkflowRun
     from app.services import library_repair, task_heartbeat
 
     now_utc = _now()
@@ -573,45 +670,7 @@ def list_running_operations(db: Session) -> dict[str, Any]:
     except Exception as exc:
         logger.debug("list_running_operations monitor_organize_runs failed: %s", exc)
 
-    # 3. workflow_runs (status=running)
-    try:
-        wf_rows = list(
-            db.scalars(
-                select(WorkflowRun)
-                .where(WorkflowRun.status == "running")
-                .order_by(WorkflowRun.id.desc())
-                .limit(20)
-            ).all()
-        )
-        for r in wf_rows:
-            key = f"workflow_run:{r.id}"
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            wf_row = db.get(Workflow, int(r.workflow_id)) if r.workflow_id else None
-            wname = str(getattr(wf_row, "name", "") or f"工作流 #{r.workflow_id}")
-            elapsed_ms = _elapsed_ms_since(r.started_at, now_utc)
-            items.append(
-                {
-                    "id": key,
-                    "source": "workflow_runs",
-                    "module": "workflow",
-                    "module_label": OPERATION_MODULE_LABELS.get("workflow", "工作流"),
-                    "action": f"run:{r.trigger_source or 'manual'}",
-                    "name": wname,
-                    "started_at": _iso_utc(r.started_at),
-                    "elapsed_ms": elapsed_ms,
-                    "stage": "running",
-                    "progress": None,
-                    "stale": elapsed_ms > 600_000,
-                    "stoppable": True,
-                    "stop_target": f"workflow:{r.workflow_id}",
-                }
-            )
-    except Exception as exc:
-        logger.debug("list_running_operations workflow_runs failed: %s", exc)
-
-    # 4. library_repair 活跃批次
+    # 3. library_repair 活跃批次
     try:
         rep_state = library_repair.get_repair_state()
         for batch in rep_state.get("active_batches") or []:

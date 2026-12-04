@@ -598,7 +598,12 @@ onMounted(() => void loadAll())
     <!-- Tab 1: Bot -->
     <div v-if="activeTab === 'bot'" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="font-semibold text-sm">机器人连接与自动转存配置</div>
+        <div>
+          <div class="font-semibold text-sm">机器人连接与自动转存配置</div>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            将 @BotFather 创建的机器人接入私聊或指定群组：私聊可发片名/链接直接搜片追剧、触发 AI 助手，群组可按白名单与关键词自动捕获网盘分享链或磁力。
+          </p>
+        </div>
         <div class="flex items-center gap-4">
           <label class="inline-flex items-center gap-2">启用机器人 <ToggleSwitch v-model="botForm.enabled" :disabled="!canWriteBot" /></label>
           <label class="inline-flex items-center gap-2">自动捕获链接 <ToggleSwitch v-model="botForm.auto_save_enabled" :disabled="!canWriteBot" /></label>
@@ -709,9 +714,14 @@ onMounted(() => void loadAll())
       </div>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2 text-sm font-semibold">
-            <Shield class="h-4 w-4 text-emerald-500" />
-            Telegram 个人账号登录（API 密钥与会话经 Fernet 加密落库）
+          <div>
+            <div class="flex items-center gap-2 text-sm font-semibold">
+              <Shield class="h-4 w-4 text-emerald-500" />
+              Telegram 个人账号登录（API 密钥与会话经 Fernet 加密落库）
+            </div>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              与机器人不同，个人账号（MTProto）无需拉机器人进群即可直接监听你加入的任意公开/私密频道与资源群；前往 my.telegram.org 登录即可获取 api_id 与 api_hash。
+            </p>
           </div>
           <div class="flex items-center gap-2">
             <span v-if="monForm.logged_in" class="inline-flex items-center gap-1 text-emerald-500 font-medium">
@@ -756,7 +766,12 @@ onMounted(() => void loadAll())
       <!-- 群组选择与监控规则 -->
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="text-sm font-semibold">监听群组/频道与自动转存规则</div>
+          <div>
+            <div class="text-sm font-semibold">监听群组/频道与自动转存规则</div>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              点击「拉取我的群组与频道」勾选需要监控的资源频道，匹配到网盘分享链接或磁力后按下方关键词规则自动落盘转存或提交 115 离线。
+            </p>
+          </div>
           <div class="flex items-center gap-3">
             <label class="inline-flex items-center gap-2">开启后台实时监听 <ToggleSwitch v-model="monForm.enabled" :disabled="!canWriteTask" /></label>
             <Button size="sm" variant="outline" :disabled="!monForm.logged_in || loadingDialogs" @click="handleLoadDialogs">

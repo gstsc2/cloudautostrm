@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
-  BookmarkPlus,
-  ChevronDown,
+  AlertTriangle,
   ChevronRight,
   Copy,
   FileText,
@@ -12,81 +11,35 @@ import {
   FolderTree,
   HardDrive,
   Loader2,
-  MoreHorizontal,
   Plus,
-  Radar,
   RefreshCw,
   X,
 } from 'lucide-vue-next'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
 import OrganizeTasksSection from '@/components/business/monitor/OrganizeTasksSection.vue'
-import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
-import MonitorSourcesSection from '@/components/business/monitor/MonitorSourcesSection.vue'
-import ItemTemplatesSection from '@/components/business/monitor/ItemTemplatesSection.vue'
 import { Button } from '@/components/ui/button'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
+import { fetchDL302Config } from '@/api/dl302'
 import type { StorageEntryItem, StorageSourceItem } from '@/types/organizeHub'
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
 
-type ModalKind = 'rules' | 'sources' | 'templates' | null
-
-const route = useRoute()
 const router = useRouter()
 const { toast } = useToast()
 const { data: driveAccounts } = useDriveAccountsQuery()
 
 const organizeRef = ref<InstanceType<typeof OrganizeTasksSection> | null>(null)
-const activeModal = ref<ModalKind>(null)
-const moreMenuOpen = ref(false)
+const strmGlobalEnabled = ref<boolean | null>(null)
 
-function syncModalFromQuery(val: unknown) {
-  const s = String(val || '')
-  if (s === 'rules' || s === 'sources' || s === 'templates') {
-    activeModal.value = s
-  }
-}
-
-syncModalFromQuery(route.query.sub)
-
-watch(
-  () => route.query.sub,
-  (val) => syncModalFromQuery(val),
-)
-
-function openModal(kind: Exclude<ModalKind, null>) {
-  moreMenuOpen.value = false
-  activeModal.value = kind
-}
-
-function closeModal() {
-  activeModal.value = null
-  if (route.query.sub) {
-    void router.replace({ path: route.path, query: { ...route.query, sub: undefined } })
-  }
-}
-
-const modalMeta = computed(() => {
-  if (activeModal.value === 'rules') {
-    return {
-      title: '影视分类规则',
-      subtitle: '按 TMDB 类型、语种、产地自动分流到不同媒体库子目录（按顺序首条命中，无条件为兜底）',
-      icon: FolderTree,
-    }
-  }
-  if (activeModal.value === 'sources') {
-    return {
-      title: '底层监控源管理（高级维护）',
-      subtitle: '日常新建或删除监控目录卡已自动联动管理监控源；仅在需要多任务共享同一源或清理历史孤立源时在此查看',
-      icon: Radar,
-    }
-  }
-  return {
-    title: '整理任务模板',
-    subtitle: '将常用监控目录配置另存为模板，一键复用',
-    icon: BookmarkPlus,
-  }
+onMounted(() => {
+  fetchDL302Config()
+    .then((cfg) => {
+      strmGlobalEnabled.value = Boolean(cfg?.strm_enabled)
+    })
+    .catch(() => {
+      strmGlobalEnabled.value = null
+    })
 })
 
 // A+B 融合：仅展示「已启用」网盘卡片，隐藏停用灰卡；修复 DriveIcon :code 属性
@@ -233,6 +186,23 @@ function setCurrentAsMonitorDir(dirPath?: string) {
 
 <template>
   <div class="space-y-5">
+    <!-- v2.41.5: 跨页联动提醒（配置完监控/媒体目录后若全局 STRM 开关未开启，醒目引导） -->
+    <div
+      v-if="strmGlobalEnabled === false"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+    >
+      <div class="flex items-start gap-2 min-w-0">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div class="space-y-0.5">
+          <div class="font-semibold">全局「STRM 生成总开关」尚未开启（必选项）</div>
+          <p class="opacity-90">配置完媒体整理目录后，还需前往开启 STRM 生成总开关，整理入库才会自动生成 .strm 文件。</p>
+        </div>
+      </div>
+      <Button size="sm" variant="outline" class="shrink-0" @click="router.push('/drives/strm?sub=config')">
+        前往开启 STRM
+      </Button>
+    </div>
+
     <!-- A+B 融合顶部：仅显示已启用存储卡，单击原地弹出目录浏览 + 一键设为监控目录 -->
     <section class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -320,52 +290,11 @@ function setCurrentAsMonitorDir(dirPath?: string) {
             size="sm"
             variant="outline"
             class="h-8 rounded-xl text-xs"
-            @click="openModal('rules')"
+            @click="router.push('/settings?section=category_rules')"
           >
             <FolderTree class="mr-1.5 h-3.5 w-3.5" />
-            分类规则
+            前往分类规则
           </Button>
-
-          <!-- 更多 ▾ 下拉菜单（低频高级项：底层监控源管理 / 任务模板） -->
-          <div class="relative">
-            <Button
-              size="sm"
-              variant="outline"
-              class="h-8 rounded-xl text-xs"
-              @click="moreMenuOpen = !moreMenuOpen"
-            >
-              <MoreHorizontal class="mr-1 h-3.5 w-3.5" />
-              更多
-              <ChevronDown class="ml-1 h-3 w-3 opacity-70" />
-            </Button>
-
-            <div
-              v-if="moreMenuOpen"
-              class="fixed inset-0 z-30"
-              @click="moreMenuOpen = false"
-            />
-            <div
-              v-if="moreMenuOpen"
-              class="absolute right-0 top-9 z-40 w-48 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1.5 shadow-lg"
-            >
-              <button
-                type="button"
-                class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                @click="openModal('sources')"
-              >
-                <Radar class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-                <span>底层监控源管理</span>
-              </button>
-              <button
-                type="button"
-                class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                @click="openModal('templates')"
-              >
-                <BookmarkPlus class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-                <span>整理任务模板</span>
-              </button>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -505,37 +434,6 @@ function setCurrentAsMonitorDir(dirPath?: string) {
         </div>
       </div>
     </Teleport>
-
-    <!-- 分类规则 / 底层监控源 / 任务模板 统一抽屉弹窗 -->
-    <Transition name="fade">
-      <div
-        v-if="activeModal"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-6"
-        @click.self="closeModal"
-      >
-        <div class="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
-            <div class="flex min-w-0 items-center gap-2.5">
-              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
-                <component :is="modalMeta.icon" class="h-4 w-4" />
-              </div>
-              <div class="min-w-0">
-                <h3 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ modalMeta.title }}</h3>
-                <p class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ modalMeta.subtitle }}</p>
-              </div>
-            </div>
-            <Button variant="ghost" size="sm" class="h-8 w-8 rounded-lg p-0" @click="closeModal">
-              <X class="h-4 w-4" />
-            </Button>
-          </div>
-          <div class="flex-1 overflow-y-auto p-5">
-            <CategoryRulesSection v-if="activeModal === 'rules'" />
-            <MonitorSourcesSection v-else-if="activeModal === 'sources'" />
-            <ItemTemplatesSection v-else-if="activeModal === 'templates'" />
-          </div>
-        </div>
-      </div>
-    </Transition>
   </div>
 </template>
 

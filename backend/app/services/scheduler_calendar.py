@@ -14,7 +14,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.operation_log import OperationLog
-from app.models.workflow import Workflow
 from app.services.drive_account_probe_scheduler import get_or_create_drive_account_probe_scheduler_setting
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
 from app.services.tmdb_cache_scheduler import get_or_create_tmdb_cache_scheduler_setting
@@ -104,6 +103,14 @@ _BUILTIN_JOB_CATALOG: list[dict[str, Any]] = [
         "module": "notifications",
         "cron": "4-59/5 * * * *",
         "jitter": 15,
+    },
+    {
+        "id": "daily_subscription_digest",
+        "name": "每日订阅与入库汇总日报",
+        "category": "system",
+        "module": "notifications",
+        "cron": "30 21 * * *",
+        "jitter": 25,
     },
 ]
 
@@ -310,36 +317,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
         if trig is not None:
             triggers_by_id[jid] = trig
 
-    # 4. 聚合工作流 cron（确保新修改的 crontab 立即体现在冲突矩阵中）
-    wf_rows = (
-        db.execute(select(Workflow).where(Workflow.enabled.is_(True), Workflow.trigger_type == "cron"))
-        .scalars()
-        .all()
-    )
-    for wf in wf_rows:
-        jid = f"workflow:{wf.id}"
-        trig = _build_trigger_from_cron(wf.crontab, str(wf.timezone or "Asia/Shanghai"))
-        nxt = trig.get_next_fire_time(None, now_local) if trig else None
-        stat = oplog_stats.get("workflow", {})
-        jobs_by_id[jid] = {
-            "id": jid,
-            "name": f"工作流：{wf.name}",
-            "category": "workflow",
-            "module": "workflow",
-            "trigger": f"cron[{wf.crontab}]",
-            "func": "run_workflow",
-            "next_run_time": nxt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if nxt else None,
-            "jitter_seconds": 15,
-            "enabled": True,
-            "source": "workflow",
-            "last_run_at": stat.get("last_run_at"),
-            "last_duration_ms": stat.get("last_duration_ms"),
-            "last_status": stat.get("last_status"),
-            "fail_count": int(stat.get("fail_count") or 0),
-            "total_runs": int(stat.get("total_runs") or 0),
-        }
-        if trig is not None:
-            triggers_by_id[jid] = trig
+    # 4. 24h 热力条与分钟级冲突组
 
     # 5. 按分钟展开触发矩阵，检测同一分钟 >= 3 个 job 的冲突桶
     minute_buckets: dict[datetime, list[str]] = defaultdict(list)

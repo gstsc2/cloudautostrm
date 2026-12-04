@@ -1318,10 +1318,16 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                         response["data"]["save_as"] = save_as
                 logger.info("任务[%s]执行完成", response["data"].get("task_title"))
                 break
+            elif response["data"]["status"] in (-1, 3):
+                logger.warning("夸克异步任务失败 task_id=%s resp=%s", task_id, response)
+                break
             else:
                 if retry_index == 0:
                     logger.debug("正在等待[%s]执行结果", response["data"].get("task_title"))
                 retry_index += 1
+                if retry_index >= 120:
+                    logger.warning("夸克异步任务轮询超时 task_id=%s status=%s", task_id, response["data"].get("status"))
+                    break
                 time.sleep(0.500)
         return response
 
@@ -1581,18 +1587,36 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return response
 
     def move_files(self, fids, to_pdir_fid):
+        """v2.41.4: 分批提交夸克移动请求并轮询异步 task_id 完成，避免高负载下未落地即触发校验/改名。"""
+        cleaned = [str(fid).strip() for fid in (fids or []) if str(fid).strip()]
+        if not cleaned:
+            return {"code": 0, "status": 200, "message": "无文件需要移动", "data": {}}
         url = f"{self.BASE_URL}/1/clouddrive/file/move"
         querystring = {"uc_param_str": "", "fr": "pc", "pr": "ucpro"}
-        payload = {
-            "filelist": fids,
-            "to_pdir_fid": to_pdir_fid,
-            "exclude_fids": [],
-            "action_type": 1,
-        }
-        response = self._send_request(
-            "POST", url, json=payload, params=querystring
-        ).json()
-        return response
+        last_resp: Dict = {"code": 0, "status": 200, "message": "success", "data": {}}
+        for idx in range(0, len(cleaned), 100):
+            batch = cleaned[idx : idx + 100]
+            payload = {
+                "filelist": batch,
+                "to_pdir_fid": to_pdir_fid,
+                "exclude_fids": [],
+                "action_type": 1,
+            }
+            response = self._send_request("POST", url, json=payload, params=querystring).json()
+            last_resp = response if isinstance(response, dict) else {"code": 1, "message": "无效响应"}
+            if last_resp.get("code") not in (0, None) or last_resp.get("status") not in (200, None):
+                return last_resp
+            data_obj = last_resp.get("data") if isinstance(last_resp.get("data"), dict) else {}
+            task_id = str(data_obj.get("task_id") or "").strip()
+            if task_id and not data_obj.get("finish"):
+                qres = self.query_task(task_id)
+                qdata = qres.get("data") if isinstance(qres, dict) and isinstance(qres.get("data"), dict) else {}
+                if not isinstance(qres, dict) or qres.get("status") not in (200, None) or qres.get("code") not in (0, None):
+                    return {"code": 1, "message": str((qres or {}).get("message") or "夸克移动异步任务失败"), "data": qres}
+                if qdata.get("status") != 2:
+                    msg = str(qdata.get("message") or qres.get("message") or f"夸克移动异步任务未完成(status={qdata.get('status')})")
+                    return {"code": 1, "message": msg, "data": qres}
+        return last_resp
 
     def download(self, fids: List[str]) -> Tuple[Dict, str]:
         """获取下载链接"""

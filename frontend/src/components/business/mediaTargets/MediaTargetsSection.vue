@@ -203,6 +203,9 @@ onMounted(loadTargets)
 
 <template>
   <div class="space-y-4">
+    <p class="text-xs text-[hsl(var(--muted-foreground))]">
+      配置外部媒体服务器（Emby / Jellyfin / Plex / 飞牛影视）的接口地址与密钥，供监控整理、手动整理与 STRM 同步完成后自动触发精准局部刷库。
+    </p>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="relative w-full sm:w-72">
         <Search

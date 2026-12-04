@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
   X, Eye, Loader2, ChevronDown, ChevronUp, Folder, FolderOpen, Search,
   Play, ArrowUp, ArrowDown, FileText, ChevronRight, GripVertical, BookOpen, Check, Sparkles,
 } from 'lucide-vue-next'
-import { previewShare, previewShareBatch, browseDrive, fetchTasks } from '@/api/tasks'
+import { previewShare, previewShareBatch, browseDrive } from '@/api/tasks'
 import { fetchCategoryRules, fetchMonitorSources, fetchOrganizeTasks } from '@/api/monitorOrganize'
 import type { CategoryRules, MonitorSourceItem, OrganizeTaskItem } from '@/types/monitorOrganize'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
@@ -17,7 +17,7 @@ import { useToast } from '@/composables/useToast'
 import { useCreateTaskMutation, useUpdateTaskMutation, useCheckTaskShareUrlsMutation, useActivateTaskShareUrlMutation } from '@/hooks/mutations/tasks'
 import { useDriveAccountsQuery, usePluginsQuery } from '@/hooks/queries/extensions'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
-import { useTasksQuery, useMagicRegexQuery } from '@/hooks/queries/tasks'
+import { useMagicRegexQuery } from '@/hooks/queries/tasks'
 import { detectDriveTypeByUrl } from '@/utils/driveType'
 import { buildSubdirShareurl } from '@/utils/shareUrl'
 import { parseServerDate } from '@/lib/datetime'
@@ -45,7 +45,6 @@ const activateShareUrlMutation = useActivateTaskShareUrlMutation()
 const { data: accountsData } = useDriveAccountsQuery()
 const { data: syncTasksData } = useSyncTasksQuery()
 const { data: pluginsData } = usePluginsQuery()
-const { data: tasksData } = useTasksQuery()
 const { data: magicRegexData } = useMagicRegexQuery()
 
 const plugins = computed(() =>
@@ -218,8 +217,8 @@ function togglePluginEnabled(key: string, event: Event) {
   }
 }
 
-// v2.39.13: 精简并人话化单任务命名规则选择（冗余老规则 $TV_REGEX/$TV_MAGIC/$SHOW_MAGIC/$SHOW_PRO 已被全站「识别与命名中心」取代，仅老任务已选时回显兼容）
-const LEGACY_HIDDEN_RULE_KEYS = new Set(['$TV_REGEX', '$TV_MAGIC', '$SHOW_MAGIC', '$SHOW_PRO'])
+// v2.39.13 / v2.41.4: 精简并人话化单任务命名规则选择（冗余老规则 $TV_REGEX/$TV_MAGIC/$SHOW_MAGIC/$SHOW_PRO/$VARIETY_SLOT 已由全站「识别与命名中心」与下方「🎭 综艺命名策略」取代，仅老任务已选时回显兼容）
+const LEGACY_HIDDEN_RULE_KEYS = new Set(['$TV_REGEX', '$TV_MAGIC', '$SHOW_MAGIC', '$SHOW_PRO', '$VARIETY_SLOT'])
 const RULE_FRIENDLY_META: Record<string, { label: string; desc: string; example: string }> = {
   '': {
     label: '跟随全站默认（推荐 · 留空）',
@@ -291,7 +290,6 @@ const builtinRules = computed(() => {
   ]
 })
 
-const selectedRuleInfo = computed(() => builtinRules.value[selectedRuleIdx.value] || builtinRules.value[0])
 // 依据当前 pattern/replace 或 $KEY 反查命中的规则，便于编辑已有任务时回显选择
 const selectedRuleIdx = computed(() => {
   const rules = builtinRules.value
@@ -303,21 +301,6 @@ const selectedRuleIdx = computed(() => {
   )
   return idx >= 0 ? idx : 0
 })
-
-function applyBuiltinRule(event: Event) {
-  const idx = Number((event.target as HTMLSelectElement).value)
-  const rules = builtinRules.value
-  if (idx >= 0 && idx < rules.length) {
-    if (rules[idx].key) {
-      // 直接填入 $KEY 引用，后续在「设置 → 重命名正则规则」调整后追剧与监控整理自动同步生效
-      state.pattern = rules[idx].key
-      state.replace = ''
-    } else {
-      state.pattern = rules[idx].pattern
-      state.replace = rules[idx].replace
-    }
-  }
-}
 
 const DRAMA_VARIETY_MODE_DESC: Record<string, { title: string; example: string; desc: string }> = {
   '': {
@@ -345,6 +328,105 @@ const activeVarietyDesc = computed(() => DRAMA_VARIETY_MODE_DESC[state.variety_e
 const showTaskNamingOverride = ref(false)
 const hasCustomNamingOverride = computed(() =>
   Boolean(state.pattern.trim() || state.replace.trim() || state.variety_episode_mode || state.variety_extra_policy),
+)
+
+// v2.41.5: 彻底合并「命名与过滤预设」与「🎭 综艺命名策略」为唯一「命名方式」单入口
+const unifiedNamingChoice = ref<string>('default')
+
+const unifiedNamingOptions = computed(() => {
+  const opts: Array<{ value: string; label: string; desc: string; example: string }> = [
+    {
+      value: 'default',
+      label: '跟随全站默认（推荐 · 留空）',
+      desc: '自动套用「系统设置 → 识别与命名中心」的全局命名风格、片名纠正词表、综艺与特别篇策略，99% 任务无需单独改动。',
+      example: '示例：庆余年.S02E05.mkv（随全站设置自动同步）',
+    },
+    {
+      value: 'variety',
+      label: '🎭 单独自定义综艺命名策略',
+      desc: '仅对当前综艺任务覆写期号编集（槽位/同号/顺延）或加更/衍生版处理（Season 00 / 跳过），不影响普通剧集与全站默认。',
+      example: '展开下方 2 个选项按需选择即可',
+    },
+  ]
+  for (let i = 1; i < builtinRules.value.length; i++) {
+    const r = builtinRules.value[i]
+    opts.push({
+      value: `rule:${i}`,
+      label: r.label,
+      desc: r.desc,
+      example: r.example,
+    })
+  }
+  opts.push({
+    value: 'custom_regex',
+    label: '自定义正则改名（高级）',
+    desc: '手动填写匹配正则（pattern）与替换模板（replace），适合极少数特殊命名的分享资源。',
+    example: '示例：{TASKNAME}.{SXX}E{E}.{EXT}',
+  })
+  return opts
+})
+
+const selectedUnifiedNamingInfo = computed(
+  () => unifiedNamingOptions.value.find((o) => o.value === unifiedNamingChoice.value) || unifiedNamingOptions.value[0],
+)
+
+function syncUnifiedNamingChoice() {
+  const p = String(state.pattern || '').trim()
+  const r = String(state.replace || '').trim()
+  if (p || r) {
+    const idx = selectedRuleIdx.value
+    unifiedNamingChoice.value = idx > 0 ? `rule:${idx}` : 'custom_regex'
+    return
+  }
+  if (state.variety_episode_mode || state.variety_extra_policy) {
+    unifiedNamingChoice.value = 'variety'
+    return
+  }
+  unifiedNamingChoice.value = 'default'
+}
+
+function handleUnifiedNamingChange(event: Event) {
+  const val = String((event.target as HTMLSelectElement).value || 'default')
+  unifiedNamingChoice.value = val
+  if (val === 'default') {
+    state.pattern = ''
+    state.replace = ''
+    state.variety_episode_mode = ''
+    state.variety_extra_policy = ''
+    return
+  }
+  if (val === 'variety') {
+    state.pattern = ''
+    state.replace = ''
+    return
+  }
+  if (val === 'custom_regex') {
+    state.variety_episode_mode = ''
+    state.variety_extra_policy = ''
+    return
+  }
+  if (val.startsWith('rule:')) {
+    const idx = Number(val.slice(5))
+    const rule = builtinRules.value[idx]
+    if (rule) {
+      state.variety_episode_mode = ''
+      state.variety_extra_policy = ''
+      if (rule.key) {
+        state.pattern = rule.key
+        state.replace = ''
+      } else {
+        state.pattern = rule.pattern
+        state.replace = rule.replace
+      }
+    }
+  }
+}
+
+watch(
+  () => [props.open, props.editTask?.id, magicRegexData.value?.rules?.length] as const,
+  ([isOpen]) => {
+    if (isOpen) syncUnifiedNamingChoice()
+  },
 )
 
 // Weekday options
@@ -382,16 +464,57 @@ function formatTime(ts: any): string {
  * invalidateQueries 后新的 editTask 对象）重新初始化表单，把尚未保存的备用链接与链接状态覆盖掉。
  */
 const initializedFormKey = ref('')
+
+// v2.41.3: 保存路径双推荐胶囊状态（落转存目录优先 vs 直达媒体库）与偏好记忆
+type SavepathRecommendMode = 'transfer' | 'library'
+const SAVEPATH_PREF_STORAGE_KEY = 'casx:drama_savepath_mode'
+function loadSavepathModePref(): SavepathRecommendMode {
+  try {
+    return localStorage.getItem(SAVEPATH_PREF_STORAGE_KEY) === 'library' ? 'library' : 'transfer'
+  } catch {
+    return 'transfer'
+  }
+}
+const savepathModePref = ref<SavepathRecommendMode>(loadSavepathModePref())
+const savepathCandidates = ref<{
+  transfer: { path: string; source: string } | null
+  library: { path: string; source: string } | null
+}>({ transfer: null, library: null })
+
+function clearTransientDialogState() {
+  if (autoPreviewTimer.value) {
+    clearTimeout(autoPreviewTimer.value)
+    autoPreviewTimer.value = null
+  }
+  autoLocateRunId.value += 1
+  previewHint.value = ''
+  skipNextShareurlAutoLocate.value = false
+  backupPreviewVisible.value = false
+  backupPreviewRow.value = null
+  backupPreviewUrl.value = ''
+  expandedPlugins.value = new Set()
+  savepathCandidates.value = { transfer: null, library: null }
+}
+
+onBeforeUnmount(() => {
+  if (autoPreviewTimer.value) {
+    clearTimeout(autoPreviewTimer.value)
+    autoPreviewTimer.value = null
+  }
+})
+
 watch(
   () => [props.open, props.editTask, props.presetTmdb] as const,
   ([open, task, preset]) => {
     if (!open) {
       initializedFormKey.value = ''
+      clearTransientDialogState()
       return
     }
     const formKey = task?.id ? `task:${task.id}` : `new:${preset?.tmdb_id ?? ''}:${preset?.taskname ?? ''}`
     if (initializedFormKey.value === formKey) return
     initializedFormKey.value = formKey
+    clearTransientDialogState()
     const shouldOpenTmdbSearch = !task && Boolean(preset?.open_tmdb_search)
     const nextTmdbQuery = shouldOpenTmdbSearch ? String(preset?.tmdb_search_query || preset?.taskname || '').trim() : ''
     if (task) {
@@ -430,6 +553,7 @@ watch(
       showTaskNamingOverride.value = Boolean(
         (task.pattern || '').trim() || (task.replace || '').trim() || state.variety_episode_mode || state.variety_extra_policy,
       )
+      syncUnifiedNamingChoice()
       const rawOnlyAfter = (task.extra as any)?.only_after_episode
       state.only_after_episode = rawOnlyAfter != null && Number(rawOnlyAfter) > 0 ? Number(rawOnlyAfter) : null
       state.auto_delete_on_complete = Boolean((task.extra as any)?.auto_delete_on_complete)
@@ -533,6 +657,7 @@ function resetForm() {
   state.variety_episode_mode = ''
   state.variety_extra_policy = ''
   showTaskNamingOverride.value = false
+  unifiedNamingChoice.value = 'default'
   state.only_after_episode = null
   state.auto_delete_on_complete = false
   state.sync_task_uids = []
@@ -844,6 +969,8 @@ const sharePreviewContext = computed(() => ({
   tmdb_id: state.tmdb_id ?? null,
   tmdb_media_type: state.tmdb_media_type || null,
   account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null,
+  variety_episode_mode: state.variety_episode_mode || null,
+  variety_extra_policy: state.variety_extra_policy || null,
 }))
 
 function statusLabel(status: string): string {
@@ -1039,30 +1166,6 @@ function normalizeSavepath(value: string) {
   return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
 }
 
-function cleanSavepathBase(savepath: string, taskname: string) {
-  let p = normalizeSavepath(savepath)
-  if (!p) return ''
-  p = p.replace(/\/S\d{1,3}$/i, '')
-  const name = String(taskname || '').trim()
-  if (!name) return p
-  const parts = p.split('/').filter(Boolean)
-  const last = String(parts.at(-1) || '')
-  if (!last) return p
-  if (last === name) return normalizeSavepath(parts.slice(0, -1).join('/'))
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  if (new RegExp(`^${escaped}\\s*\\(\\d{4}\\)$`).test(last)) {
-    return normalizeSavepath(parts.slice(0, -1).join('/'))
-  }
-  return p
-}
-
-function driveTypeForTask(task: TaskItem) {
-  const acc = (accountsData.value || []).find(a => String(a.name) === String(task.account_name || ''))
-  if (acc) return String(acc.drive_type || '').trim() || null
-  const byUrl = detectDriveTypeByUrl(task.shareurl)
-  return byUrl ? String(byUrl) : null
-}
-
 function currentDriveType() {
   if (state.account_choice !== '__AUTO__') {
     const acc = (accountsData.value || []).find(a => String(a.name) === state.account_choice)
@@ -1075,16 +1178,6 @@ function currentDriveType() {
     if (pref) return String(pref.drive_type || '').trim() || null
   }
   return null
-}
-
-function existingTaskCategory(task: TaskItem) {
-  const savepath = normalizeSavepath(task.savepath)
-  if (savepath.includes('/动漫')) return '动漫'
-  if (savepath.includes('/综艺')) return '综艺'
-  const mt = String(task.tmdb_media_type || '').toLowerCase()
-  if (mt === 'movie') return '电影'
-  if (mt === 'tv') return '电视剧'
-  return ''
 }
 
 function categoryFromTmdb(mt: string, detail: any) {
@@ -1213,63 +1306,133 @@ function matchCategoryRuleTarget(mt: string, detail: any, rules: CategoryRules |
   return ''
 }
 
-function findDriveTargetRoot(dt: string | null, sources: MonitorSourceItem[], jobs: OrganizeTaskItem[]): string {
+function resolveTargetAccountForRecommend(dt: string | null) {
+  const list = accountsData.value || []
   const chosenAcc = state.account_choice !== '__AUTO__'
     ? state.account_choice
     : (state.preferred_accounts[0] || '')
+  if (chosenAcc) {
+    const exact = list.find((a) => String(a.name) === chosenAcc)
+    if (exact) return exact
+  }
+  if (dt) {
+    const sameType = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
+    if (sameType.length) return sameType[0]
+    const anySame = list.find((a) => String(a.drive_type || '').trim() === dt)
+    if (anySame) return anySame
+  }
+  return null
+}
+
+function findDriveTransferRoot(
+  dt: string | null,
+  sources: MonitorSourceItem[],
+): { root: string; source: string } {
+  const list = accountsData.value || []
+  const targetAcc = resolveTargetAccountForRecommend(dt)
+  const chosenName = targetAcc ? String(targetAcc.name) : ''
+
+  // 1) 优先取当前账号自身配置的「默认转存目录」（零监控依赖）
+  if (targetAcc) {
+    const accTransfer = normalizeSavepath(String((targetAcc.config as any)?.default_transfer_dir || ''))
+    if (accTransfer && accTransfer !== '/') {
+      return { root: accTransfer, source: `${targetAcc.name} 默认转存目录` }
+    }
+  }
+  // 2) 其次取当前账号关联的监控整理源目录
+  if (chosenName) {
+    const src = sources.find(
+      (s) => s.source_type === 'account' && s.account_name === chosenName && normalizeSavepath(s.dir_path) && normalizeSavepath(s.dir_path) !== '/',
+    )
+    if (src) {
+      return { root: normalizeSavepath(src.dir_path), source: `${chosenName} 监控源目录` }
+    }
+  }
+  // 3) 其次取同网盘类型其他启用账号的默认转存目录或监控源
+  if (dt) {
+    const dtAccounts = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
+    for (const a of dtAccounts) {
+      const p = normalizeSavepath(String((a.config as any)?.default_transfer_dir || ''))
+      if (p && p !== '/') return { root: p, source: `${a.name} 默认转存目录` }
+    }
+    const dtNames = new Set(dtAccounts.map((a) => String(a.name)))
+    const src = sources.find(
+      (s) => s.source_type === 'account' && s.account_name && dtNames.has(s.account_name) && normalizeSavepath(s.dir_path) && normalizeSavepath(s.dir_path) !== '/',
+    )
+    if (src) {
+      return { root: normalizeSavepath(src.dir_path), source: `${src.account_name} 监控源目录` }
+    }
+  }
+  return { root: '', source: '' }
+}
+
+function findDriveLibraryRoot(
+  dt: string | null,
+  sources: MonitorSourceItem[],
+  jobs: OrganizeTaskItem[],
+): { root: string; source: string } {
+  const list = accountsData.value || []
+  const targetAcc = resolveTargetAccountForRecommend(dt)
+  const chosenName = targetAcc ? String(targetAcc.name) : ''
+
+  // 1) 优先取当前账号自身配置的「默认媒体库根目录」
+  if (targetAcc) {
+    const accLib = normalizeSavepath(String((targetAcc.config as any)?.default_library_root || ''))
+    if (accLib && accLib !== '/') {
+      return { root: accLib, source: `${targetAcc.name} 默认媒体库` }
+    }
+  }
+  // 2) 其次取同账号 / 同网盘类型的监控整理目标库
   const sourceById = new Map<number, MonitorSourceItem>()
   for (const s of sources) sourceById.set(s.id, s)
-
-  // 优先匹配选定账号对应的监控整理目标库
-  if (chosenAcc) {
+  if (chosenName) {
     for (const j of jobs) {
       const s = sourceById.get(j.source_id)
-      if (s && s.account_name === chosenAcc && String(j.target_root || '').trim()) {
-        return normalizeSavepath(j.target_root)
+      const tr = normalizeSavepath(j.target_root)
+      if (s && s.account_name === chosenName && tr && tr !== '/') {
+        return { root: tr, source: `${chosenName} 监控目标库` }
       }
     }
   }
-  // 其次匹配同网盘类型的监控整理目标库
   if (dt) {
-    const dtAccountNames = new Set(
-      (accountsData.value || [])
-        .filter((a) => String(a.drive_type || '').trim() === dt)
-        .map((a) => String(a.name)),
-    )
+    const dtAccounts = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
+    for (const a of dtAccounts) {
+      const p = normalizeSavepath(String((a.config as any)?.default_library_root || ''))
+      if (p && p !== '/') return { root: p, source: `${a.name} 默认媒体库` }
+    }
+    const dtNames = new Set(dtAccounts.map((a) => String(a.name)))
     for (const j of jobs) {
       const s = sourceById.get(j.source_id)
-      if (s && s.account_name && dtAccountNames.has(s.account_name) && String(j.target_root || '').trim()) {
-        return normalizeSavepath(j.target_root)
+      const tr = normalizeSavepath(j.target_root)
+      if (s && s.account_name && dtNames.has(s.account_name) && tr && tr !== '/') {
+        return { root: tr, source: `${s.account_name} 监控目标库` }
       }
     }
   }
-  return ''
+  return { root: '', source: '' }
+}
+
+function applySavepathCandidate(mode: SavepathRecommendMode, showToast = false) {
+  const picked = mode === 'transfer' ? savepathCandidates.value.transfer : savepathCandidates.value.library
+  if (!picked?.path) return
+  savepathModePref.value = mode
+  try {
+    localStorage.setItem(SAVEPATH_PREF_STORAGE_KEY, mode)
+  } catch {
+    // ignore storage quota errors
+  }
+  state.savepath = picked.path
+  savepathLastApplied.value = picked.path
+  savepathTouched.value = false
+  if (showToast) {
+    toast.success(`已切换为${mode === 'transfer' ? '落转存目录' : '直达媒体库'}：${picked.path}`)
+  }
 }
 
 async function autoFillSavepath(runId: number, opts: { force?: boolean } = {}) {
   const force = Boolean(opts.force)
-  if (!force) {
-    // 仅在新建或用户尚未手改保存路径时自动填充
-    if (isEditing.value) return
-    if (savepathTouched.value) return
-    const currentSave = String(state.savepath || '').trim()
-    if (currentSave && currentSave !== savepathLastApplied.value) return
-  }
-
   const dt = currentDriveType()
-  // 允许在已绑定 TMDB 但尚未粘贴分享链接/选网盘时，按分类规则预填路径
-  if (!dt && !state.tmdb_id) return
-
-  // 1. 拉取已有任务 + TMDB 详情 + 分类规则 + 监控整理目标库
-  let allTasks = tasksData.value
-  if (!allTasks || !allTasks.length) {
-    try {
-      allTasks = await fetchTasks()
-    } catch {
-      allTasks = []
-    }
-  }
-  if (runId !== autoLocateRunId.value) return
+  if (!dt && !state.tmdb_id && !state.taskname.trim()) return
 
   const [detail, rules, monitorCtx] = await Promise.all([
     getTmdbDetailForCurrent(),
@@ -1286,61 +1449,61 @@ async function autoFillSavepath(runId: number, opts: { force?: boolean } = {}) {
   const nameSeg = appendYearSuffix(baseNameSeg, year)
   if (!nameSeg) return
 
-  let root = ''
+  // 1) 计算「落转存目录」候选（默认首选：先落转存目录，交给监控整理统一分类入库）
+  const transferInfo = findDriveTransferRoot(dt, monitorCtx.sources)
+  const transferCandidate = transferInfo.root
+    ? { path: normalizeSavepath(`${transferInfo.root}/${nameSeg}`), source: transferInfo.source }
+    : null
 
-  // 策略 A：优先复用同一网盘类型历史任务最常用的分类根目录（与 CASX 体验一致）
-  const candidates = dt
-    ? (allTasks || []).filter((t) => driveTypeForTask(t) === dt && String(t.savepath || '').trim())
-    : []
-  if (candidates.length > 0) {
-    const filteredByCat = candidates.filter((t) => existingTaskCategory(t) === category)
-    const pool = filteredByCat.length ? filteredByCat : candidates
-
-    const counts = new Map<string, number>()
-    const firstIdx = new Map<string, number>()
-    for (let i = 0; i < pool.length; i++) {
-      const t = pool[i]
-      const base = cleanSavepathBase(t.savepath, t.taskname)
-      if (!base) continue
-      counts.set(base, (counts.get(base) || 0) + 1)
-      if (!firstIdx.has(base)) firstIdx.set(base, i)
-    }
-    const sorted = Array.from(counts.entries()).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1]
-      return (firstIdx.get(a[0]) || 0) - (firstIdx.get(b[0]) || 0)
-    })
-    const baseRoot = sorted[0]?.[0] || ''
-    if (baseRoot) {
-      root = ensureCategorySegment(baseRoot, category)
-    }
-  }
-
-  // 策略 B：该网盘尚无历史任务时，按「分类规则（category_rules）+ 该网盘监控整理目标库」自动推导
-  if (!root) {
-    const ruleTarget = matchCategoryRuleTarget(mt, detail, rules)
-    const driveRoot = findDriveTargetRoot(dt, monitorCtx.sources, monitorCtx.jobs)
-    if (ruleTarget) {
-      if (driveRoot && ruleTarget.startsWith('/媒体库/') && driveRoot !== '/媒体库') {
-        root = normalizeSavepath(`${driveRoot}${ruleTarget.slice('/媒体库'.length)}`)
-      } else {
-        root = ruleTarget
-      }
-    } else if (driveRoot) {
-      root = ensureCategorySegment(driveRoot, category)
+  // 2) 计算「直达媒体库」候选（按账号默认媒体库 / 监控目标库 + 分类规则推导，彻底不抄历史任务防套娃）
+  const libInfo = findDriveLibraryRoot(dt, monitorCtx.sources, monitorCtx.jobs)
+  const ruleTarget = matchCategoryRuleTarget(mt, detail, rules)
+  let libRoot = ''
+  if (ruleTarget) {
+    if (libInfo.root && ruleTarget.startsWith('/媒体库/') && libInfo.root !== '/媒体库') {
+      libRoot = normalizeSavepath(`${libInfo.root}${ruleTarget.slice('/媒体库'.length)}`)
+    } else if (libInfo.root && ruleTarget === '/媒体库') {
+      libRoot = libInfo.root
     } else {
-      root = normalizeSavepath(`/媒体库/${category}`)
+      libRoot = ruleTarget
     }
+  } else if (libInfo.root) {
+    libRoot = ensureCategorySegment(libInfo.root, category)
+  } else {
+    libRoot = normalizeSavepath(`/媒体库/${category}`)
+  }
+  const libraryCandidate = libRoot
+    ? {
+        path: normalizeSavepath(`${libRoot}/${nameSeg}`),
+        source: libInfo.source ? `${libInfo.source} + 分类规则` : '默认分类规则',
+      }
+    : null
+
+  savepathCandidates.value = {
+    transfer: transferCandidate,
+    library: libraryCandidate,
   }
 
-  root = normalizeSavepath(root)
-  if (!root) return
-  const suggested = normalizeSavepath(`${root}/${nameSeg}`)
+  // 编辑已有任务或用户已手改路径时，仅刷新下方双胶囊备选，不强行覆盖输入框（除非用户主动点「推荐路径」）
+  if (!force) {
+    if (isEditing.value) return
+    if (savepathTouched.value) return
+    const currentSave = String(state.savepath || '').trim()
+    if (currentSave && currentSave !== savepathLastApplied.value) return
+  }
 
-  state.savepath = suggested
-  savepathLastApplied.value = suggested
+  // 默认按记住的偏好填充（默认优先「落转存目录」，若当前账号未配转存目录则自动回退「直达媒体库」）
+  const chosen =
+    savepathModePref.value === 'library'
+      ? (libraryCandidate || transferCandidate)
+      : (transferCandidate || libraryCandidate)
+  if (!chosen?.path) return
+
+  state.savepath = chosen.path
+  savepathLastApplied.value = chosen.path
   savepathTouched.value = false
   if (force) {
-    toast.success(`已按 TMDB 与当前网盘填充保存路径：${suggested}`)
+    toast.success(`已推荐保存路径（${chosen.source}）：${chosen.path}`)
   }
 }
 
@@ -2439,12 +2602,12 @@ function getTmdbPoster(item: TMDBBrief): string {
                   保存路径 <span class="text-red-500">*</span>
                 </label>
                 <div class="flex gap-2">
-                  <Input v-model="state.savepath" placeholder="网盘保存路径，如 /媒体库/电视剧/作品名(年份)" class="flex-1" />
+                  <Input v-model="state.savepath" placeholder="网盘保存路径，如 /转存目录/作品名(年份)" class="flex-1" />
                   <Button
                     v-if="state.tmdb_id || state.taskname.trim()"
                     variant="outline"
                     size="sm"
-                    title="根据已绑定的 TMDB 分类与当前选择的网盘自动推荐并填充保存路径"
+                    title="根据账号默认目录 / 监控源与 TMDB 分类重新推荐保存路径"
                     @click="triggerAutoFillSavepath(true)"
                   >
                     <Sparkles class="h-3.5 w-3.5 mr-1 text-amber-500" />
@@ -2454,6 +2617,48 @@ function getTmdbPoster(item: TMDBBrief): string {
                     <FolderOpen class="h-4 w-4 mr-1" />
                     浏览
                   </Button>
+                </div>
+                <!-- v2.41.3: 透明快捷双胶囊（落转存目录默认 vs 直达媒体库，一键切换并记住偏好） -->
+                <div
+                  v-if="savepathCandidates.transfer || savepathCandidates.library"
+                  class="mt-2 flex flex-wrap gap-1.5"
+                >
+                  <button
+                    v-if="savepathCandidates.transfer"
+                    type="button"
+                    class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition cursor-pointer"
+                    :class="
+                      normalizeSavepath(state.savepath) === savepathCandidates.transfer.path
+                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] font-medium'
+                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.5)] hover:text-[hsl(var(--foreground))]'
+                    "
+                    :title="`来源：${savepathCandidates.transfer.source}（点击切换并记住偏好）`"
+                    @click="applySavepathCandidate('transfer', true)"
+                  >
+                    <span class="shrink-0">📥 落转存目录</span>
+                    <span class="truncate font-mono opacity-85">{{ savepathCandidates.transfer.path }}</span>
+                    <span class="shrink-0 rounded bg-black/5 px-1 text-[10px] dark:bg-white/10">
+                      {{ savepathCandidates.transfer.source }}
+                    </span>
+                  </button>
+                  <button
+                    v-if="savepathCandidates.library"
+                    type="button"
+                    class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition cursor-pointer"
+                    :class="
+                      normalizeSavepath(state.savepath) === savepathCandidates.library.path
+                        ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] font-medium'
+                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.5)] hover:text-[hsl(var(--foreground))]'
+                    "
+                    :title="`来源：${savepathCandidates.library.source}（点击切换并记住偏好）`"
+                    @click="applySavepathCandidate('library', true)"
+                  >
+                    <span class="shrink-0">🎬 直达媒体库</span>
+                    <span class="truncate font-mono opacity-85">{{ savepathCandidates.library.path }}</span>
+                    <span class="shrink-0 rounded bg-black/5 px-1 text-[10px] dark:bg-white/10">
+                      {{ savepathCandidates.library.source }}
+                    </span>
+                  </button>
                 </div>
               </div>
               <!-- F-064: 全网盘任务级自动搜源追更 + 115 自动换链 -->
@@ -2684,108 +2889,101 @@ function getTmdbPoster(item: TMDBBrief): string {
                 </div>
               </div>
 
-              <div v-if="showTaskNamingOverride" class="space-y-4 rounded-xl border border-[hsl(var(--border))] p-3.5">
-              <h3 class="flex items-center justify-between section-heading !text-xs">
-                <span>单任务覆写（留空即跟随全站默认）</span>
-                <a
-                  href="/docs#regex"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="查看正则与模板变量说明（新页面打开）"
-                  class="inline-flex items-center gap-1 text-xs font-normal text-[hsl(var(--primary))] hover:underline"
-                >
-                  <BookOpen class="h-3.5 w-3.5" />
-                  使用说明
-                </a>
-              </h3>
-              <!-- 单任务命名策略覆写（人话预设 + 实时场景说明） -->
-              <div>
-                <div class="mb-1 flex items-center justify-between gap-2">
-                  <label class="field-label !mb-0">命名与过滤预设</label>
-                  <router-link
-                    to="/settings?section=magic_regex"
-                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+              <div v-if="showTaskNamingOverride" class="space-y-3.5 rounded-xl border border-[hsl(var(--border))] p-3.5">
+                <h3 class="flex items-center justify-between section-heading !text-xs">
+                  <span>单任务命名方式（默认跟随全站）</span>
+                  <div class="flex items-center gap-3">
+                    <router-link
+                      to="/settings?section=magic_regex"
+                      class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                    >
+                      修改全站默认
+                    </router-link>
+                    <a
+                      href="/docs#regex"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="查看正则与模板变量说明（新页面打开）"
+                      class="inline-flex items-center gap-1 text-xs font-normal text-[hsl(var(--primary))] hover:underline"
+                    >
+                      <BookOpen class="h-3.5 w-3.5" />
+                      使用说明
+                    </a>
+                  </div>
+                </h3>
+
+                <!-- v2.41.5: 唯一主下拉框「命名方式」，按需展开对应子项，杜绝两套入口打架 -->
+                <div>
+                  <select
+                    :value="unifiedNamingChoice"
+                    class="field-input"
+                    @change="handleUnifiedNamingChange"
                   >
-                    前往「识别与命名中心」
-                  </router-link>
-                </div>
-                <select
-                  :value="selectedRuleIdx"
-                  class="field-input"
-                  @change="applyBuiltinRule"
-                >
-                  <option v-for="(rule, idx) in builtinRules" :key="idx" :value="idx">
-                    {{ rule.label }}
-                  </option>
-                </select>
-                <div
-                  v-if="selectedRuleInfo"
-                  class="mt-1.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.32)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
-                >
-                  <div class="text-[hsl(var(--foreground)/0.9)]">{{ selectedRuleInfo.desc }}</div>
-                  <div v-if="selectedRuleInfo.example" class="mt-0.5 font-mono text-[10.5px] text-[hsl(var(--primary))]">
-                    {{ selectedRuleInfo.example }}
+                    <option v-for="opt in unifiedNamingOptions" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <div
+                    v-if="selectedUnifiedNamingInfo && unifiedNamingChoice !== 'variety'"
+                    class="mt-1.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.32)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+                  >
+                    <div class="text-[hsl(var(--foreground)/0.9)]">{{ selectedUnifiedNamingInfo.desc }}</div>
+                    <div v-if="selectedUnifiedNamingInfo.example" class="mt-0.5 font-mono text-[10.5px] text-[hsl(var(--primary))]">
+                      {{ selectedUnifiedNamingInfo.example }}
+                    </div>
                   </div>
                 </div>
-              </div>
-              <details class="rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.2)] px-3 py-2 text-xs">
-                <summary class="cursor-pointer select-none font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]">
-                  高级：手动填写正则 pattern / replace（一般无需展开）
-                </summary>
-                <div class="mt-2.5 space-y-2.5">
+
+                <!-- 仅当选中「🎭 单独自定义综艺命名策略」时按需展开 -->
+                <div
+                  v-if="unifiedNamingChoice === 'variety'"
+                  class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3"
+                >
+                  <div class="grid gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
+                      <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
+                        <option value="">跟随全站默认</option>
+                        <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
+                        <option value="per_file">每文件顺延 (per_file)</option>
+                        <option value="per_period">每期同号 (per_period)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">加更/衍生版处理</label>
+                      <select v-model="state.variety_extra_policy" class="field-input !h-9 !text-xs">
+                        <option value="">跟随全站默认</option>
+                        <option value="same_season">同季保留（默认）</option>
+                        <option value="season00">独立归入 Season 00 (S00E...)</option>
+                        <option value="exclude">排除跳过（加更/纯享/花絮不转存）</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="space-y-1 rounded-lg bg-[hsl(var(--background))]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                    <div class="font-medium text-[hsl(var(--foreground))]">{{ activeVarietyDesc.title }}</div>
+                    <p>{{ activeVarietyDesc.desc }}</p>
+                    <p class="font-mono text-[10.5px] text-[hsl(var(--primary))]">示例：{{ activeVarietyDesc.example }}</p>
+                  </div>
+                </div>
+
+                <!-- 仅当选中「自定义正则改名（高级）」时按需展开 pattern / replace 与忽略扩展名 -->
+                <div
+                  v-if="unifiedNamingChoice === 'custom_regex'"
+                  class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.2)] p-3 text-xs"
+                >
                   <div>
                     <label class="field-label">匹配正则 (pattern)</label>
-                    <Input v-model="state.pattern" placeholder="留空 = 跟随全站默认；或填写自定义正则" />
+                    <Input v-model="state.pattern" placeholder="填写自定义正则表达式" />
                   </div>
                   <div>
                     <label class="field-label">替换字符串 (replace)</label>
-                    <Input v-model="state.replace" placeholder="使用预设时留空自动继承；或填 {TASKNAME}.{SXX}E{E}.{EXT}" />
+                    <Input v-model="state.replace" placeholder="例如：{TASKNAME}.{SXX}E{E}.{EXT}" />
                   </div>
+                  <label class="flex items-center gap-2 pt-0.5 text-xs text-[hsl(var(--foreground))] cursor-pointer">
+                    <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
+                    忽略扩展名（匹配与替换时不把 .mkv / .mp4 算入正则）
+                  </label>
                 </div>
-              </details>
-
-              <!-- 同步监控整理的综艺命名规则与介绍说明 -->
-              <div class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">🎭 综艺命名策略（与监控整理同源同步，普通剧集零影响）</span>
-                  <router-link
-                    to="/settings?section=magic_regex"
-                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
-                  >
-                    修改全局默认
-                  </router-link>
-                </div>
-                <div class="grid gap-2.5 sm:grid-cols-2">
-                  <div>
-                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
-                    <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
-                      <option value="">跟随全局（同步监控整理）</option>
-                      <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
-                      <option value="per_file">每文件顺延 (per_file)</option>
-                      <option value="per_period">每期同号 (per_period)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">加更/衍生版处理</label>
-                    <select v-model="state.variety_extra_policy" class="field-input !h-9 !text-xs">
-                      <option value="">跟随全局（同步监控整理）</option>
-                      <option value="same_season">同季保留（默认）</option>
-                      <option value="season00">独立归入 Season 00 (S00E...)</option>
-                      <option value="exclude">排除跳过（加更/纯享/花絮不转存）</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="space-y-1 rounded-lg bg-[hsl(var(--background))]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  <div class="font-medium text-[hsl(var(--foreground))]">{{ activeVarietyDesc.title }}</div>
-                  <p>{{ activeVarietyDesc.desc }}</p>
-                  <p class="font-mono text-[10.5px] text-[hsl(var(--primary))]">示例：{{ activeVarietyDesc.example }}</p>
-                </div>
-              </div>
-
-              <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
-                <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
-                忽略扩展名
-              </label>
               </div>
             </section>
 

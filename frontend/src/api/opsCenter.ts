@@ -696,6 +696,8 @@ export interface NotifyTemplatesConfig {
   quiet_start: string
   quiet_end: string
   aggregate_window_s: number
+  daily_digest_enabled?: boolean
+  daily_digest_time?: string
   events: Record<string, { enabled: boolean; label: string; title: string; body: string }>
 }
 
@@ -711,6 +713,26 @@ export async function fetchNotificationTemplates() {
 
 export async function saveNotificationTemplates(payload: NotifyTemplatesConfig) {
   const { data } = await http.put<NotifyTemplatesConfig>('/notifications/templates', payload)
+  return data
+}
+
+export async function resetNotificationTemplates() {
+  const { data } = await http.post<NotifyTemplatesConfig>('/notifications/templates/reset')
+  return data
+}
+
+export async function sendDailySubscriptionDigest(previewOnly = false) {
+  const { data } = await http.post<{
+    ok: boolean
+    preview?: boolean
+    sent?: number
+    total_channels?: number
+    title?: string
+    body?: string
+    stats?: Record<string, any>
+  }>('/notifications/daily-digest/send', null, {
+    params: previewOnly ? { preview_only: true } : undefined,
+  })
   return data
 }
 
@@ -1657,8 +1679,6 @@ export interface ItemTemplateInstantiateResult {
     source_name?: string
     organize_task_id?: number
     organize_task_name?: string
-    workflow_id?: number
-    workflow_name?: string
     crontab?: string | null
   }>
   skipped: Array<{
@@ -1687,7 +1707,6 @@ export async function createItemTemplate(payload: {
   from_task_id?: number
   from_source_id?: number
   from_organize_task_id?: number
-  from_workflow_id?: number
 }) {
   const { data } = await http.post<ItemTemplateDetail>('/templates', payload)
   return data

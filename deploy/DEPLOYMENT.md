@@ -1,13 +1,38 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.41.2 手动整理目的路径同账号强绑定与防误填本地路径热更版（零新迁移）**（Alembic Schema Head：`20260912_schema_align_bigint`，OpenAPI 445 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.41.7 彻底移除工作流编排前后端全栈 + 幂等迁移清表版**（Alembic Schema Head：`20260913_drop_workflows_tables`，OpenAPI 437 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+
+- **v2.41.7 彻底移除工作流编排前后端全栈 + 幂等迁移清表版（Alembic Head `20260913_drop_workflows_tables`，OpenAPI 437 路由）**：
+  - 彻底移除后端工作流路由/模型/引擎/锁/调度/AI 工具/模板/备份/日程/总览/凭据审计等全链路代码，静默吞错基线同步收紧至 `160`（减少 14 处）；
+  - 新增幂等 Alembic 迁移 `20260913_drop_workflows_tables` 清理 `workflows` / `workflow_runs` / `workflow_run_steps` / `workflow_task_locks` 4 张表（支持完整升降级，与 `Base.metadata` 零差异）；
+  - 同步清理前端新手引导 `OnboardingTour.vue`、模板实例化表与 OpenAPI 生成类型（`437 paths`）。
+
+- **v2.41.6 下线工作流编排前端 +「监控与整理目录」移入顶栏整理 +「分类规则」置入设置首位版（零新迁移，OpenAPI 448 路由）**：
+  - 下线前端「工作流编排」页面与入口（删除 `WorkflowsPage.vue` / `api/workflows.ts`，`/workflows` 平滑重定向至 `/organize/directories`），保持 3/3/3/3 导航对称；
+  - 新增独立页 `OrganizeDirectoriesPage.vue`（`/organize/directories`），将「监控与整理目录」迁入顶栏「整理」组（Header / Sidebar / MobileNav / 命令面板 / 快捷捷径 / 整理记录全同步）；
+  - 「系统设置」首位原「目录与监控」替换为直接展示 **「分类规则」**（`section=category_rules`），旧书签 `/settings?section=monitor_tasks` 自动平滑分流。
+
+- **v2.41.5 STRM 必选总开关引导与跨页联动 + 追剧左下角执行日志弹窗 + 综艺槽位进度条优化 + 追剧单一命名入口版（零新迁移，OpenAPI 448 路由）**：
+  - **STRM 必选总开关引导**：`Dl302Section.vue` 将「设置与地址迁移」改名为「STRM 开关与配置」（未开启带 `未开启` 徽标且自动默认落在该 Tab），顶部「生成状态」瓷砖可点击直达、「开启生成 STRM」加注 `必选项` 高亮，并新增顶部琥珀色引导横幅与「一键开启 STRM」按钮；`DriveAccountsSection.vue` 与 `MonitorTasksSettingsSection.vue` 同步增加全局 STRM 未开启跨页提醒；
+  - **追剧任务左下角执行日志弹窗**：新增 `GET /api/tasks/{task_id}/executions` 与前端 `TaskExecutionLogDialog.vue`，追剧卡片与列表左下角执行状态均改为可点击 `日志` 按钮，直查最近 20 次执行时间线、跳过/失败原因、逐文件转存明细（支持状态筛选）与分阶段步骤日志（支持仅看警告/错误与一键复制）；
+  - **综艺进度条与单入口命名优化**：`TaskCard.vue` / `TaskListRow.vue` 自动把综艺 `MMDDXX`/`YYYYMMDD` 槽位与日期集号格式化为人类可读期号（如 `S01 · 12-04期`）；`CreateTaskSheet.vue` 彻底合并「命名与过滤预设」「🎭 综艺命名策略」与「忽略扩展名」为唯一「命名方式」下拉框按需展开。
+
+- **v2.41.4 P0 稳定性/防误删全闭环 + 移动云盘 60s 假卡死根治 + 通知全链路与每日订阅日报 + Season 00 反查 TMDB + 追剧命名预览对齐 + 19 处前端说明补齐版（零新迁移，OpenAPI 447 路由）**：
+  - **P0 稳定性与防误删**：`operation_logs._safe_json()` 改结构化合法 JSON 裁剪（≤ 60000 UTF-8 字节）+ `library_repair` 仅落库变更项并安全解析根治 500；`cloud139_adapter.save_file()` 修正 `before_items` 快照顺序消除 60 秒假卡死与丢 `saved_fids`（附 SSE 10s 心跳）；`dl302_strm.rebuild_dl302_strm` 补齐跨账号/空缓存孤儿保护与 `skip_async_nfo_backfill` 隔离；`applier` 前置 `supports_move` 防 `replace` 先删丢片并补齐改名失败回滚；修复 `manual_organize_ops._expand_cloud_dir_live` 字典解包、云端移动/回滚先刷缓存再建 STRM 及离线源误判本地；消除监控定时双倍全扫与工作流 600s 无视心跳误杀；`strm_scrape` 短事务提交 + `tmdb_cache` `with_db_retry` + 夸克/百度/阿里适配器与本地 BDMV 原盘保护 + `AdapterFactory.clear_cache` 精准失效；
+  - **通知全链路与每日订阅日报**：修复手动「运行一次」漏发 `drama_saved` 富文本通知，接通 `sub_added` 与 `sub_completed`，自动平滑升级存量旧精简默认模板，统一走 `get_runtime_notification_config(db)`；新增「每日订阅与入库汇总日报」（默认每晚 `21:30`、支持热改时与立即试发）及 2 个增量路由（`POST /api/notifications/templates/reset`、`POST /api/notifications/daily-digest/send`）；
+  - **识别/追剧/前端体验**：`identify.py` 新增特别篇 Season 00 三级反查 TMDB Season 0 官方集号；追剧预览消费单任务 `variety_episode_mode`/`variety_extra_policy`、弹窗合并消除 `$VARIETY_SLOT` 上下打架；补齐全站 19 处子标签页与功能卡片小字体用途说明。
+
+- **v2.41.3 P0 监控整理 SQLite 写锁根治 + 账号独立默认业务目录 + 追剧提取码隔离与双胶囊路径 + AI 多模态看图与全屏定位条修复版（零新迁移，OpenAPI 445 路由）**：
+  - **P0 稳定性**：`monitor_organize/runner.py` 改为短事务逐项 `db.commit()`（建 `run`/任务锁、扫描落库、生成 `plan_items`、每处理 1 个文件及结束发通知前均立即释放写锁），`organize_records.py` 沉淀规则与清缓存后立即提交，`/auth/login` 与 `/auth/refresh` 补齐 `with_db_retry` 与防重 `Set-Cookie`，根治大批量追更整理期间全站 `503 DB_BUSY` 无法登录；
+  - **账号默认目录解耦 & 追剧弹窗修复**：网盘账号新增 `default_transfer_dir` / `default_library_root`（`config_json` 零迁移、零风控选目录、改目录不触发 `lsdir_cache` 重建），手动整理下拉、追剧路径双胶囊推荐（默认 `📥 落转存目录` + `🎬 直达媒体库`）与新建监控卡全站统一复用；修复 `SharePreviewDialog` 提取码全局串台与 `CreateTaskSheet` 历史任务套娃叠加及切任务残留状态；
+  - **AI 助手与前端体验**：Agent 全屏页与悬浮机器人支持上传 / `Ctrl+V` 粘贴 / 拖拽图片（最多 3 张、≤ 4 MB 白名单、打通 OpenAI Chat/Responses 与 Anthropic Messages 三协议、`vision_model` 路由、历史防 Token 膨胀）并修复全屏页高度撑爆恢复右侧快速定位滑条；片名纠正新增防填反标签、5 种规则速查表与内嵌 TMDB 搜片并补齐站内 `DocsPage.vue` 文档；移除前端冗余「任务模板 / 底层监控源管理」入口（后端 100% 兼容）。
 
 - **v2.41.2 手动整理目的路径同账号强绑定与防误填本地路径热更版（零新迁移，OpenAPI 445 路由）**：
   - `ManualOrganizeDrawer.vue` 严格按当前云盘 `account_id` / `account_name` 过滤目的路径预设（彻底移除跨账号兜底串台），留空正确显示「自动（原地）」，目录树「选目录」遇无效路径自动回落根目录；云盘整理下检测到疑似宿主机/本地路径时前后端双向防呆告警并拦截 Windows 盘符路径。

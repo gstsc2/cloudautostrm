@@ -42,10 +42,6 @@ from app.services.monitor_organize.runner import (
     release_all_monitor_organize_locks_on_startup,
 )
 from app.services.sync_execution_recovery import recover_running_sync_executions_on_startup, release_all_sync_task_locks_on_startup
-from app.services.workflows.engine import (
-    recover_running_workflow_runs_on_startup,
-    release_all_workflow_locks_on_startup,
-)
 from app.services.setup import ensure_permissions_and_roles
 
 
@@ -116,8 +112,6 @@ def create_app() -> FastAPI:
                 release_all_sync_task_locks_on_startup(db)
                 recover_running_monitor_organize_runs_on_startup(db)
                 release_all_monitor_organize_locks_on_startup(db)
-                recover_running_workflow_runs_on_startup(db)
-                release_all_workflow_locks_on_startup(db)
                 db.commit()
         except Exception as e:
             logger.warning("权限初始化失败: %s", e, exc_info=True)

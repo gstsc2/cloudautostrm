@@ -1290,6 +1290,141 @@ def _details_to_classify(details: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _clean_special_subtitle_for_match(file_name: str, show_title: str = "") -> str:
+    """剥离片名、扩展名、画质/编码噪声与日期，仅保留特别篇子标题用于与 TMDB Season 0 比对。"""
+    stem = os.path.splitext(str(file_name or "").strip())[0]
+    if not stem:
+        return ""
+    s = stem
+    if show_title:
+        st_clean = str(show_title).strip()
+        if st_clean and len(st_clean) >= 2:
+            s = re.sub(re.escape(st_clean), " ", s, flags=re.I)
+    # 剥离常见日期、SxxExx、分辨率、编码、帧率、音轨、压制组标签
+    s = re.sub(r"(?:19|20)\d{2}[.\-_年]?\d{1,2}[.\-_月]?\d{1,2}日?", " ", s)
+    s = re.sub(r"\bS\d{1,2}E\d{1,4}\b", " ", s, flags=re.I)
+    s = re.sub(
+        r"\b(?:2160p|1080p|720p|480p|4K|8K|HDR\d*|DV|DoVi|HLG|60fps|120fps|WEB-?DL|WEBRip|BluRay|BDRip|REMUX|H\.?26[45]|x26[45]|HEVC|AVC|AAC|AC3|DTS|FLAC|Atmos|10bit|8bit|HQ|EDR)\b",
+        " ",
+        s,
+        flags=re.I,
+    )
+    # 剥离仅表达「特别篇/OVA/SP」本身的通用词，保留真实副标题（若剥空则退回保留关键词）
+    s_norm = re.sub(r"[\s._\-\[\]()（）【】「」『』:：/\\]+", "", s).strip().lower()
+    return s_norm
+
+
+def match_tmdb_special_episode(
+    seasons_full: list[dict[str, Any]] | None,
+    *,
+    file_name: str,
+    show_title: str = "",
+    air_date: Any = None,
+    short_mmdd: tuple[int, int] | None = None,
+    explicit_sp_ep: int | None = None,
+) -> dict[str, Any] | None:
+    """v2.41.4 Item 2: 三级反查 TMDB Season 0（特别篇官方剧集表）。
+
+    1) 首播日期精确匹配（air_date 或唯一 short_mmdd）；
+    2) 子标题高相似度匹配（SequenceMatcher >= 0.72，防短词误配成 S00E131）；
+    3) 未收录时返回安全避冲突集号（避开 TMDB Season 0 已有集号，防撞号）。
+    """
+    if not isinstance(seasons_full, list) or not seasons_full:
+        return None
+    s0 = None
+    for sec in seasons_full:
+        if isinstance(sec, dict):
+            raw_sn = sec.get("season_number")
+            if raw_sn is not None and not isinstance(raw_sn, bool) and str(raw_sn).strip().lstrip("-").isdigit():
+                if int(raw_sn) == 0:
+                    s0 = sec
+                    break
+    if not isinstance(s0, dict):
+        return None
+    episodes = [ep for ep in (s0.get("episodes") or []) if isinstance(ep, dict)]
+    if not episodes:
+        return None
+
+    existing_ep_nums: set[int] = set()
+    for ep in episodes:
+        raw_en = ep.get("episode_number")
+        if raw_en is not None and not isinstance(raw_en, bool) and str(raw_en).strip().isdigit():
+            en = int(raw_en)
+            if en > 0:
+                existing_ep_nums.add(en)
+
+    # 1) 首播日期精确匹配
+    if air_date is not None:
+        air_str = air_date.strftime("%Y-%m-%d") if hasattr(air_date, "strftime") else str(air_date).strip()
+        date_hits = [ep for ep in episodes if str(ep.get("air_date") or "").strip() == air_str]
+        if len(date_hits) == 1:
+            return {
+                "season": 0,
+                "episode": int(date_hits[0]["episode_number"]),
+                "name": str(date_hits[0].get("name") or ""),
+                "match_source": "tmdb_s00_air_date",
+            }
+        if len(date_hits) > 1:
+            # 同日多集（如先导片上/下）：先在同日候选中做标题优选
+            episodes_for_title = date_hits
+        else:
+            episodes_for_title = episodes
+    elif short_mmdd is not None:
+        mm, dd = short_mmdd
+        suffix = f"-{mm:02d}-{dd:02d}"
+        mmdd_hits = [ep for ep in episodes if str(ep.get("air_date") or "").strip().endswith(suffix)]
+        if len(mmdd_hits) == 1:
+            return {
+                "season": 0,
+                "episode": int(mmdd_hits[0]["episode_number"]),
+                "name": str(mmdd_hits[0].get("name") or ""),
+                "match_source": "tmdb_s00_air_date",
+            }
+        episodes_for_title = mmdd_hits if len(mmdd_hits) > 1 else episodes
+    else:
+        episodes_for_title = episodes
+
+    # 2) 子标题高相似度匹配（>= 0.72）
+    cand_sub = _clean_special_subtitle_for_match(file_name, show_title=show_title)
+    if cand_sub and len(cand_sub) >= 2:
+        from difflib import SequenceMatcher
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for ep in episodes_for_title:
+            ep_name_raw = str(ep.get("name") or "").strip()
+            ep_norm = re.sub(r"[\s._\-\[\]()（）【】「」『』:：/\\]+", "", ep_name_raw).strip().lower()
+            if not ep_norm:
+                continue
+            ratio = SequenceMatcher(None, cand_sub, ep_norm).ratio()
+            # 包含加权：仅当较短串 >= 4 字符且占较长串 >= 60% 时给高分，避免短词误配
+            shorter, longer = (cand_sub, ep_norm) if len(cand_sub) <= len(ep_norm) else (ep_norm, cand_sub)
+            if len(shorter) >= 4 and shorter in longer and (len(shorter) / max(len(longer), 1)) >= 0.60:
+                ratio = max(ratio, 0.85)
+            scored.append((ratio, ep))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if scored and scored[0][0] >= 0.72:
+            best_score, best_ep = scored[0]
+            second_score = scored[1][0] if len(scored) > 1 else 0.0
+            if best_score >= 0.85 or (best_score - second_score) >= 0.08:
+                return {
+                    "season": 0,
+                    "episode": int(best_ep["episode_number"]),
+                    "name": str(best_ep.get("name") or ""),
+                    "match_source": f"tmdb_s00_title({best_score:.2f})",
+                }
+
+    # 3) TMDB Season 0 未收录该特别篇：若文件名没有显式指定 SPxx 集号，返回安全顺延集号（避开 TMDB 已有集号防撞号）
+    if explicit_sp_ep is None and existing_ep_nums:
+        safe_next = max(existing_ep_nums) + 1
+        return {
+            "season": 0,
+            "episode": safe_next,
+            "name": "",
+            "match_source": "tmdb_s00_safe_fallback",
+        }
+    return None
+
+
 def _apply_tmdb_stage(
     db: Session,
     result: IdentifyResult,
@@ -1850,6 +1985,63 @@ def identify_file(
                     )
         except Exception as exc:
             logger.debug("综艺 TMDB 播出日期反查跳过（降级沿用规则/序集）：%s", exc)
+
+    # v2.41.4 Item 2: 特别篇（Season 00）反查 TMDB Season 0 官方剧集表（日期精确 -> 标题高相似度 -> 避冲突顺延）
+    if (
+        db is not None
+        and result.media_type == "tv"
+        and (result.is_special or result.season == 0)
+        and result.tmdb_id
+        and str(result.tmdb_id).isdigit()
+        and not _RE_SEASON_EPISODE.search(str(file_name or ""))
+    ):
+        try:
+            from datetime import date as _date
+
+            configured, detail, _uw, _ew, _row = get_tmdb_detail_cached(
+                db,
+                media_type="tv",
+                tmdb_id=int(result.tmdb_id),
+            )
+            seasons_full = detail.get("seasons_full") if (configured and isinstance(detail, dict)) else None
+            if isinstance(seasons_full, list) and seasons_full:
+                air_dt = None
+                short_mmdd = None
+                dp = parse.date_period
+                if dp is not None:
+                    if dp >= 10000000:
+                        try:
+                            air_dt = _date(dp // 10000, (dp // 100) % 100, dp % 100)
+                        except ValueError:
+                            air_dt = None
+                    elif 101 <= dp <= 1231:
+                        short_mmdd = (dp // 100, dp % 100)
+                explicit_sp = parse.episode if (parse.has_explicit_episode and parse.episode is not None and parse.episode > 1) else None
+                sp_match = match_tmdb_special_episode(
+                    seasons_full,
+                    file_name=str(file_name or ""),
+                    show_title=str(result.title or ""),
+                    air_date=air_dt,
+                    short_mmdd=short_mmdd,
+                    explicit_sp_ep=explicit_sp,
+                )
+                if sp_match is not None:
+                    result.season = 0
+                    result.episode = int(sp_match["episode"])
+                    result.has_explicit_episode = True
+                    src_tag = str(sp_match.get("match_source") or "tmdb_s00")
+                    ep_title_hint = f"《{sp_match['name']}》" if sp_match.get("name") else ""
+                    result.reason = "；".join(
+                        filter(
+                            None,
+                            (
+                                result.reason,
+                                f"TMDB 特别篇反查命中 S00E{result.episode:02d}{ep_title_hint}（{src_tag}）",
+                            ),
+                        )
+                    )
+        except Exception as exc:
+            logger.debug("特别篇 TMDB Season 0 反查跳过（降级沿用规则集号）：%s", exc)
 
     # Item 3.1 + Item 8.2: 通用跨季绝对集号自动折算（如海贼王 E1102、国漫年番 E55/E128 超出当季集数时自动折算为 SxxEyy）
     if (

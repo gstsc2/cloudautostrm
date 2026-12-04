@@ -108,11 +108,11 @@ const shortcuts = [
   },
   {
     key: 'monitor',
-    label: '目录监控',
-    sub: '存储与监控目录',
+    label: '监控与整理目录',
+    sub: '存储与监控目录卡',
     icon: FolderCog,
     tone: 'bg-sky-500/12 text-sky-600 dark:text-sky-400',
-    action: () => go('/settings?section=monitor_tasks'),
+    action: () => go('/organize/directories'),
   },
   {
     key: 'words',

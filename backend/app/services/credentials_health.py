@@ -453,7 +453,6 @@ _ENCRYPTED_STORAGE_SPECS: tuple[
     ("external_media_targets", "外部媒体库", "id", ("token", "password", "secret", "api_key"), "name", frozenset(), frozenset()),
     ("hdhive_accounts", "HDHive 账号", "id", ("app_secret", "access_token", "refresh_token"), "name", frozenset(), frozenset()),
     ("subreq_channel_states", "求片通道配置", "id", ("config_json",), "channel", frozenset({"config_json"}), frozenset()),
-    ("workflows", "工作流 Webhook", "id", ("webhook_token",), "name", frozenset(), frozenset()),
     ("tmdb_settings", "TMDB 配置", "id", ("config_json",), None, frozenset({"config_json"}), frozenset()),
     ("notification_settings", "通知推送配置", "id", ("config_json",), None, frozenset({"config_json"}), frozenset()),
     ("openlist_settings", "OpenList 配置", "id", ("token",), None, frozenset(), frozenset()),

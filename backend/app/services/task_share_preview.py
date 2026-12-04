@@ -185,6 +185,13 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
     movie_tpl = str(tmdb_cfg.get("guessit_tmdb_movie_rename_template") or "").strip()
     v_mode = _sys_settings.get_variety_episode_mode(db)
     v_extra_pol, v_extra_kws = _sys_settings.get_variety_extra_config(db)
+    # v2.41.4 Item 4: 消费追剧弹窗单任务覆写的综艺策略，确保预览与真实转存 100% 一致
+    ov_mode = str(getattr(payload, "variety_episode_mode", "") or "").strip().lower()
+    if ov_mode in ("per_period", "per_file", "slot"):
+        v_mode = ov_mode
+    ov_extra = str(getattr(payload, "variety_extra_policy", "") or "").strip().lower()
+    if ov_extra in ("same_season", "season00", "exclude"):
+        v_extra_pol = ov_extra
     g_rules = get_global_identify_words(db)
     tmdb_id = int(payload.tmdb_id) if payload.tmdb_id is not None else 0
     tmdb_media_type = str(payload.tmdb_media_type or "").strip().lower()

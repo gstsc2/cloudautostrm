@@ -5,6 +5,97 @@
 
 ---
 
+## [v2.41.7] - 2026-12-04（彻底移除工作流编排前后端全栈 + 幂等迁移清理 4 张表 + 吞错基线收紧至 160）
+
+> **数据库迁移**：新增单一 Alembic head `20260913_drop_workflows_tables`（幂等清理 `workflow_task_locks`、`workflow_run_steps`、`workflow_runs`、`workflows` 4 张表，支持完整 `downgrade` 重建，SQLite / MySQL 8.0 双库零差异；OpenAPI 精简至 **`437`** 路由）。
+>
+> 1. **后端工作流引擎全栈移除（0 残余、0 死代码）**：
+>    - 删除 `api/routes/workflows.py`、`schemas/workflows.py`、`models/workflow.py`、`models/workflow_lock.py`、`services/workflows/{__init__,engine,modules}.py`；
+>    - 清理全仓 12 处旁路引用：`router.py`、`models/__init__.py`、`main.py`（启动恢复与清锁）、`task_scheduler.py`（cron / 追剧钩子 / 僵尸回收）、`overview.py`、`credentials_health.py`、`scheduler_calendar.py`、`operation_logs.py`、`backup_restore.py`、`item_templates.py`、`api/routes/templates.py`、`notifications/sender.py` 及 `ai_agent/tools.py`（移除 `list_workflows` / `run_workflow_now` 2 个冗余工具）；
+>    - 静默吞错基线随删减同步收紧：`174` → **`160`**（减少 14 处）。
+> 2. **前端残余引用彻底清零**：
+>    - 更新 [OnboardingTour.vue](./frontend/src/components/onboarding/OnboardingTour.vue) 新手引导步骤指向「整理 → 监控与整理目录」与「网盘 → STRM 同步」；同步清理 `opsCenter.ts`、`ItemTemplatesSection.vue` 与 OpenAPI 类型 `api.gen.ts`（`437 paths`）。
+
+---
+
+## [v2.41.6] - 2026-12-04（下线「工作流编排」前端入口 +「监控与整理目录」移入顶栏「整理」+「分类规则」置入「系统设置」首位，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI **`448`** 路由；后端 `workflows` 历史数据表零破坏兼容）。
+>
+> 1. **顶栏「整理」与侧栏/移动端导航重构（仍保持 3/3/3/3 极简结构）**：
+>    - 下线前端「工作流编排」页面与入口（删除 `WorkflowsPage.vue`、`api/workflows.ts`，移除导航、快捷命令与旧文档引导，`/workflows` 旧书签自动重定向至 `/organize/directories`）；
+>    - 新建独立页面 [OrganizeDirectoriesPage.vue](./frontend/src/pages/OrganizeDirectoriesPage.vue)（`/organize/directories`），将原「系统设置 → 目录与监控」整体移入顶栏 **「整理 → 监控与整理目录」**（Header、Sidebar、MobileNav、`CommandPalette`、`HeaderShortcutsPopover`、`OrganizeRecordsPage` 全链路同步更新）。
+> 2. **「系统设置」首位升级为「分类规则」**：
+>    - [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 原「目录与监控」第 1 个 Tab 位置改为直接展示 **「分类规则」**（`section=category_rules`，直接渲染 `CategoryRulesSection.vue`，不再藏在弹窗里）；
+>    - [MonitorTasksSettingsSection.vue](./frontend/src/components/business/settings/system/MonitorTasksSettingsSection.vue) 移除重复的内嵌「分类规则」弹窗，改为一键直达 `/settings?section=category_rules`；旧书签 `/settings?section=monitor_tasks` 自动分流平滑跳转（`sub=rules` → `/settings?section=category_rules`，其余 → `/organize/directories`）。
+
+---
+
+## [v2.41.5] - 2026-12-04（STRM 必选总开关引导与跨页联动提醒 + 追剧卡片左下角执行日志弹窗 + 综艺槽位进度条优化 + 追剧命名入口彻底合为单一选项，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI **`448`** 路由，新增 `GET /api/tasks/{task_id}/executions`）。
+>
+> 1. **STRM 必选总开关醒目引导与跨页联动提醒**：
+>    - [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 将「设置与地址迁移」重命名为 **「STRM 开关与配置」**（未开启时带 `未开启` 徽标且自动默认落在该 Tab），顶部「生成状态」瓷砖可点击直达、「开启生成 STRM」加注 `必选项` 高亮，并新增 **「未开启 STRM」顶部醒目横幅 +「一键开启 STRM」按钮**（自动补齐前缀 URL 并保存）；
+>    - [DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue) 与 [MonitorTasksSettingsSection.vue](./frontend/src/components/business/settings/system/MonitorTasksSettingsSection.vue) 新增跨页联动提醒：当全局 `strm_enabled === false` 时提示「仅配置目录不会自动生成 `.strm`，请前往开启 STRM 总开关」。
+> 2. **追剧任务左下角「追剧执行日志」明细弹窗（卡片与列表双视图同步支持）**：
+>    - 后端新增 `GET /api/tasks/{task_id}/executions`（[tasks.py](./backend/app/api/routes/tasks.py)、[services/tasks.py](./backend/app/services/tasks.py)），联动既有 `/api/infra/task-executions/{id}/files` 与 `/logs`；
+>    - 前端新增 [TaskExecutionLogDialog.vue](./frontend/src/components/business/drama/TaskExecutionLogDialog.vue)，将 [TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue) 与 [TaskListRow.vue](./frontend/src/components/business/drama/TaskListRow.vue) 左下角执行状态改造为可点击 `日志` 按钮，点开即可查看最近 20 次执行时间线、直白跳过/失败原因、逐文件转存明细（筛选全部/已转存/跳过/失败）与分阶段步骤日志（仅看警告/错误 + 一键复制）。
+> 3. **综艺日期/槽位进度条人性化展示**：
+>    - [TaskCard.vue](./frontend/src/components/business/drama/TaskCard.vue) 与 [TaskListRow.vue](./frontend/src/components/business/drama/TaskListRow.vue) 的 `formatEpisode()` 自动识别 `MMDDXX` 综艺槽位编码（如 `120440` → `S01 · 12-04期`）与 `YYYYMMDD` 日期编码（如 `20261204` → `2026-12-04`），消除 `S01E120440 → S01E14` 的突兀视觉混排。
+> 4. **追剧弹窗彻底合并为唯一「命名方式」单入口**：
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 彻底收敛两套并排的「命名与过滤预设」和「🎭 综艺命名策略」以及裸露的「忽略扩展名」勾选框，合并为唯一主下拉框「命名方式」（`跟随全站默认` / `🎭 单独自定义综艺命名策略` / 画质多版本 / 仅过滤广告 / `自定义正则改名（高级）`），按需展开且 100% 兼容已有任务回显。
+
+---
+
+## [v2.41.4] - 2026-12-04（P0 稳定性/防误删全闭环 + 移动云盘 60 秒假卡死根治 + 通知全链路与每日订阅日报 + 特别篇 Season 00 反查 TMDB + 追剧命名去冲突与预览对齐 + 19 处前端说明补齐，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI **`447`** 路由，新增 `POST /api/notifications/templates/reset`、`POST /api/notifications/daily-digest/send`）。
+>
+> 1. **P0 稳定性：`OperationLog.detail_json` 结构化防截断 + 移动云盘 60 秒假卡死根治 + 后台短事务加固**：
+>    - [operation_logs.py](./backend/app/services/operation_logs.py) 废除 `[:65535]` 字符串暴力截取，改为按 `items/records/moves` 二分结构化裁剪（严格 `<= 60000` UTF-8 字节且 100% 合法 JSON）并提供 `safe_load_detail_json()`；[library_repair/service.py](./backend/app/services/library_repair/service.py) 预览仅持久化非 `same` 变更项并全面切换安全解析，根治库内重整/大批量回滚 `JSONDecodeError` 500（补登错误码 `LIBRARY_REPAIR_PLAN_CORRUPTED` / `LIBRARY_REPAIR_LOG_CORRUPTED`）；
+>    - [cloud139_adapter.py](./backend/app/extensions/adapters/cloud139_adapter.py) 将 `snapshot_dest_dir_items` 移回 `_share_kd_post` 提交转存**之前**（与其余 8 个网盘对齐），彻底消除移动云盘秒传被当成旧文件空等 60 秒与丢失 `saved_fids`；[task_stream_runner.py](./backend/app/services/task_stream_runner.py) SSE 执行流新增 10 秒静默可见心跳进度行；
+>    - [strm_scrape/scraper.py](./backend/app/services/strm_scrape/scraper.py) 切换逐条短事务 `db.commit()`，[tmdb_cache.py](./backend/app/services/tmdb_cache.py) 刷新锁读写接入 `with_db_retry`，消除后台刮削与自动搜源并发触发的 `database is locked`。
+> 2. **P0 防误删与云盘写盘链路加固**：
+>    - [dl302_strm.py](./backend/app/services/dl302_strm.py) 自动重建 STRM 补齐跨账号与空缓存孤儿保护（单账号探测异常或缓存重建空窗绝不误删他账 `.strm` 及已刮削 NFO/海报），并新增 `skip_async_nfo_backfill` 参数在 [media_post/pipeline.py](./backend/app/services/media_post/pipeline.py) 紧跟 `nfo` 步时隔离异步回填防双线程抢写；
+>    - [monitor_organize/applier.py](./backend/app/services/monitor_organize/applier.py) 前置 `supports_move` 校验到 `replace` 删旧之前、校验 `_delete_fids`/`rename` 返回码、兼容 `fid/fs_id/file_id/id` 并在改名后移动失败时 best-effort 回滚原名；[organize_records.py](./backend/app/services/organize_records.py) 与 [manual_organize_ops.py](./backend/app/services/manual_organize_ops.py) 修复 `_expand_cloud_dir_live` 正确解包网盘字典响应、从 `_LOCAL_SOURCE_TYPES` 剔除云盘离线源 `"offline"`、补齐手动整理与回滚 `supports_move`/返回码校验；[media_sync_hooks.py](./backend/app/services/media_sync_hooks.py) 云端变动后先定向回刷 `lsdir_cache` 再重建 STRM；
+>    - [monitor_organize_scheduler.py](./backend/app/extensions/runtime/monitor_organize_scheduler.py) 消除定时周期双倍全扫击穿 `settle_scans` 并接入全局暂停调度检查；[workflows/engine.py](./backend/app/services/workflows/engine.py) 僵尸回收结合 `task_heartbeat` 活跃态判定且回收前先发 `stop_ev.set()`（默认阈值升至 1800s 防 660s 长步骤被误杀摘锁）；
+>    - 网盘适配器与扫描顺手补齐：夸克 `move_files` 分批 + 轮询 `query_task`、百度 `ls_dir` 分页突破 200 条硬截断、阿里 `delete` 校验 batch `responses` 状态、本地扫描补 `BDMV/VIDEO_TS` 原盘保护、`AdapterFactory.clear_cache` 按账号精准失效并接入账号删改与调度重载。
+> 3. **通知全链路闭环 + 「每日订阅与入库汇总日报」**：
+>    - 修复 [task_stream_runner.py](./backend/app/services/task_stream_runner.py) 手动点「运行一次」写死 `notify_in_stream=False` 导致漏发 `drama_saved` 富文本通知，并标明「落转存目录待监控入库 / 直达媒体库」状态；
+>    - 正式接通 `sub_added`（[routes/tasks.py](./backend/app/api/routes/tasks.py) + [task_notify.py](./backend/app/services/notifications/task_notify.py)）与 `sub_completed`（[drama_update_progress.py](./backend/app/services/drama_update_progress.py)）；
+>    - [notifications/sender.py](./backend/app/services/notifications/sender.py) 自动平滑升级存量旧版未改动默认精简模板（保留自定义模板与开关）、统一走 `get_runtime_notification_config(db)` 并在运行日志落盘成功/失败渠道明细；
+>    - 新增 [notifications/daily_digest.py](./backend/app/services/notifications/daily_digest.py)、「每日订阅与入库汇总日报」定时任务（默认每晚 `21:30`，支持改时/开关/立即推送）及 [NotifyAndChannelsSection.vue](./frontend/src/components/business/settings/system/NotifyAndChannelsSection.vue) 一键恢复新版富文本模板与日报配置卡片。
+> 4. **特别篇 `Season 00` 反查 TMDB + 追剧命名去冲突与预览对齐 + 19 处前端小字体说明补齐**：
+>    - [identify.py](./backend/app/services/monitor_organize/identify.py) 新增 `match_tmdb_special_episode()` 三级反查缓存中的 TMDB Season 0 官方剧集表（播出日期精确 → 子标题高相似度 ≥ 0.72 → 未收录避冲突顺延）；
+>    - [task_browse.py](./backend/app/schemas/task_browse.py) 与 [task_share_preview.py](./backend/app/services/task_share_preview.py) 支持接收单任务覆写的 `variety_episode_mode` / `variety_extra_policy`；[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 收敛老版 `$VARIETY_SLOT` 入口并在上方选定自定义正则时明确提示折叠下方综艺策略，[SharePreviewDialog.vue](./frontend/src/components/business/drama/SharePreviewDialog.vue) 透传单任务综艺策略并补齐未绑 TMDB 预览原名提示；
+>    - 全站统一补齐 19 处子标签页与功能卡片小字体用途说明（追剧日历、全局调度、115 离线与磁力订阅、TMDB 榜单与 MoviePilot 订阅、网盘自动探测、识别与命名中心、CAS/反代场景提示、媒体库体检与外部媒体库、Telegram Bot/MTProto 监控、系统告警事件、插件扩展与市场、分享/TMDB 缓存及中文化表头、播放统计/质量与依赖连通性探针）。
+
+---
+
+## [v2.41.3] - 2026-12-04（P0 监控整理 SQLite 写锁根治 + 网盘账号独立默认转存/媒体库目录 + 追剧提取码隔离与双胶囊路径推荐 + AI 助手多模态上传图片与全屏快速定位条修复 + 片名纠正防填反与前端减法，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `445` 路由；`AgentChatIn` 增量可选字段 `images`）。
+>
+> 1. **P0 稳定性：根治批量追更/监控整理触发全站 `503 DB_BUSY` 无法登录**：
+>    - [monitor_organize/runner.py](./backend/app/services/monitor_organize/runner.py) 全面切换为短事务提交，绝不持 SQLite 写锁做网络 I/O 或 `sleep`：创建 `run` 与任务锁行后、扫描落盘后、生成 `plan_items` 后、Stage 3 每处理完单个文件后、以及结束释放锁发通知前均立即 `db.commit()`，将写锁持有时间从 2 分钟压缩至 `< 5ms`；
+>    - [organize_records.py](./backend/app/services/organize_records.py) 在手动整理沉淀片名规则后与清理目录缓存后立即 `db.commit()`；
+>    - [routes/auth.py](./backend/app/api/routes/auth.py) `/api/auth/login` 与 `/api/auth/refresh` 写库接入 `with_db_retry` 短退避保护并隔离临时 `Response` 避免重试重复下发 `Set-Cookie`。
+> 2. **架构解耦：网盘账号独立配置「默认转存目录」与「默认媒体库根目录」（零 DB 迁移）**：
+>    - [drive_accounts.py](./backend/app/services/drive_accounts.py)、[adapter_registry.py](./backend/app/extensions/runtime/adapter_registry.py) 与 [DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) 新增账号级 `default_transfer_dir` 与 `default_library_root`（支持零风控目录树点选、修改不触发 `lsdir_cache` 重建、拦截 Windows 本地盘符）；
+>    - 全站三处统一消费：[manual_organize_ops.py](./backend/app/services/manual_organize_ops.py) 手动整理目标库下拉优先读取账号自身默认目录（彻底解除未配监控任务时的空预设依赖）、追剧弹窗推荐路径优先读取、新建监控目录卡选账号自动预填源/目标目录。
+> 3. **追剧任务弹窗：修复提取码全局串台、推荐目录套娃叠加与切任务残留状态**：
+>    - [SharePreviewDialog.vue](./frontend/src/components/business/drama/SharePreviewDialog.vue) 打开/关闭/切换链接时强制清空提取码与脏标记，仅当前链接手填提取码且预览成功才回写 `?pwd=`；
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 废除抄历史任务众数避免旧剧套娃与路径摇摆，改为透明双胶囊推荐——默认首选 **`📥 落转存目录`**（账号默认转存目录 → 同账号监控源），备选 **`🎬 直达媒体库`**（账号默认媒体库 → 监控目标库 + 分类规则），支持一键切换并记住偏好；开关与切换任务彻底清理防抖定时器与临时状态。
+> 4. **AI 助手多模态上传图片 + 修复全屏聊天页快速定位条与输入框越界**：
+>    - [AgentWorkspace.vue](./frontend/src/components/business/agent/AgentWorkspace.vue)、[routes/ai_agent.py](./backend/app/api/routes/ai_agent.py)、[runtime.py](./backend/app/services/ai_agent/runtime.py) 与 [ai_provider.py](./backend/app/services/monitor_organize/ai_provider.py) 全面支持上传按钮 / `Ctrl+V` 粘贴截图 / 拖拽图片（最多 3 张、客户端自动压缩、气泡缩略图灯箱放大），后端严格白名单 MIME（`png/jpg/webp/gif`）与 ≤ 4 MB 校验，打通 OpenAI `/chat/completions`、`/responses` 与 Anthropic `/messages` 三协议多模态转换，支持共享 `vision_model` 自动路由，历史轮次不重复传旧图 base64 防 Token 暴涨；
+>    - 修复 [AgentPage.vue](./frontend/src/pages/AgentPage.vue) 与 `AgentWorkspace.vue` `mode="page"` 弹性高度冲突，聊天区内部独立滚动、底部输入框常驻视口底部、右侧快速定位滑条与一键回顶/到底按钮在全屏页恢复正常。
+> 5. **片名纠正防填反体验与站内文档补齐 + 前端减法**：
+>    - [IdentifyWordsSection.vue](./frontend/src/components/business/settings/system/IdentifyWordsSection.vue) 为 5 种规则补齐明确中文双栏标签、箭头流向、留空防填反提示、可折叠「5 种规则怎么选」速查表及 `直绑 TMDB` 内嵌「搜片」弹窗；[DocsPage.vue](./frontend/src/pages/DocsPage.vue) 补齐片名纠正与目录浏览一键整理/刮削/回滚图文操作说明；
+>    - 移除前端低频冗余的「任务模板 / 另存为模板」与「底层监控源管理（高级维护）」入口（保留左侧「工作流编排」及后端 `/api/templates`、`monitor_sources` 表与接口 100% 向后兼容）。
+
+---
+
 ## [v2.41.2] - 2026-12-04（手动整理目的路径严格同账号隔离 + 云盘防误填本地路径护栏热更，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `445` 路由零变更）。

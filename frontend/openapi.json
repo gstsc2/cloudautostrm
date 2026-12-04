@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.41.1"
+    "version": "v2.41.6"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -6486,6 +6486,70 @@
         }
       }
     },
+    "/api/tasks/{task_id}/executions": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Get Task Executions",
+        "description": "返回单个追剧任务的近期执行记录（供追剧卡片左下角日志弹窗使用）。",
+        "operationId": "get_task_executions_api_tasks__task_id__executions_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskExecutionOut"
+                  },
+                  "title": "Response Get Task Executions Api Tasks  Task Id  Executions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/tasks/{task_id}/run": {
       "post": {
         "tags": [
@@ -8972,6 +9036,78 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/notifications/templates/reset": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Post Reset Notification Templates",
+        "description": "v2.41.4: 一键恢复全部事件为最新富文本默认模板（保留夜间免打扰与每日日报开关时间）。",
+        "operationId": "post_reset_notification_templates_api_notifications_templates_reset_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/notifications/daily-digest/send": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Post Send Daily Subscription Digest",
+        "description": "v2.41.4: 手动预览或立即推送今日订阅与入库汇总日报。",
+        "operationId": "post_send_daily_subscription_digest_api_notifications_daily_digest_send_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "preview_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Preview Only"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/cache/share-preview-batch/list": {
@@ -15682,7 +15818,7 @@
           "templates"
         ],
         "summary": "Create Item Template",
-        "description": "新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id / from_workflow_id 反推配置。",
+        "description": "新建任务套装模板，支持传入 from_task_id / from_source_id / from_organize_task_id 反推配置。",
         "operationId": "create_item_template_api_templates_post",
         "security": [
           {
@@ -20554,695 +20690,6 @@
         ]
       }
     },
-    "/api/workflows/modules": {
-      "get": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Get Modules",
-        "operationId": "get_modules_api_workflows_modules_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/WorkflowModuleMetaOut"
-                  },
-                  "type": "array",
-                  "title": "Response Get Modules Api Workflows Modules Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/workflows/check-conflicts": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Check Workflow Conflicts",
-        "description": "v2.38.1: 预检工作流草稿与监控整理主链路之间的冲突与重复动作风险（O-4: 同步执行步骤参数校验）。",
-        "operationId": "check_workflow_conflicts_api_workflows_check_conflicts_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WorkflowConflictCheckIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/WorkflowConflictOut"
-                  },
-                  "type": "array",
-                  "title": "Response Check Workflow Conflicts Api Workflows Check Conflicts Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/workflows": {
-      "get": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "List Workflows",
-        "operationId": "list_workflows_api_workflows_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/WorkflowOut"
-                  },
-                  "type": "array",
-                  "title": "Response List Workflows Api Workflows Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Create Workflow",
-        "operationId": "create_workflow_api_workflows_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WorkflowCreateIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/workflows/{workflow_id}": {
-      "get": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Get Workflow",
-        "operationId": "get_workflow_api_workflows__workflow_id__get",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Update Workflow",
-        "operationId": "update_workflow_api_workflows__workflow_id__put",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WorkflowUpdateIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Delete Workflow",
-        "operationId": "delete_workflow_api_workflows__workflow_id__delete",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/{workflow_id}/clone": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Clone Workflow",
-        "description": "v2.9.0: 一键克隆工作流（默认停用并生成新 uid 与独立 webhook_token）。",
-        "operationId": "clone_workflow_api_workflows__workflow_id__clone_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/{workflow_id}/rotate-token": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Rotate Webhook Token",
-        "description": "生成或轮换工作流 Webhook 密钥（仅此响应返回一次明文）。",
-        "operationId": "rotate_webhook_token_api_workflows__workflow_id__rotate_token_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/{workflow_id}/run": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Run Workflow Now",
-        "operationId": "run_workflow_now_api_workflows__workflow_id__run_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowRunDetailOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/{workflow_id}/stop": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Stop Workflow Now",
-        "operationId": "stop_workflow_now_api_workflows__workflow_id__stop_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/{workflow_id}/runs": {
-      "get": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "List Workflow Runs",
-        "operationId": "list_workflow_runs_api_workflows__workflow_id__runs_get",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "workflow_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Workflow Id"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 200,
-              "minimum": 1,
-              "default": 30,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/WorkflowRunOut"
-                  },
-                  "title": "Response List Workflow Runs Api Workflows  Workflow Id  Runs Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/runs/{run_id}": {
-      "get": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Get Workflow Run Detail",
-        "operationId": "get_workflow_run_detail_api_workflows_runs__run_id__get",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Run Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowRunDetailOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/workflows/webhook/{uid}": {
-      "post": {
-        "tags": [
-          "workflows"
-        ],
-        "summary": "Trigger Workflow Webhook",
-        "description": "外部 Webhook 触发工作流（强制校验 `X-Workflow-Token` 或 `?token=`，恒定时间比对）。",
-        "operationId": "trigger_workflow_webhook_api_workflows_webhook__uid__post",
-        "parameters": [
-          {
-            "name": "uid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Uid"
-            }
-          },
-          {
-            "name": "token",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Token"
-            }
-          },
-          {
-            "name": "X-Workflow-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Workflow-Token"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Payload"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkflowRunDetailOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/operation-logs": {
       "get": {
         "tags": [
@@ -25444,14 +24891,19 @@
           "content": {
             "type": "string",
             "maxLength": 8000,
-            "minLength": 1,
-            "title": "Content"
+            "title": "Content",
+            "default": ""
+          },
+          "images": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 3,
+            "title": "Images"
           }
         },
         "type": "object",
-        "required": [
-          "content"
-        ],
         "title": "AgentChatIn"
       },
       "AgentSessionCreateIn": {
@@ -32540,17 +31992,6 @@
               }
             ],
             "title": "From Organize Task Id"
-          },
-          "from_workflow_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "From Workflow Id"
           }
         },
         "additionalProperties": false,
@@ -36833,6 +36274,17 @@
             "minimum": 0.0,
             "title": "Aggregate Window S",
             "default": 0
+          },
+          "daily_digest_enabled": {
+            "type": "boolean",
+            "title": "Daily Digest Enabled",
+            "default": true
+          },
+          "daily_digest_time": {
+            "type": "string",
+            "maxLength": 16,
+            "title": "Daily Digest Time",
+            "default": "21:30"
           },
           "events": {
             "additionalProperties": {
@@ -42811,6 +42263,30 @@
               }
             ],
             "title": "Tmdb Media Type"
+          },
+          "variety_episode_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Episode Mode"
+          },
+          "variety_extra_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Policy"
           }
         },
         "type": "object",
@@ -48976,771 +48452,6 @@
         },
         "type": "object",
         "title": "WecomMenuSyncIn"
-      },
-      "WorkflowConflictCheckIn": {
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "title": "Enabled",
-            "default": true
-          },
-          "trigger_type": {
-            "type": "string",
-            "enum": [
-              "cron",
-              "drama_hook",
-              "webhook",
-              "manual"
-            ],
-            "title": "Trigger Type",
-            "default": "manual"
-          },
-          "crontab": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Crontab"
-          },
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/WorkflowStepConfig"
-            },
-            "type": "array",
-            "title": "Steps"
-          }
-        },
-        "type": "object",
-        "title": "WorkflowConflictCheckIn"
-      },
-      "WorkflowConflictOut": {
-        "properties": {
-          "code": {
-            "type": "string",
-            "enum": [
-              "monitor_poll_overlap",
-              "post_actions_duplicate",
-              "mode_override_plan"
-            ],
-            "title": "Code"
-          },
-          "severity": {
-            "type": "string",
-            "enum": [
-              "warning",
-              "info"
-            ],
-            "title": "Severity",
-            "default": "warning"
-          },
-          "title": {
-            "type": "string",
-            "title": "Title"
-          },
-          "message": {
-            "type": "string",
-            "title": "Message"
-          },
-          "suggestion": {
-            "type": "string",
-            "title": "Suggestion"
-          },
-          "step_index": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Step Index"
-          },
-          "affected_tasks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Affected Tasks"
-          },
-          "overlapping_actions": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Overlapping Actions"
-          }
-        },
-        "type": "object",
-        "required": [
-          "code",
-          "title",
-          "message",
-          "suggestion"
-        ],
-        "title": "WorkflowConflictOut"
-      },
-      "WorkflowCreateIn": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "maxLength": 255,
-            "minLength": 1,
-            "title": "Name"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 1000
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "enabled": {
-            "type": "boolean",
-            "title": "Enabled",
-            "default": true
-          },
-          "trigger_type": {
-            "type": "string",
-            "enum": [
-              "cron",
-              "drama_hook",
-              "webhook",
-              "manual"
-            ],
-            "title": "Trigger Type",
-            "default": "manual"
-          },
-          "crontab": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Crontab"
-          },
-          "timezone": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Timezone",
-            "default": "Asia/Shanghai"
-          },
-          "hook_task_uids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Hook Task Uids"
-          },
-          "hook_require_new_files": {
-            "type": "boolean",
-            "title": "Hook Require New Files",
-            "default": true
-          },
-          "on_failure": {
-            "type": "string",
-            "enum": [
-              "stop",
-              "continue"
-            ],
-            "title": "On Failure",
-            "default": "stop"
-          },
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/WorkflowStepConfig"
-            },
-            "type": "array",
-            "minItems": 1,
-            "title": "Steps"
-          }
-        },
-        "type": "object",
-        "required": [
-          "name",
-          "steps"
-        ],
-        "title": "WorkflowCreateIn"
-      },
-      "WorkflowModuleMetaOut": {
-        "properties": {
-          "key": {
-            "type": "string",
-            "title": "Key"
-          },
-          "label": {
-            "type": "string",
-            "title": "Label"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description"
-          },
-          "category": {
-            "type": "string",
-            "title": "Category"
-          },
-          "config_hints": {
-            "items": {
-              "additionalProperties": {
-                "type": "string"
-              },
-              "type": "object"
-            },
-            "type": "array",
-            "title": "Config Hints"
-          }
-        },
-        "type": "object",
-        "required": [
-          "key",
-          "label",
-          "description",
-          "category"
-        ],
-        "title": "WorkflowModuleMetaOut"
-      },
-      "WorkflowOut": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "uid": {
-            "type": "string",
-            "title": "Uid"
-          },
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "enabled": {
-            "type": "boolean",
-            "title": "Enabled"
-          },
-          "trigger_type": {
-            "type": "string",
-            "title": "Trigger Type"
-          },
-          "crontab": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Crontab"
-          },
-          "timezone": {
-            "type": "string",
-            "title": "Timezone"
-          },
-          "hook_task_uids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Hook Task Uids"
-          },
-          "hook_require_new_files": {
-            "type": "boolean",
-            "title": "Hook Require New Files"
-          },
-          "on_failure": {
-            "type": "string",
-            "title": "On Failure"
-          },
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/WorkflowStepConfig"
-            },
-            "type": "array",
-            "title": "Steps"
-          },
-          "conflicts": {
-            "items": {
-              "$ref": "#/components/schemas/WorkflowConflictOut"
-            },
-            "type": "array",
-            "title": "Conflicts"
-          },
-          "webhook_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Webhook Token"
-          },
-          "running": {
-            "type": "boolean",
-            "title": "Running",
-            "default": false
-          },
-          "last_run_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Run At"
-          },
-          "last_status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Status"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Created At"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Updated At"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "uid",
-          "name",
-          "enabled",
-          "trigger_type",
-          "timezone",
-          "hook_require_new_files",
-          "on_failure",
-          "created_at",
-          "updated_at"
-        ],
-        "title": "WorkflowOut"
-      },
-      "WorkflowRunDetailOut": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "run_uid": {
-            "type": "string",
-            "title": "Run Uid"
-          },
-          "workflow_id": {
-            "type": "integer",
-            "title": "Workflow Id"
-          },
-          "trigger_source": {
-            "type": "string",
-            "title": "Trigger Source"
-          },
-          "status": {
-            "type": "string",
-            "title": "Status"
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Summary"
-          },
-          "started_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Started At"
-          },
-          "finished_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Finished At"
-          },
-          "duration_ms": {
-            "type": "integer",
-            "title": "Duration Ms"
-          },
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/WorkflowRunStepOut"
-            },
-            "type": "array",
-            "title": "Steps"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "run_uid",
-          "workflow_id",
-          "trigger_source",
-          "status",
-          "started_at",
-          "duration_ms"
-        ],
-        "title": "WorkflowRunDetailOut"
-      },
-      "WorkflowRunOut": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "run_uid": {
-            "type": "string",
-            "title": "Run Uid"
-          },
-          "workflow_id": {
-            "type": "integer",
-            "title": "Workflow Id"
-          },
-          "trigger_source": {
-            "type": "string",
-            "title": "Trigger Source"
-          },
-          "status": {
-            "type": "string",
-            "title": "Status"
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Summary"
-          },
-          "started_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Started At"
-          },
-          "finished_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Finished At"
-          },
-          "duration_ms": {
-            "type": "integer",
-            "title": "Duration Ms"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "run_uid",
-          "workflow_id",
-          "trigger_source",
-          "status",
-          "started_at",
-          "duration_ms"
-        ],
-        "title": "WorkflowRunOut"
-      },
-      "WorkflowRunStepOut": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "module": {
-            "type": "string",
-            "title": "Module"
-          },
-          "step_name": {
-            "type": "string",
-            "title": "Step Name"
-          },
-          "status": {
-            "type": "string",
-            "title": "Status"
-          },
-          "message": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message"
-          },
-          "detail": {
-            "title": "Detail"
-          },
-          "started_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Started At"
-          },
-          "finished_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Finished At"
-          },
-          "duration_ms": {
-            "type": "integer",
-            "title": "Duration Ms"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "seq",
-          "module",
-          "step_name",
-          "status",
-          "started_at",
-          "duration_ms"
-        ],
-        "title": "WorkflowRunStepOut"
-      },
-      "WorkflowStepConfig": {
-        "properties": {
-          "module": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "Module"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 255
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "enabled": {
-            "type": "boolean",
-            "title": "Enabled",
-            "default": true
-          },
-          "config": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Config"
-          }
-        },
-        "type": "object",
-        "required": [
-          "module"
-        ],
-        "title": "WorkflowStepConfig"
-      },
-      "WorkflowUpdateIn": {
-        "properties": {
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 255,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 1000
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Enabled"
-          },
-          "trigger_type": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "cron",
-                  "drama_hook",
-                  "webhook",
-                  "manual"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Trigger Type"
-          },
-          "crontab": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Crontab"
-          },
-          "timezone": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Timezone"
-          },
-          "hook_task_uids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Hook Task Uids"
-          },
-          "hook_require_new_files": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Hook Require New Files"
-          },
-          "on_failure": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "stop",
-                  "continue"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "On Failure"
-          },
-          "steps": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/WorkflowStepConfig"
-                },
-                "type": "array",
-                "minItems": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Steps"
-          }
-        },
-        "type": "object",
-        "title": "WorkflowUpdateIn"
       },
       "app__schemas__role__RoleOut": {
         "properties": {

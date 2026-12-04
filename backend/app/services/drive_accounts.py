@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -1152,6 +1153,26 @@ def _normalize_account_payload(
             normalized_config[root_key] = validated_roots[0]
         else:
             normalized_config[root_key] = ",".join(validated_roots)
+
+    # v2.41.3: 网盘账号级「默认转存目录」与「默认媒体库根目录」（零 DB 迁移，存于 config_json）
+    for dir_key, dir_label in (
+        ("default_transfer_dir", "默认转存目录"),
+        ("default_library_root", "默认媒体库根目录"),
+    ):
+        if dir_key not in normalized_config:
+            continue
+        raw_dir = str(normalized_config.get(dir_key) or "").strip()
+        if not raw_dir:
+            normalized_config[dir_key] = ""
+            continue
+        norm_dir = raw_dir.replace("\\", "/")
+        if re.match(r"^[A-Za-z]:/", norm_dir):
+            raise bad_request("VALIDATION_ERROR", f"{dir_label}应为网盘内路径（如 /转存目录），请勿填写本地盘符路径")
+        while "//" in norm_dir:
+            norm_dir = norm_dir.replace("//", "/")
+        if not norm_dir.startswith("/"):
+            norm_dir = "/" + norm_dir
+        normalized_config[dir_key] = norm_dir.rstrip("/") or "/"
     return normalized_config, runtime_cookie
 
 

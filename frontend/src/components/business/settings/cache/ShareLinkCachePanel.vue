@@ -259,13 +259,16 @@ onMounted(() => {
 
     <!-- ========== 预览缓存 ========== -->
     <div v-show="activeTab === 'cache'" class="space-y-4">
+      <p class="text-xs text-[hsl(var(--muted-foreground))]">
+        缓存近期批量检测与预览过的分享链接状态以减少重复请求网盘接口；若某条分享链接刚被补链或解封，可点右侧删除或「清空内存缓存」强制重查。
+      </p>
       <!-- Filters -->
       <div class="flex flex-wrap items-center gap-3">
         <div class="relative w-full sm:w-72">
           <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-          <Input v-model="cache.query.q" placeholder="搜索 shareurl..." class="h-8 pl-8 text-sm" @keyup.enter="searchCache" />
+          <Input v-model="cache.query.q" placeholder="搜索分享链接..." class="h-8 pl-8 text-sm" @keyup.enter="searchCache" />
         </div>
-        <Input v-model="cache.query.drive_type" placeholder="drive_type（可选）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchCache" />
+        <Input v-model="cache.query.drive_type" placeholder="网盘类型（如 quark / 115）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchCache" />
         <div class="flex rounded-md border border-[hsl(var(--border))]">
           <button
             v-for="opt in OK_OPTIONS"
@@ -307,12 +310,12 @@ onMounted(() => {
         <table class="w-full min-w-[840px] text-sm">
           <thead>
             <tr class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]">
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">shareurl</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">drive_type</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">分享链接</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">网盘类型</th>
               <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">结果</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">message</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">expires_at</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">hit</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态说明</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">过期时间</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">命中次数</th>
               <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
             </tr>
           </thead>
@@ -350,13 +353,16 @@ onMounted(() => {
 
     <!-- ========== 永久异常 ========== -->
     <div v-show="activeTab === 'invalid'" class="space-y-4">
+      <p class="text-xs text-[hsl(var(--muted-foreground))]">
+        记录已被网盘明确判定失效、封禁或取消分享的链接，避免自动搜源与预览反复撞死链；若误判可单条删除或点右侧「清空全部」恢复探测。
+      </p>
       <!-- Filters -->
       <div class="flex flex-wrap items-center gap-3">
         <div class="relative w-full sm:w-72">
           <Search class="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-          <Input v-model="invalid.query.q" placeholder="搜索 shareurl..." class="h-8 pl-8 text-sm" @keyup.enter="searchInvalid" />
+          <Input v-model="invalid.query.q" placeholder="搜索失效链接..." class="h-8 pl-8 text-sm" @keyup.enter="searchInvalid" />
         </div>
-        <Input v-model="invalid.query.drive_type" placeholder="drive_type（可选）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchInvalid" />
+        <Input v-model="invalid.query.drive_type" placeholder="网盘类型（如 quark / 115）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchInvalid" />
         <Button size="sm" class="h-8 text-xs" :disabled="invalid.loading" @click="searchInvalid">查询</Button>
         <Button v-if="invalidFilterActive" variant="ghost" size="sm" class="h-8 text-xs" @click="resetInvalidFilters">
           <X class="mr-1 h-3 w-3" /> 清除筛选

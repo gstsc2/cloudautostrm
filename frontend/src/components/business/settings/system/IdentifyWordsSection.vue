@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   ChevronDown,
   Loader2,
@@ -13,12 +14,16 @@ import {
   RefreshCw,
   Save,
   ScanSearch,
+  Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import { fetchGlobalIdentifyWords, testIdentify, updateGlobalIdentifyWords } from '@/api/monitorOrganize'
+import { searchTMDB } from '@/api/media'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import type { TMDBBrief } from '@/types/media'
 import type { GlobalIdentifyWordRule, GlobalIdentifyWordRuleType, IdentifyTestResult } from '@/types/monitorOrganize'
 
 const { toast } = useToast()
@@ -47,6 +52,81 @@ const RULE_TYPE_OPTIONS: { value: GlobalIdentifyWordRuleType; label: string; sho
   { value: 'tmdb_bind', label: '直绑 TMDB', short: '固定片名→TMDB ID', hint: '命中关键词直接锁定 TMDB ID 与季号，跳过搜索与 AI，0 Token' },
   { value: 'ep_offset', label: '集号偏移', short: '绝对集号±校正', hint: '命中关键词后自动为集号加/减固定偏移量' },
 ]
+
+function patternFieldMeta(t: GlobalIdentifyWordRuleType): { label: string; placeholder: string } {
+  if (t === 'replace') {
+    return { label: '原错词 / 谐音（被替换）', placeholder: '例：厚毁/油期- 或 花少6（左边填错词）' }
+  }
+  if (t === 'regex_replace') {
+    return { label: '匹配正则表达式（被替换）', placeholder: '例：【[^】]{1,40}】 或 ^\\[[^\\]]+\\]' }
+  }
+  if (t === 'ignore') {
+    return { label: '待屏蔽的广告 / 干扰词（命中直接删除）', placeholder: '例：无水印、抢鲜版、关注公众号' }
+  }
+  if (t === 'tmdb_bind') {
+    return { label: '命中关键词（目录或文件名包含即锁定 TMDB）', placeholder: '例：厚毁/油期- 或 特殊错配片名' }
+  }
+  return { label: '命中片名关键词（触发集号偏移）', placeholder: '例：某长篇番剧（同时匹配父目录与文件名）' }
+}
+
+// v2.41.3: 内嵌 TMDB 搜片弹窗（直绑 TMDB 规则免手查 ID）
+const tmdbPicker = reactive({
+  open: false,
+  ruleIdx: -1,
+  query: '',
+  mediaType: 'multi' as 'multi' | 'tv' | 'movie',
+  loading: false,
+  items: [] as TMDBBrief[],
+  searched: false,
+})
+
+function openTmdbPicker(idx: number) {
+  const r = rules.value[idx]
+  tmdbPicker.open = true
+  tmdbPicker.ruleIdx = idx
+  tmdbPicker.query = String(r?.note || r?.pattern || '').trim()
+  tmdbPicker.mediaType = r?.media_type === 'movie' ? 'movie' : r?.media_type === 'tv' ? 'tv' : 'multi'
+  tmdbPicker.items = []
+  tmdbPicker.searched = false
+  if (tmdbPicker.query) {
+    void runTmdbPickerSearch()
+  }
+}
+
+async function runTmdbPickerSearch() {
+  const q = tmdbPicker.query.trim()
+  if (!q) {
+    toast.info('请输入影片或剧集名称')
+    return
+  }
+  tmdbPicker.loading = true
+  tmdbPicker.searched = true
+  try {
+    const res = await searchTMDB({ q, type: tmdbPicker.mediaType, page: 1 })
+    tmdbPicker.items = (res.items || []).filter((it) => Boolean(it.id))
+  } catch (e) {
+    toast.error(extractErrorMessage(e, 'TMDB 搜索失败'))
+    tmdbPicker.items = []
+  } finally {
+    tmdbPicker.loading = false
+  }
+}
+
+function pickTmdbForRule(item: TMDBBrief) {
+  const r = rules.value[tmdbPicker.ruleIdx]
+  if (!r || !item.id) return
+  r.tmdb_id = Number(item.id)
+  if (item.media_type === 'movie' || item.media_type === 'tv') {
+    r.media_type = item.media_type
+  }
+  const title = String(item.name || item.title || '').trim()
+  const year = String(item.first_air_date || item.release_date || '').slice(0, 4)
+  if (!r.note.trim() && title) {
+    r.note = year ? `直绑：${title} (${year})` : `直绑：${title}`
+  }
+  tmdbPicker.open = false
+  toast.success(`已绑定 TMDB #${r.tmdb_id}${title ? `（${title}）` : ''}`)
+}
 
 const isDirty = computed(() => JSON.stringify(rules.value) !== savedSnapshot.value)
 
@@ -241,17 +321,22 @@ onMounted(() => void loadRules())
     <!-- 顶部操作栏 -->
     <div class="glass-panel p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <Sparkles class="h-4 w-4 text-[hsl(var(--primary))]" />
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全站片名纠正（追剧转存 · 监控整理 · 媒体库修复共享）</h3>
-          <Badge variant="outline" class="text-[10px]">共 {{ rules.length }} 条</Badge>
-          <span
-            v-if="isDirty"
-            class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
-          >
-            <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
-            有未保存修改
-          </span>
+        <div>
+          <div class="flex items-center gap-2">
+            <Sparkles class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全站片名纠正（追剧转存 · 监控整理 · 媒体库修复共享）</h3>
+            <Badge variant="outline" class="text-[10px]">共 {{ rules.length }} 条</Badge>
+            <span
+              v-if="isDirty"
+              class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+            >
+              <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              有未保存修改
+            </span>
+          </div>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            在匹配 TMDB 之前自动清洗广告词、替换谐音/简称或把目录直绑到指定 TMDB ID，修改后可直接在最下方「片名试认」即时验证效果。
+          </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="loading" @click="loadRules">
@@ -291,14 +376,14 @@ onMounted(() => void loadRules())
           class="inline-flex items-center gap-1 text-xs text-[hsl(var(--primary))] hover:underline cursor-pointer"
           @click="showSyntaxHelp = !showSyntaxHelp"
         >
-          <span>识别顺序与语法速查</span>
+          <span>5 种规则怎么选 & 识别顺序速查</span>
           <ChevronDown class="h-3.5 w-3.5 transition-transform" :class="showSyntaxHelp ? 'rotate-180' : ''" />
         </button>
       </div>
 
       <div
         v-if="showSyntaxHelp"
-        class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5"
+        class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2.5"
       >
         <div>
           <strong class="text-[hsl(var(--foreground))]">全站 5 层识别流水线（前层命中即跳过后续，省 AI Token）：</strong>
@@ -307,6 +392,44 @@ onMounted(() => void loadRules())
           ③ 智能解析 + 繁简/别名/中文季/跨季折算 + TMDB 90 天缓存 →
           ④ 同目录 ≥2/3 多数投票继承（自动跳过合集/杂盘目录） →
           ⑤ AI 兜底（含中文谐音反推与单轮熔断）。
+        </div>
+        <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.7)]">
+          <table class="w-full min-w-[540px] border-collapse text-left text-[11px]">
+            <thead>
+              <tr class="border-b border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.4)] text-[hsl(var(--foreground))]">
+                <th class="px-2.5 py-1.5 font-medium">规则类型</th>
+                <th class="px-2.5 py-1.5 font-medium">适用场景</th>
+                <th class="px-2.5 py-1.5 font-medium">怎么填（防填反示例）</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[hsl(var(--border)/0.5)]">
+              <tr>
+                <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">屏蔽词</td>
+                <td class="px-2.5 py-1.5">去广告、水印、压制组字样</td>
+                <td class="px-2.5 py-1.5">填要删掉的词：<code class="rounded bg-[hsl(var(--muted))] px-1">抢鲜版</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">无水印</code></td>
+              </tr>
+              <tr>
+                <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">片名替换</td>
+                <td class="px-2.5 py-1.5">谐音防和谐目录、俗称简称</td>
+                <td class="px-2.5 py-1.5">左栏填错词 <code class="rounded bg-[hsl(var(--muted))] px-1">厚毁/油期-</code> → 右栏填正名 <code class="rounded bg-[hsl(var(--muted))] px-1">后会友期</code></td>
+              </tr>
+              <tr>
+                <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">正则替换</td>
+                <td class="px-2.5 py-1.5">批量清【推广】、[压制组] 前缀</td>
+                <td class="px-2.5 py-1.5">左栏 <code class="rounded bg-[hsl(var(--muted))] px-1">【[^】]{1,40}】</code> → 右栏留空即删除</td>
+              </tr>
+              <tr>
+                <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">直绑 TMDB</td>
+                <td class="px-2.5 py-1.5">同名撞车、顽固错配、谐音秒认</td>
+                <td class="px-2.5 py-1.5">填关键词 + 点「搜片」回填 TMDB ID（可选锁季号），0 Token 秒命中</td>
+              </tr>
+              <tr>
+                <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">集号偏移</td>
+                <td class="px-2.5 py-1.5">长篇番剧绝对集号跨季校正</td>
+                <td class="px-2.5 py-1.5">填片名关键词 + 偏移量如 <code class="rounded bg-[hsl(var(--muted))] px-1">-12</code>（把第 13 集折算为 S02E01）</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -386,26 +509,22 @@ onMounted(() => void loadRules())
             class="glass-panel p-3.5 space-y-2.5 transition-opacity"
             :class="rule.enabled ? '' : 'opacity-60'"
           >
-            <div class="flex flex-wrap items-center gap-2">
-              <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
-                <input v-model="rule.enabled" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))]" />
-                <span>#{{ idx + 1 }}</span>
-              </label>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
+                  <input v-model="rule.enabled" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))]" />
+                  <span>#{{ idx + 1 }}</span>
+                </label>
 
-              <select
-                v-model="rule.rule_type"
-                class="h-8 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
-              >
-                <option v-for="opt in RULE_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
-                </option>
-              </select>
-
-              <Input
-                v-model="rule.pattern"
-                class="h-8 min-w-[180px] flex-1 text-xs font-mono"
-                :placeholder="rule.rule_type === 'regex_replace' ? '正则表达式，如 【[^】]+】' : '匹配关键词（同时检查父目录与文件名）'"
-              />
+                <select
+                  v-model="rule.rule_type"
+                  class="h-8 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
+                >
+                  <option v-for="opt in RULE_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
 
               <div class="flex items-center gap-1">
                 <button
@@ -437,32 +556,80 @@ onMounted(() => void loadRules())
               </div>
             </div>
 
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
-              <template v-if="rule.rule_type === 'replace' || rule.rule_type === 'regex_replace'">
-                <div class="sm:col-span-6">
+            <!-- v2.41.3: 明确双栏中文小标题 + 箭头流向 + 防填反提醒 -->
+            <div v-if="rule.rule_type === 'replace' || rule.rule_type === 'regex_replace'" class="space-y-2">
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-end">
+                <div class="sm:col-span-5 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                    {{ patternFieldMeta(rule.rule_type).label }}
+                  </label>
+                  <Input
+                    v-model="rule.pattern"
+                    class="h-8 text-xs font-mono"
+                    :placeholder="patternFieldMeta(rule.rule_type).placeholder"
+                  />
+                </div>
+                <div class="hidden sm:col-span-1 sm:flex sm:h-8 sm:items-center sm:justify-center text-[hsl(var(--muted-foreground))]">
+                  <ArrowRight class="h-4 w-4" />
+                </div>
+                <div class="sm:col-span-6 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                    {{ rule.rule_type === 'replace' ? '官方正确片名（替换为）' : '替换为（留空=直接删除命中片段）' }}
+                  </label>
                   <Input
                     v-model="rule.replacement"
                     class="h-8 text-xs font-mono"
-                    placeholder="替换为（留空表示删除命中片段）"
+                    :placeholder="rule.rule_type === 'replace' ? '例：后会友期 或 花儿与少年 S06（右边填正名）' : '留空表示删除命中片段'"
                   />
                 </div>
-                <div class="sm:col-span-6">
-                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
-                </div>
-              </template>
+              </div>
+              <p
+                v-if="rule.rule_type === 'replace' && rule.pattern.trim() && !rule.replacement.trim()"
+                class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              >
+                提示：右侧「官方正确片名」当前留空，保存后会直接删除左侧原词；若要替换为正名，请将正确片名填在右栏（勿与左栏填反）。
+              </p>
+              <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选，如：谐音目录纠偏）" />
+            </div>
 
-              <template v-else-if="rule.rule_type === 'tmdb_bind'">
-                <div class="sm:col-span-3">
-                  <Input
-                    :model-value="rule.tmdb_id ?? ''"
-                    type="number"
-                    min="1"
-                    class="h-8 text-xs font-mono"
-                    placeholder="TMDB ID（必填）"
-                    @update:model-value="rule.tmdb_id = $event ? Number($event) : null"
-                  />
+            <div v-else-if="rule.rule_type === 'tmdb_bind'" class="space-y-2">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                  {{ patternFieldMeta('tmdb_bind').label }}
+                </label>
+                <Input
+                  v-model="rule.pattern"
+                  class="h-8 text-xs font-mono"
+                  :placeholder="patternFieldMeta('tmdb_bind').placeholder"
+                />
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <div class="sm:col-span-4 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">目标 TMDB ID（必填）</label>
+                  <div class="flex items-center gap-1.5">
+                    <Input
+                      :model-value="rule.tmdb_id ?? ''"
+                      type="number"
+                      min="1"
+                      class="h-8 text-xs font-mono"
+                      placeholder="如 231620"
+                      @update:model-value="rule.tmdb_id = $event ? Number($event) : null"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      class="h-8 shrink-0 px-2 text-xs"
+                      title="直接搜索 TMDB 回填 ID"
+                      @click="openTmdbPicker(idx)"
+                    >
+                      <Search class="mr-1 h-3 w-3" />
+                      搜片
+                    </Button>
+                  </div>
                 </div>
-                <div class="sm:col-span-2">
+                <div class="sm:col-span-2 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">媒体类型</label>
                   <select
                     v-model="rule.media_type"
                     class="h-8 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
@@ -472,41 +639,66 @@ onMounted(() => void loadRules())
                     <option value="auto">自动</option>
                   </select>
                 </div>
-                <div class="sm:col-span-2">
+                <div class="sm:col-span-2 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">锁定季号（选填）</label>
                   <Input
                     :model-value="rule.season ?? ''"
                     type="number"
                     min="0"
                     class="h-8 text-xs font-mono"
-                    placeholder="锁定季号"
+                    placeholder="如 1"
                     @update:model-value="rule.season = $event !== '' && $event != null ? Number($event) : null"
                   />
                 </div>
-                <div class="sm:col-span-5">
-                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：谐音目录直绑）" />
+                <div class="sm:col-span-4 space-y-1">
+                  <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">备注</label>
+                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="如：谐音目录直绑" />
                 </div>
-              </template>
+              </div>
+            </div>
 
-              <template v-else-if="rule.rule_type === 'ep_offset'">
-                <div class="sm:col-span-4">
-                  <Input
-                    :model-value="rule.episode_offset || ''"
-                    type="number"
-                    class="h-8 text-xs font-mono"
-                    placeholder="偏移量（如 -12 或 +24）"
-                    @update:model-value="rule.episode_offset = $event !== '' && $event != null ? Number($event) : 0"
-                  />
-                </div>
-                <div class="sm:col-span-8">
-                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
-                </div>
-              </template>
+            <div v-else-if="rule.rule_type === 'ep_offset'" class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <div class="sm:col-span-5 space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                  {{ patternFieldMeta('ep_offset').label }}
+                </label>
+                <Input
+                  v-model="rule.pattern"
+                  class="h-8 text-xs font-mono"
+                  :placeholder="patternFieldMeta('ep_offset').placeholder"
+                />
+              </div>
+              <div class="sm:col-span-3 space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">偏移量（非 0 整数）</label>
+                <Input
+                  :model-value="rule.episode_offset || ''"
+                  type="number"
+                  class="h-8 text-xs font-mono"
+                  placeholder="如 -12 或 +24"
+                  @update:model-value="rule.episode_offset = $event !== '' && $event != null ? Number($event) : 0"
+                />
+              </div>
+              <div class="sm:col-span-4 space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">备注</label>
+                <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（可选）" />
+              </div>
+            </div>
 
-              <template v-else>
-                <div class="sm:col-span-12">
-                  <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：去除推广字样）" />
-                </div>
-              </template>
+            <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <div class="sm:col-span-7 space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                  {{ patternFieldMeta('ignore').label }}
+                </label>
+                <Input
+                  v-model="rule.pattern"
+                  class="h-8 text-xs font-mono"
+                  :placeholder="patternFieldMeta('ignore').placeholder"
+                />
+              </div>
+              <div class="sm:col-span-5 space-y-1">
+                <label class="block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">备注</label>
+                <Input v-model="rule.note" class="h-8 text-xs" placeholder="备注（如：去除推广字样）" />
+              </div>
             </div>
           </div>
 
@@ -528,9 +720,14 @@ onMounted(() => void loadRules())
     <!-- 内嵌「片名试认」实时沙盒 -->
     <div class="glass-panel p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <ScanSearch class="h-4 w-4 text-[hsl(var(--primary))]" />
-          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">片名试认（改完规则直接在这里测）</h4>
+        <div>
+          <div class="flex items-center gap-2">
+            <ScanSearch class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">片名试认（改完规则直接在这里测）</h4>
+          </div>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+            只读模拟真实识别流水线（不改任何网盘文件），勾选「查 TMDB / 允许 AI 兜底」可查看最终命中的 TMDB 条目、季集号与分类结果。
+          </p>
         </div>
         <div class="flex items-center gap-3 text-xs text-[hsl(var(--muted-foreground))]">
           <label class="inline-flex items-center gap-1.5 cursor-pointer">
@@ -595,5 +792,81 @@ onMounted(() => void loadRules())
         </div>
       </div>
     </div>
+
+    <!-- v2.41.3: 内嵌 TMDB 搜片弹窗（直绑 TMDB 规则一键选片回填 ID） -->
+    <Teleport to="body">
+      <div
+        v-if="tmdbPicker.open"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+        @click.self="tmdbPicker.open = false"
+      >
+        <div class="flex max-h-[78vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+          <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
+            <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">搜索 TMDB 并绑定到当前规则</h4>
+            <button type="button" class="icon-action h-7 w-7" @click="tmdbPicker.open = false">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+          <div class="flex items-center gap-2 border-b border-[hsl(var(--border))] px-4 py-3">
+            <select
+              v-model="tmdbPicker.mediaType"
+              class="h-8 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+            >
+              <option value="multi">全部</option>
+              <option value="tv">剧集 / 综艺</option>
+              <option value="movie">电影</option>
+            </select>
+            <Input
+              v-model="tmdbPicker.query"
+              class="h-8 flex-1 text-xs"
+              placeholder="输入标准片名搜索 TMDB..."
+              @keyup.enter="runTmdbPickerSearch"
+            />
+            <Button size="sm" class="h-8 text-xs" :disabled="tmdbPicker.loading" @click="runTmdbPickerSearch">
+              <Loader2 v-if="tmdbPicker.loading" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Search v-else class="mr-1 h-3.5 w-3.5" />
+              搜索
+            </Button>
+          </div>
+          <div class="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+            <div v-if="tmdbPicker.loading" class="flex items-center justify-center py-8 text-xs text-[hsl(var(--muted-foreground))]">
+              <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+              正在搜索 TMDB…
+            </div>
+            <div v-else-if="!tmdbPicker.items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
+              {{ tmdbPicker.searched ? '未找到匹配作品，请尝试更换关键词' : '输入片名后点击搜索' }}
+            </div>
+            <button
+              v-for="item in tmdbPicker.items"
+              :key="`${item.media_type}:${item.id}`"
+              type="button"
+              class="flex w-full items-start justify-between gap-3 rounded-xl border border-[hsl(var(--border))] p-2.5 text-left transition hover:border-[hsl(var(--primary))] hover:bg-[hsl(var(--muted)/0.4)] cursor-pointer"
+              @click="pickTmdbForRule(item)"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">
+                    {{ item.name || item.title || '未命名' }}
+                  </span>
+                  <Badge variant="outline" class="text-[10px]">
+                    {{ item.media_type === 'movie' ? '电影' : '剧集/综艺' }}
+                  </Badge>
+                  <span class="font-mono text-[11px] text-[hsl(var(--primary))]">#{{ item.id }}</span>
+                  <span v-if="item.first_air_date || item.release_date" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    {{ String(item.first_air_date || item.release_date).slice(0, 4) }}
+                  </span>
+                </div>
+                <p v-if="item.overview" class="line-clamp-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  {{ item.overview }}
+                </p>
+              </div>
+              <span class="shrink-0 rounded-md bg-[hsl(var(--primary)/0.1)] px-2 py-1 text-[11px] font-medium text-[hsl(var(--primary))]">
+                选用
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

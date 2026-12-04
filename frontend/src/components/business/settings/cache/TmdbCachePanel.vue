@@ -485,6 +485,9 @@ onMounted(refreshAll)
 
     <!-- ========== 缓存列表 ========== -->
     <div v-show="activeTab === 'list'" class="space-y-4">
+      <p class="text-xs text-[hsl(var(--muted-foreground))]">
+        查看本地已缓存的 TMDB 影视详情与季集元数据（追剧日历、自动识别、特别篇反查均优先读本表以提速并防 API 限流）；可按需单条强制刷新。
+      </p>
       <div class="flex flex-wrap items-center gap-3">
         <div class="flex rounded-md border border-[hsl(var(--border))]">
           <button
@@ -654,9 +657,14 @@ onMounted(refreshAll)
     <!-- ========== 定时刷新 ========== -->
     <div v-show="activeTab === 'scheduler'" class="space-y-4">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <div class="mb-4 flex items-center justify-between">
-          <div class="text-sm font-semibold text-[hsl(var(--foreground))]">定时刷新设置</div>
-          <Button size="sm" class="h-8 text-xs" :disabled="scheduler.saving" @click="saveScheduler">
+        <div class="mb-4 flex items-center justify-between gap-2">
+          <div>
+            <div class="text-sm font-semibold text-[hsl(var(--foreground))]">定时刷新设置</div>
+            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              按 Crontab 定期增量刷新临期或在播剧集的 TMDB 季集信息，保持追剧日历与连载进度准确，同时避免对已完结冷数据高频请求。
+            </p>
+          </div>
+          <Button size="sm" class="h-8 shrink-0 text-xs" :disabled="scheduler.saving" @click="saveScheduler">
             <Loader2 v-if="scheduler.saving" class="mr-1 h-3.5 w-3.5 animate-spin" />
             保存
           </Button>
@@ -669,7 +677,7 @@ onMounted(refreshAll)
           <div class="grid gap-4 sm:grid-cols-2">
             <div>
               <label class="mb-1 flex items-center gap-1 text-sm font-medium text-[hsl(var(--foreground))]">
-                crontab
+                定时表达式（Crontab）
                 <a
                   href="http://tool.lu/crontab"
                   target="_blank"
@@ -683,7 +691,7 @@ onMounted(refreshAll)
               <Input v-model="scheduler.data.crontab" placeholder="0 */6 * * *" />
             </div>
             <div>
-              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">timezone</label>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">时区（Timezone）</label>
               <Input v-model="scheduler.data.timezone" placeholder="Asia/Shanghai" />
             </div>
           </div>

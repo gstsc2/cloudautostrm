@@ -1,17 +1,15 @@
-"""AI Agent 工具组 3：追剧任务、资源搜索、工作流编排与求片审批（6 个工具）。"""
+"""AI Agent 工具组 3：追剧任务、资源搜索与求片审批（4 个工具）。"""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser
 from app.core.permissions import SUBREQ_WRITE, TASK_READ, TASK_RUN
 from app.db.session import SessionLocal
-from app.models.workflow import Workflow
 from app.services.ai_agent.tool_groups.common import AgentToolSpec
 
 logger = logging.getLogger(__name__)
@@ -93,41 +91,6 @@ def _tool_search_cloud_resources(db: Session, _current: CurrentUser, args: dict[
             }
             for it in items_list[:limit]
         ],
-    }
-
-def _tool_list_workflows(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
-    rows = db.execute(select(Workflow).order_by(Workflow.id.asc())).scalars().all()
-    return {
-        "ok": True,
-        "workflows": [
-            {
-                "id": int(w.id),
-                "name": str(w.name),
-                "enabled": bool(w.enabled),
-                "trigger_type": str(w.trigger_type),
-                "crontab": w.crontab,
-                "last_status": getattr(w, "last_status", None),
-            }
-            for w in rows
-        ],
-    }
-
-def _tool_run_workflow_now(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
-    from app.services.workflows import engine as wf_engine
-
-    workflow_id = int(args.get("workflow_id") or 0)
-    wf = db.get(Workflow, workflow_id)
-    if wf is None:
-        return {"ok": False, "error": f"工作流 #{workflow_id} 不存在"}
-    db.commit()
-    run = wf_engine.run_workflow(db, wf, trigger_source="ai_agent")
-    return {
-        "ok": True,
-        "workflow_id": workflow_id,
-        "workflow_name": str(wf.name),
-        "run_id": int(getattr(run, "id", 0) or 0),
-        "status": str(getattr(run, "status", "") or ""),
-        "summary": str(getattr(run, "summary", "") or ""),
     }
 
 def _tool_manage_subreq_requests(db: Session, current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -240,38 +203,6 @@ def build_tool_specs() -> list[AgentToolSpec]:
                         "required": ["keyword"],
                     },
                     handler=_tool_search_cloud_resources,
-                ),
-                AgentToolSpec(
-                    name="list_workflows",
-                    category="tasks_workflow",
-                    category_label="任务与工作流",
-                    label="查看工作流列表",
-                    description="列出所有已配置的工作流编排及其 Cron 定时与启用状态（只读）。",
-                    default_risk="read",
-                    required_permission=TASK_READ,
-                    parameters={"type": "object", "properties": {}},
-                    handler=_tool_list_workflows,
-                ),
-                AgentToolSpec(
-                    name="run_workflow_now",
-                    category="tasks_workflow",
-                    category_label="任务与工作流",
-                    label="手动触发工作流",
-                    description="立即执行指定工作流（如 整理 → 刷缓存 → 生成 STRM）。",
-                    default_risk="medium",
-                    required_permission=TASK_RUN,
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "workflow_id": {"type": "integer", "description": "工作流 ID"},
-                        },
-                        "required": ["workflow_id"],
-                    },
-                    handler=_tool_run_workflow_now,
-                    summary_builder=lambda a: (
-                        f"手动触发工作流 #{a.get('workflow_id')}",
-                        f"将立即运行工作流 #{a.get('workflow_id')} 的全部已启用步骤。",
-                    ),
                 ),
                 AgentToolSpec(
                     name="manage_subreq_requests",

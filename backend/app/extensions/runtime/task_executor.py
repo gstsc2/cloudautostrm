@@ -500,20 +500,30 @@ class TaskExecutor:
         audit_ip: str | None = None,
         audit_enabled: bool = True,
     ) -> TaskExecution:
-        """运行任务入口：统一在成功/异常出口写入运行审计。"""
+        """运行任务入口：统一在成功/异常出口写入运行审计，并按账号/目录接入写协调锁（v2.42.0）。"""
+        from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+
         log = log or ExecutionLog()
+        acc_key = normalize_account_key(getattr(task, "account_name", None), is_local=False)
+        save_dir = str(getattr(task, "savepath", "") or "/")
         try:
-            execution = self._run_task_body(
-                task,
-                log=log,
-                persist_execution=persist_execution,
-                account_manager=account_manager,
-                init_account_for_task=init_account_for_task,
-                defer_plugins=defer_plugins,
-                allow_drama_plugins=allow_drama_plugins,
-                keep_runtime_tree=keep_runtime_tree,
-                repair_banned_after=repair_banned_after,
-            )
+            with acquire_account_write(
+                acc_key,
+                paths=[save_dir],
+                owner=f"drama:{getattr(task, 'taskname', '') or getattr(task, 'id', '')}",
+                wait_seconds=120.0,
+            ):
+                execution = self._run_task_body(
+                    task,
+                    log=log,
+                    persist_execution=persist_execution,
+                    account_manager=account_manager,
+                    init_account_for_task=init_account_for_task,
+                    defer_plugins=defer_plugins,
+                    allow_drama_plugins=allow_drama_plugins,
+                    keep_runtime_tree=keep_runtime_tree,
+                    repair_banned_after=repair_banned_after,
+                )
         except Exception as exc:
             if audit_enabled:
                 self._audit_task_run(

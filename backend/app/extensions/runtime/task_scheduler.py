@@ -212,6 +212,15 @@ class TaskSchedulerManager:
                 misfire_grace_time=120,
                 jitter=15,
             )
+            # v2.41.4: 每日订阅与入库汇总日报（按 notification_templates 配置热加载，默认每晚 21:30）
+            try:
+                from app.services.notifications.sender import load_notify_templates
+
+                with SessionLocal() as _ndb:
+                    _ntpl = load_notify_templates(_ndb)
+                self.apply_daily_digest_job(_ntpl)
+            except Exception as _dd_err:
+                logger.warning("加载每日订阅日报定时任务失败: %s", _dd_err)
         except Exception as e:
             logger.error(f"系统内建周期调度加载失败: {e}")
     def shutdown(self) -> None:
@@ -240,6 +249,34 @@ class TaskSchedulerManager:
             coalesce=True,
             misfire_grace_time=1800,
             jitter=60,
+        )
+
+    def apply_daily_digest_job(self, tpl_cfg: dict[str, Any]) -> None:
+        """v2.41.4: 热重载每日订阅与入库汇总日报任务（默认每晚 21:30 Asia/Shanghai）。"""
+        if self.scheduler is None:
+            return
+        job_id = "daily_subscription_digest"
+        if not bool(tpl_cfg.get("daily_digest_enabled", True)):
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+            return
+        raw_time = str(tpl_cfg.get("daily_digest_time") or "21:30").strip()
+        hour, minute = 21, 30
+        try:
+            hh, mm = raw_time.split(":", 1)
+            hour = max(0, min(23, int(hh)))
+            minute = max(0, min(59, int(mm)))
+        except (ValueError, TypeError):
+            hour, minute = 21, 30
+        self.scheduler.add_job(
+            run_daily_subscription_digest,
+            trigger=CronTrigger(hour=str(hour), minute=str(minute), timezone="Asia/Shanghai"),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=1800,
+            jitter=25,
         )
 
     def reload(self) -> None:
@@ -284,14 +321,6 @@ class TaskSchedulerManager:
                 apply_monitor_organize_jobs(self.scheduler)
             except Exception as e:
                 logger.warning(f"监控整理调度应用失败: {e}")
-
-            # 工作流编排：加载启用的 cron 工作流
-            try:
-                from app.services.workflows.engine import apply_workflow_cron_jobs
-
-                apply_workflow_cron_jobs(self.scheduler)
-            except Exception as e:
-                logger.warning(f"工作流定时调度应用失败: {e}")
 
     def _apply_setting(self, setting: Any) -> None:
         if self.scheduler is None:
@@ -578,30 +607,7 @@ def _run_drama_tasks_body() -> None:
         except Exception as exc:
             logger.exception("追剧联动后置阶段异常 err=%s", str(exc).strip() or type(exc).__name__)
 
-    # 触发绑定了追剧钩子（drama_hook）的工作流
-    try:
-        from app.services.workflows.engine import trigger_drama_hook_workflows
-
-        batch_uids = [str(p.get("task_uid") or "") for p in task_payloads if p.get("task_uid")]
-        batch_changed_dirs: list[str] = []
-        for cand in linked_candidates:
-            if cand.savepath and cand.savepath not in batch_changed_dirs:
-                batch_changed_dirs.append(cand.savepath)
-        with SessionLocal() as wdb:
-            hook_res = trigger_drama_hook_workflows(
-                wdb,
-                task_uids=batch_uids,
-                has_new_files=bool(linked_candidates),
-                changed_dirs=batch_changed_dirs,
-                source="scheduler.run_drama_tasks",
-            )
-            wdb.commit()
-            if hook_res.get("triggered"):
-                logger.info("追剧钩子触发工作流完成 triggered=%s", hook_res.get("triggered"))
-    except Exception as wf_exc:
-        logger.warning("追剧钩子触发工作流异常: %s", wf_exc)
-
-    # 订阅完成后按任务开关自动删除追剧任务（必须在联动同步与工作流钩子全部跑完后执行，不删网盘文件）
+    # 订阅完成后按任务开关自动删除追剧任务（必须在联动同步全部跑完后执行，不删网盘文件）
     if auto_delete_candidates:
         try:
             from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
@@ -652,12 +658,6 @@ def run_sync_execution_recovery() -> None:
                 purged_extra += int(purge_old_records(db, retention_days=30) or 0)
             except Exception as extra_err:
                 logger.debug("清理缓存/令牌锁/播放记录跳过: %s", extra_err)
-            try:
-                from app.services.workflows.engine import recover_zombie_workflow_runs
-
-                purged_extra += int(recover_zombie_workflow_runs(db, max_run_seconds=600.0) or 0)
-            except Exception as wf_rec_err:
-                logger.debug("回收僵尸工作流运行跳过: %s", wf_rec_err)
             if n or int(cleanup.get("deleted_executions") or 0) or int(cleanup.get("deleted_files") or 0) or purged_media_logs or purged_extra:
                 db.commit()
                 if cleanup.get("deleted_executions") or cleanup.get("deleted_files"):
@@ -1130,6 +1130,20 @@ def run_daily_site_checkins() -> None:
         except Exception as exc:
             db.rollback()
             logger.warning("每日站点自动签到失败: %s", exc)
+
+
+def run_daily_subscription_digest() -> None:
+    """v2.41.4: 每日定时发送订阅与入库汇总日报（默认 21:30 Asia/Shanghai）。"""
+    with SessionLocal() as db:
+        try:
+            from app.services.notifications.daily_digest import send_daily_subscription_digest
+
+            res = send_daily_subscription_digest(db, trigger="scheduler", force=False)
+            db.commit()
+            logger.info("每日订阅与入库日报完成: sent=%s skipped=%s", res.get("sent"), res.get("skipped"))
+        except Exception as exc:
+            db.rollback()
+            logger.warning("每日订阅与入库日报发送失败: %s", exc)
 
 
 task_scheduler_manager = TaskSchedulerManager()

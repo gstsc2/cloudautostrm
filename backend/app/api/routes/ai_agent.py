@@ -135,7 +135,7 @@ def post_agent_chat(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return send_chat_message(db, current, session_id=session_id, content=payload.content)
+    return send_chat_message(db, current, session_id=session_id, content=payload.content, images=payload.images)
 
 
 @router.post("/approvals/{approval_id:int}/approve", dependencies=[Depends(require_permissions(TASK_READ))])

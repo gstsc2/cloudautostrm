@@ -15,7 +15,6 @@ import {
   Settings,
   SlidersHorizontal,
   Users,
-  Workflow,
 } from 'lucide-vue-next'
 import { DRIVE_ACCOUNT_READ, SYNC_READ, TASK_READ, USER_READ } from '@/constants/permissions'
 import { hasPermission } from '@/lib/permission'
@@ -32,9 +31,9 @@ export interface AppNavItem {
 }
 
 /**
- * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源（v2.39.13 最终定稿：首页 + 3/3/3/3 零三级菜单）：
+ * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源（v2.41.6：首页 + 3/3/3/3 零三级菜单）：
  * - 追剧（3 项）：追剧与离线 / 影视发现 / 自动订阅（TG 渠道配置归入「系统设置 → 通知与交互」）；
- * - 整理（3 项）：整理记录 / 文件管理 / 工作流编排；
+ * - 整理（3 项）：整理记录 / 文件管理 / 监控与整理目录；
  * - 网盘（3 项）：网盘账号 / STRM 同步 / 跨盘/本地同步；
  * - 系统（3 项）：系统设置 / 运维与日志 / 用户与权限。
  */
@@ -69,7 +68,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     children: [
       { id: 'organize-records', path: '/organize/records', label: '整理记录', mobileLabel: '整理记录', icon: ClipboardList, permission: TASK_READ, tour: 'nav-organize-records' },
       { id: 'organize-files', path: '/organize/files', label: '文件管理', mobileLabel: '文件管理', icon: FolderOpen, permission: TASK_READ, tour: 'nav-organize-files' },
-      { id: 'workflows', path: '/workflows', label: '工作流编排', mobileLabel: '工作流', icon: Workflow, permission: TASK_READ, tour: 'nav-workflows' },
+      { id: 'organize-directories', path: '/organize/directories', label: '监控与整理目录', mobileLabel: '监控目录', icon: FolderCog, permission: TASK_READ, tour: 'nav-organize-directories' },
     ],
   },
   {

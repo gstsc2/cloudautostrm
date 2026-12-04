@@ -140,6 +140,24 @@ def get_task(db: Session, task_id: int) -> Task:
     return task
 
 
+def list_task_executions(db: Session, task_id: int, *, limit: int = 20) -> list[TaskExecution]:
+    """按开始时间倒序返回单个追剧任务的近期执行记录（v2.41.5 卡片追剧日志弹窗）。"""
+    exists = db.execute(select(Task.id).where(Task.id == task_id)).scalar_one_or_none()
+    if exists is None:
+        raise not_found('TASK_NOT_FOUND', '任务不存在')
+    eff_limit = max(1, min(int(limit or 20), 50))
+    return list(
+        db.execute(
+            select(TaskExecution)
+            .where(TaskExecution.task_id == task_id)
+            .order_by(TaskExecution.started_at.desc(), TaskExecution.id.desc())
+            .limit(eff_limit)
+        )
+        .scalars()
+        .all()
+    )
+
+
 def _validate_task_regex_field(field_name: str, value: Any) -> None:
     """R2-83: 任务保存时拦截 ReDoS 高危正则（允许 $MAGIC$ 魔法变量占位符）。"""
     text = str(value or "").strip()
