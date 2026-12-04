@@ -2569,6 +2569,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/library-admin/emby-drift/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Emby Drift Reconcile */
+        post: operations["post_emby_drift_reconcile_api_library_admin_emby_drift_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/library-admin/emby-webhook": {
         parameters: {
             query?: never;
@@ -3301,6 +3318,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/monitor-organize/identify-words": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Global Identify Words Api
+         * @description 获取全站共享的自定义识别词（屏蔽 / 替换 / 直绑 TMDB+季号 / 集号偏移）。
+         */
+        get: operations["get_global_identify_words_api_api_monitor_organize_identify_words_get"];
+        /**
+         * Update Global Identify Words Api
+         * @description 保存全站共享的自定义识别词（校验安全正则防 ReDoS）。
+         */
+        put: operations["update_global_identify_words_api_api_monitor_organize_identify_words_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/monitor-organize/identify/cache/purge": {
         parameters: {
             query?: never;
@@ -3375,6 +3416,70 @@ export interface paths {
          * @description F-046: 待确认项人工识别纠正（写 identify_stage='manual'、重算目标路径、清 needs_confirm、记运行日志）。
          */
         post: operations["identify_override_plan_item_api_monitor_organize_items__item_id__identify_override_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/items/{item_id}/probe-header": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Probe Plan Item Header
+         * @description v2.39.11 / v2.41.0: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。
+         */
+        post: operations["probe_plan_item_header_api_monitor_organize_items__item_id__probe_header_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/items/{item_id}/vision-identify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Vision Identify Plan Item
+         * @description v2.39.11 / v2.41.0: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。
+         */
+        post: operations["vision_identify_plan_item_api_monitor_organize_items__item_id__vision_identify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/monitor-organize/naming-center/advanced": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Naming Center Advanced
+         * @description v2.39.11: 读取识别与命名中心扩展策略（风格预设、剧集/动漫特别篇、DV/HDR 共存、伪装 ISO 还原）。
+         */
+        get: operations["get_naming_center_advanced_api_monitor_organize_naming_center_advanced_get"];
+        /**
+         * Update Naming Center Advanced
+         * @description v2.39.11: 保存识别与命名中心扩展策略。
+         */
+        put: operations["update_naming_center_advanced_api_monitor_organize_naming_center_advanced_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4292,6 +4397,366 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/organize-hub/files/browse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Browse Storage Dir */
+        get: operations["api_browse_storage_dir_api_organize_hub_files_browse_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Execute Storage Delete */
+        post: operations["api_execute_storage_delete_api_organize_hub_files_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/delete-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Preview Storage Delete */
+        post: operations["api_preview_storage_delete_api_organize_hub_files_delete_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/evict-ghost": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Evict Ghost */
+        post: operations["api_evict_ghost_api_organize_hub_files_evict_ghost_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Mkdir In Storage */
+        post: operations["api_mkdir_in_storage_api_organize_hub_files_mkdir_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Rename In Storage */
+        post: operations["api_rename_in_storage_api_organize_hub_files_rename_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Search Storage Files */
+        get: operations["api_search_storage_files_api_organize_hub_files_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/files/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api List Storage Sources */
+        get: operations["api_list_storage_sources_api_organize_hub_files_sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/library-index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Api Get Library Status Index
+         * @description v2.39.13: 返回已入库 & 追更中 TMDB 索引，供发现页展示绿色已入库对勾与隐藏已入库过滤。
+         */
+        get: operations["api_get_library_status_index_api_organize_hub_library_index_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Apply Manual Organize */
+        post: operations["api_apply_manual_organize_api_organize_hub_manual_organize_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api List Organize Batches */
+        get: operations["api_list_organize_batches_api_organize_hub_manual_organize_batches_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/batches/{batch_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Rollback Organize Batch */
+        post: operations["api_rollback_organize_batch_api_organize_hub_manual_organize_batches__batch_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Get Manual Organize Job */
+        get: operations["api_get_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Cancel Manual Organize Job */
+        post: operations["api_cancel_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Get Manual Organize Options */
+        get: operations["api_get_manual_organize_options_api_organize_hub_manual_organize_options_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Preview Manual Organize */
+        post: operations["api_preview_manual_organize_api_organize_hub_manual_organize_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-organize/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Get Manual Organize State */
+        get: operations["api_get_manual_organize_state_api_organize_hub_manual_organize_state_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/manual-scrape": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Run Manual Scrape */
+        post: operations["api_run_manual_scrape_api_organize_hub_manual_scrape_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/records": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api List Organize Records */
+        get: operations["api_list_organize_records_api_organize_hub_records_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/records/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Execute Record Delete */
+        post: operations["api_execute_record_delete_api_organize_hub_records_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organize-hub/records/delete-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Preview Record Delete */
+        post: operations["api_preview_record_delete_api_organize_hub_records_delete_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/outbound/egress": {
         parameters: {
             query?: never;
@@ -4666,6 +5131,110 @@ export interface paths {
          * @description v2.35.0 / v2.35.1: 仅超管且受频控保护，在有界线程池内安全干跑自定义转存插件。
          */
         post: operations["post_test_custom_plugin_api_plugins__plugin_key__test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/ai-generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Plugin Ai Generate
+         * @description v2.40.0: AI 一句话生成合规插件源码，自动 AST 审计 + 沙箱干跑 + 1 轮自动自修复。
+         */
+        post: operations["post_plugin_ai_generate_api_plugins_ai_generate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/market/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Plugin Market Catalog
+         * @description v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。
+         */
+        get: operations["get_plugin_market_catalog_api_plugins_market_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/market/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Plugin Market Install
+         * @description v2.40.0: 从插件市场或 AI 生成源码安全安装/更新自定义插件（5 层 AST 审计 + 回滚 + 默认禁用）。
+         */
+        post: operations["post_plugin_market_install_api_plugins_market_install_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/market/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Plugin Market Preview
+         * @description v2.40.0 / v2.41.0: 仅超管且受频控保护，安装前安全拉取公网插件源码并返回 AST 权限与安全审计摘要。
+         */
+        post: operations["post_plugin_market_preview_api_plugins_market_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/market/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Plugin Market Sources
+         * @description v2.40.0: 获取扩展中心已配置的 GitHub 插件市场源列表。
+         */
+        get: operations["get_plugin_market_sources_api_plugins_market_sources_get"];
+        /**
+         * Put Plugin Market Sources
+         * @description v2.40.0: 保存扩展中心 GitHub 插件市场源（仅超管，SSRF 安全校验）。
+         */
+        put: operations["put_plugin_market_sources_api_plugins_market_sources_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6576,6 +7145,26 @@ export interface paths {
         patch: operations["patch_task_status_api_tasks__task_id__status_patch"];
         trace?: never;
     };
+    "/api/tasks/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Batch Task Action
+         * @description v2.39.13: 追剧任务多选批量启用/暂停/删除，逐项汇报成功与失败清单。
+         */
+        post: operations["post_batch_task_action_api_tasks_batch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/drama/savepath-snapshots/sync": {
         parameters: {
             query?: never;
@@ -7718,6 +8307,11 @@ export interface components {
              */
             base_url: string;
             /**
+             * Effective Vision Model
+             * @default
+             */
+            effective_vision_model: string;
+            /**
              * Enabled
              * @default false
              */
@@ -7766,6 +8360,16 @@ export interface components {
             updated_at?: string | null;
             /** Updated By */
             updated_by?: string | null;
+            /**
+             * Vision Capable
+             * @default unknown
+             */
+            vision_capable: string;
+            /**
+             * Vision Model
+             * @default
+             */
+            vision_model: string;
         };
         /** AIConfigTestIn */
         AIConfigTestIn: {
@@ -7777,8 +8381,15 @@ export interface components {
             extra_prompt?: string | null;
             /** Model */
             model?: string | null;
+            /**
+             * Probe Vision
+             * @default true
+             */
+            probe_vision: boolean;
             /** Timeout */
             timeout?: number | null;
+            /** Vision Model */
+            vision_model?: string | null;
         };
         /** AIConfigTestOut */
         AIConfigTestOut: {
@@ -7815,6 +8426,21 @@ export interface components {
              * @default
              */
             sample: string;
+            /**
+             * Vision Capable
+             * @default unknown
+             */
+            vision_capable: string;
+            /**
+             * Vision Model
+             * @default
+             */
+            vision_model: string;
+            /**
+             * Vision Note
+             * @default
+             */
+            vision_note: string;
         };
         /** AIConfigUpdateIn */
         AIConfigUpdateIn: {
@@ -7841,6 +8467,8 @@ export interface components {
             provider_preset?: string | null;
             /** Timeout */
             timeout?: number | null;
+            /** Vision Model */
+            vision_model?: string | null;
         };
         /** AIModelsFetchIn */
         AIModelsFetchIn: {
@@ -8897,6 +9525,24 @@ export interface components {
              */
             quark_intranet_transport: "auto" | "redirect" | "proxy";
             /**
+             * Quark Lan Default Quality
+             * @default 4k
+             * @enum {string}
+             */
+            quark_lan_default_quality: "4k" | "super" | "high" | "low";
+            /**
+             * Quark Play Mode
+             * @default download
+             * @enum {string}
+             */
+            quark_play_mode: "all_streaming" | "wan_streaming" | "download";
+            /**
+             * Quark Streaming Fallback
+             * @default fallback_raw
+             * @enum {string}
+             */
+            quark_streaming_fallback: "fallback_raw" | "strict";
+            /**
              * Quark Wan Default Quality
              * @default super
              * @enum {string}
@@ -8974,6 +9620,12 @@ export interface components {
             quark_download_api?: ("auto" | "tv" | "web") | null;
             /** Quark Intranet Transport */
             quark_intranet_transport?: ("auto" | "redirect" | "proxy") | null;
+            /** Quark Lan Default Quality */
+            quark_lan_default_quality?: ("4k" | "super" | "high" | "low") | null;
+            /** Quark Play Mode */
+            quark_play_mode?: ("all_streaming" | "wan_streaming" | "download") | null;
+            /** Quark Streaming Fallback */
+            quark_streaming_fallback?: ("fallback_raw" | "strict") | null;
             /** Quark Wan Default Quality */
             quark_wan_default_quality?: ("4k" | "super" | "high" | "low") | null;
             /** Quark Wan Streaming Enabled */
@@ -10174,6 +10826,15 @@ export interface components {
             /** Drive Name */
             drive_name: string;
         };
+        /** EmbyDriftReconcileIn */
+        EmbyDriftReconcileIn: {
+            /**
+             * Action
+             * @description refresh_emby | prune_stale_cache
+             * @default refresh_emby
+             */
+            action: string;
+        };
         /** EmbyWebhookIn */
         EmbyWebhookIn: {
             /** Debounce Seconds */
@@ -10184,6 +10845,8 @@ export interface components {
             enabled?: boolean | null;
             /** Library Ids */
             library_ids?: string[] | null;
+            /** Mode */
+            mode?: string | null;
             /** Token */
             token?: string | null;
         };
@@ -10222,6 +10885,146 @@ export interface components {
             supported: string[];
             /** Supported Extra Policies */
             supported_extra_policies?: string[];
+        };
+        /** FileDeleteExecuteIn */
+        FileDeleteExecuteIn: {
+            /** Items */
+            items?: components["schemas"]["FileDeleteItemIn"][];
+            /**
+             * Mode
+             * @default record_and_media
+             * @enum {string}
+             */
+            mode: "record_only" | "record_and_media" | "thorough";
+            /**
+             * Pause Related Tasks
+             * @default true
+             */
+            pause_related_tasks: boolean;
+            /** Source Key */
+            source_key: string;
+        };
+        /** FileDeleteItemIn */
+        FileDeleteItemIn: {
+            /**
+             * Fid
+             * @default
+             */
+            fid: string;
+            /**
+             * Is Dir
+             * @default false
+             */
+            is_dir: boolean;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /** Path */
+            path: string;
+        };
+        /** FileDeletePreviewIn */
+        FileDeletePreviewIn: {
+            /** Items */
+            items?: components["schemas"]["FileDeleteItemIn"][];
+            /**
+             * Mode
+             * @default record_and_media
+             * @enum {string}
+             */
+            mode: "record_only" | "record_and_media" | "thorough";
+            /** Source Key */
+            source_key: string;
+        };
+        /** FileEvictGhostIn */
+        FileEvictGhostIn: {
+            /** Path */
+            path: string;
+            /** Source Key */
+            source_key: string;
+        };
+        /** FileMkdirIn */
+        FileMkdirIn: {
+            /** Name */
+            name: string;
+            /**
+             * Parent Path
+             * @default
+             */
+            parent_path: string;
+            /** Source Key */
+            source_key: string;
+        };
+        /** FileRenameIn */
+        FileRenameIn: {
+            /**
+             * Fid
+             * @default
+             */
+            fid: string;
+            /** New Name */
+            new_name: string;
+            /** Path */
+            path: string;
+            /** Source Key */
+            source_key: string;
+        };
+        /** GlobalIdentifyWordItem */
+        GlobalIdentifyWordItem: {
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Episode Offset
+             * @default 0
+             */
+            episode_offset: number;
+            /**
+             * Id
+             * @default
+             */
+            id: string;
+            /**
+             * Media Type
+             * @default auto
+             * @enum {string}
+             */
+            media_type: "auto" | "tv" | "movie";
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** Pattern */
+            pattern: string;
+            /**
+             * Replacement
+             * @default
+             */
+            replacement: string;
+            /**
+             * Rule Type
+             * @default replace
+             * @enum {string}
+             */
+            rule_type: "ignore" | "replace" | "regex_replace" | "tmdb_bind" | "ep_offset";
+            /** Season */
+            season?: number | null;
+            /** Tmdb Id */
+            tmdb_id?: number | null;
+        };
+        /** GlobalIdentifyWordsOut */
+        GlobalIdentifyWordsOut: {
+            /** Rules */
+            rules?: components["schemas"]["GlobalIdentifyWordItem"][];
+        };
+        /** GlobalIdentifyWordsUpdateIn */
+        GlobalIdentifyWordsUpdateIn: {
+            /** Rules */
+            rules?: components["schemas"]["GlobalIdentifyWordItem"][];
         };
         /** HDHiveAccountCreateIn */
         HDHiveAccountCreateIn: {
@@ -10815,7 +11618,7 @@ export interface components {
         LibraryHealthScanIn: {
             /**
              * Root
-             * @default /媒体库
+             * @default /
              */
             root: string;
             /**
@@ -10853,7 +11656,7 @@ export interface components {
             rescan_health: boolean;
             /**
              * Root
-             * @default /媒体库
+             * @default /
              */
             root: string;
         };
@@ -10986,6 +11789,10 @@ export interface components {
              * @default true
              */
             use_tmdb: boolean;
+            /** Variety Extra Policy */
+            variety_extra_policy?: string | null;
+            /** Variety Mode */
+            variety_mode?: string | null;
         };
         /** LibraryRepairRollbackIn */
         LibraryRepairRollbackIn: {
@@ -11303,6 +12110,306 @@ export interface components {
             /** Playback Records Retention Days */
             playback_records_retention_days?: number | null;
         };
+        /** ManualOrganizeIn */
+        ManualOrganizeIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Account Name
+             * @default
+             */
+            account_name: string;
+            /**
+             * Action
+             * @default auto
+             * @enum {string}
+             */
+            action: "auto" | "move" | "rename" | "hardlink" | "symlink" | "copy";
+            /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
+            /**
+             * Category
+             * @default
+             */
+            category: string;
+            /**
+             * Classify By Category
+             * @default false
+             */
+            classify_by_category: boolean;
+            /**
+             * Classify By Type
+             * @default false
+             */
+            classify_by_type: boolean;
+            /**
+             * Custom Movie Template
+             * @default
+             */
+            custom_movie_template: string;
+            /**
+             * Custom Tv Template
+             * @default
+             */
+            custom_tv_template: string;
+            /** Episode */
+            episode?: number | null;
+            /**
+             * Episode Offset
+             * @default
+             */
+            episode_offset: string;
+            /**
+             * Identify Word Pattern
+             * @default
+             */
+            identify_word_pattern: string;
+            /** Items */
+            items?: components["schemas"]["ManualOrganizeItemIn"][];
+            /**
+             * Magic Regex Key
+             * @default
+             */
+            magic_regex_key: string;
+            /**
+             * Media Type
+             * @default
+             */
+            media_type: string;
+            /**
+             * Min File Size Mb
+             * @default 0
+             */
+            min_file_size_mb: number;
+            /**
+             * Naming Preset
+             * @default global
+             * @enum {string}
+             */
+            naming_preset: "global" | "standard" | "multi_version" | "magic_regex" | "custom";
+            /**
+             * Part
+             * @default
+             */
+            part: string;
+            /**
+             * Save As Identify Word
+             * @default false
+             */
+            save_as_identify_word: boolean;
+            /**
+             * Scrape Nfo
+             * @default true
+             */
+            scrape_nfo: boolean;
+            /** Season */
+            season?: number | null;
+            /**
+             * Storage Kind
+             * @default cloud
+             * @enum {string}
+             */
+            storage_kind: "cloud" | "local";
+            /**
+             * Sync Strm
+             * @default true
+             */
+            sync_strm: boolean;
+            /**
+             * Target Root
+             * @default
+             */
+            target_root: string;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /** Tmdb Id */
+            tmdb_id?: number | null;
+            /**
+             * Variety Extra Policy
+             * @default
+             * @enum {string}
+             */
+            variety_extra_policy: "" | "same_season" | "season00" | "exclude";
+            /**
+             * Variety Mode
+             * @default global
+             * @enum {string}
+             */
+            variety_mode: "global" | "date_seq" | "slot" | "keep_name";
+            /**
+             * Version Tag
+             * @default
+             */
+            version_tag: string;
+            /** Year */
+            year?: number | null;
+        };
+        /** ManualOrganizeItemIn */
+        ManualOrganizeItemIn: {
+            /**
+             * Fid
+             * @default
+             */
+            fid: string;
+            /**
+             * Is Dir
+             * @default false
+             */
+            is_dir: boolean;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Origin Name
+             * @default
+             */
+            origin_name: string;
+            /**
+             * Origin Path
+             * @default
+             */
+            origin_path: string;
+            /**
+             * Path
+             * @default
+             */
+            path: string;
+            /**
+             * Record Id
+             * @default
+             */
+            record_id: string;
+            /**
+             * Size
+             * @default 0
+             */
+            size: number;
+        };
+        /** ManualScrapeIn */
+        ManualScrapeIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Account Name
+             * @default
+             */
+            account_name: string;
+            /**
+             * Download Images
+             * @default true
+             */
+            download_images: boolean;
+            /** Is Dirs */
+            is_dirs?: boolean[] | null;
+            /**
+             * Media Type
+             * @default auto
+             * @enum {string}
+             */
+            media_type: "auto" | "movie" | "tv";
+            /**
+             * Overwrite
+             * @default true
+             */
+            overwrite: boolean;
+            /** Paths */
+            paths?: string[];
+            /**
+             * Storage Kind
+             * @default cloud
+             * @enum {string}
+             */
+            storage_kind: "cloud" | "local";
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /** Tmdb Id */
+            tmdb_id?: number | null;
+            /** Year */
+            year?: number | null;
+        };
+        /** MarketInstallIn */
+        MarketInstallIn: {
+            /** Code */
+            code?: string | null;
+            /** Filename */
+            filename?: string | null;
+            /**
+             * Kind
+             * @default cas
+             * @enum {string}
+             */
+            kind: "cas" | "sync";
+            /**
+             * Overwrite
+             * @default true
+             */
+            overwrite: boolean;
+            /** Recipe Id */
+            recipe_id?: string | null;
+            /** Source Url */
+            source_url?: string | null;
+        };
+        /** MarketPreviewIn */
+        MarketPreviewIn: {
+            /** Filename */
+            filename?: string | null;
+            /**
+             * Kind
+             * @default cas
+             * @enum {string}
+             */
+            kind: "cas" | "sync";
+            /** Recipe Id */
+            recipe_id?: string | null;
+            /** Source Url */
+            source_url?: string | null;
+        };
+        /** MarketSourceItemIn */
+        MarketSourceItemIn: {
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Id */
+            id?: string | null;
+            /**
+             * Manifest Url
+             * @default
+             */
+            manifest_url: string;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Proxy Prefix
+             * @default
+             */
+            proxy_prefix: string;
+            /**
+             * Repo Url
+             * @default
+             */
+            repo_url: string;
+        };
+        /** MarketSourcesSaveIn */
+        MarketSourcesSaveIn: {
+            /** Sources */
+            sources?: components["schemas"]["MarketSourceItemIn"][];
+        };
         /** MediaDiscoverItemOut */
         MediaDiscoverItemOut: {
             /** Card Subtitle */
@@ -11352,6 +12459,41 @@ export interface components {
              * @default 0
              */
             total: number;
+        };
+        /** MediaHeaderProbeOut */
+        MediaHeaderProbeOut: {
+            /**
+             * Bytes Read
+             * @default 0
+             */
+            bytes_read: number;
+            /**
+             * Container
+             * @default
+             */
+            container: string;
+            /** Disguised Ext */
+            disguised_ext?: string | null;
+            /**
+             * Embedded Title
+             * @default
+             */
+            embedded_title: string;
+            /**
+             * Error
+             * @default
+             */
+            error: string;
+            /**
+             * Ok
+             * @default false
+             */
+            ok: boolean;
+            /**
+             * Tool Used
+             * @default
+             */
+            tool_used: string;
         };
         /** MediaRefreshLogOut */
         MediaRefreshLogOut: {
@@ -11831,6 +12973,42 @@ export interface components {
             tmdb_id?: number | null;
             /** Year */
             year?: number | null;
+        };
+        /** NamingCenterAdvancedIn */
+        NamingCenterAdvancedIn: {
+            /** Allow Hdr Variants Coexist */
+            allow_hdr_variants_coexist?: boolean | null;
+            /** Naming Style Preset */
+            naming_style_preset?: ("standard" | "multi_version" | "custom") | null;
+            /** Restore Disguised Iso */
+            restore_disguised_iso?: boolean | null;
+            /** Tv Special Policy */
+            tv_special_policy?: ("season00" | "same_season" | "exclude") | null;
+        };
+        /** NamingCenterAdvancedOut */
+        NamingCenterAdvancedOut: {
+            /**
+             * Allow Hdr Variants Coexist
+             * @default false
+             */
+            allow_hdr_variants_coexist: boolean;
+            /**
+             * Naming Style Preset
+             * @default standard
+             * @enum {string}
+             */
+            naming_style_preset: "standard" | "multi_version" | "custom";
+            /**
+             * Restore Disguised Iso
+             * @default false
+             */
+            restore_disguised_iso: boolean;
+            /**
+             * Tv Special Policy
+             * @default season00
+             * @enum {string}
+             */
+            tv_special_policy: "season00" | "same_season" | "exclude";
         };
         /** NotificationChannelResult */
         NotificationChannelResult: {
@@ -12518,13 +13696,25 @@ export interface components {
         };
         /**
          * PlanItemIdentifyOverrideIn
-         * @description F-046: 待确认计划项人工纠正入参。
+         * @description F-046 + v2.39.11: 待确认计划项人工纠正入参（支持一键同步写入全局片名纠正词 & TMDB未收录原名归档）。
          */
         PlanItemIdentifyOverrideIn: {
+            /**
+             * Archive Unindexed As Is
+             * @default false
+             */
+            archive_unindexed_as_is: boolean;
             /** Episode */
             episode?: number | null;
+            /** Identify Word Pattern */
+            identify_word_pattern?: string | null;
             /** Media Type */
             media_type?: ("auto" | "movie" | "tv") | null;
+            /**
+             * Save As Identify Word
+             * @default false
+             */
+            save_as_identify_word: boolean;
             /** Season */
             season?: number | null;
             /** Title */
@@ -12948,6 +14138,19 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** PluginAIGenerateIn */
+        PluginAIGenerateIn: {
+            /**
+             * Kind
+             * @default cas
+             * @enum {string}
+             */
+            kind: "cas" | "sync";
+            /** Plugin Key */
+            plugin_key?: string | null;
+            /** Prompt */
+            prompt: string;
+        };
         /** PluginOut */
         PluginOut: {
             /**
@@ -13190,6 +14393,33 @@ export interface components {
             /** Scheduler Paused */
             scheduler_paused?: boolean | null;
         };
+        /** RecordDeleteExecuteIn */
+        RecordDeleteExecuteIn: {
+            /**
+             * Mode
+             * @default record_only
+             * @enum {string}
+             */
+            mode: "record_only" | "record_and_media" | "thorough";
+            /**
+             * Pause Related Tasks
+             * @default true
+             */
+            pause_related_tasks: boolean;
+            /** Record Ids */
+            record_ids?: string[];
+        };
+        /** RecordDeletePreviewIn */
+        RecordDeletePreviewIn: {
+            /**
+             * Mode
+             * @default record_only
+             * @enum {string}
+             */
+            mode: "record_only" | "record_and_media" | "thorough";
+            /** Record Ids */
+            record_ids?: string[];
+        };
         /** RedundantPurgeIn */
         RedundantPurgeIn: {
             /**
@@ -13264,6 +14494,8 @@ export interface components {
             max_dirs: number;
             /** Root */
             root: string;
+            /** Season Override */
+            season_override?: number | null;
             /**
              * Stop After
              * @default 0
@@ -13274,7 +14506,9 @@ export interface components {
              * @default sequential
              * @enum {string}
              */
-            strategy: "sequential" | "slot";
+            strategy: "sequential" | "slot" | "date_seq";
+            /** Title Override */
+            title_override?: string | null;
         };
         /** RepairBannedTaskItemOut */
         RepairBannedTaskItemOut: {
@@ -14522,15 +15756,32 @@ export interface components {
              */
             concurrency: number;
             /**
+             * Delete Source After Sync
+             * @default false
+             */
+            delete_source_after_sync: boolean;
+            /**
+             * Fake Ext
+             * @default
+             */
+            fake_ext: string;
+            /**
              * Force Refresh
              * @default false
              */
             force_refresh: boolean;
             /**
+             * Force Wash Md5
+             * @default false
+             */
+            force_wash_md5: boolean;
+            /**
              * One Way Delete Extras
              * @default false
              */
             one_way_delete_extras: boolean;
+            /** Only Paths */
+            only_paths?: string[] | null;
             /**
              * Openlist Copy Batch Size
              * @default 200
@@ -14594,6 +15845,10 @@ export interface components {
              * @default false
              */
             is_running: boolean;
+            /** Latest Execution */
+            latest_execution?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Mode
              * @enum {string}
@@ -14639,6 +15894,16 @@ export interface components {
              * @default false
              */
             confirm: boolean;
+        };
+        /** TaskBatchActionIn */
+        TaskBatchActionIn: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "enable" | "pause" | "delete";
+            /** Task Ids */
+            task_ids?: number[];
         };
         /** TaskCreateIn */
         TaskCreateIn: {
@@ -15955,6 +17220,61 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** VisionIdentifyOut */
+        VisionIdentifyOut: {
+            /**
+             * Alt Title
+             * @default
+             */
+            alt_title: string;
+            /** Candidates */
+            candidates?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Confidence
+             * @default 0
+             */
+            confidence: number;
+            /** Disguised Ext */
+            disguised_ext?: string | null;
+            /** Episode */
+            episode?: number | null;
+            /**
+             * Frames Used
+             * @default 0
+             */
+            frames_used: number;
+            /**
+             * Header Title
+             * @default
+             */
+            header_title: string;
+            /**
+             * Media Type
+             * @default tv
+             */
+            media_type: string;
+            /**
+             * Model Used
+             * @default
+             */
+            model_used: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Season */
+            season?: number | null;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /** Year */
+            year?: number | null;
         };
         /** WecomAgentConfigIn */
         WecomAgentConfigIn: {
@@ -20865,6 +22185,41 @@ export interface operations {
             };
         };
     };
+    post_emby_drift_reconcile_api_library_admin_emby_drift_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmbyDriftReconcileIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_emby_webhook_api_library_admin_emby_webhook_get: {
         parameters: {
             query?: never;
@@ -22342,6 +23697,59 @@ export interface operations {
             };
         };
     };
+    get_global_identify_words_api_api_monitor_organize_identify_words_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalIdentifyWordsOut"];
+                };
+            };
+        };
+    };
+    update_global_identify_words_api_api_monitor_organize_identify_words_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GlobalIdentifyWordsUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalIdentifyWordsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     purge_identify_cache_endpoint_api_monitor_organize_identify_cache_purge_post: {
         parameters: {
             query?: never;
@@ -22450,6 +23858,121 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlanItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    probe_plan_item_header_api_monitor_organize_items__item_id__probe_header_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaHeaderProbeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vision_identify_plan_item_api_monitor_organize_items__item_id__vision_identify_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisionIdentifyOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_naming_center_advanced_api_monitor_organize_naming_center_advanced_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NamingCenterAdvancedOut"];
+                };
+            };
+        };
+    };
+    update_naming_center_advanced_api_monitor_organize_naming_center_advanced_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NamingCenterAdvancedIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NamingCenterAdvancedOut"];
                 };
             };
             /** @description Validation Error */
@@ -24268,6 +25791,688 @@ export interface operations {
             };
         };
     };
+    api_browse_storage_dir_api_organize_hub_files_browse_get: {
+        parameters: {
+            query: {
+                path?: string;
+                refresh?: boolean;
+                source_key: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_execute_storage_delete_api_organize_hub_files_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileDeleteExecuteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_preview_storage_delete_api_organize_hub_files_delete_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileDeletePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_evict_ghost_api_organize_hub_files_evict_ghost_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileEvictGhostIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_mkdir_in_storage_api_organize_hub_files_mkdir_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileMkdirIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_rename_in_storage_api_organize_hub_files_rename_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileRenameIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_search_storage_files_api_organize_hub_files_search_get: {
+        parameters: {
+            query: {
+                case_sensitive?: boolean;
+                cloud_live?: boolean;
+                path?: string;
+                q?: string;
+                source_key: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_list_storage_sources_api_organize_hub_files_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    api_get_library_status_index_api_organize_hub_library_index_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    api_apply_manual_organize_api_organize_hub_manual_organize_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualOrganizeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_list_organize_batches_api_organize_hub_manual_organize_batches_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_rollback_organize_batch_api_organize_hub_manual_organize_batches__batch_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_get_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_cancel_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_get_manual_organize_options_api_organize_hub_manual_organize_options_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    api_preview_manual_organize_api_organize_hub_manual_organize_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualOrganizeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_get_manual_organize_state_api_organize_hub_manual_organize_state_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    api_run_manual_scrape_api_organize_hub_manual_scrape_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualScrapeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_list_organize_records_api_organize_hub_records_get: {
+        parameters: {
+            query?: {
+                account_name?: string;
+                group_by?: "item" | "work";
+                page?: number;
+                page_size?: number;
+                q?: string;
+                source?: "all" | "drama" | "monitor";
+                status?: "all" | "success" | "needs_confirm" | "failed" | "skipped" | "today";
+                storage?: "all" | "cloud" | "local";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_execute_record_delete_api_organize_hub_records_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordDeleteExecuteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_preview_record_delete_api_organize_hub_records_delete_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordDeletePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_outbound_egress_api_outbound_egress_get: {
         parameters: {
             query?: never;
@@ -24951,6 +27156,189 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_plugin_ai_generate_api_plugins_ai_generate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PluginAIGenerateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_plugin_market_catalog_api_plugins_market_catalog_get: {
+        parameters: {
+            query?: {
+                kind?: "cas" | "sync";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_plugin_market_install_api_plugins_market_install_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketInstallIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_plugin_market_preview_api_plugins_market_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketPreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_plugin_market_sources_api_plugins_market_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_plugin_market_sources_api_plugins_market_sources_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketSourcesSaveIn"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -27969,7 +30357,9 @@ export interface operations {
     };
     post_run_sync_task_stream_api_sync_tasks__sync_task_id__run_stream_post: {
         parameters: {
-            query?: never;
+            query?: {
+                retry_execution_id?: number | null;
+            };
             header?: never;
             path: {
                 sync_task_id: number;
@@ -28772,6 +31162,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_batch_task_action_api_tasks_batch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskBatchActionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

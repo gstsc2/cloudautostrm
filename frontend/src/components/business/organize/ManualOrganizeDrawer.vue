@@ -143,15 +143,34 @@ const filteredTargetPresets = computed(() => {
   const kind = props.context?.storage_kind || 'cloud'
   const accId = props.context?.account_id
   const accName = (props.context?.account_name || '').trim()
-  const exact = all.filter((p) => {
+  return all.filter((p) => {
     if (p.storage_kind !== kind) return false
     if (kind === 'cloud') {
-      if (accId && p.account_id) return p.account_id === accId
-      if (accName && p.account_name) return p.account_name === accName
+      // 严格绑定当前云盘账号，严禁回退展示其他云盘的目标库，杜绝跨账号路径串台
+      if (accId) return p.account_id === accId
+      if (accName) return p.account_name === accName
+      return false
     }
     return true
   })
-  return exact.length ? exact : all.filter((p) => p.storage_kind === kind)
+})
+
+const currentCloudDisplayName = computed(
+  () => props.context?.account_name || props.context?.storage_label || '当前云盘',
+)
+
+const suspiciousLocalPathInCloud = computed(() => {
+  if (!isCloud.value) return false
+  const raw = form.target_root.trim()
+  if (!raw) return false
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return true
+  return /^\/(?:vol\d+|mnt|media\/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:\/|$)/i.test(raw)
+})
+
+const targetPresetSelectValue = computed(() => {
+  const tr = form.target_root.trim()
+  if (!tr) return ''
+  return filteredTargetPresets.value.some((p) => p.path === tr) ? tr : '__custom__'
 })
 
 const magicRegexRules = computed(() => optionsData.value?.magic_regex_rules || [])
@@ -247,11 +266,12 @@ async function openDirPicker() {
   }
   showDirPicker.value = !showDirPicker.value
   if (showDirPicker.value) {
-    await loadPickerDir(form.target_root.trim() || (isCloud.value ? '/' : ''))
+    const startPath = suspiciousLocalPathInCloud.value ? '/' : (form.target_root.trim() || (isCloud.value ? '/' : ''))
+    await loadPickerDir(startPath, true)
   }
 }
 
-async function loadPickerDir(targetPath: string) {
+async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
   if (!effectiveSourceKey.value) return
   pickerLoading.value = true
   try {
@@ -264,6 +284,22 @@ async function loadPickerDir(targetPath: string) {
     pickerBreadcrumbs.value = res.breadcrumbs || []
     pickerDirs.value = (res.items || []).filter((e) => e.is_dir)
   } catch (err) {
+    const rootFallback = isCloud.value ? '/' : ''
+    if (fallbackToRoot && targetPath !== rootFallback) {
+      try {
+        const res = await browseStorageDir({
+          source_key: effectiveSourceKey.value,
+          path: rootFallback,
+          refresh: false,
+        })
+        pickerPath.value = res.path
+        pickerBreadcrumbs.value = res.breadcrumbs || []
+        pickerDirs.value = (res.items || []).filter((e) => e.is_dir)
+        return
+      } catch {
+        // 交由下方错误提示处理
+      }
+    }
     toast.error(extractErrorMessage(err, '读取目录失败'))
   } finally {
     pickerLoading.value = false
@@ -464,12 +500,16 @@ function close() {
             </div>
             <div class="sm:col-span-2">
               <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
-                目的路径（已配置目标库速选 / 目录树选择 / 手动输入，留空原地整理）
+                {{
+                  isCloud
+                    ? `目的路径（严格绑定「${currentCloudDisplayName}」云盘内路径，留空原地整理）`
+                    : '目的路径（仅限已授权本地目录，留空原地整理）'
+                }}
               </label>
               <div class="flex gap-1.5">
                 <select
                   class="h-9 w-36 shrink-0 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs"
-                  :value="filteredTargetPresets.some((p) => p.path === form.target_root) ? form.target_root : '__custom__'"
+                  :value="targetPresetSelectValue"
                   @change="(e) => { const v = (e.target as HTMLSelectElement).value; if (v !== '__custom__') form.target_root = v }"
                 >
                   <option value="">自动（原地）</option>
@@ -478,19 +518,41 @@ function close() {
                   </option>
                   <option value="__custom__">自定义路径</option>
                 </select>
-                <Input v-model="form.target_root" placeholder="留空原地整理，或如 /影视/综艺" class="h-9 min-w-0 flex-1 text-xs" />
+                <Input
+                  v-model="form.target_root"
+                  :placeholder="isCloud ? `留空原地整理，或点右侧「选目录」选「${currentCloudDisplayName}」目录` : '留空原地整理，或点右侧「选目录」选本地目录'"
+                  class="h-9 min-w-0 flex-1 text-xs"
+                />
                 <Button
                   v-if="effectiveSourceKey"
                   type="button"
                   variant="outline"
                   size="sm"
                   class="h-9 shrink-0 px-2.5 text-xs"
-                  title="可视化浏览目录树选择目标路径"
+                  :title="isCloud ? `浏览「${currentCloudDisplayName}」云盘目录树选择目标路径` : '浏览授权本地目录树选择目标路径'"
                   @click="openDirPicker"
                 >
                   <FolderTree class="mr-1 h-3.5 w-3.5" />
                   选目录
                 </Button>
+              </div>
+              <div
+                v-if="suspiciousLocalPathInCloud"
+                class="mt-1.5 flex items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+              >
+                <div class="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    检测到疑似本地/宿主机路径：当前仅在「{{ currentCloudDisplayName }}」云盘内移动，不会写入本地磁盘；若直接执行会在云盘内新建同名目录，建议改用「选目录」选择云盘真实路径。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="shrink-0 rounded border border-amber-500/40 px-1.5 py-0.5 font-medium hover:bg-amber-500/15 cursor-pointer"
+                  @click="form.target_root = ''; openDirPicker()"
+                >
+                  改选云盘目录
+                </button>
               </div>
             </div>
           </div>

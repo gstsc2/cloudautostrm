@@ -185,6 +185,7 @@ export interface ManualOrganizePreviewResult {
   filtered_small_count?: number
   truncated?: boolean
   recommend_async?: boolean
+  warnings?: string[]
   items: ManualOrganizePlanRow[]
 }
 

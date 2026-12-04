@@ -307,3 +307,30 @@ def test_manual_organize_cloud_lsdir_cache_folder_expand(db_session):
     assert res["total"] == 1
     assert "沙丘2" in res["items"][0]["target_name"]
     assert "2160p" in res["items"][0]["target_name"]
+    assert res.get("warnings") == []
+
+    # 云盘整理填写 Windows 本地盘符路径直接拦截
+    with pytest.raises(ApiError):
+        organize_records.preview_manual_organize(
+            db_session,
+            {
+                "storage_kind": "cloud",
+                "account_id": acc.id,
+                "action": "move",
+                "target_root": r"C:\media\movies",
+                "items": [{"path": "/转存目录/沙丘2/Dune.Part.Two.2024.mkv", "name": "Dune.Part.Two.2024.mkv"}],
+            },
+        )
+
+    # 云盘整理填写宿主机 /vol3/... 疑似本地路径返回显式警告
+    warn_res = organize_records.preview_manual_organize(
+        db_session,
+        {
+            "storage_kind": "cloud",
+            "account_id": acc.id,
+            "action": "move",
+            "target_root": "/vol1/1000/media",
+            "items": [{"path": "/转存目录/沙丘2/Dune.Part.Two.2024.mkv", "name": "Dune.Part.Two.2024.mkv"}],
+        },
+    )
+    assert len(warn_res.get("warnings") or []) == 1

@@ -857,7 +857,19 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
     if storage_kind not in ("cloud", "local"):
         storage_kind = "cloud"
     action = str(payload.get("action") or "auto").strip().lower()
-    target_root = _norm_path(payload.get("target_root") or "")
+    raw_target_root = str(payload.get("target_root") or "").strip()
+    if storage_kind == "cloud" and re.match(r"^[A-Za-z]:[\\/]", raw_target_root):
+        raise bad_request("VALIDATION_ERROR", "云盘整理的目的路径不能填写本地磁盘盘符路径，请选择当前云盘内目录")
+    target_root = _norm_path(raw_target_root)
+    plan_warnings: list[str] = []
+    if storage_kind == "cloud" and target_root and re.match(
+        r"^/(?:vol\d+|mnt|media/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:/|$)",
+        target_root,
+        re.I,
+    ):
+        plan_warnings.append(
+            f"目的路径「{target_root}」疑似宿主机/本地路径：当前仅在云盘账号内移动，执行后会在云盘内创建同名目录而不会写入本地磁盘。"
+        )
     media_type_override = str(payload.get("media_type") or "").strip().lower()
     title_override = str(payload.get("title") or "").strip()
     year_override = payload.get("year")
@@ -1056,6 +1068,7 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         "filtered_small_count": int(expand_meta.get("filtered_small_count") or 0),
         "truncated": bool(expand_meta.get("truncated")),
         "recommend_async": len(planned) > manual_organize_ops.AUTO_ASYNC_THRESHOLD,
+        "warnings": plan_warnings,
         "items": planned,
     }
 

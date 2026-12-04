@@ -5,6 +5,15 @@
 
 ---
 
+## [v2.41.2] - 2026-12-04（手动整理目的路径严格同账号隔离 + 云盘防误填本地路径护栏热更，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `445` 路由零变更）。
+>
+> 1. **严格同账号目标库预设隔离**：[ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 移除当前云盘账号未配目标库时回退展示其他云盘目标库的兜底逻辑，杜绝跨账号路径串台与误建幽灵目录；修复目标路径留空时下拉显示「自定义路径」而非「自动（原地）」的小问题；目录树「选目录」打开无效路径时自动回落至当前存储源根目录；
+> 2. **云盘防误填本地/宿主机路径护栏**：前端在云盘整理下检测到 `/vol*`、`/mnt`、`/media/strm`、`C:\` 等疑似本地路径时立即弹出醒目防呆提醒与「改选云盘目录」快捷按钮；后端 [organize_records.py](./backend/app/services/organize_records.py) 对云盘目的路径填写 Windows 盘符直接返回 `400 VALIDATION_ERROR`，并对疑似宿主机路径在预览结果中返回 `warnings`。
+
+---
+
 ## [v2.41.1] - 2026-12-04（MP v2 风格文件夹一键整理与手动刮削 + 手动整理可视化选目录/模板与综艺覆写 + 文件管理精简 2 Tab 与云盘/本地双端回滚进度条 + 综艺重整/重编 4 项修复 + 通知模板手机端修复 + 4 项审计 Minor 闭环，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `445` 路由；`swallow_baseline.json` 保持 `174/174` 新增 `0`）。

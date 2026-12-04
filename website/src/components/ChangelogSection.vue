@@ -6,6 +6,15 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.41.2',
+    tag: '手动整理目的路径严格同账号隔离 · 云盘防误填本地路径护栏',
+    title: '手动整理目的路径严格同账号隔离 + 云盘防误填本地/宿主机路径双向护栏热更（零新迁移）',
+    highlights: [
+      'ManualOrganizeDrawer.vue 移除当前云盘未配目标库时回退展示其他云盘目标库的兜底逻辑，严格按当前云盘 account_id/account_name 过滤，杜绝跨账号串台；修复留空显示「自动（原地）」及目录树无效路径自动回落根目录',
+      '云盘整理下检测到 /vol*、/mnt、/media/strm、C:\\ 等疑似本地路径时前端立即弹出琥珀色提醒与「改选云盘目录」快捷按钮；后端 organize_records.py 拦截 Windows 盘符（400 VALIDATION_ERROR）并对宿主机路径返回显式 warnings',
+    ],
+  },
+  {
     version: 'v2.41.1',
     tag: 'MP v2 文件夹一键整理与刮削 · 文件管理 2 Tab 与双端回滚 · 综艺重整修复',
     title: 'MP v2 风格文件夹一键整理与手动刮削 + 手动整理可视化选目录/模板与综艺覆写 + 文件管理精简 2 Tab 与云盘/本地双端回滚进度条 + 综艺重整/手机端/审计 4 Minor 闭环（零新迁移）',
@@ -469,7 +478,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.41.1）
+                更新记录（最新 v2.41.2）
               </h2>
             </div>
             <button
