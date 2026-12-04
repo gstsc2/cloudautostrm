@@ -27,6 +27,8 @@ class LibraryRepairPreviewIn(BaseModel):
     use_tmdb: bool = True
     ai_enabled: bool = True
     include_variety: bool = False
+    variety_mode: str | None = Field(default=None, max_length=24)
+    variety_extra_policy: str | None = Field(default=None, max_length=24)
     ignore_path_prior: bool = False
     do_rename: bool = True
     do_move: bool = True
@@ -91,6 +93,8 @@ def post_preview(
             use_tmdb=payload.use_tmdb,
             ai_enabled=payload.ai_enabled,
             include_variety=payload.include_variety,
+            variety_mode=payload.variety_mode,
+            variety_extra_policy=payload.variety_extra_policy,
             ignore_path_prior=payload.ignore_path_prior,
             do_rename=payload.do_rename,
             do_move=payload.do_move,
@@ -109,6 +113,8 @@ def post_preview(
         use_tmdb=payload.use_tmdb,
         ai_enabled=payload.ai_enabled,
         include_variety=payload.include_variety,
+        variety_mode=payload.variety_mode,
+        variety_extra_policy=payload.variety_extra_policy,
         ignore_path_prior=payload.ignore_path_prior,
         do_rename=payload.do_rename,
         do_move=payload.do_move,

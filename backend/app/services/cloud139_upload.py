@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterable
 
 import requests
 
-from app.core.net_safety import humanize_adapter_error, validate_outbound_url
+from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -306,10 +306,10 @@ def _cleanup_overwrite_conflict(
     desired_name: str,
     new_file_id: str,
     actual_name: str,
-) -> None:
-    """对齐 OpenList 冲突覆盖策略：云端 auto_rename 生成新名时，清理旧同名文件并将新文件改回目标名。"""
+) -> bool:
+    """对齐 OpenList 冲突覆盖策略：云端 auto_rename 生成新名时，清理旧同名文件并将新文件改回目标名。返回是否已成功改回 desired_name。"""
     if not actual_name or actual_name == desired_name or not new_file_id:
-        return
+        return actual_name == desired_name
     try:
         ls_resp = adapter.ls_dir(parent_fid, max_items=0) or {}
         raw_list = ((ls_resp.get("data") or {}).get("list") or []) if isinstance(ls_resp, dict) else []
@@ -328,8 +328,11 @@ def _cleanup_overwrite_conflict(
         rename_fn = getattr(adapter, "rename", None)
         if callable(rename_fn):
             rename_fn(new_file_id, desired_name)
+            return True
+        return False
     except Exception as exc:
         logger.warning("cloud139_upload overwrite rename cleanup failed desired=%s actual=%s err=%s", desired_name, actual_name, exc)
+        return False
 
 
 def rapid_upload_file(
@@ -475,33 +478,36 @@ def upload_stream(
         raw_resp_parts = create_data.get("partInfos")
 
         if create_data.get("exist") or create_data.get("rapidUpload") or (file_id and not raw_resp_parts):
+            final_name = actual_name
             if overwrite and not create_data.get("exist") and actual_name != file_name:
-                _cleanup_overwrite_conflict(
+                if _cleanup_overwrite_conflict(
                     adapter,
                     parent_fid=parent_fid,
                     desired_name=file_name,
                     new_file_id=file_id,
                     actual_name=actual_name,
-                )
+                ):
+                    final_name = file_name
             if callable(progress_cb):
                 try:
                     progress_cb(actual_size, actual_size)
                 except Exception as cb_exc:
                     logger.debug("cloud139_upload rapid progress_cb ignored: %s", cb_exc)
-            logger.info("cloud139_upload 秒传命中 name=%s size=%s elapsed=%.2fs", file_name, actual_size, time.monotonic() - started)
+            logger.info("cloud139_upload 秒传命中 name=%s size=%s elapsed=%.2fs", final_name, actual_size, time.monotonic() - started)
             return {
                 "ok": True,
                 "rapid": True,
                 "reused": bool(create_data.get("exist")),
                 "file_id": file_id,
-                "file_name": actual_name,
+                "file_name": final_name,
                 "sha256": sha256_hex,
                 "size": actual_size,
                 "parts": 0,
             }
 
         if not file_id or not upload_id:
-            raise Cloud139UploadError(f"移动云盘 /hcy/file/create 未返回 fileId/uploadId resp={create_data}")
+            safe_resp = scrub_sensitive_text(str(create_data), max_len=240)
+            raise Cloud139UploadError(f"移动云盘 /hcy/file/create 未返回 fileId/uploadId resp={safe_resp}")
 
         # 3. 逐分片流式 PUT 上传至 EOS（超 100 片按每批 100 片调 /hcy/file/getUploadUrl）
         if active_stream is None:
@@ -615,18 +621,20 @@ def upload_stream(
         }
         _kd_post(adapter, "/hcy/file/complete", complete_payload, parent_fid)
 
+        final_name = actual_name
         if overwrite and actual_name != file_name:
-            _cleanup_overwrite_conflict(
+            if _cleanup_overwrite_conflict(
                 adapter,
                 parent_fid=parent_fid,
                 desired_name=file_name,
                 new_file_id=file_id,
                 actual_name=actual_name,
-            )
+            ):
+                final_name = file_name
 
         logger.info(
             "cloud139_upload 上传完成 name=%s bytes=%s parts=%s fid=%s elapsed=%.2fs",
-            file_name,
+            final_name,
             uploaded_total,
             len(all_parts),
             file_id,
@@ -637,7 +645,7 @@ def upload_stream(
             "rapid": False,
             "reused": False,
             "file_id": file_id,
-            "file_name": file_name if overwrite else actual_name,
+            "file_name": final_name,
             "sha256": sha256_hex,
             "size": uploaded_total,
             "parts": len(all_parts),

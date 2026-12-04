@@ -1,19 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
   ChevronRight,
   Clock,
+  Cloud,
   Eraser,
   File as FileIcon,
   Folder,
   FolderOpen,
   FolderPlus,
-  FolderSync,
+  HardDrive,
+  History,
   Loader2,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -22,46 +25,47 @@ import {
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
+import LongJobProgressBar from '@/components/common/LongJobProgressBar.vue'
 import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
+import ManualScrapeDialog, { type ManualScrapeContext } from '@/components/business/organize/ManualScrapeDialog.vue'
 import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
-import LibraryRepairSection from '@/components/business/tools/LibraryRepairSection.vue'
 import RedundantSection from '@/components/business/monitor/RedundantSection.vue'
 import {
   browseStorageDir,
+  cancelManualOrganizeJob,
   evictGhostCache,
+  fetchManualOrganizeJob,
+  fetchManualOrganizeState,
+  fetchOrganizeBatches,
   fetchStorageSources,
   mkdirInStorage,
   renameInStorage,
+  rollbackOrganizeBatch,
   searchStorageFiles,
 } from '@/api/organizeHub'
 import { useToast } from '@/composables/useToast'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
-import type { StorageEntryItem, StorageSourceItem } from '@/types/organizeHub'
+import type {
+  ManualOrganizeJobSnapshot,
+  OrganizeBatchItem,
+  StorageEntryItem,
+  StorageSourceItem,
+} from '@/types/organizeHub'
 
-type FmTab = 'browse' | 'repair' | 'redundant'
+type FmTab = 'browse' | 'redundant'
 const route = useRoute()
 const router = useRouter()
 const { toast } = useToast()
 
-const activeTab = ref<FmTab>(
-  route.query.tab === 'repair' || route.query.tab === 'redundant' ? (route.query.tab as FmTab) : 'browse',
-)
-const repairInitialMode = computed<'repair' | 'variety_renumber'>(() =>
-  String(route.query.sub || '') === 'variety' ? 'variety_renumber' : 'repair',
-)
-const repairInitialAccountId = computed<number | null>(() => {
-  const n = Number(route.query.account_id)
-  return Number.isFinite(n) && n > 0 ? n : null
-})
-const repairInitialPath = computed<string>(() => String(route.query.path || '').trim())
+const activeTab = ref<FmTab>(route.query.tab === 'redundant' ? 'redundant' : 'browse')
 
 watch(
   () => route.query.tab,
   (val) => {
     const s = String(val || '')
-    if (s === 'browse' || s === 'repair' || s === 'redundant') activeTab.value = s
+    activeTab.value = s === 'redundant' ? 'redundant' : 'browse'
   },
 )
 
@@ -98,8 +102,142 @@ const selectedSet = computed(() => new Set(selectedPaths.value))
 // 抽屉与弹窗
 const organizeDrawerOpen = ref(false)
 const organizeContext = ref<ManualOrganizeContext | null>(null)
+const scrapeDialogOpen = ref(false)
+const scrapeContext = ref<ManualScrapeContext | null>(null)
 const deleteDialogOpen = ref(false)
 const deleteTarget = ref<ThoroughDeleteTarget | null>(null)
+
+// ---------------- 云盘 + 本地统一异步整理进度条与安全停止 ----------------
+const activeJob = ref<ManualOrganizeJobSnapshot | null>(null)
+const jobElapsedSec = ref(0)
+const jobErrorMessage = ref<string | null>(null)
+let jobPollTimer: ReturnType<typeof setInterval> | null = null
+let jobStartedAtMs = 0
+
+const jobRunning = computed(() => Boolean(activeJob.value && !activeJob.value.finished))
+const jobPercent = computed<number | null>(() => {
+  const j = activeJob.value
+  if (!j || !j.total || j.total <= 0) return null
+  return Math.min(100, Math.round((j.done / j.total) * 100))
+})
+
+function stopJobPolling() {
+  if (jobPollTimer !== null) {
+    clearInterval(jobPollTimer)
+    jobPollTimer = null
+  }
+}
+
+function startJobPolling(job: ManualOrganizeJobSnapshot) {
+  stopJobPolling()
+  activeJob.value = job
+  jobErrorMessage.value = job.error || null
+  jobStartedAtMs = job.started_at ? Date.parse(job.started_at) || Date.now() : Date.now()
+  jobElapsedSec.value = Math.max(0, Math.floor((Date.now() - jobStartedAtMs) / 1000))
+  if (job.finished) return
+
+  jobPollTimer = setInterval(async () => {
+    if (!activeJob.value) {
+      stopJobPolling()
+      return
+    }
+    jobElapsedSec.value = Math.max(0, Math.floor((Date.now() - jobStartedAtMs) / 1000))
+    try {
+      const snap = await fetchManualOrganizeJob(activeJob.value.job_id)
+      activeJob.value = snap
+      if (snap.finished) {
+        stopJobPolling()
+        if (snap.status === 'completed') {
+          toast.success(snap.message || '后台整理已完成')
+          jobErrorMessage.value = null
+        } else if (snap.status === 'cancelled') {
+          toast.info(snap.message || '后台整理已安全停止')
+          jobErrorMessage.value = null
+        } else {
+          jobErrorMessage.value = snap.error || snap.message || '后台整理出现失败项'
+          toast.error(jobErrorMessage.value)
+        }
+        await loadDir(activeSource.value?.storage_kind === 'cloud')
+        if (historyDrawerOpen.value) {
+          void loadBatches()
+        }
+      }
+    } catch {
+      stopJobPolling()
+    }
+  }, 1200)
+}
+
+async function restoreRunningJobState() {
+  try {
+    const state = await fetchManualOrganizeState()
+    if (state.running && state.active_job) {
+      startJobPolling(state.active_job)
+    }
+  } catch {
+    // 忽略首次轮询探活失败
+  }
+}
+
+function handleAsyncOrganizeStarted(job: ManualOrganizeJobSnapshot) {
+  startJobPolling(job)
+}
+
+async function handleCancelActiveJob() {
+  if (!activeJob.value) return
+  try {
+    const snap = await cancelManualOrganizeJob(activeJob.value.job_id)
+    activeJob.value = snap
+    toast.info('已发送安全停止信号，当前文件处理完成后将自动中止')
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '发送停止信号失败'))
+  }
+}
+
+// ---------------- 整理历史与一键回滚（云盘 + 本地 + 兼容旧批次） ----------------
+const historyDrawerOpen = ref(false)
+const batchesLoading = ref(false)
+const batches = ref<OrganizeBatchItem[]>([])
+const rollingBackId = ref<number | null>(null)
+
+async function loadBatches() {
+  batchesLoading.value = true
+  try {
+    const res = await fetchOrganizeBatches(30)
+    batches.value = res.items || []
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '加载整理历史失败'))
+  } finally {
+    batchesLoading.value = false
+  }
+}
+
+function openHistoryDrawer() {
+  historyDrawerOpen.value = true
+  void loadBatches()
+}
+
+async function handleRollbackBatch(batch: OrganizeBatchItem) {
+  const ok = window.confirm(
+    `确认回滚批次 #${batch.batch_id}（${batch.source_label} · 共 ${batch.move_count} 个文件）？\n将尝试把文件恢复回原文件名与原目录，并同步刷新缓存/STRM。`,
+  )
+  if (!ok) return
+  rollingBackId.value = batch.batch_id
+  try {
+    const res = await rollbackOrganizeBatch(batch.batch_id)
+    if (res.ok) {
+      toast.success(res.message || `已回滚 ${res.restored} 个文件`)
+    } else {
+      toast.info(res.message || `回滚部分完成：还原 ${res.restored} / 失败 ${res.failed}`)
+    }
+    await loadBatches()
+    await loadDir(activeSource.value?.storage_kind === 'cloud')
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '执行回滚失败'))
+  } finally {
+    rollingBackId.value = null
+  }
+}
 
 const activeSource = computed(() => sources.value.find((s) => s.source_key === activeSourceKey.value) || null)
 
@@ -128,9 +266,16 @@ async function loadSources() {
   try {
     sources.value = await fetchStorageSources()
     if (!activeSourceKey.value && sources.value.length > 0) {
-      activeSourceKey.value = sources.value[0].source_key
-      currentPath.value = sources.value[0].root_path
-      await loadDir(false)
+      const qAccId = Number(route.query.account_id)
+      const qPath = String(route.query.path || '').trim()
+      const matched =
+        Number.isFinite(qAccId) && qAccId > 0
+          ? sources.value.find((s) => s.storage_kind === 'cloud' && s.account_id === qAccId)
+          : null
+      const initSrc = matched || sources.value[0]
+      activeSourceKey.value = initSrc.source_key
+      currentPath.value = qPath || initSrc.root_path
+      await loadDir(false, currentPath.value)
     }
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载存储源列表失败'))
@@ -220,6 +365,7 @@ function openOrganizeForEntries(list: StorageEntryItem[]) {
   organizeContext.value = {
     storage_kind: activeSource.value.storage_kind,
     storage_label: activeSource.value.label,
+    source_key: activeSource.value.source_key,
     account_id: activeSource.value.account_id,
     account_name: activeSource.value.account_name,
     target_root: currentPath.value,
@@ -229,9 +375,26 @@ function openOrganizeForEntries(list: StorageEntryItem[]) {
       name: e.name,
       origin_name: e.name,
       fid: e.fid,
+      is_dir: e.is_dir,
+      size: e.size,
     })),
   }
   organizeDrawerOpen.value = true
+}
+
+function openScrapeForEntries(list: StorageEntryItem[]) {
+  if (!activeSource.value || !list.length) return
+  const first = list[0]
+  scrapeContext.value = {
+    storage_kind: activeSource.value.storage_kind,
+    storage_label: activeSource.value.label,
+    account_id: activeSource.value.account_id,
+    account_name: activeSource.value.account_name,
+    paths: list.map((e) => e.path),
+    is_dirs: list.map((e) => Boolean(e.is_dir)),
+    suggested_title: first.is_dir ? first.name.replace(/\s*\(\d{4}\)\s*$/, '').trim() : undefined,
+  }
+  scrapeDialogOpen.value = true
 }
 
 function openDeleteForEntries(list: StorageEntryItem[]) {
@@ -289,6 +452,11 @@ async function handleEvictGhost(entry: StorageEntryItem) {
 
 onMounted(() => {
   void loadSources()
+  void restoreRunningJobState()
+})
+
+onUnmounted(() => {
+  stopJobPolling()
 })
 </script>
 
@@ -296,7 +464,7 @@ onMounted(() => {
   <div class="flex h-full flex-col">
     <PageHeader
       title="文件管理"
-      subtitle="统一管理 8 大网盘与授权本地媒体目录（默认零风控缓存秒开 + 单层按需刷新防幽灵），并集成批量重整、综艺重编与冗余区"
+      subtitle="统一管理 8 大网盘与授权本地媒体目录——支持文件夹一键整理/刮削、自定义模板与综艺重编、大目录自动后台进度与一键回滚"
       :icon="FolderOpen"
     >
       <template #tabs>
@@ -304,10 +472,6 @@ onMounted(() => {
           <button type="button" class="mp-tab" :class="activeTab === 'browse' ? 'mp-tab--active' : ''" @click="selectTab('browse')">
             <FolderOpen class="h-3.5 w-3.5" />
             <span>目录浏览与整理</span>
-          </button>
-          <button type="button" class="mp-tab" :class="activeTab === 'repair' ? 'mp-tab--active' : ''" @click="selectTab('repair')">
-            <FolderSync class="h-3.5 w-3.5" />
-            <span>批量重整 / 综艺重编</span>
           </button>
           <button type="button" class="mp-tab" :class="activeTab === 'redundant' ? 'mp-tab--active' : ''" @click="selectTab('redundant')">
             <Archive class="h-3.5 w-3.5" />
@@ -318,23 +482,31 @@ onMounted(() => {
     </PageHeader>
 
     <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6 space-y-4">
-      <!-- Tab 2: 批量重整 / 综艺重编（原「库内重整」无损融合） -->
-      <LibraryRepairSection
-        v-if="activeTab === 'repair'"
-        :initial-mode="repairInitialMode"
-        :initial-account-id="repairInitialAccountId"
-        :initial-path="repairInitialPath"
-      />
-
-      <!-- Tab 3: 整理冗余区 -->
-      <RedundantSection v-else-if="activeTab === 'redundant'" />
+      <!-- Tab 2: 整理冗余区 -->
+      <RedundantSection v-if="activeTab === 'redundant'" />
 
       <!-- Tab 1: 统一文件管理中心 -->
       <template v-else>
-        <!-- 定位说明条（与「批量重整」风格统一） -->
+        <!-- 云盘 + 本地大目录自动异步进度条与安全停止 -->
+        <LongJobProgressBar
+          :running="jobRunning"
+          :label="activeJob?.name || '后台手动整理中'"
+          :stage="activeJob?.stage"
+          :done="activeJob?.done"
+          :total="activeJob?.total"
+          :percent="jobPercent"
+          :message="activeJob?.message"
+          :elapsed-sec="jobElapsedSec"
+          :error-message="jobErrorMessage"
+          :cancellable="Boolean(activeJob?.stoppable && !activeJob?.cancel_requested)"
+          cancel-label="安全停止"
+          @cancel="handleCancelActiveJob"
+        />
+
+        <!-- 定位说明条 -->
         <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] shadow-2xs">
-          <span class="font-semibold text-[hsl(var(--foreground))]">定位说明：</span>
-          「目录浏览与整理」是全站统一的<strong>云盘 + 授权本地目录（含 STRM 媒体库）</strong>文件工作台——默认走本地目录缓存 0 风控秒开、支持单层按需刷新与全盘搜索，适合临时勾选文件手动整理入库、建目录/改名，或对整部剧执行防复活三档彻底清理；持续自动监控入库请前往「系统设置 → 目录与监控」，存量整库纠偏请使用右侧「批量重整」。
+          <span class="font-semibold text-[hsl(var(--foreground))]">工作台说明：</span>
+          支持对<strong>云盘与本地目录/文件</strong>直接点「整理」（可视化选目的目录、自选命名模板/综艺按发布时间重编，大目录自动后台执行）或点「刮削」（可搜 TMDB 强绑定一键刮整部剧/季文件夹）；误整理随时点右上角「整理历史 / 回滚」一键还原。
         </div>
 
         <!-- 存储源切换 + 缓存新鲜度 + 操作 -->
@@ -361,6 +533,10 @@ onMounted(() => {
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="sm" class="h-8 text-xs" @click="openHistoryDrawer">
+                <History class="mr-1 h-3.5 w-3.5" />
+                整理历史 / 回滚
+              </Button>
               <Button variant="outline" size="sm" class="h-8 text-xs" @click="handleMkdir">
                 <FolderPlus class="mr-1 h-3.5 w-3.5" />
                 新建文件夹
@@ -515,13 +691,22 @@ onMounted(() => {
                 <td class="whitespace-nowrap px-3 py-2.5 text-right">
                   <div class="inline-flex items-center gap-1">
                     <button
-                      v-if="!entry.is_dir"
                       type="button"
                       class="rounded-lg border border-[hsl(var(--border))] px-2 py-1 text-[11px] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                      :title="entry.is_dir ? '一键整理整个文件夹内所有视频（支持自定义模板/综艺重编）' : '手动整理该文件'"
                       @click="openOrganizeForEntries([entry])"
                     >
                       <Wand2 class="mr-0.5 inline h-3 w-3 text-[hsl(var(--primary))]" />
                       整理
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-lg border border-[hsl(var(--border))] px-2 py-1 text-[11px] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                      :title="entry.is_dir ? '一键刮削该文件夹（支持搜 TMDB 强绑定）' : '手动刮削该文件'"
+                      @click="openScrapeForEntries([entry])"
+                    >
+                      <Sparkles class="mr-0.5 inline h-3 w-3 text-amber-500" />
+                      刮削
                     </button>
                     <button
                       type="button"
@@ -557,20 +742,29 @@ onMounted(() => {
       </template>
     </div>
 
-    <!-- 底部多选悬浮操作栏 -->
+    <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
     <div
       v-if="activeTab === 'browse' && selectedPaths.length > 0"
-      class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6"
+      class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:rounded-full"
     >
       <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>
       <Button
         size="sm"
         variant="outline"
         class="h-7 rounded-full text-xs"
-        @click="openOrganizeForEntries(displayEntries.filter((e) => selectedSet.has(e.path) && !e.is_dir))"
+        @click="openOrganizeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
       >
         <Wand2 class="mr-1 h-3.5 w-3.5" />
         手动整理
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        class="h-7 rounded-full text-xs"
+        @click="openScrapeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
+      >
+        <Sparkles class="mr-1 h-3.5 w-3.5 text-amber-500" />
+        手动刮削
       </Button>
       <Button
         size="sm"
@@ -590,10 +784,110 @@ onMounted(() => {
       </button>
     </div>
 
+    <!-- 整理历史 / 一键回滚轻量抽屉（云盘 + 本地 + 兼容旧批次） -->
+    <Teleport to="body">
+      <div
+        v-if="historyDrawerOpen"
+        class="fixed inset-0 z-[82] flex justify-end bg-black/50 backdrop-blur-[2px]"
+        @click.self="historyDrawerOpen = false"
+      >
+        <div class="flex h-full w-full max-w-xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
+          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
+            <div class="flex items-center gap-2">
+              <History class="h-4 w-4 text-[hsl(var(--primary))]" />
+              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">整理历史与一键回滚</h3>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                云盘 + 本地
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Button variant="outline" size="sm" class="h-7 px-2 text-xs" :disabled="batchesLoading" @click="loadBatches">
+                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': batchesLoading }" />
+              </Button>
+              <button
+                type="button"
+                class="rounded-full p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                @click="historyDrawerOpen = false"
+              >
+                <X class="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+            <div v-if="batchesLoading" class="flex items-center justify-center py-12 text-xs text-[hsl(var(--muted-foreground))]">
+              <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+              加载最近整理批次...
+            </div>
+            <div v-else-if="!batches.length" class="rounded-xl border border-dashed border-[hsl(var(--border))] py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">
+              暂无可回滚的手动整理或批量重整记录
+            </div>
+            <div
+              v-for="b in batches"
+              :key="`${b.source_module}-${b.batch_id}`"
+              class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5 space-y-2 text-xs"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono text-[11px] font-semibold text-[hsl(var(--foreground))]">#{{ b.batch_id }}</span>
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      :class="
+                        b.storage_kind === 'cloud'
+                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      "
+                    >
+                      <Cloud v-if="b.storage_kind === 'cloud'" class="h-3 w-3" />
+                      <HardDrive v-else class="h-3 w-3" />
+                      {{ b.source_label }}
+                    </span>
+                    <span v-if="b.rolled_back" class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                      已回滚
+                    </span>
+                  </div>
+                  <div class="text-[hsl(var(--foreground))]">{{ b.summary }}</div>
+                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    {{ b.created_at ? formatTime(b.created_at) : '-' }} · 可回滚变更 {{ b.move_count }} 条
+                  </div>
+                </div>
+
+                <Button
+                  v-if="b.can_rollback"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="h-7 shrink-0 text-[11px]"
+                  :disabled="rollingBackId !== null"
+                  @click="handleRollbackBatch(b)"
+                >
+                  <Loader2 v-if="rollingBackId === b.batch_id" class="mr-1 h-3 w-3 animate-spin" />
+                  <RotateCcw v-else class="mr-1 h-3 w-3" />
+                  一键回滚
+                </Button>
+              </div>
+
+              <div v-if="b.sample_moves.length" class="space-y-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-2 text-[11px]">
+                <div v-for="(mv, i) in b.sample_moves" :key="i" class="truncate text-[hsl(var(--muted-foreground))]">
+                  {{ mv.origin_path }} → <span class="text-[hsl(var(--foreground))]">{{ mv.target_path }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <ManualOrganizeDrawer
       v-model:open="organizeDrawerOpen"
       :context="organizeContext"
       @applied="loadDir(activeSource?.storage_kind === 'cloud')"
+      @async-started="handleAsyncOrganizeStarted"
+    />
+    <ManualScrapeDialog
+      v-model:open="scrapeDialogOpen"
+      :context="scrapeContext"
     />
     <ThoroughDeleteDialog
       v-model:open="deleteDialogOpen"

@@ -17,7 +17,7 @@ from app.core.deps import CurrentUser, require_permissions
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.services import audit, file_manager, media_sync_hooks, organize_records
+from app.services import audit, file_manager, manual_organize_ops, media_sync_hooks, organize_records
 
 router = APIRouter()
 
@@ -51,6 +51,8 @@ class ManualOrganizeItemIn(BaseModel):
     origin_name: str = ""
     fid: str = ""
     record_id: str = ""
+    is_dir: bool = False
+    size: int = 0
 
 
 class ManualOrganizeIn(BaseModel):
@@ -69,11 +71,35 @@ class ManualOrganizeIn(BaseModel):
     version_tag: str = ""
     tmdb_id: int | None = None
     category: str = ""
+    naming_preset: Literal["global", "standard", "multi_version", "magic_regex", "custom"] = "global"
+    custom_tv_template: str = ""
+    custom_movie_template: str = ""
+    magic_regex_key: str = ""
+    variety_mode: Literal["global", "date_seq", "slot", "keep_name"] = "global"
+    variety_extra_policy: Literal["", "same_season", "season00", "exclude"] = ""
+    classify_by_type: bool = False
+    classify_by_category: bool = False
+    min_file_size_mb: float = Field(default=0.0, ge=0.0, le=102400.0)
     sync_strm: bool = True
     scrape_nfo: bool = True
     save_as_identify_word: bool = False
     identify_word_pattern: str = ""
+    async_mode: bool = False
     items: list[ManualOrganizeItemIn] = Field(default_factory=list)
+
+
+class ManualScrapeIn(BaseModel):
+    storage_kind: Literal["cloud", "local"] = "cloud"
+    account_id: int | None = None
+    account_name: str = ""
+    paths: list[str] = Field(default_factory=list)
+    is_dirs: list[bool] | None = None
+    media_type: Literal["auto", "movie", "tv"] = "auto"
+    tmdb_id: int | None = None
+    title: str = ""
+    year: int | None = None
+    overwrite: bool = True
+    download_images: bool = True
 
 
 class FileMkdirIn(BaseModel):
@@ -198,8 +224,16 @@ def api_get_library_status_index(
 
 
 # ---------------------------------------------------------------------------
-# 2. 全站统一「手动整理」抽屉引擎（预览 + 执行）
+# 2. 全站统一「手动整理」抽屉引擎（配置项 + 预览 + 同步/异步执行 + 批次历史/回滚 + 一键刮削）
 # ---------------------------------------------------------------------------
+@router.get("/manual-organize/options")
+def api_get_manual_organize_options(
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+) -> dict[str, Any]:
+    return manual_organize_ops.get_manual_organize_options(db)
+
+
 @router.post("/manual-organize/preview")
 def api_preview_manual_organize(
     body: ManualOrganizeIn,
@@ -216,10 +250,27 @@ def api_apply_manual_organize(
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
+    actor = _actor_username(user)
+    if body.async_mode:
+        res = manual_organize_ops.submit_manual_organize_job(payload, actor=actor)
+        audit.write_audit_log(
+            db,
+            actor_user_id=_actor_user_id(user),
+            action="organize_hub.manual_organize.apply_async",
+            target_type=body.storage_kind,
+            target_id=str(body.account_id or body.account_name or "local"),
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+        db.commit()
+        return res
+
     res = organize_records.apply_manual_organize(
         db,
-        body.model_dump(),
-        actor=_actor_username(user),
+        payload,
+        actor=actor,
         defer_media_sync=True,
     )
     pending_sync = res.pop("_media_sync_payload", None)
@@ -236,6 +287,117 @@ def api_apply_manual_organize(
     db.commit()
     if isinstance(pending_sync, dict):
         media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
+    return res
+
+
+@router.get("/manual-organize/state")
+def api_get_manual_organize_state(
+    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+) -> dict[str, Any]:
+    return manual_organize_ops.get_manual_organize_state()
+
+
+@router.get("/manual-organize/jobs/{job_id}")
+def api_get_manual_organize_job(
+    job_id: str,
+    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+) -> dict[str, Any]:
+    return manual_organize_ops.get_manual_organize_job(job_id)
+
+
+@router.post("/manual-organize/jobs/{job_id}/cancel")
+def api_cancel_manual_organize_job(
+    request: Request,
+    job_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+) -> dict[str, Any]:
+    res = manual_organize_ops.cancel_manual_organize_job(job_id)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.manual_organize.cancel",
+        target_type="manual_organize_job",
+        target_id=job_id[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return res
+
+
+@router.get("/manual-organize/batches")
+def api_list_organize_batches(
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+) -> dict[str, Any]:
+    return manual_organize_ops.list_organize_batches(db, limit=limit)
+
+
+@router.post("/manual-organize/batches/{batch_id}/rollback")
+def api_rollback_organize_batch(
+    request: Request,
+    batch_id: int,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+) -> dict[str, Any]:
+    res = manual_organize_ops.rollback_organize_batch(
+        db,
+        batch_id=batch_id,
+        actor=_actor_username(user),
+        defer_media_sync=True,
+    )
+    pending_sync = res.pop("_media_sync_payload", None)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.manual_organize.rollback",
+        target_type="manual_organize_batch",
+        target_id=str(batch_id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+    )
+    db.commit()
+    if isinstance(pending_sync, dict):
+        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
+    return res
+
+
+@router.post("/manual-scrape")
+def api_run_manual_scrape(
+    request: Request,
+    body: ManualScrapeIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+) -> dict[str, Any]:
+    res = manual_organize_ops.run_manual_scrape(
+        db,
+        storage_kind=body.storage_kind,
+        account_id=body.account_id,
+        account_name=body.account_name,
+        paths=body.paths,
+        is_dirs=body.is_dirs,
+        media_type=body.media_type,
+        tmdb_id=body.tmdb_id,
+        title=body.title,
+        year=body.year,
+        overwrite=body.overwrite,
+        download_images=body.download_images,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.manual_scrape",
+        target_type=body.storage_kind,
+        target_id=f"{body.account_id or body.account_name or 'local'}:{len(body.paths)}"[:120],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+    )
+    db.commit()
     return res
 
 

@@ -818,8 +818,9 @@ class Dl302SyncExecutor:
 
                     try:
                         # D-47: 延迟打开源流（stream=None），先做 115 预检或已知 SHA1 init_upload，失败不白下源流；
-                        # 开启强制洗码时跳过历史秒传哈希并追加 32B 随机尾字节。
-                        upload_size = int(size or 0) + len(wash_pad)
+                        # 开启强制洗码时跳过历史秒传哈希并追加 32B 随机尾字节（缓存 size=0 时传 0 交由真实流推导，防误截断为 32B）。
+                        raw_sz = int(size or 0)
+                        upload_size = (raw_sz + len(wash_pad)) if raw_sz > 0 else 0
                         cloud115_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
@@ -872,7 +873,8 @@ class Dl302SyncExecutor:
                         return _wrap_wash_stream(chunks, _pad) if _pad else chunks
 
                     try:
-                        upload_size = int(size or 0) + len(wash_pad)
+                        raw_sz_139 = int(size or 0)
+                        upload_size = (raw_sz_139 + len(wash_pad)) if raw_sz_139 > 0 else 0
                         cloud139_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,

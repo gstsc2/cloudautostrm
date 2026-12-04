@@ -388,20 +388,20 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="min-w-0 space-y-5 overflow-x-hidden">
     <!-- 顶部统一分段栏：推送渠道与企微 | Telegram 机器人与监控 | 通知模板与免打扰 -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
+    <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+      <div class="min-w-0">
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">通知与交互</h2>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
           一站管理多端消息推送、企业微信双向 AI、Telegram 机器人/群组监控，以及可自定义的 MP 风格事件通知模板
         </p>
       </div>
 
-      <div class="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.5)] p-1 text-xs">
+      <div class="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.5)] p-1 text-xs sm:inline-flex">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
           :class="
             activeTab === 'channels'
               ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
@@ -414,7 +414,7 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
           :class="
             activeTab === 'telegram'
               ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
@@ -427,7 +427,7 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
           :class="
             activeTab === 'templates'
               ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
@@ -466,24 +466,24 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="grid gap-3 sm:grid-cols-2">
+          <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
             <div
               v-for="item in FEATURED_TEMPLATES"
               :key="item.key"
-              class="group flex items-center justify-between gap-3 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-4 transition hover:border-[hsl(var(--primary)/0.45)] hover:shadow-sm cursor-pointer"
+              class="group flex min-w-0 items-center justify-between gap-2.5 overflow-hidden rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-3.5 transition hover:border-[hsl(var(--primary)/0.45)] hover:shadow-sm cursor-pointer sm:gap-3 sm:p-4"
               @click="openTemplateEditor(item.key)"
             >
-              <div class="flex min-w-0 items-start gap-3">
-                <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl" :class="item.accent">
-                  <component :is="item.icon" class="h-5 w-5" />
+              <div class="flex min-w-0 flex-1 items-start gap-2.5 sm:gap-3">
+                <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl sm:h-10 sm:w-10" :class="item.accent">
+                  <component :is="item.icon" class="h-4 w-4 sm:h-5 sm:w-5" />
                 </div>
-                <div class="min-w-0">
-                  <div class="flex items-center gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex min-w-0 items-center gap-1.5 sm:gap-2">
                     <span class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
                       {{ notifyTemplates.events[item.key]?.label || item.badge }}
                     </span>
                     <span
-                      class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                      class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
                       :class="
                         notifyTemplates.events[item.key]?.enabled !== false
                           ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
@@ -502,7 +502,7 @@ onMounted(() => {
                 </div>
               </div>
 
-              <div class="flex shrink-0 items-center gap-2">
+              <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   class="relative inline-flex h-5 w-9 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors"
@@ -522,19 +522,19 @@ onMounted(() => {
         </section>
 
         <!-- 其他系统告警与巡检事件 -->
-        <section v-if="otherEventEntries.length" class="space-y-2.5">
+        <section v-if="otherEventEntries.length" class="min-w-0 space-y-2.5">
           <h3 class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
             系统告警与运维事件（{{ otherEventEntries.length }}）
           </h3>
-          <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <div class="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             <div
               v-for="entry in otherEventEntries"
               :key="entry.key"
-              class="flex items-center justify-between gap-2.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] px-3.5 py-2.5 transition hover:border-[hsl(var(--primary)/0.4)] cursor-pointer"
+              class="flex min-w-0 items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] px-3.5 py-2.5 transition hover:border-[hsl(var(--primary)/0.4)] cursor-pointer"
               @click="openTemplateEditor(entry.key)"
             >
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5">
+              <div class="min-w-0 flex-1">
+                <div class="flex min-w-0 items-center gap-1.5">
                   <BellRing class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
                   <span class="truncate text-xs font-medium text-[hsl(var(--foreground))]">
                     {{ entry.ev.label || entry.key }}
@@ -544,7 +544,7 @@ onMounted(() => {
                   {{ entry.key }}
                 </div>
               </div>
-              <div class="flex shrink-0 items-center gap-2">
+              <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   class="relative inline-flex h-4.5 w-8 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors"
@@ -563,36 +563,36 @@ onMounted(() => {
         </section>
 
         <!-- 夜间免打扰与静默聚合 -->
-        <section class="rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-4 space-y-3">
+        <section class="min-w-0 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-3.5 sm:p-4 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <Clock class="h-4 w-4 text-[hsl(var(--primary))]" />
-              <div>
+            <div class="flex min-w-0 items-start gap-2">
+              <Clock class="mt-0.5 h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
+              <div class="min-w-0">
                 <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">夜间免打扰与消息聚合</h3>
                 <p class="text-xs text-[hsl(var(--muted-foreground))]">静默时段内暂存非紧急通知，窗口结束后统一合并下发</p>
               </div>
             </div>
-            <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="savingTemplates" @click="persistTemplates()">
+            <Button size="sm" class="h-8 shrink-0 rounded-xl text-xs" :disabled="savingTemplates" @click="persistTemplates()">
               <Loader2 v-if="savingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
               <Check v-else class="mr-1.5 h-3.5 w-3.5" />
               保存免打扰设置
             </Button>
           </div>
 
-          <div class="grid gap-3 sm:grid-cols-4 text-xs">
-            <label class="inline-flex items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 cursor-pointer">
+          <div class="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            <label class="col-span-2 inline-flex items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 cursor-pointer sm:col-span-1">
               <input v-model="notifyTemplates.quiet_hours_enabled" type="checkbox" class="rounded" />
               <span class="font-medium text-[hsl(var(--foreground))]">启用夜间免打扰</span>
             </label>
-            <label class="block">
+            <label class="block min-w-0">
               <span class="text-[11px] text-[hsl(var(--muted-foreground))]">静默开始</span>
               <Input v-model="notifyTemplates.quiet_start" class="mt-1 h-8 rounded-lg text-xs" placeholder="23:00" />
             </label>
-            <label class="block">
+            <label class="block min-w-0">
               <span class="text-[11px] text-[hsl(var(--muted-foreground))]">静默结束</span>
               <Input v-model="notifyTemplates.quiet_end" class="mt-1 h-8 rounded-lg text-xs" placeholder="07:00" />
             </label>
-            <label class="block">
+            <label class="col-span-2 block min-w-0 sm:col-span-1">
               <span class="text-[11px] text-[hsl(var(--muted-foreground))]">聚合窗口（秒，0=关闭）</span>
               <Input
                 v-model.number="notifyTemplates.aggregate_window_s"
@@ -619,22 +619,22 @@ onMounted(() => {
       >
         <div class="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
           <!-- Header -->
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
-            <div class="flex items-center gap-2.5">
-              <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-3.5 py-3 sm:px-5 sm:py-3.5">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
                 <FileCode2 class="h-4 w-4" />
               </div>
-              <div>
-                <div class="text-sm font-semibold text-[hsl(var(--foreground))]">
+              <div class="min-w-0">
+                <div class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
                   通知模板 · {{ editorState.label }}
                 </div>
-                <div class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">{{ editorState.key }}</div>
+                <div class="truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]">{{ editorState.key }}</div>
               </div>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex shrink-0 items-center gap-2">
               <label class="inline-flex items-center gap-1.5 text-xs text-[hsl(var(--foreground))] cursor-pointer">
                 <input v-model="editorState.enabled" type="checkbox" class="rounded" />
-                启用该事件
+                启用
               </label>
               <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="closeTemplateEditor">
                 <X class="h-4 w-4" />
@@ -643,7 +643,7 @@ onMounted(() => {
           </div>
 
           <!-- Body -->
-          <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <div class="flex-1 space-y-4 overflow-y-auto px-3.5 py-3.5 sm:px-5 sm:py-4">
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-[hsl(var(--foreground))]">标题模板</label>
               <Input
@@ -699,7 +699,7 @@ onMounted(() => {
           </div>
 
           <!-- Footer -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-3.5 py-3 sm:px-5">
             <div class="flex items-center gap-2">
               <Button
                 v-if="activePresetMeta"

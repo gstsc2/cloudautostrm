@@ -52,7 +52,6 @@ _ALLOWED_IMPORTS = frozenset({
     "math",
     "hashlib",
     "hmac",
-    "urllib",
     "requests",
     "typing",
     "dataclasses",
@@ -67,6 +66,10 @@ _ALLOWED_IMPORTS = frozenset({
     "string",
     "copy",
     "statistics",
+})
+# 精细子模块白名单：仅允许 urllib.parse，明确禁止 urllib.request / urllib.error 等非受控网络子模块
+_ALLOWED_SUBMODULE_IMPORTS = frozenset({
+    "urllib.parse",
 })
 _FORBIDDEN_IMPORTS = frozenset({
     "app",
@@ -518,7 +521,7 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
                 alias_to_mod[as_name] = root
                 if root in _FORBIDDEN_IMPORTS:
                     violations.append(f"第 {node.lineno} 行：禁止导入高危或内部模块 `{full_name}`")
-                elif root not in _ALLOWED_IMPORTS:
+                elif root not in _ALLOWED_IMPORTS and full_name not in _ALLOWED_SUBMODULE_IMPORTS:
                     violations.append(
                         f"第 {node.lineno} 行：模块 `{full_name}` 不在安全允许导入白名单内"
                     )
@@ -530,10 +533,12 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
             root = full_mod.split(".", 1)[0]
             if root in _FORBIDDEN_IMPORTS:
                 violations.append(f"第 {node.lineno} 行：禁止从高危或内部模块 `{full_mod}` 导入")
-            elif root not in _ALLOWED_IMPORTS:
-                violations.append(
-                    f"第 {node.lineno} 行：模块 `{full_mod}` 不在安全允许导入白名单内"
-                )
+            elif root not in _ALLOWED_IMPORTS and full_mod not in _ALLOWED_SUBMODULE_IMPORTS:
+                # 允许 `from urllib import parse`，禁止 `from urllib import request`
+                if not (full_mod == "urllib" and all(a.name == "parse" for a in node.names)):
+                    violations.append(
+                        f"第 {node.lineno} 行：模块 `{full_mod}` 不在安全允许导入白名单内"
+                    )
             for alias in node.names:
                 if alias.name == "*":
                     violations.append(f"第 {node.lineno} 行：禁止使用 `from {full_mod} import *`")

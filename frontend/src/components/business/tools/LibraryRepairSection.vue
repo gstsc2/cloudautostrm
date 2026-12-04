@@ -79,6 +79,8 @@ const form = reactive({
   use_tmdb: true,
   ai_enabled: true,
   include_variety: false,
+  variety_mode: 'date_seq' as 'auto' | 'date_seq' | 'slot' | 'keep_name',
+  variety_extra_policy: 'same_season' as 'same_season' | 'season00' | 'exclude',
   ignore_path_prior: false,
   max_items: 200,
   cleanup_empty_dirs: true,
@@ -364,6 +366,8 @@ async function handlePreview() {
         use_tmdb: form.use_tmdb,
         ai_enabled: form.ai_enabled,
         include_variety: form.include_variety,
+        variety_mode: form.include_variety ? form.variety_mode : undefined,
+        variety_extra_policy: form.include_variety ? form.variety_extra_policy : undefined,
         ignore_path_prior: form.ignore_path_prior,
         max_items: Math.max(1, Math.min(1000, Number(form.max_items) || 200)),
         async_mode: true,
@@ -723,6 +727,35 @@ onBeforeUnmount(() => {
           <FolderSync v-else class="mr-1.5 h-3.5 w-3.5" />
           {{ remoteRunning ? '另一批次正在执行' : previewJob.running.value ? '预览扫描中...' : '生成预览差异' }}
         </Button>
+      </div>
+
+      <!-- 勾选「包含综艺目录」后展开的综艺改名模式与加更/先导片去向 -->
+      <div
+        v-if="form.include_variety && form.do_rename"
+        class="grid gap-3 rounded-xl border border-amber-500/25 bg-amber-500/5 p-3 text-xs sm:grid-cols-2"
+      >
+        <div class="space-y-1">
+          <label class="font-medium text-[hsl(var(--foreground))]">综艺改名模式（支持原地改名与归档改名）</label>
+          <select
+            v-model="form.variety_mode"
+            class="h-8 w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          >
+            <option value="date_seq">按发布时间顺序独立编集（推荐 · S04E01..E40 不折叠上下/加更）</option>
+            <option value="slot">Emby 稳定槽位编号（S04E0101 / E0110 / E0140 / E0145）</option>
+            <option value="keep_name">仅整理目录结构，保留原文件名</option>
+          </select>
+        </div>
+        <div class="space-y-1">
+          <label class="font-medium text-[hsl(var(--foreground))]">先导片 / 加更 / 还有加更 / 超前彩蛋去向</label>
+          <select
+            v-model="form.variety_extra_policy"
+            class="h-8 w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          >
+            <option value="same_season">留在当前正片季，按发布日期独立排序</option>
+            <option value="season00">单独归入 Season 00 特别篇（S00E01..）</option>
+            <option value="exclude">跳过不改名（保留原样）</option>
+          </select>
+        </div>
       </div>
     </div>
 

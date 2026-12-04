@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.38.4"
+    "version": "v2.41.1"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -4896,6 +4896,260 @@
         }
       }
     },
+    "/api/plugins/market/sources": {
+      "get": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Get Plugin Market Sources",
+        "description": "v2.40.0: 获取扩展中心已配置的 GitHub 插件市场源列表。",
+        "operationId": "get_plugin_market_sources_api_plugins_market_sources_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Put Plugin Market Sources",
+        "description": "v2.40.0: 保存扩展中心 GitHub 插件市场源（仅超管，SSRF 安全校验）。",
+        "operationId": "put_plugin_market_sources_api_plugins_market_sources_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketSourcesSaveIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/plugins/market/catalog": {
+      "get": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Get Plugin Market Catalog",
+        "description": "v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。",
+        "operationId": "get_plugin_market_catalog_api_plugins_market_catalog_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "cas",
+                "sync"
+              ],
+              "type": "string",
+              "default": "cas",
+              "title": "Kind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/market/preview": {
+      "post": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Post Plugin Market Preview",
+        "description": "v2.40.0 / v2.41.0: 仅超管且受频控保护，安装前安全拉取公网插件源码并返回 AST 权限与安全审计摘要。",
+        "operationId": "post_plugin_market_preview_api_plugins_market_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/plugins/market/install": {
+      "post": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Post Plugin Market Install",
+        "description": "v2.40.0: 从插件市场或 AI 生成源码安全安装/更新自定义插件（5 层 AST 审计 + 回滚 + 默认禁用）。",
+        "operationId": "post_plugin_market_install_api_plugins_market_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketInstallIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/plugins/ai-generate": {
+      "post": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Post Plugin Ai Generate",
+        "description": "v2.40.0: AI 一句话生成合规插件源码，自动 AST 审计 + 沙箱干跑 + 1 轮自动自修复。",
+        "operationId": "post_plugin_ai_generate_api_plugins_ai_generate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginAIGenerateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/plugins/{plugin_key}": {
       "patch": {
         "tags": [
@@ -6137,6 +6391,51 @@
             }
           }
         }
+      }
+    },
+    "/api/tasks/batch": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Post Batch Task Action",
+        "description": "v2.39.13: 追剧任务多选批量启用/暂停/删除，逐项汇报成功与失败清单。",
+        "operationId": "post_batch_task_action_api_tasks_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskBatchActionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/tasks/{task_id}/clone": {
@@ -8018,6 +8317,23 @@
             "schema": {
               "type": "integer",
               "title": "Sync Task Id"
+            }
+          },
+          {
+            "name": "retry_execution_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Retry Execution Id"
             }
           }
         ],
@@ -14633,7 +14949,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 512,
-              "default": "/媒体库",
+              "default": "/",
               "title": "Root"
             }
           }
@@ -14808,6 +15124,54 @@
             }
           }
         }
+      }
+    },
+    "/api/library-admin/emby-drift/reconcile": {
+      "post": {
+        "tags": [
+          "library-admin"
+        ],
+        "summary": "Post Emby Drift Reconcile",
+        "operationId": "post_emby_drift_reconcile_api_library_admin_emby_drift_reconcile_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbyDriftReconcileIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Emby Drift Reconcile Api Library Admin Emby Drift Reconcile Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/library-admin/emby-webhook": {
@@ -18823,6 +19187,1351 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Renumber Library Api Monitor Organize Renumber Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/identify-words": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Global Identify Words Api",
+        "description": "获取全站共享的自定义识别词（屏蔽 / 替换 / 直绑 TMDB+季号 / 集号偏移）。",
+        "operationId": "get_global_identify_words_api_api_monitor_organize_identify_words_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalIdentifyWordsOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Update Global Identify Words Api",
+        "description": "保存全站共享的自定义识别词（校验安全正则防 ReDoS）。",
+        "operationId": "update_global_identify_words_api_api_monitor_organize_identify_words_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlobalIdentifyWordsUpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalIdentifyWordsOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/naming-center/advanced": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Naming Center Advanced",
+        "description": "v2.39.11: 读取识别与命名中心扩展策略（风格预设、剧集/动漫特别篇、DV/HDR 共存、伪装 ISO 还原）。",
+        "operationId": "get_naming_center_advanced_api_monitor_organize_naming_center_advanced_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamingCenterAdvancedOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Update Naming Center Advanced",
+        "description": "v2.39.11: 保存识别与命名中心扩展策略。",
+        "operationId": "update_naming_center_advanced_api_monitor_organize_naming_center_advanced_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NamingCenterAdvancedIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamingCenterAdvancedOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/monitor-organize/items/{item_id}/probe-header": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Probe Plan Item Header",
+        "description": "v2.39.11 / v2.41.0: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。",
+        "operationId": "probe_plan_item_header_api_monitor_organize_items__item_id__probe_header_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaHeaderProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/monitor-organize/items/{item_id}/vision-identify": {
+      "post": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Vision Identify Plan Item",
+        "description": "v2.39.11 / v2.41.0: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。",
+        "operationId": "vision_identify_plan_item_api_monitor_organize_items__item_id__vision_identify_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionIdentifyOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/records": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api List Organize Records",
+        "operationId": "api_list_organize_records_api_organize_hub_records_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "storage",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "cloud",
+                "local"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Storage"
+            }
+          },
+          {
+            "name": "account_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 120,
+              "default": "",
+              "title": "Account Name"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "drama",
+                "monitor"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Source"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "success",
+                "needs_confirm",
+                "failed",
+                "skipped",
+                "today"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "item",
+                "work"
+              ],
+              "type": "string",
+              "default": "item",
+              "title": "Group By"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 30,
+              "title": "Page Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api List Organize Records Api Organize Hub Records Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/records/delete-preview": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Preview Record Delete",
+        "operationId": "api_preview_record_delete_api_organize_hub_records_delete_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordDeletePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Preview Record Delete Api Organize Hub Records Delete Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/records/delete": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Execute Record Delete",
+        "operationId": "api_execute_record_delete_api_organize_hub_records_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordDeleteExecuteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Execute Record Delete Api Organize Hub Records Delete Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/library-index": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Get Library Status Index",
+        "description": "v2.39.13: 返回已入库 & 追更中 TMDB 索引，供发现页展示绿色已入库对勾与隐藏已入库过滤。",
+        "operationId": "api_get_library_status_index_api_organize_hub_library_index_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Get Library Status Index Api Organize Hub Library Index Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/manual-organize/options": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Get Manual Organize Options",
+        "operationId": "api_get_manual_organize_options_api_organize_hub_manual_organize_options_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Get Manual Organize Options Api Organize Hub Manual Organize Options Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/manual-organize/preview": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Preview Manual Organize",
+        "operationId": "api_preview_manual_organize_api_organize_hub_manual_organize_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualOrganizeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Preview Manual Organize Api Organize Hub Manual Organize Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/manual-organize/apply": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Apply Manual Organize",
+        "operationId": "api_apply_manual_organize_api_organize_hub_manual_organize_apply_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualOrganizeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Apply Manual Organize Api Organize Hub Manual Organize Apply Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/manual-organize/state": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Get Manual Organize State",
+        "operationId": "api_get_manual_organize_state_api_organize_hub_manual_organize_state_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Get Manual Organize State Api Organize Hub Manual Organize State Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/manual-organize/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Get Manual Organize Job",
+        "operationId": "api_get_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Get Manual Organize Job Api Organize Hub Manual Organize Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/manual-organize/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Cancel Manual Organize Job",
+        "operationId": "api_cancel_manual_organize_job_api_organize_hub_manual_organize_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Cancel Manual Organize Job Api Organize Hub Manual Organize Jobs  Job Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/manual-organize/batches": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api List Organize Batches",
+        "operationId": "api_list_organize_batches_api_organize_hub_manual_organize_batches_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api List Organize Batches Api Organize Hub Manual Organize Batches Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/manual-organize/batches/{batch_id}/rollback": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Rollback Organize Batch",
+        "operationId": "api_rollback_organize_batch_api_organize_hub_manual_organize_batches__batch_id__rollback_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Rollback Organize Batch Api Organize Hub Manual Organize Batches  Batch Id  Rollback Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/manual-scrape": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Run Manual Scrape",
+        "operationId": "api_run_manual_scrape_api_organize_hub_manual_scrape_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualScrapeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Run Manual Scrape Api Organize Hub Manual Scrape Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/sources": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api List Storage Sources",
+        "operationId": "api_list_storage_sources_api_organize_hub_files_sources_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api List Storage Sources Api Organize Hub Files Sources Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/browse": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Browse Storage Dir",
+        "operationId": "api_browse_storage_dir_api_organize_hub_files_browse_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 120,
+              "title": "Source Key"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1000,
+              "default": "",
+              "title": "Path"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Browse Storage Dir Api Organize Hub Files Browse Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/files/search": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Search Storage Files",
+        "operationId": "api_search_storage_files_api_organize_hub_files_search_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 120,
+              "title": "Source Key"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1000,
+              "default": "",
+              "title": "Path"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "case_sensitive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Case Sensitive"
+            }
+          },
+          {
+            "name": "cloud_live",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Cloud Live"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Search Storage Files Api Organize Hub Files Search Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/files/mkdir": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Mkdir In Storage",
+        "operationId": "api_mkdir_in_storage_api_organize_hub_files_mkdir_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileMkdirIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Mkdir In Storage Api Organize Hub Files Mkdir Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/rename": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Rename In Storage",
+        "operationId": "api_rename_in_storage_api_organize_hub_files_rename_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileRenameIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Rename In Storage Api Organize Hub Files Rename Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/evict-ghost": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Evict Ghost",
+        "operationId": "api_evict_ghost_api_organize_hub_files_evict_ghost_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileEvictGhostIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Evict Ghost Api Organize Hub Files Evict Ghost Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/delete-preview": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Preview Storage Delete",
+        "operationId": "api_preview_storage_delete_api_organize_hub_files_delete_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileDeletePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Preview Storage Delete Api Organize Hub Files Delete Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/organize-hub/files/delete": {
+      "post": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api Execute Storage Delete",
+        "operationId": "api_execute_storage_delete_api_organize_hub_files_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileDeleteExecuteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Execute Storage Delete Api Organize Hub Files Delete Post"
                 }
               }
             }
@@ -23239,6 +24948,21 @@
             "title": "Model",
             "default": ""
           },
+          "vision_model": {
+            "type": "string",
+            "title": "Vision Model",
+            "default": ""
+          },
+          "effective_vision_model": {
+            "type": "string",
+            "title": "Effective Vision Model",
+            "default": ""
+          },
+          "vision_capable": {
+            "type": "string",
+            "title": "Vision Capable",
+            "default": "unknown"
+          },
           "has_api_key": {
             "type": "boolean",
             "title": "Has Api Key",
@@ -23326,6 +25050,18 @@
             ],
             "title": "Model"
           },
+          "vision_model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Model"
+          },
           "api_key": {
             "anyOf": [
               {
@@ -23362,6 +25098,11 @@
               }
             ],
             "title": "Extra Prompt"
+          },
+          "probe_vision": {
+            "type": "boolean",
+            "title": "Probe Vision",
+            "default": true
           }
         },
         "type": "object",
@@ -23381,6 +25122,21 @@
           "model": {
             "type": "string",
             "title": "Model",
+            "default": ""
+          },
+          "vision_model": {
+            "type": "string",
+            "title": "Vision Model",
+            "default": ""
+          },
+          "vision_capable": {
+            "type": "string",
+            "title": "Vision Capable",
+            "default": "unknown"
+          },
+          "vision_note": {
+            "type": "string",
+            "title": "Vision Note",
             "default": ""
           },
           "sample": {
@@ -23476,6 +25232,18 @@
               }
             ],
             "title": "Model"
+          },
+          "vision_model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Model"
           },
           "api_key": {
             "anyOf": [
@@ -26116,10 +27884,31 @@
             "title": "Quark Intranet Transport",
             "default": "auto"
           },
+          "quark_play_mode": {
+            "type": "string",
+            "enum": [
+              "all_streaming",
+              "wan_streaming",
+              "download"
+            ],
+            "title": "Quark Play Mode",
+            "default": "download"
+          },
           "quark_wan_streaming_enabled": {
             "type": "boolean",
             "title": "Quark Wan Streaming Enabled",
             "default": false
+          },
+          "quark_lan_default_quality": {
+            "type": "string",
+            "enum": [
+              "4k",
+              "super",
+              "high",
+              "low"
+            ],
+            "title": "Quark Lan Default Quality",
+            "default": "4k"
           },
           "quark_wan_default_quality": {
             "type": "string",
@@ -26131,6 +27920,15 @@
             ],
             "title": "Quark Wan Default Quality",
             "default": "super"
+          },
+          "quark_streaming_fallback": {
+            "type": "string",
+            "enum": [
+              "fallback_raw",
+              "strict"
+            ],
+            "title": "Quark Streaming Fallback",
+            "default": "fallback_raw"
           },
           "dl2_url_token": {
             "type": "string",
@@ -26399,6 +28197,22 @@
             ],
             "title": "Quark Intranet Transport"
           },
+          "quark_play_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "all_streaming",
+                  "wan_streaming",
+                  "download"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Play Mode"
+          },
           "quark_wan_streaming_enabled": {
             "anyOf": [
               {
@@ -26409,6 +28223,23 @@
               }
             ],
             "title": "Quark Wan Streaming Enabled"
+          },
+          "quark_lan_default_quality": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "4k",
+                  "super",
+                  "high",
+                  "low"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Lan Default Quality"
           },
           "quark_wan_default_quality": {
             "anyOf": [
@@ -26426,6 +28257,21 @@
               }
             ],
             "title": "Quark Wan Default Quality"
+          },
+          "quark_streaming_fallback": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fallback_raw",
+                  "strict"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark Streaming Fallback"
           },
           "dl2_url_token": {
             "anyOf": [
@@ -29287,6 +31133,19 @@
         ],
         "title": "DriveTypeOut"
       },
+      "EmbyDriftReconcileIn": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Action",
+            "description": "refresh_emby | prune_stale_cache",
+            "default": "refresh_emby"
+          }
+        },
+        "type": "object",
+        "title": "EmbyDriftReconcileIn"
+      },
       "EmbyWebhookIn": {
         "properties": {
           "enabled": {
@@ -29311,6 +31170,18 @@
               }
             ],
             "title": "Token"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
           },
           "library_ids": {
             "anyOf": [
@@ -29462,6 +31333,286 @@
           "description"
         ],
         "title": "EpisodeModeOut"
+      },
+      "FileDeleteExecuteIn": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FileDeleteItemIn"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "record_only",
+              "record_and_media",
+              "thorough"
+            ],
+            "title": "Mode",
+            "default": "record_and_media"
+          },
+          "pause_related_tasks": {
+            "type": "boolean",
+            "title": "Pause Related Tasks",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key"
+        ],
+        "title": "FileDeleteExecuteIn"
+      },
+      "FileDeleteItemIn": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "fid": {
+            "type": "string",
+            "title": "Fid",
+            "default": ""
+          },
+          "is_dir": {
+            "type": "boolean",
+            "title": "Is Dir",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "title": "FileDeleteItemIn"
+      },
+      "FileDeletePreviewIn": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FileDeleteItemIn"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "record_only",
+              "record_and_media",
+              "thorough"
+            ],
+            "title": "Mode",
+            "default": "record_and_media"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key"
+        ],
+        "title": "FileDeletePreviewIn"
+      },
+      "FileEvictGhostIn": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key",
+          "path"
+        ],
+        "title": "FileEvictGhostIn"
+      },
+      "FileMkdirIn": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "parent_path": {
+            "type": "string",
+            "title": "Parent Path",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key",
+          "name"
+        ],
+        "title": "FileMkdirIn"
+      },
+      "FileRenameIn": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "fid": {
+            "type": "string",
+            "title": "Fid",
+            "default": ""
+          },
+          "new_name": {
+            "type": "string",
+            "title": "New Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key",
+          "path",
+          "new_name"
+        ],
+        "title": "FileRenameIn"
+      },
+      "GlobalIdentifyWordItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "rule_type": {
+            "type": "string",
+            "enum": [
+              "ignore",
+              "replace",
+              "regex_replace",
+              "tmdb_bind",
+              "ep_offset"
+            ],
+            "title": "Rule Type",
+            "default": "replace"
+          },
+          "pattern": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Pattern"
+          },
+          "replacement": {
+            "type": "string",
+            "maxLength": 256,
+            "title": "Replacement",
+            "default": ""
+          },
+          "tmdb_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Id"
+          },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "tv",
+              "movie"
+            ],
+            "title": "Media Type",
+            "default": "auto"
+          },
+          "season": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 99.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season"
+          },
+          "episode_offset": {
+            "type": "integer",
+            "maximum": 5000.0,
+            "minimum": -5000.0,
+            "title": "Episode Offset",
+            "default": 0
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "pattern"
+        ],
+        "title": "GlobalIdentifyWordItem"
+      },
+      "GlobalIdentifyWordsOut": {
+        "properties": {
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/GlobalIdentifyWordItem"
+            },
+            "type": "array",
+            "title": "Rules"
+          }
+        },
+        "type": "object",
+        "title": "GlobalIdentifyWordsOut"
+      },
+      "GlobalIdentifyWordsUpdateIn": {
+        "properties": {
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/GlobalIdentifyWordItem"
+            },
+            "type": "array",
+            "maxItems": 300,
+            "title": "Rules"
+          }
+        },
+        "type": "object",
+        "title": "GlobalIdentifyWordsUpdateIn"
       },
       "HDHiveAccountCreateIn": {
         "properties": {
@@ -30882,7 +33033,7 @@
             "maxLength": 512,
             "minLength": 1,
             "title": "Root",
-            "default": "/媒体库"
+            "default": "/"
           },
           "send_notify": {
             "type": "boolean",
@@ -30901,7 +33052,7 @@
             "maxLength": 512,
             "minLength": 1,
             "title": "Root",
-            "default": "/媒体库"
+            "default": "/"
           },
           "overwrite": {
             "type": "boolean",
@@ -31135,6 +33286,30 @@
             "type": "boolean",
             "title": "Include Variety",
             "default": false
+          },
+          "variety_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 24
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Mode"
+          },
+          "variety_extra_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 24
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variety Extra Policy"
           },
           "ignore_path_prior": {
             "type": "boolean",
@@ -31986,6 +34161,543 @@
         "type": "object",
         "title": "MaintenanceCleanupIn"
       },
+      "ManualOrganizeIn": {
+        "properties": {
+          "storage_kind": {
+            "type": "string",
+            "enum": [
+              "cloud",
+              "local"
+            ],
+            "title": "Storage Kind",
+            "default": "cloud"
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "account_name": {
+            "type": "string",
+            "title": "Account Name",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "move",
+              "rename",
+              "hardlink",
+              "symlink",
+              "copy"
+            ],
+            "title": "Action",
+            "default": "auto"
+          },
+          "target_root": {
+            "type": "string",
+            "title": "Target Root",
+            "default": ""
+          },
+          "media_type": {
+            "type": "string",
+            "title": "Media Type",
+            "default": ""
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "season": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season"
+          },
+          "episode": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode"
+          },
+          "episode_offset": {
+            "type": "string",
+            "title": "Episode Offset",
+            "default": ""
+          },
+          "part": {
+            "type": "string",
+            "title": "Part",
+            "default": ""
+          },
+          "version_tag": {
+            "type": "string",
+            "title": "Version Tag",
+            "default": ""
+          },
+          "tmdb_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Id"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "default": ""
+          },
+          "naming_preset": {
+            "type": "string",
+            "enum": [
+              "global",
+              "standard",
+              "multi_version",
+              "magic_regex",
+              "custom"
+            ],
+            "title": "Naming Preset",
+            "default": "global"
+          },
+          "custom_tv_template": {
+            "type": "string",
+            "title": "Custom Tv Template",
+            "default": ""
+          },
+          "custom_movie_template": {
+            "type": "string",
+            "title": "Custom Movie Template",
+            "default": ""
+          },
+          "magic_regex_key": {
+            "type": "string",
+            "title": "Magic Regex Key",
+            "default": ""
+          },
+          "variety_mode": {
+            "type": "string",
+            "enum": [
+              "global",
+              "date_seq",
+              "slot",
+              "keep_name"
+            ],
+            "title": "Variety Mode",
+            "default": "global"
+          },
+          "variety_extra_policy": {
+            "type": "string",
+            "enum": [
+              "",
+              "same_season",
+              "season00",
+              "exclude"
+            ],
+            "title": "Variety Extra Policy",
+            "default": ""
+          },
+          "classify_by_type": {
+            "type": "boolean",
+            "title": "Classify By Type",
+            "default": false
+          },
+          "classify_by_category": {
+            "type": "boolean",
+            "title": "Classify By Category",
+            "default": false
+          },
+          "min_file_size_mb": {
+            "type": "number",
+            "maximum": 102400.0,
+            "minimum": 0.0,
+            "title": "Min File Size Mb",
+            "default": 0.0
+          },
+          "sync_strm": {
+            "type": "boolean",
+            "title": "Sync Strm",
+            "default": true
+          },
+          "scrape_nfo": {
+            "type": "boolean",
+            "title": "Scrape Nfo",
+            "default": true
+          },
+          "save_as_identify_word": {
+            "type": "boolean",
+            "title": "Save As Identify Word",
+            "default": false
+          },
+          "identify_word_pattern": {
+            "type": "string",
+            "title": "Identify Word Pattern",
+            "default": ""
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ManualOrganizeItemIn"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "ManualOrganizeIn"
+      },
+      "ManualOrganizeItemIn": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path",
+            "default": ""
+          },
+          "origin_path": {
+            "type": "string",
+            "title": "Origin Path",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "origin_name": {
+            "type": "string",
+            "title": "Origin Name",
+            "default": ""
+          },
+          "fid": {
+            "type": "string",
+            "title": "Fid",
+            "default": ""
+          },
+          "record_id": {
+            "type": "string",
+            "title": "Record Id",
+            "default": ""
+          },
+          "is_dir": {
+            "type": "boolean",
+            "title": "Is Dir",
+            "default": false
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "ManualOrganizeItemIn"
+      },
+      "ManualScrapeIn": {
+        "properties": {
+          "storage_kind": {
+            "type": "string",
+            "enum": [
+              "cloud",
+              "local"
+            ],
+            "title": "Storage Kind",
+            "default": "cloud"
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "account_name": {
+            "type": "string",
+            "title": "Account Name",
+            "default": ""
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Paths"
+          },
+          "is_dirs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "boolean"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Dirs"
+          },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "movie",
+              "tv"
+            ],
+            "title": "Media Type",
+            "default": "auto"
+          },
+          "tmdb_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": true
+          },
+          "download_images": {
+            "type": "boolean",
+            "title": "Download Images",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ManualScrapeIn"
+      },
+      "MarketInstallIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "cas",
+              "sync"
+            ],
+            "title": "Kind",
+            "default": "cas"
+          },
+          "recipe_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recipe Id"
+          },
+          "source_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Url"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "MarketInstallIn"
+      },
+      "MarketPreviewIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "cas",
+              "sync"
+            ],
+            "title": "Kind",
+            "default": "cas"
+          },
+          "recipe_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recipe Id"
+          },
+          "source_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Url"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          }
+        },
+        "type": "object",
+        "title": "MarketPreviewIn"
+      },
+      "MarketSourceItemIn": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Name",
+            "default": ""
+          },
+          "repo_url": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Repo Url",
+            "default": ""
+          },
+          "manifest_url": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Manifest Url",
+            "default": ""
+          },
+          "proxy_prefix": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Proxy Prefix",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "MarketSourceItemIn"
+      },
+      "MarketSourcesSaveIn": {
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/MarketSourceItemIn"
+            },
+            "type": "array",
+            "title": "Sources"
+          }
+        },
+        "type": "object",
+        "title": "MarketSourcesSaveIn"
+      },
       "MeOut": {
         "properties": {
           "id": {
@@ -32178,6 +34890,53 @@
         },
         "type": "object",
         "title": "MediaDiscoverListOut"
+      },
+      "MediaHeaderProbeOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": false
+          },
+          "embedded_title": {
+            "type": "string",
+            "title": "Embedded Title",
+            "default": ""
+          },
+          "disguised_ext": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disguised Ext"
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "default": ""
+          },
+          "bytes_read": {
+            "type": "integer",
+            "title": "Bytes Read",
+            "default": 0
+          },
+          "tool_used": {
+            "type": "string",
+            "title": "Tool Used",
+            "default": ""
+          },
+          "error": {
+            "type": "string",
+            "title": "Error",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "MediaHeaderProbeOut"
       },
       "MediaRefreshLogOut": {
         "properties": {
@@ -33778,6 +36537,102 @@
         },
         "type": "object",
         "title": "MoviePilotSubUpdateIn"
+      },
+      "NamingCenterAdvancedIn": {
+        "properties": {
+          "naming_style_preset": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "standard",
+                  "multi_version",
+                  "custom"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Naming Style Preset"
+          },
+          "tv_special_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "season00",
+                  "same_season",
+                  "exclude"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tv Special Policy"
+          },
+          "allow_hdr_variants_coexist": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Hdr Variants Coexist"
+          },
+          "restore_disguised_iso": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restore Disguised Iso"
+          }
+        },
+        "type": "object",
+        "title": "NamingCenterAdvancedIn"
+      },
+      "NamingCenterAdvancedOut": {
+        "properties": {
+          "naming_style_preset": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "multi_version",
+              "custom"
+            ],
+            "title": "Naming Style Preset",
+            "default": "standard"
+          },
+          "tv_special_policy": {
+            "type": "string",
+            "enum": [
+              "season00",
+              "same_season",
+              "exclude"
+            ],
+            "title": "Tv Special Policy",
+            "default": "season00"
+          },
+          "allow_hdr_variants_coexist": {
+            "type": "boolean",
+            "title": "Allow Hdr Variants Coexist",
+            "default": false
+          },
+          "restore_disguised_iso": {
+            "type": "boolean",
+            "title": "Restore Disguised Iso",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "NamingCenterAdvancedOut"
       },
       "NotificationChannelResult": {
         "properties": {
@@ -36056,6 +38911,28 @@
               }
             ],
             "title": "Episode"
+          },
+          "save_as_identify_word": {
+            "type": "boolean",
+            "title": "Save As Identify Word",
+            "default": false
+          },
+          "identify_word_pattern": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identify Word Pattern"
+          },
+          "archive_unindexed_as_is": {
+            "type": "boolean",
+            "title": "Archive Unindexed As Is",
+            "default": false
           }
         },
         "type": "object",
@@ -36063,7 +38940,7 @@
           "title"
         ],
         "title": "PlanItemIdentifyOverrideIn",
-        "description": "F-046: 待确认计划项人工纠正入参。"
+        "description": "F-046 + v2.39.11: 待确认计划项人工纠正入参（支持一键同步写入全局片名纠正词 & TMDB未收录原名归档）。"
       },
       "PlanItemOut": {
         "properties": {
@@ -37272,6 +40149,42 @@
         ],
         "title": "PlaybackTrendPointOut"
       },
+      "PluginAIGenerateIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "cas",
+              "sync"
+            ],
+            "title": "Kind",
+            "default": "cas"
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 4,
+            "title": "Prompt"
+          },
+          "plugin_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 48
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plugin Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "title": "PluginAIGenerateIn"
+      },
       "PluginOut": {
         "properties": {
           "id": {
@@ -37846,6 +40759,57 @@
         "type": "object",
         "title": "QuotaConfigUpdateIn"
       },
+      "RecordDeleteExecuteIn": {
+        "properties": {
+          "record_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Record Ids"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "record_only",
+              "record_and_media",
+              "thorough"
+            ],
+            "title": "Mode",
+            "default": "record_only"
+          },
+          "pause_related_tasks": {
+            "type": "boolean",
+            "title": "Pause Related Tasks",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "RecordDeleteExecuteIn"
+      },
+      "RecordDeletePreviewIn": {
+        "properties": {
+          "record_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Record Ids"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "record_only",
+              "record_and_media",
+              "thorough"
+            ],
+            "title": "Mode",
+            "default": "record_only"
+          }
+        },
+        "type": "object",
+        "title": "RecordDeletePreviewIn"
+      },
       "RedundantPurgeIn": {
         "properties": {
           "keep_days": {
@@ -37964,7 +40928,8 @@
             "type": "string",
             "enum": [
               "sequential",
-              "slot"
+              "slot",
+              "date_seq"
             ],
             "title": "Strategy",
             "default": "sequential"
@@ -37992,6 +40957,31 @@
               }
             ],
             "title": "Extra Keywords"
+          },
+          "title_override": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Override"
+          },
+          "season_override": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 99.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season Override"
           },
           "max_depth": {
             "type": "integer",
@@ -41598,6 +44588,36 @@
             "type": "boolean",
             "title": "Auto Wash",
             "default": true
+          },
+          "delete_source_after_sync": {
+            "type": "boolean",
+            "title": "Delete Source After Sync",
+            "default": false
+          },
+          "fake_ext": {
+            "type": "string",
+            "maxLength": 16,
+            "title": "Fake Ext",
+            "default": ""
+          },
+          "force_wash_md5": {
+            "type": "boolean",
+            "title": "Force Wash Md5",
+            "default": false
+          },
+          "only_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Only Paths"
           }
         },
         "type": "object",
@@ -41717,6 +44737,18 @@
               }
             ],
             "title": "Running Execution Id"
+          },
+          "latest_execution": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Execution"
           },
           "created_at": {
             "type": "string",
@@ -43003,6 +46035,33 @@
         },
         "type": "object",
         "title": "TaskAutoSearchIn"
+      },
+      "TaskBatchActionIn": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "enable",
+              "pause",
+              "delete"
+            ],
+            "title": "Action"
+          },
+          "task_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Task Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "TaskBatchActionIn"
       },
       "TaskCreateIn": {
         "properties": {
@@ -45618,6 +48677,104 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "VisionIdentifyOut": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "alt_title": {
+            "type": "string",
+            "title": "Alt Title",
+            "default": ""
+          },
+          "media_type": {
+            "type": "string",
+            "title": "Media Type",
+            "default": "tv"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "season": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season"
+          },
+          "episode": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence",
+            "default": 0.0
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "model_used": {
+            "type": "string",
+            "title": "Model Used",
+            "default": ""
+          },
+          "frames_used": {
+            "type": "integer",
+            "title": "Frames Used",
+            "default": 0
+          },
+          "header_title": {
+            "type": "string",
+            "title": "Header Title",
+            "default": ""
+          },
+          "disguised_ext": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disguised Ext"
+          },
+          "candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Candidates"
+          }
+        },
+        "type": "object",
+        "title": "VisionIdentifyOut"
       },
       "WecomAgentConfigIn": {
         "properties": {

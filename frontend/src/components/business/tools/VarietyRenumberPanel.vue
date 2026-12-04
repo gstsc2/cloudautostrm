@@ -33,9 +33,11 @@ const accounts = computed(() => (accountsData.value || []).filter((a) => a.enabl
 const form = reactive({
   account_name: '',
   root: '/媒体库',
-  strategy: 'slot' as RenumberStrategy,
+  strategy: 'date_seq' as RenumberStrategy,
   extra_policy: 'same_season' as VarietyExtraPolicy,
   extra_keywords_text: '',
+  title_override: '',
+  season_override: '' as string | number,
   max_depth: 5,
   stop_after: 0,
 })
@@ -59,17 +61,23 @@ const STRATEGY_INFO: Record<
   RenumberStrategy,
   { title: string; summary: string; example: string; note: string }
 > = {
+  date_seq: {
+    title: '按发布时间顺序独立编集（date_seq · 推荐原始综艺散文件）',
+    summary: '原生兼容未带 SxxExx 的「2026-10-10 第1期上 / 先导片 / 加更 / 还有加更 / 超前彩蛋」原始散文件，按发布日期 → 期号 → 上/下 → 版本顺序编为独立集号，绝不折叠多版本。',
+    example: '2026-10-01 先导片上 → 作品.S04E01.2026-10-01.先导片.上.mp4 · 2026-10-10 第1期上/下/加更/还有加更 → S04E03 / E04 / E05 / E06',
+    note: '自动从目录名提取作品名与 Season 季号，也可在下方手动指定作品名/季号；重复运行幂等。',
+  },
   slot: {
-    title: 'Emby 槽位编号（slot · 推荐综艺）',
-    summary: '按「期号 × 100 + 档位偏移」生成固定 4 位集号，乱序补发下集/加更不漂移，Emby 每条独立显示且配合 NFO 锁真实期号元数据。',
-    example: '第3期上 → S01E0301 · 第3期中 → S01E0305 · 第3期下 → S01E0310 · 沉浸版 → S01E0320 · 抢鲜/抢先版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
-    note: '普通电视剧（无期号/分段/版本词）会自动跳过保持原样；仅改名不删移，重复运行幂等跳过。',
+    title: 'Emby 槽位编号（slot · 乱序补发零漂移）',
+    summary: '按「期号 × 100 + 档位偏移」生成固定 4 位集号（支持原始日期/期号散文件），乱序补发下集/加更/还有加更不漂移。',
+    example: '先导片上/下 → S04E0001/0010 · 第1期上/下 → S04E0101/0110 · 加更 → S04E0140 · 还有加更 → S04E0145 · 超前彩蛋 → S04E0158',
+    note: '普通电视剧（无期号/分段/版本词）会自动跳过保持原样；重复运行幂等跳过。',
   },
   sequential: {
     title: '历史连续编号（sequential · S01E01..E0N）',
-    summary: '将同目录同季的所有版本按「期号 → 上/下 → 版本」依次顺延编为 S01E01、E02、E03…，兼容老库习惯。',
-    example: '第1期上/下/加更 → S01E01 / S01E02 / S01E03（注意：若后续补发早期加更，连续编号会相对 TMDB 错位）',
-    note: '同季仅有 1 个文件时自动跳过；重复运行保持幂等。',
+    summary: '将同目录同季的所有版本按「期号 → 日期 → 上/下 → 版本」依次顺延编为 S01E01、E02、E03…，兼容老库习惯。',
+    example: '第1期上/下/加更 → S01E01 / S01E02 / S01E03',
+    note: '支持已有 SxxExx 及原始综艺散文件；重复运行保持幂等。',
   },
 }
 
@@ -224,6 +232,8 @@ async function handlePreview() {
         strategy: form.strategy,
         extra_policy: form.extra_policy,
         extra_keywords: parseKeywordsInput(form.extra_keywords_text),
+        title_override: form.title_override.trim() || null,
+        season_override: form.season_override !== '' && form.season_override !== null ? Number(form.season_override) : null,
         max_depth: form.max_depth,
         stop_after: form.stop_after,
         async_mode: true,
@@ -253,6 +263,8 @@ async function confirmAndStartApply() {
         strategy: form.strategy,
         extra_policy: form.extra_policy,
         extra_keywords: parseKeywordsInput(form.extra_keywords_text),
+        title_override: form.title_override.trim() || null,
+        season_override: form.season_override !== '' && form.season_override !== null ? Number(form.season_override) : null,
         max_depth: form.max_depth,
         stop_after: form.stop_after,
         async_mode: true,
@@ -397,7 +409,8 @@ onBeforeUnmount(() => {
             v-model="form.strategy"
             class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
-            <option value="slot">Emby 槽位编号 (slot · 推荐)</option>
+            <option value="date_seq">按发布时间顺序 (date_seq · 推荐)</option>
+            <option value="slot">Emby 槽位编号 (slot)</option>
             <option value="sequential">历史连续编号 (sequential)</option>
           </select>
         </div>
@@ -420,7 +433,30 @@ onBeforeUnmount(() => {
           <label class="text-xs text-[hsl(var(--muted-foreground))]">附加衍生关键词（可选，逗号分隔，追加到内置词表）</label>
           <Input
             v-model="form.extra_keywords_text"
-            placeholder="默认已内置：加更版,先导片,花絮,纯享版,未播版,彩蛋,番外等"
+            placeholder="默认已内置：加更,还有加更,超前彩蛋,先导片,花絮,纯享,彩蛋,番外等"
+            class="h-9 text-xs"
+          />
+        </div>
+      </div>
+
+      <!-- 原始散文件（无 SxxExx）可选覆写作品名与季号 -->
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">指定作品名（可选，留空自动从目录名提取）</label>
+          <Input
+            v-model="form.title_override"
+            placeholder="例如：现在就出发（仅用于无 SxxExx 的原始散文件）"
+            class="h-9 text-xs"
+          />
+        </div>
+        <div class="space-y-1">
+          <label class="text-xs text-[hsl(var(--muted-foreground))]">指定季号（可选，留空自动从 Season XX 或同目录推导）</label>
+          <Input
+            v-model="form.season_override"
+            type="number"
+            min="0"
+            max="99"
+            placeholder="例如：4（生成 S04E01..，不填默认推导或 S01）"
             class="h-9 text-xs"
           />
         </div>

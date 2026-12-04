@@ -120,7 +120,7 @@ _RE_COMPACT_MMDD4 = re.compile(r"(?<!\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\
 _RE_PART_TAG = re.compile(
     r"[（(\[【]\s*(上|中|下)[集期]?\s*[）)\]】]"
     r"|(?<![\u4e00-\u9fff])(上|中|下)[集期](?![\u4e00-\u9fff])"
-    r"|(?<=[0-9期集日])[\s._\-]*(上|中|下)(?![\u4e00-\u9fff])"
+    r"|(?<=[0-9期集日片版更])[\s._\-]*(上|中|下)(?![\u4e00-\u9fff])"
     r"|(?<=^)(上|中|下)(?=[\s._\-0-9（(\[【])"
     r"|(?<=[\s._\-])(上|中|下)(?=$|[\s._\-0-9（(\[【])"
 )
@@ -1928,17 +1928,24 @@ def parse_variety_tags(file_name: str) -> dict[str, Any]:
     work = base
 
     version_tag = ""
+    part = ""
+    # 先在替换 version_tag 前抓一次紧贴「先导片上/加更上」的分段，避免替换掉「片/更」后丢失上下文
+    pre_part_match = _RE_PART_TAG.search(work)
+    if pre_part_match:
+        part = next((g for g in pre_part_match.groups() if g), "")
+        work = f"{work[:pre_part_match.start()]} {work[pre_part_match.end():]}"
+
     for tag in _VERSION_TAGS:
         if tag in work:
             version_tag = tag
             work = work.replace(tag, " ")
             break
 
-    part = ""
-    part_match = _RE_PART_TAG.search(work)
-    if part_match:
-        part = part_match.group(1) or part_match.group(2) or part_match.group(3) or ""
-        work = f"{work[:part_match.start()]} {work[part_match.end():]}"
+    if not part:
+        part_match = _RE_PART_TAG.search(work)
+        if part_match:
+            part = next((g for g in part_match.groups() if g), "")
+            work = f"{work[:part_match.start()]} {work[part_match.end():]}"
 
     period_no: int | None = None
     date_period: int | None = None

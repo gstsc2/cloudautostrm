@@ -199,7 +199,7 @@ export type EpisodeModeUpdatePayload = {
   extra_keywords?: string[] | string
 }
 
-export type RenumberStrategy = 'slot' | 'sequential'
+export type RenumberStrategy = 'date_seq' | 'slot' | 'sequential'
 
 export type RenumberPayload = {
   root: string
@@ -208,6 +208,8 @@ export type RenumberPayload = {
   strategy: RenumberStrategy
   extra_policy?: VarietyExtraPolicy
   extra_keywords?: string[] | null
+  title_override?: string | null
+  season_override?: number | null
   max_depth?: number
   max_dirs?: number
   stop_after?: number

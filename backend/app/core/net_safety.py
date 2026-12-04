@@ -175,6 +175,8 @@ def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
     if not raw:
         return ""
     cleaned = _CREDENTIAL_INLINE_RE.sub(r"\1=***", raw)
+    # Bearer / Basic 认证头脱敏
+    cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9_\-./+=]{6,}", r"\1 ***", cleaned, flags=re.I)
     # JWT / base64 cookiejar 片段脱敏
     cleaned = re.sub(r"eyJ[A-Za-z0-9_\-]{12,}\.?[A-Za-z0-9_\-.]*", "***", cleaned)
     return cleaned[:max_len]

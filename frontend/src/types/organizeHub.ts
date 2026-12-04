@@ -104,6 +104,10 @@ export interface ThoroughDeleteExecuteResult {
   errors: string[]
 }
 
+export type ManualNamingPreset = 'global' | 'standard' | 'multi_version' | 'magic_regex' | 'custom'
+export type ManualVarietyMode = 'global' | 'date_seq' | 'slot' | 'keep_name'
+export type ManualVarietyExtraPolicy = '' | 'same_season' | 'season00' | 'exclude'
+
 export interface ManualOrganizeItemInput {
   path?: string
   origin_path?: string
@@ -111,6 +115,8 @@ export interface ManualOrganizeItemInput {
   origin_name?: string
   fid?: string
   record_id?: string
+  is_dir?: boolean
+  size?: number
 }
 
 export interface ManualOrganizePayload {
@@ -129,10 +135,20 @@ export interface ManualOrganizePayload {
   version_tag?: string
   tmdb_id?: number | null
   category?: string
+  naming_preset?: ManualNamingPreset
+  custom_tv_template?: string
+  custom_movie_template?: string
+  magic_regex_key?: string
+  variety_mode?: ManualVarietyMode
+  variety_extra_policy?: ManualVarietyExtraPolicy
+  classify_by_type?: boolean
+  classify_by_category?: boolean
+  min_file_size_mb?: number
   sync_strm?: boolean
   scrape_nfo?: boolean
   save_as_identify_word?: boolean
   identify_word_pattern?: string
+  async_mode?: boolean
   items: ManualOrganizeItemInput[]
 }
 
@@ -150,6 +166,9 @@ export interface ManualOrganizePlanRow {
   season: number | null
   orig_episode: number | null
   episode: number | null
+  category?: string
+  excluded?: boolean
+  excluded_reason?: string
   conflict: boolean
   conflict_reason: string
   status?: 'success' | 'skipped' | 'failed'
@@ -161,17 +180,132 @@ export interface ManualOrganizePreviewResult {
   action: string
   total: number
   conflict_count: number
+  excluded_count?: number
+  expanded_dir_count?: number
+  filtered_small_count?: number
+  truncated?: boolean
+  recommend_async?: boolean
   items: ManualOrganizePlanRow[]
+}
+
+export interface ManualOrganizeJobSnapshot {
+  job_id: string
+  namespace: string
+  name: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  finished: boolean
+  stoppable: boolean
+  cancel_requested: boolean
+  stage: string
+  done: number
+  total: number
+  message: string
+  error: string | null
+  result?: ManualOrganizeApplyResult | null
+  started_at?: string | null
+  finished_at?: string | null
 }
 
 export interface ManualOrganizeApplyResult {
   ok: boolean
+  async?: boolean
+  job_id?: string
+  job?: ManualOrganizeJobSnapshot
+  batch_id?: number | null
   storage_kind: OrganizeStorageKind
   action: string
   succeeded: number
   skipped: number
   failed: number
+  stopped?: boolean
   results: ManualOrganizePlanRow[]
+  scrape?: ManualScrapeResult
+}
+
+export interface ManualOrganizeTargetPreset {
+  label: string
+  path: string
+  storage_kind: OrganizeStorageKind
+  account_id: number | null
+  account_name: string
+  source: string
+}
+
+export interface ManualOrganizeOptionsResponse {
+  target_presets: ManualOrganizeTargetPreset[]
+  magic_regex_rules: Array<{ key: string; label: string }>
+  auto_async_threshold: number
+  global_naming: {
+    movie_dir: string
+    tv_dir: string
+    season_folder: string
+    movie_file: string
+    tv_file: string
+    variety_mode: string
+    variety_extra_policy: string
+  }
+}
+
+export interface ManualOrganizeStateResponse {
+  running: boolean
+  active_job: ManualOrganizeJobSnapshot | null
+  latest_job: ManualOrganizeJobSnapshot | null
+  jobs: ManualOrganizeJobSnapshot[]
+}
+
+export interface OrganizeBatchItem {
+  batch_id: number
+  source_module: 'manual_organize' | 'library_repair'
+  source_label: string
+  storage_kind: OrganizeStorageKind
+  account_id: number | null
+  account_name: string
+  action: string
+  summary: string
+  status: string
+  succeeded: number
+  failed: number
+  move_count: number
+  can_rollback: boolean
+  rolled_back: boolean
+  created_at: string | null
+  sample_moves: Array<{ origin_path: string; target_path: string }>
+}
+
+export interface OrganizeBatchRollbackResult {
+  ok: boolean
+  batch_id: number
+  source_module: string
+  storage_kind: OrganizeStorageKind
+  restored: number
+  failed: number
+  errors: string[]
+  message: string
+}
+
+export interface ManualScrapePayload {
+  storage_kind: OrganizeStorageKind
+  account_id?: number | null
+  account_name?: string
+  paths: string[]
+  is_dirs?: boolean[]
+  media_type: 'auto' | 'movie' | 'tv'
+  tmdb_id?: number | null
+  title?: string
+  year?: number | null
+  overwrite?: boolean
+  download_images?: boolean
+}
+
+export interface ManualScrapeResult {
+  ok: boolean
+  mode: string
+  matched: number
+  scraped: number
+  skipped: number
+  failed: number
+  errors: string[]
+  message: string
 }
 
 export interface StorageSourceItem {

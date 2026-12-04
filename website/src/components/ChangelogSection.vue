@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.41.1',
+    tag: 'MP v2 文件夹一键整理与刮削 · 文件管理 2 Tab 与双端回滚 · 综艺重整修复',
+    title: 'MP v2 风格文件夹一键整理与手动刮削 + 手动整理可视化选目录/模板与综艺覆写 + 文件管理精简 2 Tab 与云盘/本地双端回滚进度条 + 综艺重整/手机端/审计 4 Minor 闭环（零新迁移）',
+    highlights: [
+      '文件夹一键整理/刮削 & 文件管理 2 Tab 精简：FileManagerPage 收敛为「目录浏览与整理 | 整理冗余区」2 Tab，放开文件夹行与多选栏一键整理/刮削（新增 ManualScrapeDialog 支持 TMDB 搜片强绑定）；ManualOrganizeDrawer 升级自动+已配置目标库下拉+零风控可视化目录树，支持按次覆写命名模板（全局/标准/MP 多版本/$魔法正则/自定义）与综艺编集；大目录自动顶栏 LongJobProgressBar 实时进度/安全停止，右上角「整理历史/回滚」支持云盘、本地与旧版批次一键回滚（OpenAPI 增至 445 路由）',
+      '综艺库内重整与重编号 4 项修复：解除 library_repair 综艺禁改名限制并支持 date_seq / slot / keep_name、修复先导片 S00E131 误配与 /影视/综艺/电视剧/综艺/ 双重套娃、自定义 target_dir 自动补全 Season XX；原生兼容无 SxxExx 原始日期散文件并补齐「还有加更 / 超前彩蛋 / 先导片上/下」识别',
+      '手机端适配 & 4 项审计 Minor 闭环：修复通知模板页长标题撑爆手机视口与夜间免打扰布局；收紧 AI 插件 urllib 白名单至仅 urllib.parse；修正缓存 size=0 + 洗码上传体积计算；加强移动 139 Bearer/Basic 与创建报错体脱敏，error_catalog 补齐移动 139 提示与 4 项错误码（24/24 定向回归与 5 道门禁全绿）',
+    ],
+  },
+  {
     version: 'v2.41.0',
     tag: '安全审计 4+6 闭环 · 移动 139 原生流式上传 · 全宽 12 栅格设置',
     title: '安全审计 4 Blocker + 6 Major 全面闭环 + 移动 139 原生流式上传器 + 跨盘同步互通矩阵/OpenList 收拢/防呆 + 顶栏与系统设置全宽 12 栅格分栏合理化（零新迁移）',
@@ -459,7 +469,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.41.0）
+                更新记录（最新 v2.41.1）
               </h2>
             </div>
             <button

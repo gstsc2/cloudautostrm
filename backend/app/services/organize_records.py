@@ -846,10 +846,12 @@ def _apply_episode_offset_expr(episode: int | None, expr: str | None) -> int | N
 
 
 def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    """全站共用「手动整理」纯规划计算（支持单条与批量，自动识别云端 vs 本地）。"""
-    items_in = list(payload.get("items") or [])
-    if not items_in:
-        raise bad_request("VALIDATION_ERROR", "至少需要 1 个待整理文件")
+    """全站共用「手动整理」纯规划计算（支持单条、批量、文件夹递归展开、模板/综艺覆写、自动识别云端 vs 本地）。"""
+    from app.services import manual_organize_ops
+
+    raw_items_in = list(payload.get("items") or [])
+    if not raw_items_in:
+        raise bad_request("VALIDATION_ERROR", "至少需要 1 个待整理文件或文件夹")
 
     storage_kind = str(payload.get("storage_kind") or "cloud").strip().lower()
     if storage_kind not in ("cloud", "local"):
@@ -866,14 +868,50 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
     version_override = str(payload.get("version_tag") or "").strip()
     tmdb_id_override = payload.get("tmdb_id")
     category_override = str(payload.get("category") or "").strip()
+    naming_preset = str(payload.get("naming_preset") or "global").strip().lower()
+    custom_tv_template = str(payload.get("custom_tv_template") or "").strip()
+    custom_movie_template = str(payload.get("custom_movie_template") or "").strip()
+    magic_regex_key = str(payload.get("magic_regex_key") or "").strip()
+    variety_mode = str(payload.get("variety_mode") or "global").strip().lower()
+    variety_extra_policy = str(payload.get("variety_extra_policy") or "").strip().lower()
+    classify_by_type = bool(payload.get("classify_by_type", False))
+    classify_by_category = bool(payload.get("classify_by_category", False))
+    min_file_size_mb = float(payload.get("min_file_size_mb") or 0.0)
 
-    templates = naming.resolve_templates(db)
+    items_in, expand_meta = manual_organize_ops.expand_manual_items(
+        db,
+        storage_kind=storage_kind,
+        account_id=payload.get("account_id"),
+        account_name=str(payload.get("account_name") or ""),
+        items=raw_items_in,
+        min_file_size_mb=min_file_size_mb,
+    )
+    if not items_in:
+        hint = (
+            f"目录展开后无满足体积要求（≥{min_file_size_mb:g} MB）的视频文件"
+            if expand_meta.get("filtered_small_count")
+            else "选中的文件夹或条目下未找到可整理的视频文件"
+        )
+        raise bad_request("VALIDATION_ERROR", hint)
+
+    templates, magic_regex_map = manual_organize_ops.resolve_manual_templates(
+        db,
+        naming_preset=naming_preset,
+        custom_tv_template=custom_tv_template,
+        custom_movie_template=custom_movie_template,
+        magic_regex_key=magic_regex_key,
+    )
     planned: list[dict[str, Any]] = []
-    seen_targets: set[str] = set()
+    folder_name_map: dict[int, str] = {}
+    eff_category_by_idx: dict[int, str] = {}
 
     for idx, raw_item in enumerate(items_in):
         origin_path = _norm_path(raw_item.get("path") or raw_item.get("origin_path") or "")
-        origin_name = str(raw_item.get("name") or raw_item.get("origin_name") or (origin_path.rsplit("/", 1)[-1] if origin_path else "")).strip()
+        origin_name = str(
+            raw_item.get("name")
+            or raw_item.get("origin_name")
+            or (origin_path.rsplit("/", 1)[-1] if origin_path else "")
+        ).strip()
         if not origin_name:
             continue
         parent_dir = origin_path.rsplit("/", 1)[0] if "/" in origin_path else ""
@@ -883,7 +921,11 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         eff_mt = media_type_override if media_type_override in ("movie", "tv") else (parsed.media_type or "tv")
         eff_title = title_override or parsed.title or os.path.splitext(origin_name)[0]
         eff_year = int(year_override) if year_override not in (None, "") else parsed.year
-        eff_season = int(season_override) if (eff_mt == "tv" and season_override not in (None, "")) else (parsed.season if eff_mt == "tv" else None)
+        eff_season = (
+            int(season_override)
+            if (eff_mt == "tv" and season_override not in (None, ""))
+            else (parsed.season if eff_mt == "tv" else None)
+        )
         if eff_mt == "tv" and eff_season is None:
             eff_season = 1
 
@@ -906,6 +948,17 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         if eff_part:
             tags.append(eff_part)
 
+        eff_cat = manual_organize_ops.derive_manual_category(
+            db,
+            media_type=eff_mt,
+            tmdb_id=int(tmdb_id_override) if tmdb_id_override not in (None, "") else None,
+            explicit_category=category_override,
+            classify_by_type=classify_by_type,
+            classify_by_category=classify_by_category,
+            target_root=target_root,
+            origin_path=origin_path,
+        )
+
         plan = naming.build_name_plan(
             media_type=eff_mt,
             title=eff_title,
@@ -913,32 +966,30 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             season=eff_season,
             episode=eff_ep,
             ext=ext,
-            category=category_override,
+            category=eff_cat,
             tmdb_id=tmdb_id_override,
             templates=templates,
             suffix_tags=tags,
             part=eff_part,
             variant=eff_ver,
             origin_name=origin_name,
+            magic_regex_map=magic_regex_map,
         )
 
-        if action == "rename" or not target_root:
-            dst_dir = parent_dir or "/"
-        else:
-            dir_parts = [p for p in (category_override, plan.folder_name, plan.season_folder) if p]
-            dst_dir = _join_path(target_root, *dir_parts)
+        dst_dir = manual_organize_ops.resolve_manual_target_dir(
+            target_root=target_root,
+            category=eff_cat,
+            folder_name=plan.folder_name,
+            season_folder=plan.season_folder,
+            media_type=eff_mt,
+            action=action,
+            parent_dir=parent_dir,
+        )
         dst_path = _join_path(dst_dir, plan.file_name)
 
-        conflict = False
-        conflict_reason = ""
-        if dst_path.lower() in seen_targets:
-            conflict = True
-            conflict_reason = "本批次目标路径撞名"
-        elif storage_kind == "local" and dst_path != origin_path and os.path.exists(dst_path):
-            conflict = True
-            conflict_reason = "目标位置已存在同名文件"
-        seen_targets.add(dst_path.lower())
-
+        cur_idx = len(planned)
+        folder_name_map[cur_idx] = plan.folder_name
+        eff_category_by_idx[cur_idx] = eff_cat
         planned.append(
             {
                 "fid": str(raw_item.get("fid") or ""),
@@ -954,16 +1005,57 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
                 "season": eff_season,
                 "orig_episode": orig_ep,
                 "episode": eff_ep,
-                "conflict": conflict,
-                "conflict_reason": conflict_reason,
+                "category": eff_cat,
+                "excluded": False,
+                "excluded_reason": "",
+                "conflict": False,
+                "conflict_reason": "",
             }
         )
+
+    # 综艺整组编集覆写（date_seq / slot / keep_name + 加更/先导去向）
+    if variety_mode in ("date_seq", "slot", "keep_name") and planned:
+        first_cat = eff_category_by_idx.get(0, "")
+        manual_organize_ops.apply_variety_batch_overrides(
+            db,
+            planned,
+            variety_mode=variety_mode,
+            variety_extra_policy=variety_extra_policy,
+            target_root=target_root,
+            action=action,
+            category_str=first_cat,
+            folder_name_map=folder_name_map,
+        )
+
+    # 最终统一碰撞检测（确保综艺覆写后的路径也做撞名校验）
+    seen_targets: set[str] = set()
+    for row in planned:
+        if row.get("excluded"):
+            continue
+        dst_path = row["target_path"]
+        origin_path = row["origin_path"]
+        conflict = False
+        conflict_reason = ""
+        if dst_path.lower() in seen_targets:
+            conflict = True
+            conflict_reason = "本批次目标路径撞名"
+        elif storage_kind == "local" and dst_path != origin_path and os.path.exists(dst_path):
+            conflict = True
+            conflict_reason = "目标位置已存在同名文件"
+        seen_targets.add(dst_path.lower())
+        row["conflict"] = conflict
+        row["conflict_reason"] = conflict_reason
 
     return {
         "storage_kind": storage_kind,
         "action": action,
         "total": len(planned),
         "conflict_count": sum(1 for x in planned if x["conflict"]),
+        "excluded_count": sum(1 for x in planned if x.get("excluded")),
+        "expanded_dir_count": int(expand_meta.get("expanded_dir_count") or 0),
+        "filtered_small_count": int(expand_meta.get("filtered_small_count") or 0),
+        "truncated": bool(expand_meta.get("truncated")),
+        "recommend_async": len(planned) > manual_organize_ops.AUTO_ASYNC_THRESHOLD,
         "items": planned,
     }
 
@@ -978,13 +1070,16 @@ def apply_manual_organize(
     *,
     actor: str = "",
     defer_media_sync: bool = False,
+    progress_cb: Any = None,
+    cancel_event: Any = None,
 ) -> dict[str, Any]:
-    """执行全站统一「手动整理」（支持云端移动/改名+缓存清理，以及本地移动/硬链/软链/复制）。"""
+    """执行全站统一「手动整理」（支持云端移动/改名+缓存清理，本地移动/硬链/软链/复制，协作停止与回滚批次落账）。"""
     plan_res = _compute_manual_organize_plan(db, payload)
     storage_kind = plan_res["storage_kind"]
     action = str(payload.get("action") or "auto").strip().lower()
     account_id = payload.get("account_id")
     account_name = str(payload.get("account_name") or "").strip()
+    target_root = _norm_path(payload.get("target_root") or "")
 
     # 可选同步保存为全局片名纠正规则
     if payload.get("save_as_identify_word") and payload.get("tmdb_id"):
@@ -1015,10 +1110,13 @@ def apply_manual_organize(
     succeeded = 0
     skipped = 0
     failed = 0
+    stopped = False
     results: list[dict[str, Any]] = []
+    moves_log: list[dict[str, Any]] = []
 
     adapter = None
     resolved_acc_id: int | None = int(account_id) if account_id else None
+    resolved_acc_name: str = account_name
     if storage_kind == "cloud":
         acc = db.get(DriveAccount, resolved_acc_id) if resolved_acc_id else None
         if acc is None and account_name:
@@ -1026,11 +1124,26 @@ def apply_manual_organize(
         if acc is None:
             raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "未找到对应的云盘账号，无法执行云端手动整理")
         resolved_acc_id = int(acc.id)
-        adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
+        resolved_acc_name = str(acc.name or "")
+        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
 
     touched_cloud_paths: list[str] = []
+    total_items = len(plan_res["items"])
 
-    for item in plan_res["items"]:
+    for idx, item in enumerate(plan_res["items"]):
+        if cancel_event is not None and cancel_event.is_set():
+            stopped = True
+            break
+        if callable(progress_cb):
+            try:
+                progress_cb(idx, total_items, str(item.get("origin_name") or ""))
+            except Exception as cb_exc:
+                logger.debug("manual_organize progress_cb warning: %s", cb_exc)
+
+        if item.get("excluded"):
+            skipped += 1
+            results.append({**item, "status": "skipped", "message": item.get("excluded_reason") or "按规则跳过"})
+            continue
         if item["conflict"]:
             skipped += 1
             results.append({**item, "status": "skipped", "message": item["conflict_reason"]})
@@ -1059,6 +1172,16 @@ def apply_manual_organize(
                 else:
                     shutil.move(str(src_p), str(dst_p))
                 succeeded += 1
+                moves_log.append(
+                    {
+                        "fid": "",
+                        "origin_path": item["origin_path"],
+                        "origin_name": item["origin_name"],
+                        "target_path": item["target_path"],
+                        "target_name": item["target_name"],
+                        "eff_action": eff_act,
+                    }
+                )
                 results.append({**item, "status": "success", "message": f"本地整理成功（{eff_act}）"})
             except Exception as exc:
                 failed += 1
@@ -1078,52 +1201,108 @@ def apply_manual_organize(
                     adapter.rename(fid, item["target_name"])
                 touched_cloud_paths.extend([item["origin_path"], item["target_path"]])
                 succeeded += 1
+                moves_log.append(
+                    {
+                        "fid": str(fid),
+                        "origin_path": item["origin_path"],
+                        "origin_name": item["origin_name"],
+                        "target_path": item["target_path"],
+                        "target_name": item["target_name"],
+                        "eff_action": "rename" if action == "rename" else "move",
+                    }
+                )
                 results.append({**item, "status": "success", "message": "云端整理完成"})
             except Exception as exc:
                 failed += 1
                 results.append({**item, "status": "failed", "message": str(exc)})
 
+    if callable(progress_cb):
+        try:
+            progress_cb(succeeded + skipped + failed, total_items, "收尾中…")
+        except Exception as cb_exc:
+            logger.debug("manual_organize final progress_cb warning: %s", cb_exc)
+
     if storage_kind == "cloud" and resolved_acc_id and touched_cloud_paths:
         invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_cloud_paths)
 
+    # 本地整理完成且勾选「刮削元数据」时，当场补刮新落盘视频
+    scrape_summary: dict[str, Any] | None = None
+    if storage_kind == "local" and payload.get("scrape_nfo") and succeeded > 0:
+        try:
+            from app.services import manual_organize_ops
+
+            new_paths = [str(m["target_path"]) for m in moves_log if m.get("target_path")]
+            if new_paths:
+                scrape_summary = manual_organize_ops.run_manual_scrape(
+                    db,
+                    storage_kind="local",
+                    paths=new_paths,
+                    media_type=str(payload.get("media_type") or "auto") or "auto",
+                    tmdb_id=int(payload["tmdb_id"]) if payload.get("tmdb_id") not in (None, "") else None,
+                    title=str(payload.get("title") or ""),
+                    year=int(payload["year"]) if payload.get("year") not in (None, "") else None,
+                    overwrite=True,
+                    download_images=True,
+                )
+        except Exception as scrape_exc:
+            logger.warning("manual_organize post-scrape failed: %s", scrape_exc)
+
     pending_sync: dict[str, Any] | None = None
     if succeeded > 0:
-        all_touched = touched_cloud_paths if storage_kind == "cloud" else [
-            str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"
-        ]
+        all_touched = (
+            touched_cloud_paths
+            if storage_kind == "cloud"
+            else [str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"]
+        )
         pending_sync = {
             "storage_kind": storage_kind,
             "account_id": resolved_acc_id,
             "touched_paths": all_touched,
             "trigger": "organize_records.manual_organize",
-            "rebuild_strm": (storage_kind == "cloud"),
+            "rebuild_strm": (storage_kind == "cloud") and bool(payload.get("sync_strm", True)),
             "refresh_media": True,
         }
         if not defer_media_sync:
             sync_after_storage_mutation(db, **pending_sync)
 
-    operation_logs.write_operation_log(
+    batch_id = operation_logs.write_operation_log(
         db,
         module="organize_records",
         action="manual_organize",
-        status="success" if failed == 0 else ("partial" if succeeded > 0 else "failed"),
+        status="stopped" if stopped else ("success" if failed == 0 else ("partial" if succeeded > 0 else "failed")),
         trigger="manual",
         target_type="manual_organize",
         target_id=str(resolved_acc_id or "local"),
-        target_name=f"{len(plan_res['items'])} 个文件",
-        summary=f"手动整理（{storage_kind}/{action}）：成功 {succeeded} / 跳过 {skipped} / 失败 {failed}",
-        detail={"actor": actor, "succeeded": succeeded, "skipped": skipped, "failed": failed},
+        target_name=resolved_acc_name or f"{len(plan_res['items'])} 个文件",
+        summary=f"手动整理（{storage_kind}/{action}）：成功 {succeeded} / 跳过 {skipped} / 失败 {failed}" + ("（已安全停止）" if stopped else ""),
+        detail={
+            "actor": actor,
+            "storage_kind": storage_kind,
+            "account_id": resolved_acc_id,
+            "account_name": resolved_acc_name,
+            "action": action,
+            "target_root": target_root,
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "stopped": stopped,
+            "moves": moves_log[:500],
+        },
     )
     db.flush()
     out: dict[str, Any] = {
         "ok": failed == 0,
+        "batch_id": batch_id,
         "storage_kind": storage_kind,
         "action": action,
         "succeeded": succeeded,
         "skipped": skipped,
         "failed": failed,
+        "stopped": stopped,
         "results": results,
     }
+    if scrape_summary is not None:
+        out["scrape"] = scrape_summary
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync
     return out

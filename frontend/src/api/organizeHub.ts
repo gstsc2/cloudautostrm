@@ -1,8 +1,15 @@
 import { http } from '@/api/http'
 import type {
   ManualOrganizeApplyResult,
+  ManualOrganizeJobSnapshot,
+  ManualOrganizeOptionsResponse,
   ManualOrganizePayload,
   ManualOrganizePreviewResult,
+  ManualOrganizeStateResponse,
+  ManualScrapePayload,
+  ManualScrapeResult,
+  OrganizeBatchItem,
+  OrganizeBatchRollbackResult,
   OrganizeRecordsResponse,
   StorageBrowseResponse,
   StorageSearchResponse,
@@ -42,13 +49,68 @@ export async function executeRecordDelete(payload: {
   return data
 }
 
+export async function fetchManualOrganizeOptions() {
+  const { data } = await http.get<ManualOrganizeOptionsResponse>('/organize-hub/manual-organize/options', SILENT)
+  return data
+}
+
 export async function previewManualOrganize(payload: ManualOrganizePayload) {
-  const { data } = await http.post<ManualOrganizePreviewResult>('/organize-hub/manual-organize/preview', payload, SILENT)
+  const { data } = await http.post<ManualOrganizePreviewResult>('/organize-hub/manual-organize/preview', payload, {
+    ...SILENT,
+    timeout: 60000,
+  })
   return data
 }
 
 export async function applyManualOrganize(payload: ManualOrganizePayload) {
   const { data } = await http.post<ManualOrganizeApplyResult>('/organize-hub/manual-organize/apply', payload, {
+    ...SILENT,
+    timeout: 180000,
+  })
+  return data
+}
+
+export async function fetchManualOrganizeState() {
+  const { data } = await http.get<ManualOrganizeStateResponse>('/organize-hub/manual-organize/state', SILENT)
+  return data
+}
+
+export async function fetchManualOrganizeJob(jobId: string) {
+  const { data } = await http.get<ManualOrganizeJobSnapshot>(
+    `/organize-hub/manual-organize/jobs/${encodeURIComponent(jobId)}`,
+    SILENT,
+  )
+  return data
+}
+
+export async function cancelManualOrganizeJob(jobId: string) {
+  const { data } = await http.post<ManualOrganizeJobSnapshot>(
+    `/organize-hub/manual-organize/jobs/${encodeURIComponent(jobId)}/cancel`,
+    {},
+    SILENT,
+  )
+  return data
+}
+
+export async function fetchOrganizeBatches(limit = 30) {
+  const { data } = await http.get<{ items: OrganizeBatchItem[]; total: number }>('/organize-hub/manual-organize/batches', {
+    params: { limit },
+    ...SILENT,
+  })
+  return data
+}
+
+export async function rollbackOrganizeBatch(batchId: number) {
+  const { data } = await http.post<OrganizeBatchRollbackResult>(
+    `/organize-hub/manual-organize/batches/${batchId}/rollback`,
+    {},
+    { ...SILENT, timeout: 120000 },
+  )
+  return data
+}
+
+export async function runManualScrape(payload: ManualScrapePayload) {
+  const { data } = await http.post<ManualScrapeResult>('/organize-hub/manual-scrape', payload, {
     ...SILENT,
     timeout: 180000,
   })

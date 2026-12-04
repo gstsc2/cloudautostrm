@@ -11,6 +11,7 @@ defineProps<{
   etaSec?: number | null
   errorMessage?: string | null
   cancellable?: boolean
+  cancelLabel?: string
 }>()
 
 const emit = defineEmits<{
@@ -50,7 +51,7 @@ const emit = defineEmits<{
           class="rounded border border-border/60 bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-muted"
           @click="emit('cancel')"
         >
-          取消观察
+          {{ cancelLabel || '取消观察' }}
         </button>
       </div>
     </div>

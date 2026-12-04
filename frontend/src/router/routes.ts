@@ -113,7 +113,7 @@ export const appRoutes: RouteRecordRaw[] = [
       {
         // 库内重整独立页已并入「文件管理 → 批量重整」，旧书签自动跳转
         path: 'tools/library-repair',
-        redirect: (to) => ({ path: '/organize/files', query: { ...to.query, tab: 'repair' } }),
+        redirect: (to) => ({ path: '/organize/files', query: { ...to.query, tab: 'browse' } }),
       },
       {
         // v2.39.12: 媒体库与刮削已归入「系统设置 → 媒体库与刮削」，旧书签自动跳转

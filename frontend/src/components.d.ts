@@ -68,6 +68,7 @@ declare module 'vue' {
     MagicRegexSection: typeof import('./components/business/settings/system/MagicRegexSection.vue')['default']
     MagnetSubscriptionsTab: typeof import('./components/business/subscriptions/MagnetSubscriptionsTab.vue')['default']
     ManualOrganizeDrawer: typeof import('./components/business/organize/ManualOrganizeDrawer.vue')['default']
+    ManualScrapeDialog: typeof import('./components/business/organize/ManualScrapeDialog.vue')['default']
     MediaDiscover: typeof import('./components/business/drama/MediaDiscover.vue')['default']
     MediaLibrarySettingsSection: typeof import('./components/business/settings/system/MediaLibrarySettingsSection.vue')['default']
     MediaRefreshLogsDrawer: typeof import('./components/business/mediaTargets/MediaRefreshLogsDrawer.vue')['default']

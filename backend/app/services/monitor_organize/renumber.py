@@ -30,33 +30,57 @@ from app.services.monitor_organize import applier, episode_seq, identify
 
 logger = logging.getLogger(__name__)
 
-RENUMBER_STRATEGIES = ("sequential", "slot")
+RENUMBER_STRATEGIES = ("sequential", "slot", "date_seq")
 _RENUMBER_NAMESPACE = "variety_renumber"
 
-# 已带 SxxExx 的文件才参与重编（支持 1–6 位集号，兼容 Emby 槽位如 S01E0301 / S01E112601）
+# 已带 SxxExx 的文件可直接解析；未带 SxxExx 但命中综艺特征（日期/第N期/先导片/加更/彩蛋等）的散文件也纳入重编
 _SE_RE = re.compile(r"^(?P<prefix>.*?)[\s._-]*[Ss](?P<season>\d{1,2})[\s._-]*[Ee](?P<ep>\d{1,6})(?P<tail>.*?)(?P<ext>\.[A-Za-z0-9]{2,5})$")
 _PERIOD_CN_RE = re.compile(r"第\s*(\d{1,4})\s*期")
 _PERIOD_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[.\-_月](\d{1,2})(?:日)?(?!\d)")
+_SEASON_NUM_RE = re.compile(r"^(?:Season\s*|S)(\d{1,2})$", re.IGNORECASE)
+_YEAR_SUFFIX_RE = re.compile(r"[\s._-]*[\(\[（【](?:19|20)\d{2}[\)\]）】]\s*$")
 # 同一「期」内多版本的排序（与 v2.25.1 人工整库时的口径一致）：
-#   有上/下的期：上正片 → 上·沉浸 → 中正片 → 中·沉浸 → 下正片 → 下·沉浸 → 抢先/抢鲜 → 加更
-#   无上/下的期：正片 → 沉浸 → 抢先/抢鲜 → 加更 → 未删减 → 加长版
+#   有上/下的期：上正片 → 上·沉浸 → 中正片 → 中·沉浸 → 下正片 → 下·沉浸 → 抢先/抢鲜 → 加更 → 还有加更 → 超前彩蛋/彩蛋
+#   无上/下的期：正片 → 沉浸 → 抢先/抢鲜 → 加更 → 还有加更 → 超前彩蛋/彩蛋 → 未删减 → 加长版
 _RANK_WITH_PARTS = {
     ("上", ""): 0,
+    ("上", "先导片"): 0,
     ("上", "沉浸版"): 1,
     ("中", ""): 2,
+    ("中", "先导片"): 2,
     ("中", "沉浸版"): 3,
     ("下", ""): 4,
+    ("下", "先导片"): 4,
     ("下", "沉浸版"): 5,
     ("", "抢先版"): 6,
     ("", "抢鲜版"): 6,
     ("", "加更版"): 7,
+    ("", "加更"): 7,
+    ("", "还有加更版"): 8,
+    ("", "还有加更"): 8,
+    ("", "超前彩蛋版"): 9,
+    ("", "超前彩蛋"): 9,
+    ("", "彩蛋版"): 10,
+    ("", "彩蛋"): 10,
 }
-_RANK_NO_PARTS = {"": 0, "沉浸版": 1, "抢先版": 2, "抢鲜版": 2, "加更版": 3, "未删减": 4, "加长版": 5}
-_VARIANT_TOKENS = (
-    "抢先版", "抢鲜版", "加更版", "沉浸版", "纯享版", "会员版", "超前版",
-    "未删减", "加长版", "完整版", "导演剪辑版", "未播版", "舞台版",
-    "加料版", "惊喜版", "彩蛋版", "精简版", "花絮版", "先导片",
-)
+_RANK_NO_PARTS = {
+    "": 0,
+    "先导片": 0,
+    "沉浸版": 1,
+    "抢先版": 2,
+    "抢鲜版": 2,
+    "加更版": 3,
+    "加更": 3,
+    "还有加更版": 4,
+    "还有加更": 4,
+    "超前彩蛋版": 5,
+    "超前彩蛋": 5,
+    "彩蛋版": 6,
+    "彩蛋": 6,
+    "未删减": 7,
+    "加长版": 8,
+}
+_VARIANT_TOKENS = episode_seq.SHARED_VARIETY_VERSION_TAGS
 
 
 def _variant_rank(period_items: list[dict[str, Any]], item: dict[str, Any]) -> int:
@@ -70,10 +94,21 @@ def _variant_rank(period_items: list[dict[str, Any]], item: dict[str, Any]) -> i
             # 未覆盖的组合（如「上·抢鲜版」）排在该分段正片之后
             return {"上": 0, "中": 2, "下": 4}.get(item["part"], 6)
         # 同一期里的「整期」文件（无上/下）排在所有分段之后
-        return {("", ""): 6, ("", "沉浸版"): 7, ("", "抢先版"): 8, ("", "抢鲜版"): 8, ("", "加更版"): 9}.get(
-            (item["part"], item["variant"]), 9
-        )
-    return _RANK_NO_PARTS.get(item["variant"], 9)
+        return {
+            ("", ""): 6,
+            ("", "沉浸版"): 7,
+            ("", "抢先版"): 8,
+            ("", "抢鲜版"): 8,
+            ("", "加更版"): 9,
+            ("", "加更"): 9,
+            ("", "还有加更版"): 10,
+            ("", "还有加更"): 10,
+            ("", "超前彩蛋版"): 11,
+            ("", "超前彩蛋"): 11,
+            ("", "彩蛋版"): 12,
+            ("", "彩蛋"): 12,
+        }.get((item["part"], item["variant"]), 13)
+    return _RANK_NO_PARTS.get(item["variant"], 13)
 _VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".rmvb", ".webm", ".iso"}
 
 
@@ -142,6 +177,93 @@ def _derive_specials_dir(cur_dir: str) -> str:
     return applier.norm_join(clean, "Season 00")
 
 
+def _format_date_period(dp: int | None) -> str:
+    if not dp or dp <= 0:
+        return ""
+    if dp >= 10000:
+        y = dp // 10000
+        m = (dp % 10000) // 100
+        d = dp % 100
+        if 1900 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{m:02d}-{d:02d}"
+    m = dp // 100
+    d = dp % 100
+    if 1 <= m <= 12 and 1 <= d <= 31:
+        return f"{m:02d}-{d:02d}"
+    return ""
+
+
+def _infer_dir_title_and_season(cur_dir: str) -> tuple[str, int | None]:
+    """从当前目录路径推导作品名与季号（例如 `/影视/综艺/现在就出发 (2023)/Season 04` → `('现在就出发', 4)`）。"""
+    clean = str(cur_dir or "").replace("\\", "/").strip("/")
+    if not clean:
+        return "", None
+    segs = [s.strip() for s in clean.split("/") if s.strip()]
+    if not segs:
+        return "", None
+    season: int | None = None
+    leaf = segs[-1]
+    m_s = _SEASON_NUM_RE.match(leaf)
+    if m_s:
+        season = int(m_s.group(1))
+        work_seg = segs[-2] if len(segs) >= 2 else ""
+    elif leaf.lower() == "specials":
+        season = 0
+        work_seg = segs[-2] if len(segs) >= 2 else ""
+    else:
+        work_seg = leaf
+    title = _YEAR_SUFFIX_RE.sub("", work_seg).strip(" ._-")
+    if title and identify.is_structural_or_library_dir(title):
+        title = ""
+    return title, season
+
+
+def _build_raw_variety_tail(
+    name: str,
+    *,
+    date_period: int | None,
+    period_no: int | None,
+    part: str,
+    variant: str,
+) -> str:
+    """为未带 SxxExx 的原始综艺散文件构建简洁可读的尾缀（日期/期号/分段/版本/画质标签）。"""
+    from app.services.media_tags import extract_media_tags
+
+    tokens: list[str] = []
+    date_str = _format_date_period(date_period)
+    if date_str:
+        tokens.append(date_str)
+    if period_no is not None and period_no > 0:
+        tokens.append(f"第{period_no}期")
+    if variant:
+        tokens.append(variant)
+    if part:
+        tokens.append(part)
+    mtags = extract_media_tags(name).get("media_tags") or ""
+    if mtags:
+        for seg in str(mtags).split("."):
+            seg_c = seg.strip()
+            if seg_c and seg_c not in tokens:
+                tokens.append(seg_c)
+    return ("." + ".".join(tokens)) if tokens else ""
+
+
+def _date_seq_sort_key(item: dict[str, Any], period_items: list[dict[str, Any]]) -> tuple:
+    """按发布时间顺序排序（日期优先 → 期号 → 上/中/下与版本档位 → 原文件名）。"""
+    dp = item.get("date_period") or 0
+    # 8 位完整日期（20261001）与 4 位月日（1001）分别自然升序；无日期排最后
+    date_key = (0, dp) if dp >= 10000 else ((1, dp) if dp > 0 else (2, 0))
+    pno = item.get("period_no")
+    # 先导片（period_no==0）排第 1 期之前，无期号排在有期号之后
+    pno_key = pno if pno is not None else 999999
+    return (
+        date_key,
+        pno_key,
+        _variant_rank(period_items, item),
+        item["old"],
+    )
+
+
 def _plan_dir(
     files: list[dict[str, Any]],
     *,
@@ -149,12 +271,15 @@ def _plan_dir(
     extra_policy: str = "same_season",
     extra_keywords: list[str] | None = None,
     cur_dir: str = "",
+    title_override: str = "",
+    season_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """单个目录内的重编号计划。files: [{fid,name}]；返回 [{fid,old,new,changed,excluded,move_to_specials,target_dir,reason}]。
 
     strategy:
       - "sequential": 历史连续重编（S01E01..E0N）
       - "slot": Emby 综艺槽位重编（期号×100 + 档位偏移，如 S01E0301/0310/0330/0340，普通剧集保持原样）
+      - "date_seq": 按发布时间/期号顺序独立编集（SxxE01..E0N，不折叠上下/加更，原生兼容无 SxxExx 原始综艺散文件）
     extra_policy (Issue #4):
       - "same_season": 默认，加更/衍生留在同季
       - "season00": 将命中的加更/衍生版本单独归入同作品下的 `Season 00` 并编为 `S00E...`
@@ -168,6 +293,20 @@ def _plan_dir(
         in ("season 00", "season 0", "s00", "specials")
     )
     specials_dir = _derive_specials_dir(cur_dir) if cur_dir else ""
+    dir_title, dir_season = _infer_dir_title_and_season(cur_dir)
+    fallback_prefix = str(title_override or "").strip() or dir_title or "video"
+
+    # 第一遍：先统计目录内已有 SxxExx 文件的主季号，便于同目录散文件继承
+    existing_seasons: list[int] = []
+    for item in files:
+        m0 = _SE_RE.match(item["name"])
+        if m0:
+            existing_seasons.append(int(m0.group("season")))
+    dominant_season = (
+        int(season_override)
+        if season_override is not None and int(season_override) >= 0
+        else (dir_season if dir_season is not None else (max(set(existing_seasons), key=existing_seasons.count) if existing_seasons else 1))
+    )
 
     parsed: list[dict[str, Any]] = []
     for item in files:
@@ -175,31 +314,71 @@ def _plan_dir(
         ext = os.path.splitext(name)[1].lower()
         if ext not in _VIDEO_EXTS:
             continue
-        m = _SE_RE.match(name)
-        if not m:
-            continue
         vtags = identify.parse_variety_tags(name)
         variant_val = vtags["version_tag"] or _variant_of(name)
+        part_val = vtags["part"] or _part_of(name)
         is_extra_hit, matched_extra_kw = episode_seq.is_variety_extra_file(
             name,
             version_tag=variant_val,
             extra_keywords=eff_extra_kws,
         )
+        m = _SE_RE.match(name)
+        if m:
+            parsed.append(
+                {
+                    "fid": item["fid"],
+                    "old": name,
+                    "has_se": True,
+                    "season": int(season_override) if (season_override is not None and int(season_override) >= 0) else int(m.group("season")),
+                    "ep": int(m.group("ep")),
+                    "prefix": str(title_override or "").strip() or m.group("prefix").strip(" ._-") or fallback_prefix,
+                    "tail": m.group("tail"),
+                    "ext": m.group("ext"),
+                    "period": _period_of(name),
+                    "period_no": vtags["period_no"],
+                    "date_period": vtags["date_period"],
+                    "part": part_val,
+                    "variant": variant_val,
+                    "is_variety_tagged": bool(vtags["is_variety_tagged"] or is_extra_hit),
+                    "is_extra": bool(is_extra_hit),
+                    "extra_keyword": matched_extra_kw,
+                }
+            )
+            continue
+
+        # 未带 SxxExx 的原始综艺散文件（如 `2026-10-10 第1期上.mp4` / `2026-10-01 先导片上.mp4`）
+        has_variety_signal = bool(
+            vtags["is_variety_tagged"]
+            or is_extra_hit
+            or vtags["date_period"] is not None
+            or vtags["period_no"] is not None
+        )
+        if not has_variety_signal:
+            continue
+        raw_ext = os.path.splitext(name)[1]
+        raw_tail = _build_raw_variety_tail(
+            name,
+            date_period=vtags["date_period"],
+            period_no=vtags["period_no"],
+            part=part_val,
+            variant=variant_val,
+        )
         parsed.append(
             {
                 "fid": item["fid"],
                 "old": name,
-                "season": int(m.group("season")),
-                "ep": int(m.group("ep")),
-                "prefix": m.group("prefix").strip(" ._-") or "video",
-                "tail": m.group("tail"),
-                "ext": m.group("ext"),
+                "has_se": False,
+                "season": dominant_season,
+                "ep": 0,
+                "prefix": fallback_prefix,
+                "tail": raw_tail,
+                "ext": raw_ext,
                 "period": _period_of(name),
                 "period_no": vtags["period_no"],
                 "date_period": vtags["date_period"],
-                "part": vtags["part"] or _part_of(name),
+                "part": part_val,
                 "variant": variant_val,
-                "is_variety_tagged": bool(vtags["is_variety_tagged"] or is_extra_hit),
+                "is_variety_tagged": True,
                 "is_extra": bool(is_extra_hit),
                 "extra_keyword": matched_extra_kw,
             }
@@ -232,7 +411,10 @@ def _plan_dir(
     # 2) 处理 extra_policy == "season00"：统一编入 S00 并归入同作品下 Season 00
     if specials_group:
         used_s00_slots: set[int] = set()
-        ordered_sp = sorted(specials_group, key=lambda x: (x["period"], x["ep"], x["old"]))
+        if strategy == "date_seq":
+            ordered_sp = sorted(specials_group, key=lambda x: _date_seq_sort_key(x, specials_group))
+        else:
+            ordered_sp = sorted(specials_group, key=lambda x: (x["period"], x["ep"], x["old"]))
         for idx_sp, item in enumerate(ordered_sp, start=1):
             if strategy == "slot":
                 pno = item["period_no"]
@@ -272,9 +454,35 @@ def _plan_dir(
         by_season.setdefault(item["season"], []).append(item)
 
     for season, group in by_season.items():
+        if strategy == "date_seq":
+            by_period_d: dict[Any, list[dict[str, Any]]] = {}
+            for item in group:
+                pkey = item["period_no"] if item["period_no"] is not None else item["date_period"]
+                by_period_d.setdefault(pkey, []).append(item)
+            ordered_d = sorted(
+                group,
+                key=lambda x: _date_seq_sort_key(
+                    x,
+                    by_period_d.get(x["period_no"] if x["period_no"] is not None else x["date_period"], [x]),
+                ),
+            )
+            pad_w = 3 if len(ordered_d) >= 100 else 2
+            for idx, item in enumerate(ordered_d, start=1):
+                new_name = f"{item['prefix']}.S{season:02d}E{idx:0{pad_w}d}{item['tail']}{item['ext']}"
+                plan.append(
+                    {
+                        "fid": item["fid"],
+                        "old": item["old"],
+                        "new": new_name,
+                        "changed": new_name != item["old"],
+                        "reason": "按发布时间顺序独立编集",
+                    }
+                )
+            continue
+
         if strategy == "slot":
             used_slots: set[int] = set()
-            ordered = sorted(group, key=lambda x: (x["period"], x["ep"], x["old"]))
+            ordered = sorted(group, key=lambda x: _date_seq_sort_key(x, group))
             for item in ordered:
                 if not item["is_variety_tagged"]:
                     plan.append(
@@ -323,21 +531,22 @@ def _plan_dir(
                 )
             continue
 
-        if len(group) < 2:
+        if len(group) < 2 and all(x.get("has_se") for x in group):
             for item in group:
                 plan.append({"fid": item["fid"], "old": item["old"], "new": item["old"], "changed": False, "reason": "同季只有一个文件，跳过"})
             continue
         by_period: dict[Any, list[dict[str, Any]]] = {}
         for item in group:
             by_period.setdefault(item["period"], []).append(item)
-        # 文件名里已无「期号」时（多半是之前已重编过一次），按现有集号排 = 幂等，
+        # 文件名里已无「期号」且全带 SxxExx 时（多半是之前已重编过一次），按现有集号排 = 幂等，
         # 否则会把已规整的库再洗一遍（v2.25.3 自测踩到）。
-        has_period = any(x["period"] for x in group)
+        has_period = any(x["period"] or x.get("date_period") or not x.get("has_se") for x in group)
         if has_period:
             ordered = sorted(
                 group,
                 key=lambda x: (
                     x["period"],
+                    x.get("date_period") or 0,
                     _variant_rank(by_period.get(x["period"], [x]), x),
                     x["old"],
                 ),
@@ -369,6 +578,8 @@ def renumber_variety(
     strategy: str = "sequential",
     extra_policy: str = "same_season",
     extra_keywords: list[str] | None = None,
+    title_override: str = "",
+    season_override: int | None = None,
     max_depth: int = 5,
     max_dirs: int = 200,
     stop_after: int = 0,
@@ -476,6 +687,8 @@ def renumber_variety(
             extra_policy=eff_extra_policy,
             extra_keywords=eff_extra_kws,
             cur_dir=path,
+            title_override=str(title_override or "").strip(),
+            season_override=season_override,
         )
         for row in plan:
             if row.get("excluded"):
@@ -768,6 +981,8 @@ def submit_renumber_job(
     strategy: str = "slot",
     extra_policy: str = "same_season",
     extra_keywords: list[str] | None = None,
+    title_override: str = "",
+    season_override: int | None = None,
     max_depth: int = 5,
     max_dirs: int = 200,
     stop_after: int = 0,
@@ -833,6 +1048,8 @@ def submit_renumber_job(
                     strategy=strat,
                     extra_policy=raw_ep,
                     extra_keywords=eff_extra_kws,
+                    title_override=str(title_override or "").strip(),
+                    season_override=season_override,
                     max_depth=int(max_depth),
                     max_dirs=int(max_dirs),
                     stop_after=int(stop_after),

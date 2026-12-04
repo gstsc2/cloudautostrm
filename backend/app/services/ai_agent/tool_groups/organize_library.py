@@ -122,6 +122,8 @@ def _tool_preview_library_repair(db: Session, _current: CurrentUser, args: dict[
         use_tmdb=bool(args.get("use_tmdb", True)),
         ai_enabled=bool(args.get("ai_enabled", True)),
         include_variety=bool(args.get("include_variety", False)),
+        variety_mode=str(args.get("variety_mode") or "").strip() or None,
+        variety_extra_policy=str(args.get("variety_extra_policy") or "").strip() or None,
         ignore_path_prior=bool(args.get("ignore_path_prior", False)),
         do_rename=bool(args.get("do_rename", True)),
         do_move=bool(args.get("do_move", True)),
@@ -190,7 +192,7 @@ def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dic
     from app.services.monitor_organize.renumber import renumber_variety
 
     strategy = str(args.get("strategy") or "slot").strip().lower()
-    if strategy not in ("slot", "sequential"):
+    if strategy not in ("slot", "sequential", "date_seq"):
         strategy = "slot"
     extra_policy = str(args.get("extra_policy") or "same_season").strip().lower()
     if extra_policy not in ("same_season", "season00", "exclude"):
@@ -200,6 +202,7 @@ def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dic
         extra_keywords = [seg.strip() for seg in extra_keywords.replace("，", ",").split(",") if seg.strip()]
     elif not isinstance(extra_keywords, list):
         extra_keywords = None
+    season_ov = args.get("season_override")
     res = renumber_variety(
         db,
         root=str(args.get("root") or "/媒体库"),
@@ -208,6 +211,8 @@ def _tool_renumber_variety_library(db: Session, _current: CurrentUser, args: dic
         strategy=strategy,
         extra_policy=extra_policy,
         extra_keywords=extra_keywords,
+        title_override=str(args.get("title_override") or "").strip(),
+        season_override=(int(season_ov) if season_ov is not None and str(season_ov).strip() != "" else None),
     )
     return {"ok": bool(res.get("ok")), "status": res.get("status"), "result": res}
 
@@ -325,10 +330,21 @@ def build_tool_specs() -> list[AgentToolSpec]:
                             "root": {"type": "string", "default": "/媒体库", "description": "媒体库根目录"},
                             "scope": {"type": "string", "description": "可选子目录范围，如 /媒体库/电视剧/韩剧"},
                             "account_name": {"type": "string", "description": "网盘账号名，如 夸克 / 电信网盘"},
-                            "include_variety": {"type": "boolean", "default": False, "description": "是否包含综艺目录"},
+                            "include_variety": {"type": "boolean", "default": False, "description": "是否包含综艺目录（开启并同时 do_rename=true 时支持按发布时间顺序或槽位独立重命名，不折叠上下/加更）"},
+                            "variety_mode": {
+                                "type": "string",
+                                "enum": ["auto", "date_seq", "slot", "keep_name"],
+                                "default": "auto",
+                                "description": "综艺改名模式：date_seq=按发布时间与期号顺序独立编集（SxxE01..E0N 保留日期/期号/分段/加更标签，推荐），slot=Emby 槽位编号，keep_name=仅移目录保留原文件名",
+                            },
+                            "variety_extra_policy": {
+                                "type": "string",
+                                "enum": ["same_season", "season00", "exclude"],
+                                "description": "综艺先导片/加更/还有加更/超前彩蛋去向：same_season=同季顺序保留，season00=单独归入 Season 00，exclude=跳过不改名",
+                            },
                             "do_rename": {"type": "boolean", "default": True, "description": "是否执行规范重命名"},
                             "do_move": {"type": "boolean", "default": True, "description": "是否执行移动位置"},
-                            "target_dir": {"type": "string", "description": "可选自定义移动目标目录（留空则按标准媒体库目录归档）"},
+                            "target_dir": {"type": "string", "description": "可选自定义移动目标目录（开启 do_rename 且为剧集/综艺时会自动补全 Season XX 子目录）"},
                             "do_scrape": {"type": "boolean", "default": False, "description": "是否在执行阶段对该目录触发定向重刮削（NFO+海报）"},
                             "scrape_overwrite": {"type": "boolean", "default": True, "description": "定向重刮削时是否覆盖已有 NFO/海报"},
                             "max_items": {"type": "integer", "default": 100, "description": "最大扫描文件数"},
@@ -371,7 +387,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category="organize",
                     category_label="整理与刮削",
                     label="综艺存量库一键重编号",
-                    description="按综艺期号/版本对存量剧集重新编号（默认 strategy='slot' 生成 Emby 稳定槽位 S01E0301/0310/0330/0340，也可传 'sequential' 连续重编），并支持 extra_policy 把加更/衍生版归入 Season 00 或排除跳过。dry_run=true 为只读预览，dry_run=false 为真实网盘改名/移动。",
+                    description="按综艺发布时间/期号/版本对存量综艺重新编号（原生支持已有 SxxExx 或未带 SxxExx 的原始日期/期号散文件；支持 date_seq=按发布时间顺序独立编集、slot=Emby 槽位编号、sequential=历史连续重编），并支持 extra_policy 把加更/先导片/彩蛋归入 Season 00 或排除跳过。dry_run=true 为只读预览，dry_run=false 为真实网盘改名/移动。",
                     default_risk="medium",
                     required_permission=TASK_WRITE,
                     parameters={
@@ -379,18 +395,20 @@ def build_tool_specs() -> list[AgentToolSpec]:
                         "properties": {
                             "root": {"type": "string", "default": "/媒体库", "description": "待重编号目录"},
                             "account_name": {"type": "string", "description": "可选网盘账号名"},
-                            "strategy": {"type": "string", "enum": ["slot", "sequential"], "default": "slot", "description": "重编策略：slot=Emby 槽位编号（推荐），sequential=连续编号"},
+                            "strategy": {"type": "string", "enum": ["date_seq", "slot", "sequential"], "default": "slot", "description": "重编策略：date_seq=按发布时间顺序独立编集（兼容原始日期/期号散文件），slot=Emby 槽位编号，sequential=连续编号"},
                             "extra_policy": {
                                 "type": "string",
                                 "enum": ["same_season", "season00", "exclude"],
                                 "default": "same_season",
-                                "description": "加更/花絮/衍生版处理策略：same_season=同季保留，season00=归入 Season 00 特别篇，exclude=排除跳过不改名",
+                                "description": "加更/还有加更/先导片/超前彩蛋处理策略：same_season=同季保留，season00=归入 Season 00 特别篇，exclude=排除跳过不改名",
                             },
                             "extra_keywords": {
                                 "type": "array",
                                 "items": {"type": "string"},
                                 "description": "可选自定义加更/衍生版识别关键词（追加到内置词表）",
                             },
+                            "title_override": {"type": "string", "description": "可选指定作品名（用于无 SxxExx 的原始综艺散文件，留空自动从目录名提取）"},
+                            "season_override": {"type": "integer", "description": "可选指定季号（如 4 表示 S04；用于根目录不含 Season XX 的原始散文件）"},
                             "dry_run": {"type": "boolean", "default": True, "description": "true=只读预览，false=真实重命名/移动"},
                         },
                     },

@@ -1557,9 +1557,11 @@ class RenumberIn(BaseModel):
     root: str = Field(min_length=1, max_length=2000)
     account_name: str | None = Field(default=None, max_length=128)
     dry_run: bool = True
-    strategy: Literal["sequential", "slot"] = "sequential"
+    strategy: Literal["sequential", "slot", "date_seq"] = "sequential"
     extra_policy: Literal["same_season", "season00", "exclude"] = "same_season"
     extra_keywords: list[str] | None = None
+    title_override: str | None = Field(default=None, max_length=128)
+    season_override: int | None = Field(default=None, ge=0, le=99)
     max_depth: int = Field(default=5, ge=1, le=8)
     max_dirs: int = Field(default=200, ge=1, le=2000)
     # 只处理前 N 个改动就停（0=不限），便于小步试跑
@@ -1613,6 +1615,8 @@ def renumber_library(
             strategy=str(payload.strategy or "sequential"),
             extra_policy=str(payload.extra_policy or "same_season"),
             extra_keywords=payload.extra_keywords,
+            title_override=str(payload.title_override or "").strip(),
+            season_override=payload.season_override,
             max_depth=int(payload.max_depth),
             max_dirs=int(payload.max_dirs),
             stop_after=int(payload.stop_after),
@@ -1648,6 +1652,8 @@ def renumber_library(
             strategy=str(payload.strategy or "sequential"),
             extra_policy=str(payload.extra_policy or "same_season"),
             extra_keywords=payload.extra_keywords,
+            title_override=str(payload.title_override or "").strip(),
+            season_override=payload.season_override,
             max_depth=int(payload.max_depth),
             max_dirs=int(payload.max_dirs),
             stop_after=int(payload.stop_after),

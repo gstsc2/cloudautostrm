@@ -18,6 +18,7 @@ import logging
 import os
 import posixpath
 import random
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -573,6 +574,183 @@ def _resolve_preview_scope(root_norm: str, scope: str | None) -> tuple[str, str]
     return scan_root, rel
 
 
+_VARIETY_REPAIR_MODES = ("auto", "date_seq", "per_file", "slot", "keep_name")
+_SEASON_DIR_LEAF_RE = re.compile(r"^(?:Season\s*\d{1,2}|S\d{1,2}|Specials)$", re.IGNORECASE)
+
+
+def _normalize_variety_repair_mode(raw: str | None) -> str:
+    val = str(raw or "auto").strip().lower()
+    return val if val in _VARIETY_REPAIR_MODES else "auto"
+
+
+def _dedup_category_against_root(root_norm: str, category: str) -> str:
+    """当 root_norm 已经包含分类目录尾段（例如 root=/影视/综艺 且 category=电视剧/综艺）时，去重避免 `/影视/综艺/电视剧/综艺/` 套娃。"""
+    cat_clean = str(category or "").strip().strip("/")
+    if not cat_clean:
+        return ""
+    root_segs = [s.strip().lower() for s in str(root_norm or "").strip("/").split("/") if s.strip()]
+    cat_segs = [s.strip().lower() for s in cat_clean.split("/") if s.strip()]
+    if not root_segs or not cat_segs:
+        return cat_clean
+    # 1) root 尾部完整匹配 category（如 root=/媒体库/电视剧/综艺, category=电视剧/综艺）
+    if len(root_segs) >= len(cat_segs) and root_segs[-len(cat_segs) :] == cat_segs:
+        return ""
+    # 2) root 尾段已等于 category 尾段（如 root=/影视/综艺, category=电视剧/综艺）
+    if root_segs[-1] == cat_segs[-1]:
+        return ""
+    # 3) root 尾段等于 category 首段（如 root=/影视/电视剧, category=电视剧/综艺 -> 仅保留 综艺）
+    if len(cat_segs) > 1 and root_segs[-1] == cat_segs[0]:
+        return "/".join(cat_clean.split("/")[1:])
+    return cat_clean
+
+
+def _resolve_custom_target_dir(
+    target_dir_norm: str,
+    *,
+    media_type: str,
+    season_folder: str,
+    do_rename: bool,
+) -> str:
+    """自定义 target_dir 归档：开启规范重命名且为剧集/综艺时自动补全 Season XX 子目录（若 target_dir 末尾尚非季目录）。"""
+    if not do_rename or media_type != "tv" or not season_folder:
+        return target_dir_norm
+    leaf = str(target_dir_norm or "").rstrip("/").rsplit("/", 1)[-1]
+    if _SEASON_DIR_LEAF_RE.match(leaf):
+        if season_folder.lower() in ("season 00", "season 0", "s00", "specials") and leaf.lower() not in (
+            "season 00",
+            "season 0",
+            "s00",
+            "specials",
+        ):
+            parent = target_dir_norm.rstrip("/").rsplit("/", 1)[0] or "/"
+            return applier.norm_join(parent, season_folder)
+        return target_dir_norm
+    return applier.norm_join(target_dir_norm, season_folder)
+
+
+def _plan_variety_group_renames(
+    members: list[dict[str, Any]],
+    *,
+    title: str,
+    variety_mode: str,
+    extra_policy: str,
+    extra_keywords: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """为库内重整的单个综艺作品组生成稳定、不冲突、按发布时间或槽位排序的逐文件改名计划。
+
+    返回 `{src_fid: {"season": int, "file_name": str, "excluded": bool, "reason": str}}`。
+    """
+    from app.services.monitor_organize import episode_seq, renumber as variety_renumber
+
+    eff_extra_policy = episode_seq.normalize_variety_extra_policy(extra_policy)
+    eff_extra_kws = episode_seq.normalize_variety_extra_keywords(extra_keywords)
+    safe_title = naming.sanitize_name(title) or "video"
+
+    # 推导本组主季号（排除 0 / None，避免先导片被 TMDB 错配到 S00E131）
+    pos_seasons = [int(m["season"]) for m in members if isinstance(m.get("season"), int) and int(m["season"]) > 0]
+    main_season = max(set(pos_seasons), key=pos_seasons.count) if pos_seasons else 1
+
+    entries: list[dict[str, Any]] = []
+    out: dict[str, dict[str, Any]] = {}
+    for m in members:
+        f = m["file"]
+        fid = str(f["fid"])
+        name = str(f["name"])
+        ext = os.path.splitext(name)[1] or ".mkv"
+        vtags = identify.parse_variety_tags(name)
+        variant_val = vtags["version_tag"] or variety_renumber._variant_of(name)
+        part_val = vtags["part"] or variety_renumber._part_of(name)
+        is_extra_hit, matched_kw = episode_seq.is_variety_extra_file(
+            name,
+            version_tag=variant_val,
+            extra_keywords=eff_extra_kws,
+        )
+        if is_extra_hit and eff_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
+            out[fid] = {
+                "season": main_season,
+                "file_name": name,
+                "excluded": True,
+                "reason": f"按加更/衍生策略排除跳过（命中：{matched_kw}）",
+            }
+            continue
+        raw_season = m.get("season")
+        if is_extra_hit and eff_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_SEASON00:
+            eff_season = 0
+        elif isinstance(raw_season, int) and raw_season > 0:
+            eff_season = raw_season
+        else:
+            # 先导片/未标季文件在 same_season 模式下统一归入本组主季，避免落成异常 S00E131
+            eff_season = main_season
+
+        tail = variety_renumber._build_raw_variety_tail(
+            name,
+            date_period=vtags["date_period"],
+            period_no=vtags["period_no"],
+            part=part_val,
+            variant=variant_val,
+        )
+        entries.append(
+            {
+                "fid": fid,
+                "old": name,
+                "ext": ext,
+                "season": eff_season,
+                "period": variety_renumber._period_of(name),
+                "period_no": vtags["period_no"],
+                "date_period": vtags["date_period"],
+                "part": part_val,
+                "variant": variant_val,
+                "tail": tail,
+                "is_extra": bool(is_extra_hit),
+                "extra_keyword": matched_kw,
+            }
+        )
+
+    by_season: dict[int, list[dict[str, Any]]] = {}
+    for e in entries:
+        by_season.setdefault(int(e["season"]), []).append(e)
+
+    for season_val, group in by_season.items():
+        by_period: dict[Any, list[dict[str, Any]]] = {}
+        for item in group:
+            pkey = item["period_no"] if item["period_no"] is not None else item["date_period"]
+            by_period.setdefault(pkey, []).append(item)
+        ordered = sorted(
+            group,
+            key=lambda x: variety_renumber._date_seq_sort_key(
+                x,
+                by_period.get(x["period_no"] if x["period_no"] is not None else x["date_period"], [x]),
+            ),
+        )
+        if variety_mode == "slot":
+            used_slots: set[int] = set()
+            for idx, item in enumerate(ordered, start=1):
+                slot = episode_seq.compute_variety_slot_episode(
+                    period_no=item["period_no"],
+                    date_period=item["date_period"],
+                    part=item["part"],
+                    version_tag=item["variant"],
+                )
+                if slot is None:
+                    slot = idx
+                while slot in used_slots:
+                    slot += 1
+                used_slots.add(slot)
+                fname = naming.truncate_filename_utf8(f"{safe_title}.S{season_val:02d}E{slot:04d}{item['tail']}{item['ext']}")
+                note = "综艺槽位重命名" + (f"（归入 Season 00：{item['extra_keyword']}）" if season_val == 0 and item["is_extra"] else "")
+                out[item["fid"]] = {"season": season_val, "file_name": fname, "excluded": False, "reason": note}
+        else:
+            # date_seq / per_file：按发布时间与期号顺序独立编集 E01..E0N，不折叠上下/加更
+            pad_w = 3 if len(ordered) >= 100 else 2
+            for idx, item in enumerate(ordered, start=1):
+                fname = naming.truncate_filename_utf8(
+                    f"{safe_title}.S{season_val:02d}E{idx:0{pad_w}d}{item['tail']}{item['ext']}"
+                )
+                note = "按发布时间顺序独立编集" + (f"（归入 Season 00：{item['extra_keyword']}）" if season_val == 0 and item["is_extra"] else "")
+                out[item["fid"]] = {"season": season_val, "file_name": fname, "excluded": False, "reason": note}
+    return out
+
+
 def preview_library_repair(
     db: Session,
     *,
@@ -585,6 +763,8 @@ def preview_library_repair(
     use_tmdb: bool = True,
     ai_enabled: bool = True,
     include_variety: bool = False,
+    variety_mode: str | None = None,
+    variety_extra_policy: str | None = None,
     ignore_path_prior: bool = False,
     do_rename: bool = True,
     do_move: bool = True,
@@ -642,6 +822,8 @@ def preview_library_repair(
             use_tmdb=use_tmdb,
             ai_enabled=ai_enabled,
             include_variety=include_variety,
+            variety_mode=variety_mode,
+            variety_extra_policy=variety_extra_policy,
             ignore_path_prior=ignore_path_prior,
             do_rename=bool(do_rename),
             do_move=bool(do_move),
@@ -670,6 +852,8 @@ def _preview_library_repair_impl(
     use_tmdb: bool,
     ai_enabled: bool,
     include_variety: bool,
+    variety_mode: str | None = None,
+    variety_extra_policy: str | None = None,
     ignore_path_prior: bool = False,
     do_rename: bool = True,
     do_move: bool = True,
@@ -988,6 +1172,22 @@ def _preview_library_repair_impl(
     item_batch_map: dict[int, dict[str, int]] = {}
     existing_paths: dict[str, tuple[str, int]] = {f["full_path"]: (f["fid"], int(f["size"] or 0)) for f in files}
 
+    # 读取全局综艺集号与加更策略（支持本次预览显式覆写）
+    from app.services import system_settings as sys_settings
+
+    raw_vmode = _normalize_variety_repair_mode(variety_mode)
+    if raw_vmode == "auto":
+        global_vmode = sys_settings.get_variety_episode_mode(db)
+        eff_variety_mode = "slot" if global_vmode == "slot" else "date_seq"
+    else:
+        eff_variety_mode = raw_vmode
+
+    default_extra_policy, eff_variety_extra_kws = sys_settings.get_variety_extra_config(db)
+    if variety_extra_policy is not None and str(variety_extra_policy).strip():
+        eff_variety_extra_policy = str(variety_extra_policy).strip().lower()
+    else:
+        eff_variety_extra_policy = default_extra_policy
+
     for (mt, gkey), members in group_buckets.items():
         def _rank(r: dict[str, Any]) -> tuple:
             valid = 1 if (r["title"] and not identify._is_residue_title(r["title"])) else 0
@@ -1001,6 +1201,7 @@ def _preview_library_repair_impl(
         a_year = anchor["year"]
         a_tmdb_id = anchor["tmdb_id"]
         a_cat = anchor["category_dir"]
+        deduped_cat = _dedup_category_against_root(root_norm, a_cat)
         source_dirs: set[str] = set()
         batch_files: list[dict[str, Any]] = []
         batch_stats = {"same": 0, "rename_only": 0, "move": 0, "merge": 0, "scrape_only": 0, "conflict": 0, "needs_confirm": 0}
@@ -1009,6 +1210,25 @@ def _preview_library_repair_impl(
         # 判断是否多源目录合并
         distinct_work_dirs = {posixpath.dirname(m["file"]["full_path"]) for m in members}
         is_multi_dir = len(distinct_work_dirs) > 1
+
+        # 综艺作品组且开启了 include_variety + do_rename 且未选 keep_name 时，预计算全组无冲突改名表
+        variety_rename_map: dict[str, dict[str, Any]] = {}
+        group_has_variety = any(bool(m.get("is_variety")) for m in members)
+        if (
+            group_has_variety
+            and include_variety
+            and do_rename
+            and eff_variety_mode != "keep_name"
+            and a_title
+            and not identify._is_residue_title(a_title)
+        ):
+            variety_rename_map = _plan_variety_group_renames(
+                members,
+                title=a_title,
+                variety_mode=eff_variety_mode,
+                extra_policy=eff_variety_extra_policy,
+                extra_keywords=eff_variety_extra_kws,
+            )
 
         for m in members:
             f = m["file"]
@@ -1020,6 +1240,7 @@ def _preview_library_repair_impl(
             effective_year = a_year or m["year"]
             item_reason = m["reason"]
             is_variety_row = bool(m.get("is_variety"))
+            vplan = variety_rename_map.get(str(f["fid"]))
 
             # R2-64: 默认排除综艺分类，仅在显式 include_variety=True 时纳入重整计划
             if is_variety_row and not include_variety:
@@ -1027,17 +1248,22 @@ def _preview_library_repair_impl(
                 action = "same"
                 dst_path = src_path
                 item_reason = (item_reason + "；" if item_reason else "") + "综艺分类默认跳过（如需整理请显式开启 include_variety=true）"
+            elif vplan and vplan.get("excluded"):
+                action = "same"
+                dst_path = src_path
+                item_reason = (item_reason + "；" if item_reason else "") + str(vplan.get("reason") or "按加更/衍生策略排除跳过")
             else:
+                eff_season_for_plan = vplan["season"] if vplan is not None else m["season"]
                 plan = None
                 if effective_title and not identify._is_residue_title(effective_title):
                     plan = naming.build_name_plan(
                         media_type=mt,
                         title=effective_title,
                         year=effective_year,
-                        season=m["season"],
+                        season=eff_season_for_plan,
                         episode=m["episode"],
                         ext=ext,
-                        category=a_cat,
+                        category=deduped_cat,
                         tmdb_id=a_tmdb_id,
                         templates=templates,
                         suffix_tags=m.get("suffix_tags") or (),
@@ -1052,13 +1278,22 @@ def _preview_library_repair_impl(
                         # 仅原地改名（不移动目录位置）
                         dst_dir = src_dir
                     elif target_dir_norm:
-                        # 移动到用户指定的自定义目标目录
-                        dst_dir = target_dir_norm
+                        # 移动到用户指定的自定义目标目录（开启规范重命名且为剧集/综艺时自动补全 Season XX）
+                        candidate_dst = _resolve_custom_target_dir(
+                            target_dir_norm,
+                            media_type=mt,
+                            season_folder=plan.season_folder,
+                            do_rename=do_rename,
+                        )
+                        if _is_within_root(candidate_dst, target_dir_norm) or _is_within_root(candidate_dst, root_norm):
+                            dst_dir = candidate_dst
+                        else:
+                            dst_dir = target_dir_norm
                     else:
                         rel_dir = "/".join(
                             naming.derive_dir_parts(
                                 layout="auto",
-                                category=a_cat,
+                                category=deduped_cat,
                                 folder_name=plan.folder_name,
                                 season_folder=plan.season_folder,
                                 source_parent_rel=m["parent_rel_from_root"],
@@ -1066,8 +1301,19 @@ def _preview_library_repair_impl(
                         )
                         dst_dir = applier.norm_join(root_norm, rel_dir)
                     target_dir_sample = dst_dir
-                    # R2-64: 显式纳入综艺或用户关闭「重新命名」时，保留原文件名
-                    planned_file_name = f["name"] if (is_variety_row or not do_rename) else plan.file_name
+                    if not do_rename:
+                        planned_file_name = f["name"]
+                    elif is_variety_row:
+                        if vplan is not None:
+                            planned_file_name = str(vplan["file_name"])
+                            if vplan.get("reason"):
+                                item_reason = (item_reason + "；" if item_reason else "") + str(vplan["reason"])
+                        elif eff_variety_mode == "keep_name":
+                            planned_file_name = f["name"]
+                        else:
+                            planned_file_name = plan.file_name
+                    else:
+                        planned_file_name = plan.file_name
                     dst_path = applier.norm_join(dst_dir, planned_file_name)
                     dst_in_allowed = _is_within_root(dst_path, root_norm) or (
                         bool(target_dir_norm) and _is_within_root(dst_path, str(target_dir_norm))
@@ -1781,6 +2027,8 @@ def submit_library_repair_preview_job(
     use_tmdb: bool = True,
     ai_enabled: bool = True,
     include_variety: bool = False,
+    variety_mode: str | None = None,
+    variety_extra_policy: str | None = None,
     ignore_path_prior: bool = False,
     do_rename: bool = True,
     do_move: bool = True,
@@ -1861,6 +2109,8 @@ def submit_library_repair_preview_job(
                     use_tmdb=use_tmdb,
                     ai_enabled=ai_enabled,
                     include_variety=include_variety,
+                    variety_mode=variety_mode,
+                    variety_extra_policy=variety_extra_policy,
                     ignore_path_prior=ignore_path_prior,
                     do_rename=do_rename,
                     do_move=do_move,

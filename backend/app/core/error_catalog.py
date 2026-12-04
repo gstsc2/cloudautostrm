@@ -105,6 +105,26 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "该记录可能已被删除或刷新，请刷新整理记录列表后重试。",
         retryable=False,
     ),
+    "ORGANIZE_BATCH_NOT_FOUND": _entry(
+        "未找到指定的整理批次",
+        "请刷新整理历史列表后重试。",
+        retryable=False,
+    ),
+    "ALREADY_ROLLED_BACK": _entry(
+        "该整理批次已执行过回滚",
+        "同一批次仅支持回滚一次，避免重复移动导致文件错位。",
+        retryable=False,
+    ),
+    "NOTHING_TO_ROLLBACK": _entry(
+        "该整理批次没有可回滚的文件变更记录",
+        "可能该批次文件全部被跳过或失败，未发生实际移动/改名。",
+        retryable=False,
+    ),
+    "MANUAL_ORGANIZE_JOB_NOT_FOUND": _entry(
+        "未找到指定的手动整理后台任务",
+        "该任务可能已完成并从内存队列中清理，请查看整理历史列表。",
+        retryable=False,
+    ),
     "FILE_MANAGER_SOURCE_NOT_FOUND": _entry(
         "未找到指定的存储源",
         "请确认网盘账号仍处于启用状态，或本地目录已配置在授权目录列表中。",
@@ -784,7 +804,7 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     ),
     "SYNC_BACKEND_UNAVAILABLE": _entry(
         "当前同步任务的目标网盘暂不支持纯 Python 原生跨盘写入（内置 Go dl302 已移除）",
-        "纯 Python 原生跨盘同步当前支持目标为天翼云盘（cloud189）与 115 网盘（115）；其余网盘请改用同盘整理或转存任务。",
+        "纯 Python 原生跨盘同步当前支持目标为天翼云盘（cloud189）、115 网盘（115）与移动云盘（cloud139）；其余网盘或本地↔网盘请改用 OpenList 或同盘整理/转存任务。",
         retryable=False,
     ),
     "NATIVE_SOURCE_ROW_DETACHED": _entry(

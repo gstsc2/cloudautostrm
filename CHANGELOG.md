@@ -5,6 +5,27 @@
 
 ---
 
+## [v2.41.1] - 2026-12-04（MP v2 风格文件夹一键整理与手动刮削 + 手动整理可视化选目录/模板与综艺覆写 + 文件管理精简 2 Tab 与云盘/本地双端回滚进度条 + 综艺重整/重编 4 项修复 + 通知模板手机端修复 + 4 项审计 Minor 闭环，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `445` 路由；`swallow_baseline.json` 保持 `174/174` 新增 `0`）。
+>
+> **一、MP v2 风格「目录浏览与整理」全面升级 + 文件管理精简 2 Tab（云盘 + 本地双端统一）**：
+> 1. **手动整理 · 目标根目录可视化选择 + 本次命名模板/综艺覆写**：新增 [manual_organize_ops.py](./backend/app/services/manual_organize_ops.py) 与 `GET /api/organize-hub/manual-organize/options`，[ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 升级「目的路径」为 **自动（原地）+ 已配置目标库下拉速选 + 内嵌零风控可视化目录树选择器 + 手动微调**；支持按次覆写输出命名模板（`跟随全局` / `标准简洁` / `MP 自动多版本` / `$魔法正则` / `临时自定义`）、综艺编集模式（`date_seq` 按发布时间顺序 / `slot` Emby 槽位 / `keep_name` 仅移目录保留原名 + 加更/先导去向）、`最小文件大小 (MB)`、`按类型分类`、`按类别自动分类（自动去套娃）` 与 `整理后自动刮削`；
+> 2. **文件夹一键「整理」+ 一键「手动刮削」**：[FileManagerPage.vue](./frontend/src/pages/FileManagerPage.vue) 放开文件夹行与底部多选栏的 `整理` / `刮削` 操作；文件夹整理自动递归收集目录内视频（云盘优先读 `lsdir_cache` 零风控 + 有界回退，本地安全 `os.walk`）；新增 [ManualScrapeDialog.vue](./frontend/src/components/business/organize/ManualScrapeDialog.vue) 与 `POST /api/organize-hub/manual-scrape`，支持选类型、搜 TMDB 强绑定与覆盖开关，一键刮削云盘 STRM / 本地 STRM / 本地实盘视频文件夹；
+> 3. **文件管理顶栏减法（3 Tab → 2 Tab）+ 云盘/本地双端异步进度与回滚**：移除独立的 `批量重整 / 综艺重编` 顶部大 Tab（收敛为 `目录浏览与整理` | `整理冗余区`，旧路由 `/library-repair` 与 `?tab=repair` 平滑落回 `目录浏览与整理`，后端 `/api/library-repair/*` 与 AI 工具保持 100% 兼容）；新增 `/api/organize-hub/manual-organize/state|jobs/{id}|cancel|batches|{id}/rollback`，大目录整理自动切入顶部 `LongJobProgressBar` 支持实时进度与「安全停止」（云盘 + 本地双端支持），右上角新增轻量 `整理历史 / 回滚` 抽屉支持云盘、本地及旧版 `library_repair` 批次一键回滚与防重回滚。
+>
+> **二、综艺「库内重整」与「存量综艺重编号」4 项实机痛点修复**：
+> - [library_repair/service.py](./backend/app/services/library_repair/service.py) 解除 `include_variety + do_rename` 禁改名限制，新增 `date_seq` / `slot` / `keep_name` 与先导片防 `S00E131` 异常归季；`_dedup_category_against_root` 消除 `/影视/综艺/电视剧/综艺/` 双重套娃；自定义 `target_dir` 在 `do_rename=True` 时自动补全 `Season XX`；
+> - [renumber.py](./backend/app/services/monitor_organize/renumber.py)、[episode_seq.py](./backend/app/services/monitor_organize/episode_seq.py) 与 [identify.py](./backend/app/services/monitor_organize/identify.py) 原生兼容无 `SxxExx` 原始日期/期号散文件，新增 `date_seq` 策略并补齐 `还有加更` / `超前彩蛋` / `先导片上/下` 识别，同步接入 [organize_library.py](./backend/app/services/ai_agent/tool_groups/organize_library.py) 与前端控件。
+>
+> **三、手机端布局修复与 `v2.41.0` 审计 4 项 Minor 全部闭环**：
+> - **手机端适配**：[NotifyAndChannelsSection.vue](./frontend/src/components/business/settings/system/NotifyAndChannelsSection.vue) 为模板/告警 CSS Grid 卡片补齐 `min-w-0 overflow-hidden` 与左列 `flex-1`，彻底消除长模板标题撑爆手机视口与横向滚动条，顶部 3 分段条改单行横向紧凑排布，夜间免打扰改 `2×2` 手机布局；
+> - **4 项安全与边界 Minor**：[custom_plugins.py](./backend/app/services/custom_plugins.py) 将 `urllib` 白名单收窄为仅放行 `urllib.parse`（禁止 `urllib.request`）；[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py) 修正缓存 `size=0` + 开启洗码时的上传体积计算；[cloud139_upload.py](./backend/app/services/cloud139_upload.py) 与 [net_safety.py](./backend/app/core/net_safety.py) 加强 `Bearer/Basic` 与 `/hcy/file/create` 报错体脱敏并准确回传覆盖改名结果；[error_catalog.py](./backend/app/core/error_catalog.py) 为 `SYNC_BACKEND_UNAVAILABLE` 补齐 `移动云盘（cloud139）` 提示并登记 4 项新增手动整理/回滚错误码。
+>
+> **四、验证基线**：新增 [test_v2411_variety_repair_renumber.py](./backend/tests/test_v2411_variety_repair_renumber.py) 与 [test_v2411_manual_organize_and_minors.py](./backend/tests/test_v2411_manual_organize_and_minors.py)，4 套定向 pytest `25/25` 通过，5 道静态门禁全绿（`SWALLOW 174/174 new=0`、`CROSS_MODULE 0 issues`、`ARCH_BOUNDS 0/0/0/0`、`ERROR_CATALOG 0 missing`、`F823 OK`），`corepack pnpm build` 0 报错。
+
+---
+
 ## [v2.41.0] - 2026-12-04（安全审计 4 Blocker + 6 Major 全面闭环 + 移动 139 原生流式上传器 + 跨盘同步互通矩阵/OpenList 收拢/防呆 + 顶栏图标精简，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260912_schema_align_bigint`；OpenAPI `438` 路由零破坏；`swallow_baseline.json` 由 `218` 永久下锁至 `174`）。
