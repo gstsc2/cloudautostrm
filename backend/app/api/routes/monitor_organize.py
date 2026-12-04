@@ -1766,12 +1766,22 @@ def update_naming_center_advanced(
 ) -> NamingCenterAdvancedOut:
     """v2.39.11: 保存识别与命名中心扩展策略。"""
     try:
+        fields_set = getattr(payload, "model_fields_set", set())
         saved = system_settings.update_naming_center_advanced_config(
             db,
             naming_style_preset=payload.naming_style_preset,
             tv_special_policy=payload.tv_special_policy,
             allow_hdr_variants_coexist=payload.allow_hdr_variants_coexist,
             restore_disguised_iso=payload.restore_disguised_iso,
+            custom_naming_templates=(
+                [item.model_dump() for item in payload.custom_naming_templates]
+                if payload.custom_naming_templates is not None
+                else None
+            ),
+            active_custom_template_id=payload.active_custom_template_id,
+            clear_active_custom_template_id=(
+                "active_custom_template_id" in fields_set and payload.active_custom_template_id is None
+            ),
         )
     except ValueError as exc:
         raise bad_request("VALIDATION_ERROR", str(exc)) from exc

@@ -1224,17 +1224,27 @@ def recover_incomplete_drive_account_lsdir_scans(source: str = "startup.recover_
     return {"checked": checked, "queued": queued, "skipped": skipped}
 
 
-def _build_refresh_progress_hook(account_id: int, delegate=None):
-    """把扫描进度同步到刷新状态登记表，并保留调用方自己的 progress_hook。"""
+def _build_refresh_progress_hook(account_id: int, delegate=None, *, hb: Any = None):
+    """把扫描进度同步到刷新状态登记表与全站心跳中心，并保留调用方自己的 progress_hook。"""
 
     def _hook(stats: ScanStats, current_path: str, queue_len: int) -> None:
+        scanned = int(getattr(stats, "scanned_dirs", 0) or 0)
+        cached = int(getattr(stats, "cached_items", 0) or 0)
+        pending = int(queue_len or 0)
         refresh_status.update_progress(
             int(account_id),
-            scanned_dirs=int(getattr(stats, "scanned_dirs", 0) or 0),
-            cached_items=int(getattr(stats, "cached_items", 0) or 0),
+            scanned_dirs=scanned,
+            cached_items=cached,
             current_path=str(current_path or ""),
-            pending_dirs=int(queue_len or 0),
+            pending_dirs=pending,
         )
+        if hb is not None:
+            hb.beat(
+                stage="scanning",
+                progress=f"已扫 {scanned} 目录 / {cached} 条：{str(current_path or '/')[:80]}",
+                done=scanned,
+                total=scanned + pending,
+            )
         if delegate is not None:
             delegate(stats, current_path, queue_len)
 
@@ -1321,21 +1331,34 @@ def _scan_drive_account_worker(account_id: int, source: str) -> None:
                     scan_error = "adapter_init_failed"
                     return
             clear_account_scan_pause(int(account_id))
-            stats = _walk_account_tree(
-                account_id=context.account_id,
-                drive_type=context.drive_type,
-                adapter=adapter,
-                lsdir_scope=context.lsdir_scope,
-                progress_hook=_build_refresh_progress_hook(int(account_id)),
-            )
-            if not stats.paused:
-                with SessionLocal() as db:
-                    _trigger_dl302_strm_after_scan(
-                        db=db,
-                        source=f"{source}.full",
-                        prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
-                    )
-                    db.commit()
+            from app.services import task_heartbeat
+
+            with task_heartbeat.start_task(
+                f"drive_lsdir_scan:full:{context.account_id}",
+                kind="drive_lsdir_scan",
+                module="drive_lsdir_scan",
+                action="full_scan",
+                name=f"目录全量刷新（{context.account_name}）",
+                stage="scanning",
+                progress="开始全量扫描目录树...",
+                timeout_seconds=1800.0,
+            ) as hb_full:
+                stats = _walk_account_tree(
+                    account_id=context.account_id,
+                    drive_type=context.drive_type,
+                    adapter=adapter,
+                    lsdir_scope=context.lsdir_scope,
+                    progress_hook=_build_refresh_progress_hook(int(account_id), hb=hb_full),
+                )
+                if not stats.paused:
+                    hb_full.beat(stage="strm_sync", progress="扫描完成，按需联动 STRM...")
+                    with SessionLocal() as db:
+                        _trigger_dl302_strm_after_scan(
+                            db=db,
+                            source=f"{source}.full",
+                            prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
+                        )
+                        db.commit()
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__
@@ -1467,21 +1490,34 @@ def _scan_drive_account_targeted_worker(
                     context.lsdir_scope.get("static_cache_base_path"),
                     allow_static_path_rescan,
                 )
-            stats = _refresh_account_paths(
-                account_id=context.account_id,
-                drive_type=context.drive_type,
-                adapter=adapter,
-                target_paths=target_specs,
-                lsdir_scope=context.lsdir_scope,
-                progress_hook=_build_refresh_progress_hook(int(account_id)),
-            )
-            with SessionLocal() as db:
-                _trigger_dl302_strm_after_scan(
-                    db=db,
-                    source=f"{source}.targeted",
-                    prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
+            from app.services import task_heartbeat
+
+            with task_heartbeat.start_task(
+                f"drive_lsdir_scan:targeted:{context.account_id}",
+                kind="drive_lsdir_scan",
+                module="drive_lsdir_scan",
+                action="targeted_scan",
+                name=f"目录定向刷新（{context.account_name}）",
+                stage="scanning",
+                progress=f"定向刷新 {savepath or '/'}",
+                timeout_seconds=900.0,
+            ) as hb_targeted:
+                stats = _refresh_account_paths(
+                    account_id=context.account_id,
+                    drive_type=context.drive_type,
+                    adapter=adapter,
+                    target_paths=target_specs,
+                    lsdir_scope=context.lsdir_scope,
+                    progress_hook=_build_refresh_progress_hook(int(account_id), hb=hb_targeted),
                 )
-                db.commit()
+                hb_targeted.beat(stage="strm_sync", progress="定向扫描完成，按需联动 STRM...")
+                with SessionLocal() as db:
+                    _trigger_dl302_strm_after_scan(
+                        db=db,
+                        source=f"{source}.targeted",
+                        prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
+                    )
+                    db.commit()
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__

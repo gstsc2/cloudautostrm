@@ -74,6 +74,7 @@ class ScanOutcome:
     new_files: list[MonitorFileRecord] = field(default_factory=list)
     changed_files: list[MonitorFileRecord] = field(default_factory=list)
     unchanged: int = 0
+    evicted: int = 0
     scanned_files: int = 0
     dirs_scanned: int = 0
     truncated: bool = False
@@ -454,6 +455,15 @@ def scan_source(
             record.stable_scans = int(getattr(record, "stable_scans", 0) or 0) + 1
             outcome.unchanged += 1
         outcome.seen.append(record)
+
+    # v2.42.0: 仅当本次目录扫描完整无误（无错误、未触发上限截断）时，淘汰源目录中已消失的旧记录，
+    # 防止文件移走后同名/同 fid 再次进入监控目录时被历史 applied 记录永久跳过
+    if not outcome.errors and not outcome.truncated:
+        seen_fids = {item.fid for item in files}
+        for old_fid, old_rec in existing.items():
+            if old_fid not in seen_fids:
+                db.delete(old_rec)
+                outcome.evicted += 1
 
     db.flush()
     return outcome

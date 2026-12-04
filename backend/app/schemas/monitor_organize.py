@@ -623,11 +623,20 @@ class GlobalIdentifyWordsOut(BaseModel):
     rules: list[GlobalIdentifyWordItem] = Field(default_factory=list)
 
 
+class CustomNamingTemplateItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=60)
+    tv_template: str = Field(..., min_length=1, max_length=240)
+    movie_template: str = Field(..., min_length=1, max_length=240)
+
+
 class NamingCenterAdvancedOut(BaseModel):
     naming_style_preset: Literal["standard", "multi_version", "custom"] = "standard"
     tv_special_policy: Literal["season00", "same_season", "exclude"] = "season00"
     allow_hdr_variants_coexist: bool = False
     restore_disguised_iso: bool = False
+    custom_naming_templates: list[CustomNamingTemplateItem] = Field(default_factory=list)
+    active_custom_template_id: str | None = None
 
 
 class NamingCenterAdvancedIn(BaseModel):
@@ -635,6 +644,8 @@ class NamingCenterAdvancedIn(BaseModel):
     tv_special_policy: Literal["season00", "same_season", "exclude"] | None = None
     allow_hdr_variants_coexist: bool | None = None
     restore_disguised_iso: bool | None = None
+    custom_naming_templates: list[CustomNamingTemplateItem] | None = None
+    active_custom_template_id: str | None = None
 
 
 class MediaHeaderProbeOut(BaseModel):
@@ -692,6 +703,7 @@ __all__ = [
     "MonitorSourceCreateIn",
     "MonitorSourceOut",
     "MonitorSourceUpdateIn",
+    "CustomNamingTemplateItem",
     "NamingCenterAdvancedIn",
     "NamingCenterAdvancedOut",
     "OrganizeTaskCreateIn",

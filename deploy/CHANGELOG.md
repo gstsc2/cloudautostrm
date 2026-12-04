@@ -5,6 +5,33 @@
 
 ---
 
+## [v2.42.0] - 2026-12-04（后端四大架构加固支柱 + Agent 快捷抽屉防重叠 + 输出命名风格多套自定义模板/重命名/一键还原默认）
+
+> **数据库迁移**：新增单一 Alembic head `20260914_strm_scrape_source_fid`（为 `strm_scrape_items` 增加可空索引列 `source_fid VARCHAR(128)`，支持完整幂等升降级，SQLite / MySQL 8.0 双库零差异；OpenAPI **`437`** 路由；静默吞错基线进一步收紧至 **`159`**）。
+>
+> 1. **支柱一：统一账号/目录级写协调锁 + OAuth 刷新锁前置 + 定向缓存刷新遇忙排队不丢弃**：
+>    - 新增 [account_write_coordinator.py](./backend/app/services/account_write_coordinator.py) 同账号重叠路径可重入写协调器（不重叠路径允许并发、重叠路径阻塞排队、同线程安全重入），全面接入 `task_executor`（追剧转存）、`monitor_organize/runner`（监控整理）、`organize_records`（手动整理）与 `library_repair`（库内重整）四条写入管线；
+>    - [adapter_credential_store.py](./backend/app/extensions/runtime/adapter_credential_store.py) 新增 `token_refresh_lock_context()`，将 `drive_account_token_locks` 锁获取前移至阿里云盘（[aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py)）与迅雷云盘（[xunlei_adapter.py](./backend/app/extensions/adapters/xunlei_adapter.py)）发起上游刷新 HTTP 之前，支持跨进程双重检查复用新 Token；
+>    - [drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py) 新增 `_pending_targeted_scans` 排队机制与自动出队排空，彻底解决追剧转存后触发的定向目录刷新因全量扫描占用而被直接丢弃的问题。
+> 2. **支柱二：NFO 路径全对齐 + Emby 刷库旧/新双路径通知 + 伴随字幕联动与空目录清理**：
+>    - [media_post/nfo.py](./backend/app/services/media_post/nfo.py) 与 [media_post/pipeline.py](./backend/app/services/media_post/pipeline.py) 修正 `account` 布局 + 非根 `target_root` 的 STRM 相对路径对齐，本地监控源（`source_type=local`）直接将 NFO 与封面落盘到本地视频同级目录而非误写入 STRM 目录；
+>    - 监控整理后处理 `REFRESH`、库内重整 `apply_library_repair` 与手动整理 `organize_records` 统一向 Emby/Plex/飞牛传递**旧源目录 + 新目标目录**双路径，同时清理旧位置残留并扫描新入库媒体；
+>    - [monitor_organize/applier.py](./backend/app/services/monitor_organize/applier.py) 新增 `move_companion_sidecars_local()`，并在 `organize_records`（云盘/本地）与 `library_repair` 中联动搬移 `.srt/.ass/.ssa/.sub/.vtt/.sup/.idx` 伴随字幕及统一清理搬空源目录。
+> 3. **支柱三：全链路心跳、数据库锁动态续期、优雅停机与库内重整作业持久化**：
+>    - 监控整理 [runner.py](./backend/app/services/monitor_organize/runner.py) Stage 1–4 全程心跳 + `renew_task_lock()` 动态续期；`strm_scrape`、`drive_account_lsdir_scan`（全量/定向）、`run_drive_account_probe`、`run_daily_strm_reconcile`、`run_offline_download_poll`、`run_library_health_weekly` 全部接入 `task_heartbeat`；
+>    - [library_repair/service.py](./backend/app/services/library_repair/service.py) 将后台异步作业快照持久化至 `SystemConfig`（`library_repair_jobs_state`），重启后自动恢复历史状态并将遗留 `running` 标记为 `interrupted`；
+>    - [main.py](./backend/app/main.py) 停机阶段优雅收口 `library_repair`、`dl302_strm`、`sync_task_triggers`、`drive_account_signin_jobs` 全部后台线程池。
+> 4. **支柱四：跨表数据一致性 + 消失文件记录驱逐 + `StrmScrapeItem.source_fid` 防改名丢锁**：
+>    - [drive_accounts.py](./backend/app/services/drive_accounts.py) 扩展 `count_account_references` 与 `delete_drive_account` 覆盖 `MonitorOrganizeTask` 与 `SyncTask`（`force=True` 联动停用），并同步清理 `StrmSyncState` 与 `DriveAccountTokenLock` 孤儿记录；
+>    - [services/tasks.py](./backend/app/services/tasks.py) `delete_task`（含完结自动删除）同步清理 `SubreqRequest`、`DoubanSubscriptionItem`、`MoviePilotSubscription` 中的悬空 `linked_task_id`；
+>    - [monitor_organize/scanner.py](./backend/app/services/monitor_organize/scanner.py) 完整无错扫描后自动驱逐源目录已消失的 `MonitorFileRecord`，避免文件回流后被历史 `applied` 记录永久漏扫；
+>    - [strm_scrape/scraper.py](./backend/app/services/strm_scrape/scraper.py) 索引 `.strm` 时自动解析并持久化云盘 `source_fid`，文件改名/移动重建 `.strm` 时原地迁移保留手工 `locked` 与 `tmdb_id` 绑定。
+> 5. **前端体验修复（Agent 快捷抽屉防重叠 + 输出命名风格多套自定义模板与一键还原）**：
+>    - [useAgentDrawer.ts](./frontend/src/composables/useAgentDrawer.ts)、[AgentFloatingDrawer.vue](./frontend/src/components/business/agent/AgentFloatingDrawer.vue) 与 [FloatingAgentMascot.vue](./frontend/src/components/business/agent/FloatingAgentMascot.vue) 新增全局弹窗/抽屉感知与层级互斥：当「编辑追剧任务」等业务抽屉或弹窗打开时悬浮机器人自动隐身避让（z-index 下调至 `z-[45]`），且弹出新业务抽屉或切换路由时自动收起 Agent 快捷抽屉，彻底消除双右侧抽屉重叠遮挡；
+>    - 「识别与命名中心 → 2. 输出命名风格」（[TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue)、[system_settings.py](./backend/app/services/system_settings.py)）支持**添加多套自定义命名模板、随时点击切换、原地重命名与删除**（持久化至 `naming-center/advanced`，零新表），并在顶栏与内置卡片新增 **「一键还原默认模板」** / **「还原」** 按钮，误改后可一键恢复系统内置默认模板。
+
+---
+
 ## [v2.41.7] - 2026-12-04（彻底移除工作流编排前后端全栈 + 幂等迁移清理 4 张表 + 吞错基线收紧至 160）
 
 > **数据库迁移**：新增单一 Alembic head `20260913_drop_workflows_tables`（幂等清理 `workflow_task_locks`、`workflow_run_steps`、`workflow_runs`、`workflows` 4 张表，支持完整 `downgrade` 重建，SQLite / MySQL 8.0 双库零差异；OpenAPI 精简至 **`437`** 路由）。

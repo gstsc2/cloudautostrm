@@ -892,6 +892,58 @@ def move_companion_sidecars(
     return outcomes
 
 
+def move_companion_sidecars_local(
+    *,
+    source_dir: str,
+    target_dir: str,
+    video_origin_name: str,
+    video_target_name: str,
+    eff_action: str = "move",
+    exts: tuple[str, ...] = DEFAULT_SIDECAR_EXTS,
+) -> list[ApplyOutcome]:
+    """本地文件整理完成后，自动联动搬移/复制/链接同目录的伴随字幕文件。"""
+    import shutil
+    from pathlib import Path
+
+    src_root = Path(source_dir)
+    dst_root = Path(target_dir)
+    if not src_root.is_dir():
+        return []
+    outcomes: list[ApplyOutcome] = []
+    try:
+        entries = list(src_root.iterdir())
+    except OSError as exc:
+        logger.warning("本地字幕扫描失败 dir=%s: %s", src_root, exc)
+        return []
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        new_name = match_sidecar_target_name(video_origin_name, video_target_name, entry.name, exts=exts)
+        if not new_name:
+            continue
+        dst_path = dst_root / new_name
+        if dst_path == entry:
+            continue
+        if dst_path.exists():
+            outcomes.append(ApplyOutcome(status="skipped", dest_path=str(dst_path), message="目标字幕已存在，跳过"))
+            continue
+        try:
+            dst_root.mkdir(parents=True, exist_ok=True)
+            if eff_action == "hardlink":
+                os.link(entry, dst_path)
+            elif eff_action == "symlink":
+                os.symlink(entry, dst_path)
+            elif eff_action == "copy":
+                shutil.copy2(entry, dst_path)
+            else:
+                shutil.move(str(entry), str(dst_path))
+            outcomes.append(ApplyOutcome(status="applied", dest_path=str(dst_path), message="伴随字幕已联动"))
+        except OSError as exc:
+            logger.warning("本地伴随字幕处理失败 src=%s dst=%s: %s", entry, dst_path, exc)
+            outcomes.append(ApplyOutcome(status="failed", dest_path=str(dst_path), error=str(exc)))
+    return outcomes
+
+
 __all__ = [
     "ApplyOutcome",
     "CONFLICT_POLICIES",
@@ -904,6 +956,7 @@ __all__ = [
     "list_dir_names",
     "match_sidecar_target_name",
     "move_companion_sidecars",
+    "move_companion_sidecars_local",
     "norm_join",
     "normalize_sidecar_exts",
     "path_to_fid",

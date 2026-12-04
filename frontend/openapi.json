@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.41.6"
+    "version": "v2.41.7"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -26512,6 +26512,42 @@
         "type": "object",
         "title": "CredentialRotateIn"
       },
+      "CustomNamingTemplateItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "tv_template": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Tv Template"
+          },
+          "movie_template": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Movie Template"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "tv_template",
+          "movie_template"
+        ],
+        "title": "CustomNamingTemplateItem"
+      },
       "DL302CASRapidDryRunIn": {
         "properties": {
           "file_path": {
@@ -36034,6 +36070,31 @@
               }
             ],
             "title": "Restore Disguised Iso"
+          },
+          "custom_naming_templates": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CustomNamingTemplateItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Naming Templates"
+          },
+          "active_custom_template_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Custom Template Id"
           }
         },
         "type": "object",
@@ -36070,6 +36131,24 @@
             "type": "boolean",
             "title": "Restore Disguised Iso",
             "default": false
+          },
+          "custom_naming_templates": {
+            "items": {
+              "$ref": "#/components/schemas/CustomNamingTemplateItem"
+            },
+            "type": "array",
+            "title": "Custom Naming Templates"
+          },
+          "active_custom_template_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Custom Template Id"
           }
         },
         "type": "object",

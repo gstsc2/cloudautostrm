@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 _executor = ThreadPoolExecutor(max_workers=1)
 
 
+def shutdown_sync_trigger_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭联动同步触发线程池。"""
+    _executor.shutdown(wait=wait, cancel_futures=True)
+
+
 def trigger_linked_sync_tasks_async(task_uids: list[str], *, source: str) -> None:
     uids = _normalize_task_uids(task_uids)
     if not uids:

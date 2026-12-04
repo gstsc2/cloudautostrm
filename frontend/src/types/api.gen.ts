@@ -8961,6 +8961,17 @@ export interface components {
              */
             confirm: boolean;
         };
+        /** CustomNamingTemplateItem */
+        CustomNamingTemplateItem: {
+            /** Id */
+            id: string;
+            /** Movie Template */
+            movie_template: string;
+            /** Name */
+            name: string;
+            /** Tv Template */
+            tv_template: string;
+        };
         /** Dl2ResolveIn */
         Dl2ResolveIn: {
             /** Drive */
@@ -12837,8 +12848,12 @@ export interface components {
         };
         /** NamingCenterAdvancedIn */
         NamingCenterAdvancedIn: {
+            /** Active Custom Template Id */
+            active_custom_template_id?: string | null;
             /** Allow Hdr Variants Coexist */
             allow_hdr_variants_coexist?: boolean | null;
+            /** Custom Naming Templates */
+            custom_naming_templates?: components["schemas"]["CustomNamingTemplateItem"][] | null;
             /** Naming Style Preset */
             naming_style_preset?: ("standard" | "multi_version" | "custom") | null;
             /** Restore Disguised Iso */
@@ -12848,11 +12863,15 @@ export interface components {
         };
         /** NamingCenterAdvancedOut */
         NamingCenterAdvancedOut: {
+            /** Active Custom Template Id */
+            active_custom_template_id?: string | null;
             /**
              * Allow Hdr Variants Coexist
              * @default false
              */
             allow_hdr_variants_coexist: boolean;
+            /** Custom Naming Templates */
+            custom_naming_templates?: components["schemas"]["CustomNamingTemplateItem"][];
             /**
              * Naming Style Preset
              * @default standard

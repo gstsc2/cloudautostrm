@@ -433,24 +433,69 @@ def download_artwork_for_dir(
     return stats
 
 
-def resolve_strm_rel_dir(root: Path, target_dir: Any, target_root: Any) -> str | None:
-    """推导 NFO 相对目录；若直推路径不存在而 StrmRootDir 下一层账号子目录存在对应目录，自动对齐。"""
+def _sanitize_account_segment(account_name: Any) -> str:
+    raw = str(account_name or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    seg = raw.strip("/").replace("/", "_")
+    if seg in ("", ".", ".."):
+        return ""
+    return seg
+
+
+def resolve_strm_rel_dir(
+    root: Path,
+    target_dir: Any,
+    target_root: Any,
+    *,
+    account_name: Any = None,
+    strm_layout: Any = None,
+) -> str | None:
+    """推导 NFO 相对目录；同时对齐 `account` 布局与非根 `target_root` 下的真实 STRM 目录。"""
     rel = relative_dir_of(target_dir, target_root)
     if rel is None:
         return None
-    if not rel:
+    full_rel = relative_dir_of(target_dir, "")
+    if full_rel is None:
+        return None
+    if not rel and not full_rel:
         return ""
-    direct = root / rel
-    if direct.exists():
-        return rel
-    # 兼容 dl302 把 STRM 放在 /strm/<账号名>/<相对目录> 的布局
+
+    account_seg = _sanitize_account_segment(account_name)
+    layout = str(strm_layout or "").strip().lower()
+
+    # 1) 若指定了账号，优先探测 <root>/<account>/full_rel 与 <root>/<account>/rel
+    if account_seg:
+        for cand in (full_rel, rel):
+            if cand and (root / account_seg / cand).is_dir():
+                return f"{account_seg}/{cand}"
+
+    # 2) 直接探测 <root>/full_rel 与 <root>/rel
+    for cand in (rel, full_rel):
+        if cand and (root / cand).exists():
+            return cand
+
+    # 3) 兼容 dl302 把 STRM 放在 /strm/<账号名>/<相对目录> 的布局（未显式传 account_name 时扫描一级子目录）
     try:
         if root.is_dir():
             for child in sorted(root.iterdir()):
-                if child.is_dir() and (child / rel).is_dir():
-                    return f"{child.name}/{rel}"
-    except OSError:
-        pass
+                if not child.is_dir():
+                    continue
+                for cand in (full_rel, rel):
+                    if cand and (child / cand).is_dir():
+                        return f"{child.name}/{cand}"
+    except OSError as exc:
+        logger.debug("resolve_strm_rel_dir iterdir skipped root=%s: %s", root, exc)
+
+    # 4) 目录尚未创建时的确定性兜底：
+    #    - account 布局 + 已知账号名 → 落到 <account>/<full_rel or rel>，与 dl302_strm 对齐
+    #    - 非根 target_root 且 <root>/<target_root> 目录存在 → 用 full_rel 保持前缀一致
+    if layout == "account" and account_seg:
+        chosen = full_rel or rel
+        return f"{account_seg}/{chosen}" if chosen else account_seg
+    root_prefix = _normalize_rel(target_root).strip("/")
+    if root_prefix and full_rel and full_rel != rel and (root / root_prefix).is_dir():
+        return full_rel
     return rel
 
 
@@ -542,6 +587,20 @@ def _media_type_of(item: Any) -> str | None:
     return None
 
 
+def _safe_local_dir(target_dir: Any) -> Path | None:
+    raw = str(target_dir or "").strip()
+    if not raw:
+        return None
+    norm = raw.replace("\\", "/")
+    if any(seg == ".." for seg in norm.split("/")):
+        return None
+    try:
+        return Path(raw).resolve()
+    except OSError as exc:
+        logger.debug("_safe_local_dir resolve failed dir=%s: %s", raw, exc)
+        return None
+
+
 def write_nfo_for_items(
     db: Session,
     items: Any,
@@ -550,27 +609,36 @@ def write_nfo_for_items(
     run: Any = None,
     target_root: Any = None,
     download_images: bool = True,
+    account_name: Any = None,
+    is_local: bool = False,
+    strm_layout: Any = None,
 ) -> dict[str, Any]:
     """给整理计划项写 NFO（可选一并下载 poster.jpg / fanart.jpg）。
 
     - `items` 为空/None 时按 `run.id` 从数据库补查计划明细；
+    - `is_local=True` 时直接把 NFO 与海报写到本地视频同级目录，不再误写进 STRM 目录；
     - `target_root` 是整理任务的目标根目录（网盘内），用来把绝对路径裁成相对目录；
     - 返回 `{ok, written, skipped, unchanged, failed, images_downloaded}`。
     """
     stats = {"written": 0, "skipped": 0, "unchanged": 0, "failed": 0, "images_downloaded": 0}
-    try:
-        config = load_strm_config_snapshot(db)
-        root_text = str(config.get("strm_root_dir") or DEFAULT_STRM_ROOT_DIR).strip() or DEFAULT_STRM_ROOT_DIR
-    except Exception:  # 配置读失败也不能让 run 挂
-        logger.warning("读取 STRM 输出目录失败，回退默认值", exc_info=True)
-        root_text = DEFAULT_STRM_ROOT_DIR
-    root = Path(root_text)
+    eff_layout = str(strm_layout or "").strip().lower()
+    root: Path | None = None
+    if not is_local:
+        try:
+            config = load_strm_config_snapshot(db)
+            root_text = str(config.get("strm_root_dir") or DEFAULT_STRM_ROOT_DIR).strip() or DEFAULT_STRM_ROOT_DIR
+            if not eff_layout:
+                eff_layout = str(config.get("strm_layout") or config.get("path_layout") or "").strip().lower()
+        except Exception:  # 配置读失败也不能让 run 挂
+            logger.warning("读取 STRM 输出目录失败，回退默认值", exc_info=True)
+            root_text = DEFAULT_STRM_ROOT_DIR
+        root = Path(root_text)
 
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        log.append(f"NFO 跳过：STRM 输出目录不可用（{root_text}）：{exc}")
-        return {"ok": False, **stats, "message": f"STRM 输出目录不可用：{exc}"}
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.append(f"NFO 跳过：STRM 输出目录不可用（{root_text}）：{exc}")
+            return {"ok": False, **stats, "message": f"STRM 输出目录不可用：{exc}"}
 
     try:
         rows = _resolve_items(db, items, run=run)
@@ -601,11 +669,27 @@ def write_nfo_for_items(
             log.append(f"NFO 跳过：缺少类型/TMDB/目标目录（{getattr(item, 'origin_name', '') or target_name or '?'}）")
             continue
 
-        rel_dir = resolve_strm_rel_dir(root, target_dir, target_root)
-        if rel_dir is None:
-            stats["skipped"] += 1
-            log.append(f"NFO 跳过：目标目录不安全（{target_dir}）")
-            continue
+        local_dir: Path | None = None
+        rel_dir: str | None = None
+        if is_local:
+            local_dir = _safe_local_dir(target_dir)
+            if local_dir is None:
+                stats["skipped"] += 1
+                log.append(f"NFO 跳过：本地目标目录不安全（{target_dir}）")
+                continue
+        else:
+            assert root is not None
+            rel_dir = resolve_strm_rel_dir(
+                root,
+                target_dir,
+                target_root,
+                account_name=account_name,
+                strm_layout=eff_layout,
+            )
+            if rel_dir is None:
+                stats["skipped"] += 1
+                log.append(f"NFO 跳过：目标目录不安全（{target_dir}）")
+                continue
 
         cache_key = (media_type, tmdb_id)
         if cache_key not in detail_cache:
@@ -625,10 +709,10 @@ def write_nfo_for_items(
 
         try:
             if media_type == "movie":
-                path = _safe_path(root, rel_dir, "movie.nfo")
+                path = (local_dir / "movie.nfo") if is_local and local_dir is not None else _safe_path(root, rel_dir or "", "movie.nfo")  # type: ignore[arg-type]
                 if path is None:
                     stats["skipped"] += 1
-                    log.append(f"NFO 跳过：路径越界（{rel_dir}）")
+                    log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}）")
                     continue
                 result = _write_if_changed(path, render_movie_nfo(item, details))
                 stats[result] += 1
@@ -638,35 +722,46 @@ def write_nfo_for_items(
                 continue
 
             # 剧集：tvshow.nfo 与封面图放在剧集根目录（若当前目录是 Season XX 则上移一级），每个「目录 + TMDB」只写一次
-            rel_parts = [p for p in rel_dir.split("/") if p]
-            show_rel_dir = (
-                "/".join(rel_parts[:-1])
-                if len(rel_parts) >= 2 and rel_parts[-1].lower().startswith("season")
-                else rel_dir
-            )
-            show_key = (show_rel_dir, tmdb_id)
+            if is_local and local_dir is not None:
+                show_dir = local_dir.parent if local_dir.name.lower().startswith("season") else local_dir
+                show_key = (str(show_dir), tmdb_id)
+                tvshow_path: Path | None = show_dir / "tvshow.nfo"
+            else:
+                assert root is not None and rel_dir is not None
+                rel_parts = [p for p in rel_dir.split("/") if p]
+                show_rel_dir = (
+                    "/".join(rel_parts[:-1])
+                    if len(rel_parts) >= 2 and rel_parts[-1].lower().startswith("season")
+                    else rel_dir
+                )
+                show_key = (show_rel_dir, tmdb_id)
+                tvshow_path = _safe_path(root, show_rel_dir, "tvshow.nfo")
+
             if show_key not in written_tvshow:
                 written_tvshow.add(show_key)
-                path = _safe_path(root, show_rel_dir, "tvshow.nfo")
-                if path is None:
+                if tvshow_path is None:
                     stats["skipped"] += 1
-                    log.append(f"NFO 跳过：路径越界（{show_rel_dir}）")
+                    log.append(f"NFO 跳过：路径越界（{show_key[0]}）")
                 else:
-                    result = _write_if_changed(path, render_tvshow_nfo(item, details))
+                    result = _write_if_changed(tvshow_path, render_tvshow_nfo(item, details))
                     stats[result] += 1
                     if download_images:
-                        img_stats = download_artwork_for_dir(path.parent, details)
+                        img_stats = download_artwork_for_dir(tvshow_path.parent, details)
                         stats["images_downloaded"] += img_stats["downloaded"]
 
             episode_name = _stem(target_name)
-            if not episode_name:
+            if not episode_name or any(seg == ".." for seg in episode_name.replace("\\", "/").split("/")):
                 stats["skipped"] += 1
-                log.append(f"NFO 跳过：剧集缺少目标文件名（{rel_dir}）")
+                log.append(f"NFO 跳过：剧集缺少目标文件名（{rel_dir or target_dir}）")
                 continue
-            path = _safe_path(root, rel_dir, f"{episode_name}.nfo")
+            path = (
+                (local_dir / f"{episode_name}.nfo")
+                if is_local and local_dir is not None
+                else _safe_path(root, rel_dir or "", f"{episode_name}.nfo")  # type: ignore[arg-type]
+            )
             if path is None:
                 stats["skipped"] += 1
-                log.append(f"NFO 跳过：路径越界（{rel_dir}/{episode_name}）")
+                log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}/{episode_name}）")
                 continue
             result = _write_if_changed(path, render_episode_nfo(item, details))
             stats[result] += 1

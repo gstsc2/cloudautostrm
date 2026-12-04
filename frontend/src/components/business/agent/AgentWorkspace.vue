@@ -1335,6 +1335,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="lightboxImage"
+        data-agent-overlay="lightbox"
         class="fixed inset-0 z-[80] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
         @click="lightboxImage = null"
       >

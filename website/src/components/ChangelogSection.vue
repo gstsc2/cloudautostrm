@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.42.0',
+    tag: '后端四大架构加固支柱 · Agent 抽屉防重叠 · 多套自定义命名模板',
+    title: '后端四大架构加固支柱 + Agent 快捷抽屉防重叠 + 输出命名风格多套自定义模板/重命名/一键还原默认（Alembic Head 20260914_strm_scrape_source_fid）',
+    highlights: [
+      '支柱一/二（并发与路径）：新增 account_write_coordinator.py 可重入写协调器、OAuth 刷新锁前置与定向扫描排队；本地监控源 NFO 直落视频同级目录、Emby 刷库传递旧/新双路径，并联动搬移伴随字幕与清理空目录',
+      '支柱三/四（心跳与一致性）：全链路接通 task_heartbeat 与动态续期、库内重整作业持久化恢复与优雅停机；新增 strm_scrape_items.source_fid（防改名丢 locked/tmdb_id）、删账号/任务级联清孤儿与消失文件驱逐，吞错基线收紧至 159',
+      '前端体验：Agent 快捷抽屉与悬浮机器人感知业务弹窗避让防重叠；「输出命名风格」支持添加/切换/重命名/删除多套自定义模板并一键还原内置默认（37 passed + 5 门禁全绿）',
+    ],
+  },
+  {
     version: 'v2.41.7',
     tag: '彻底移除工作流编排前后端全栈 · 幂等迁移清表 · 吞错基线收紧至 160',
     title: '彻底移除工作流编排前后端全栈 + Alembic 幂等迁移清理 4 张表 + 吞错基线收紧至 160（OpenAPI 437 路由）',
@@ -524,7 +534,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.41.7）
+                更新记录（最新 v2.42.0）
               </h2>
             </div>
             <button

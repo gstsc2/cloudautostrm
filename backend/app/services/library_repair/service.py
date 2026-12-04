@@ -42,6 +42,113 @@ _REPAIR_JOBS: dict[str, dict[str, Any]] = {}
 _REPAIR_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _MAX_RETAINED_JOBS = 40
 _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT = 10
+_REPAIR_JOBS_CONFIG_KEY = "library_repair_jobs_state"
+_REPAIR_JOBS_LOADED_FROM_DB = False
+_LAST_JOBS_PERSIST_MONO = 0.0
+_PERSIST_THROTTLE_SEC = 5.0
+
+
+def _compact_job_for_persist(job: dict[str, Any]) -> dict[str, Any]:
+    """裁剪掉超大预览 items 列表，仅持久化前端轮询与重启恢复所需的作业快照。"""
+    snap = _serialize_repair_job(job, include_result=False)
+    res = job.get("result")
+    if isinstance(res, dict):
+        slim_res = {k: v for k, v in res.items() if k != "items"}
+        if "items" in res and isinstance(res["items"], list):
+            slim_res["items_count"] = len(res["items"])
+        snap["result"] = slim_res
+    return snap
+
+
+def _persist_repair_jobs_snapshot(*, force: bool = False) -> None:
+    """将近期异步库内重整作业快照写入 SystemConfig，防止重启后状态丢失或轮询 404。"""
+    global _LAST_JOBS_PERSIST_MONO
+    now_mono = time.monotonic()
+    with _REPAIR_LOCK:
+        if not force and (now_mono - _LAST_JOBS_PERSIST_MONO) < _PERSIST_THROTTLE_SEC:
+            return
+        _LAST_JOBS_PERSIST_MONO = now_mono
+        ordered = sorted(
+            _REPAIR_JOBS.values(),
+            key=lambda j: str(j.get("updated_at") or j.get("started_at") or ""),
+            reverse=True,
+        )[:_MAX_RETAINED_JOBS]
+        payload = [_compact_job_for_persist(j) for j in ordered]
+    try:
+        from app.db.session import SessionLocal
+        from app.models.system_config import SystemConfig
+
+        with SessionLocal() as db:
+            row = db.execute(
+                select(SystemConfig).where(SystemConfig.config_key == _REPAIR_JOBS_CONFIG_KEY)
+            ).scalars().first()
+            encoded = json.dumps(payload, ensure_ascii=False)
+            if row is None:
+                db.add(SystemConfig(config_key=_REPAIR_JOBS_CONFIG_KEY, config_json=encoded))
+            else:
+                row.config_json = encoded
+            db.commit()
+    except Exception as exc:
+        logger.debug("persist library_repair_jobs_state skipped: %s", exc)
+
+
+def recover_library_repair_jobs_on_startup(*, mark_running_interrupted: bool = True) -> int:
+    """启动或首次查询时从 SystemConfig 加载历史作业；把上次进程遗留的 running 标记为 interrupted。"""
+    global _REPAIR_JOBS_LOADED_FROM_DB
+    recovered = 0
+    try:
+        from app.db.session import SessionLocal
+        from app.models.system_config import SystemConfig
+
+        with SessionLocal() as db:
+            row = db.execute(
+                select(SystemConfig).where(SystemConfig.config_key == _REPAIR_JOBS_CONFIG_KEY)
+            ).scalars().first()
+            raw_text = str(getattr(row, "config_json", "") or "").strip() if row is not None else ""
+    except Exception as exc:
+        logger.debug("recover_library_repair_jobs_on_startup read skipped: %s", exc)
+        raw_text = ""
+
+    items: list[dict[str, Any]] = []
+    if raw_text:
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, list):
+                items = [it for it in parsed if isinstance(it, dict) and it.get("job_id")]
+        except Exception as exc:
+            logger.warning("library_repair_jobs_state JSON 解析失败: %s", exc)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    changed = False
+    with _REPAIR_LOCK:
+        _REPAIR_JOBS_LOADED_FROM_DB = True
+        for snap in items:
+            jid = str(snap.get("job_id") or "").strip()
+            if not jid or jid in _REPAIR_JOBS:
+                continue
+            job = dict(snap)
+            job.setdefault("updated_mono", time.monotonic())
+            if mark_running_interrupted and not job.get("finished"):
+                job["status"] = "interrupted"
+                job["finished"] = True
+                job["finished_at"] = job.get("finished_at") or now_iso
+                job["updated_at"] = now_iso
+                job["message"] = "服务重启导致后台重整任务中断；已完成项均已写入台账可回滚"
+                recovered += 1
+                changed = True
+            _REPAIR_JOBS[jid] = job
+    if changed:
+        _persist_repair_jobs_snapshot(force=True)
+    return recovered
+
+
+def shutdown_library_repair_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅停止库内重整后台线程池并通知运行中任务取消。"""
+    with _REPAIR_LOCK:
+        for ev in _REPAIR_CANCEL_EVENTS.values():
+            ev.set()
+    _persist_repair_jobs_snapshot(force=True)
+    _REPAIR_EXECUTOR.shutdown(wait=wait, cancel_futures=True)
 
 # 按网盘驱动配置逐文件写操作节流抖动（秒），防大批量重整触发上游 429/风控
 _DRIVE_WRITE_PACING: dict[str, tuple[float, float]] = {
@@ -126,14 +233,20 @@ def _update_repair_job(job_id: str | None, **fields: Any) -> None:
         return
     now_iso = datetime.now(timezone.utc).isoformat()
     now_mono = time.monotonic()
+    should_force_persist = False
     with _REPAIR_LOCK:
         job = _REPAIR_JOBS.get(job_id)
         if job is None:
             return
+        prev_stage = job.get("stage")
+        prev_finished = bool(job.get("finished"))
         job.update(fields)
         job["updated_at"] = now_iso
         job["updated_mono"] = now_mono
         _prune_old_jobs_locked()
+        if bool(job.get("finished")) != prev_finished or job.get("stage") != prev_stage or fields.get("cancel_requested"):
+            should_force_persist = True
+    _persist_repair_jobs_snapshot(force=should_force_persist)
 
 
 def _serialize_repair_job(job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
@@ -169,6 +282,8 @@ def get_library_repair_job(job_id: str) -> dict[str, Any]:
     from app.core.errors import not_found
 
     clean_id = str(job_id or "").strip()
+    if not _REPAIR_JOBS_LOADED_FROM_DB:
+        recover_library_repair_jobs_on_startup(mark_running_interrupted=False)
     with _REPAIR_LOCK:
         job = _REPAIR_JOBS.get(clean_id)
         if job is None:
@@ -1633,6 +1748,7 @@ def apply_library_repair(
             if sp_chk and dp_chk and sp_chk != dp_chk:
                 batch_dst_counts[dp_chk] = batch_dst_counts.get(dp_chk, 0) + 1
         claimed_dst_paths: set[str] = set()
+        sidecar_source_entries_cache: dict[str, list[dict[str, Any]]] = {}
 
         total_actionable = max(1, len(actionable))
         done_actionable = 0
@@ -1786,6 +1902,22 @@ def apply_library_repair(
                     existing_names.discard(old_name)
 
                 existing_names.add(new_name)
+                # v2.42.0: 伴随字幕同步跟随移动/重命名
+                try:
+                    applier.move_companion_sidecars(
+                        adapter,
+                        source_dir=src_dir,
+                        video_origin_name=old_name,
+                        video_target_name=new_name,
+                        rel_dir="",
+                        target_root=dst_dir if dst_dir != src_dir else src_dir,
+                        conflict_policy="skip",
+                        dir_cache=dir_cache,
+                        in_place=(dst_dir == src_dir),
+                        source_entries_cache=sidecar_source_entries_cache,
+                    )
+                except Exception as sub_exc:
+                    logger.warning("library_repair sidecar sync warning path=%s: %s", src_path, sub_exc)
                 consecutive_failures = 0
                 claimed_dst_paths.add(dst_path)
                 if eff_do_scrape:
@@ -1912,9 +2044,22 @@ def apply_library_repair(
         emby_refresh_result: dict[str, Any] = {}
         if refresh_emby and not dry_run and ((moved + renamed + scraped_count) > 0):
             hb_apply.beat("refresh_emby", progress="正在通知媒体服务器刷新...", done=done_actionable, total=total_actionable)
+            # v2.42.0: 双路径通知媒体库刷新（旧路径清残留 + 新路径扫新片）
+            refresh_paths: list[str] = []
+            seen_refresh: set[str] = set()
+            for p in scrape_target_paths:
+                if p and p not in seen_refresh:
+                    seen_refresh.add(p)
+                    refresh_paths.append(p)
+            for rec in executed_records:
+                for key in ("src_path", "dst_path"):
+                    val = str(rec.get(key) or "").strip()
+                    if val and val not in seen_refresh:
+                        seen_refresh.add(val)
+                        refresh_paths.append(val)
             emby_refresh_result = _refresh_emby_targets(
                 db,
-                paths=scrape_target_paths or [r["dst_path"] for r in executed_records if r.get("dst_path")],
+                paths=refresh_paths,
             )
 
         strm_ok = True

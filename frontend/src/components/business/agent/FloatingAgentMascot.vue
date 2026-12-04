@@ -13,12 +13,14 @@ const DRAG_THRESHOLD_PX = 6
 
 const route = useRoute()
 const authStore = useAuthStore()
-const { drawerOpen, toggleDrawer } = useAgentDrawer()
+const { drawerOpen, hasForeignOverlay, toggleDrawer } = useAgentDrawer()
 
 const visible = computed(() => {
   if (!authStore.user) return false
   if (!hasPermission(TASK_READ, authStore.permissions)) return false
   if (route.path === '/agent' || route.path === '/login') return false
+  // 业务抽屉/弹窗（如编辑追剧任务）或 Agent 抽屉本身打开时，自动隐身避让，防止悬停遮挡与误点重叠
+  if (drawerOpen.value || hasForeignOverlay.value) return false
   return true
 })
 
@@ -149,7 +151,8 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-if="visible && initialized"
-      class="agent-mascot-wrap fixed z-[55] select-none touch-none"
+      data-agent-overlay="mascot"
+      class="agent-mascot-wrap fixed z-[45] select-none touch-none"
       :class="dragging ? 'cursor-grabbing' : 'cursor-grab'"
       :style="{ left: `${pos.x}px`, top: `${pos.y}px` }"
       role="button"

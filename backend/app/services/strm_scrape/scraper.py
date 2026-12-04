@@ -87,20 +87,107 @@ def _check_nfo_and_poster(root: Path, rel_path: str, media_type: str | None) -> 
     return has_nfo, has_poster
 
 
+def _load_lsdir_fid_index(db: Session) -> tuple[dict[str, str], dict[str, str]]:
+    """从 drive_account_lsdir_cache 构建 (规范化路径 -> fid, 去扩展名路径 -> fid) 索引。"""
+    from app.models.drive_account import DriveAccount
+    from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+
+    by_full: dict[str, str] = {}
+    by_stem: dict[str, str] = {}
+    try:
+        acc_names = {
+            int(aid): str(aname or "").strip()
+            for aid, aname in db.execute(select(DriveAccount.id, DriveAccount.name)).all()
+        }
+        rows = db.execute(
+            select(
+                DriveAccountLsdirCache.account_id,
+                DriveAccountLsdirCache.full_path,
+                DriveAccountLsdirCache.fid,
+            ).where(DriveAccountLsdirCache.is_dir.is_(False))
+        ).all()
+        for aid, full_path, fid in rows:
+            fid_str = str(fid or "").strip()[:128]
+            fp = str(full_path or "").strip().replace("\\", "/").lstrip("/")
+            if not fid_str or not fp:
+                continue
+            by_full.setdefault(fp, fid_str)
+            stem_fp = os.path.splitext(fp)[0]
+            if stem_fp:
+                by_stem.setdefault(stem_fp, fid_str)
+            aname = acc_names.get(int(aid or 0), "")
+            if aname:
+                acc_fp = f"{aname}/{fp}"
+                by_full.setdefault(acc_fp, fid_str)
+                if stem_fp:
+                    by_stem.setdefault(f"{aname}/{stem_fp}", fid_str)
+    except Exception as exc:
+        logger.debug("_load_lsdir_fid_index skipped: %s", exc)
+    return by_full, by_stem
+
+
+def _resolve_strm_source_fid(
+    strm_path: Path,
+    rel: str,
+    by_full: dict[str, str],
+    by_stem: dict[str, str],
+) -> str | None:
+    """尝试从 .strm 内容 URL 或 lsdir 缓存解析对应云盘文件的稳定 fid。"""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    try:
+        raw_line = strm_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        url_text = raw_line[0].strip() if raw_line else ""
+    except OSError as exc:
+        logger.debug("read strm for fid skipped path=%s: %s", strm_path, exc)
+        url_text = ""
+
+    if url_text:
+        try:
+            parsed = urlparse(url_text)
+            qs = parse_qs(parsed.query)
+            for key in ("fid", "file_id", "fs_id"):
+                vals = qs.get(key)
+                if vals and str(vals[0] or "").strip():
+                    return str(vals[0]).strip()[:128]
+            url_path = unquote(parsed.path or "").replace("\\", "/").lstrip("/")
+            # 去掉 /dl2/<drive>/ 或 /d/ 等路由前缀再匹配
+            parts = [p for p in url_path.split("/") if p]
+            candidates = [url_path]
+            if len(parts) >= 3 and parts[0] in ("dl2", "dl302", "d"):
+                candidates.append("/".join(parts[2:]))
+            if len(parts) >= 4 and parts[0] in ("dl2", "dl302"):
+                candidates.append("/".join(parts[3:]))
+            for cand in candidates:
+                if cand in by_full:
+                    return by_full[cand]
+                cand_stem = os.path.splitext(cand)[0]
+                if cand_stem in by_stem:
+                    return by_stem[cand_stem]
+        except Exception as exc:
+            logger.debug("parse strm url for fid skipped path=%s: %s", strm_path, exc)
+
+    rel_stem = os.path.splitext(str(rel or "").replace("\\", "/").lstrip("/"))[0]
+    if rel_stem and rel_stem in by_stem:
+        return by_stem[rel_stem]
+    return None
+
+
 def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any]:
-    """扫描 StrmRootDir 下的所有 .strm 文件并同步到 strm_scrape_items 索引表。"""
+    """扫描 StrmRootDir 下的所有 .strm 文件并同步到 strm_scrape_items 索引表。
+
+    v2.42.0: 关联 `source_fid`；当同一云盘文件被改名/移动重建 `.strm` 时，按 `source_fid` 原地迁移行，
+    完整保留用户已锁定的 `locked` / `tmdb_id` / 季集等刮削元数据。
+    """
     root = resolve_strm_root(db, strm_root)
     if not root.is_dir():
         return {"ok": True, "root": str(root), "total": 0, "added": 0, "updated": 0, "removed": 0, "message": f"STRM 目录不存在：{root}"}
 
-    found_paths: set[str] = set()
-    existing_map = {
-        row.rel_path: row
-        for row in db.scalars(select(StrmScrapeItem)).all()
-    }
-    added = 0
-    updated = 0
+    by_full, by_stem = _load_lsdir_fid_index(db)
 
+    # 第一遍：收集磁盘上所有 .strm 相对路径与其 source_fid
+    discovered: list[tuple[str, str, str, str | None]] = []
+    found_paths: set[str] = set()
     for current, dirnames, filenames in os.walk(root):
         dirnames.sort()
         for name in sorted(filenames):
@@ -112,51 +199,88 @@ def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any
             if dir_rel == ".":
                 dir_rel = ""
             found_paths.add(rel)
+            src_fid = _resolve_strm_source_fid(full, rel, by_full, by_stem)
+            discovered.append((rel, name, dir_rel, src_fid))
 
-            row = existing_map.get(rel)
-            if row is None:
-                parsed = identify.parse_media_name(name, parent_dir=dir_rel)
-                work_title = identify.work_title_from_parent(dir_rel)
-                title = (parsed.title or work_title or Path(name).stem).strip()
-                mtype = identify.media_type_from_path(str(root), dir_rel) or parsed.media_type
-                has_nfo, has_poster = _check_nfo_and_poster(root, rel, mtype)
-                row = StrmScrapeItem(
-                    rel_path=rel,
-                    file_name=name,
-                    dir_rel=dir_rel,
-                    media_type=mtype,
-                    title=title[:500],
-                    year=parsed.year,
-                    season=parsed.season,
-                    episode=parsed.episode,
-                    status="scraped" if has_nfo else "pending",
-                    locked=False,
-                    has_nfo=has_nfo,
-                    has_poster=has_poster,
-                )
-                db.add(row)
-                added += 1
-            else:
-                has_nfo, has_poster = _check_nfo_and_poster(root, rel, row.media_type)
-                changed = False
-                if row.has_nfo != has_nfo:
-                    row.has_nfo = has_nfo
-                    changed = True
-                if row.has_poster != has_poster:
-                    row.has_poster = has_poster
-                    changed = True
-                if not row.locked and has_nfo and row.status == "pending":
-                    row.status = "scraped"
-                    changed = True
-                elif not has_nfo and row.status == "scraped":
-                    row.status = "pending"
-                    changed = True
-                if changed:
-                    updated += 1
+    existing_map = {
+        row.rel_path: row
+        for row in db.scalars(select(StrmScrapeItem)).all()
+    }
+    # 找出即将被删掉但带有 source_fid 的旧行，供改名/移动原地迁移保留锁定状态
+    missing_by_fid: dict[str, StrmScrapeItem] = {}
+    for old_rel, old_row in existing_map.items():
+        if old_rel not in found_paths and getattr(old_row, "source_fid", None):
+            missing_by_fid.setdefault(str(old_row.source_fid), old_row)
+
+    added = 0
+    updated = 0
+    migrated_old_rels: set[str] = set()
+
+    for rel, name, dir_rel, src_fid in discovered:
+        row = existing_map.get(rel)
+        if row is None and src_fid and src_fid in missing_by_fid:
+            # 命中同 fid 改名/移动：原地迁移 rel_path，保留 locked / tmdb_id 等手工元数据
+            migrated = missing_by_fid.pop(src_fid)
+            migrated_old_rels.add(migrated.rel_path)
+            migrated.rel_path = rel
+            migrated.file_name = name
+            migrated.dir_rel = dir_rel
+            migrated.source_fid = src_fid
+            has_nfo, has_poster = _check_nfo_and_poster(root, rel, migrated.media_type)
+            migrated.has_nfo = has_nfo
+            migrated.has_poster = has_poster
+            if not migrated.locked and not has_nfo and migrated.status == "scraped":
+                migrated.status = "pending"
+            updated += 1
+            continue
+
+        if row is None:
+            parsed = identify.parse_media_name(name, parent_dir=dir_rel)
+            work_title = identify.work_title_from_parent(dir_rel)
+            title = (parsed.title or work_title or Path(name).stem).strip()
+            mtype = identify.media_type_from_path(str(root), dir_rel) or parsed.media_type
+            has_nfo, has_poster = _check_nfo_and_poster(root, rel, mtype)
+            row = StrmScrapeItem(
+                rel_path=rel,
+                source_fid=src_fid,
+                file_name=name,
+                dir_rel=dir_rel,
+                media_type=mtype,
+                title=title[:500],
+                year=parsed.year,
+                season=parsed.season,
+                episode=parsed.episode,
+                status="scraped" if has_nfo else "pending",
+                locked=False,
+                has_nfo=has_nfo,
+                has_poster=has_poster,
+            )
+            db.add(row)
+            added += 1
+        else:
+            has_nfo, has_poster = _check_nfo_and_poster(root, rel, row.media_type)
+            changed = False
+            if src_fid and row.source_fid != src_fid:
+                row.source_fid = src_fid
+                changed = True
+            if row.has_nfo != has_nfo:
+                row.has_nfo = has_nfo
+                changed = True
+            if row.has_poster != has_poster:
+                row.has_poster = has_poster
+                changed = True
+            if not row.locked and has_nfo and row.status == "pending":
+                row.status = "scraped"
+                changed = True
+            elif not has_nfo and row.status == "scraped":
+                row.status = "pending"
+                changed = True
+            if changed:
+                updated += 1
 
     removed = 0
     for rel, row in existing_map.items():
-        if rel not in found_paths:
+        if rel not in found_paths and rel not in migrated_old_rels:
             db.delete(row)
             removed += 1
 
@@ -506,40 +630,64 @@ def scrape_items(
             }
         )
 
+    from app.services import task_heartbeat
+
     scraped = skipped = failed = 0
     stopped = False
     try:
-        for row in rows:
-            if _STOP_EVENT.is_set():
-                stopped = True
-                break
-            with _STATE_LOCK:
-                _PROGRESS["current"] = row.rel_path
-            res = _scrape_single(
-                db,
-                row,
-                root,
-                mode=mode,
-                download_images=download_images,
-                download_episode_thumbs=download_episode_thumbs,
+        with task_heartbeat.start_task(
+            "strm_scrape:batch",
+            kind="strm_scrape",
+            module="strm_scrape",
+            action=f"scrape:{mode}",
+            name=f"STRM 批量刮削（{dir_prefix or '全部'}）",
+            stage="scraping",
+            progress=f"准备刮削 {len(rows)} 项",
+            timeout_seconds=900.0,
+        ) as hb:
+            for idx, row in enumerate(rows, start=1):
+                if _STOP_EVENT.is_set():
+                    stopped = True
+                    break
+                with _STATE_LOCK:
+                    _PROGRESS["current"] = row.rel_path
+                hb.beat(
+                    stage="scraping",
+                    progress=f"正在刮削 {idx}/{len(rows)}：{row.file_name or row.rel_path}",
+                    done=idx - 1,
+                    total=len(rows),
+                )
+                res = _scrape_single(
+                    db,
+                    row,
+                    root,
+                    mode=mode,
+                    download_images=download_images,
+                    download_episode_thumbs=download_episode_thumbs,
+                )
+                if res == "scraped":
+                    scraped += 1
+                elif res == "skipped":
+                    skipped += 1
+                else:
+                    failed += 1
+                with _STATE_LOCK:
+                    _PROGRESS["processed"] += 1
+                    _PROGRESS["scraped"] = scraped
+                    _PROGRESS["skipped"] = skipped
+                    _PROGRESS["failed"] = failed
+                # v2.41.4: 逐条短事务提交，避免刮削循环中持续持有 SQLite 写锁做 TMDB/海报 HTTP 引发全站 DB_BUSY
+                try:
+                    db.commit()
+                except Exception as commit_exc:
+                    logger.warning("strm_scrape 单条提交失败，已回滚继续 rel=%s err=%s", row.rel_path, commit_exc)
+                    db.rollback()
+            hb.beat(
+                stage="done",
+                progress=f"刮削完成（成功 {scraped} / 跳过 {skipped} / 失败 {failed}）",
+                done=len(rows),
+                total=len(rows),
             )
-            if res == "scraped":
-                scraped += 1
-            elif res == "skipped":
-                skipped += 1
-            else:
-                failed += 1
-            with _STATE_LOCK:
-                _PROGRESS["processed"] += 1
-                _PROGRESS["scraped"] = scraped
-                _PROGRESS["skipped"] = skipped
-                _PROGRESS["failed"] = failed
-            # v2.41.4: 逐条短事务提交，避免刮削循环中持续持有 SQLite 写锁做 TMDB/海报 HTTP 引发全站 DB_BUSY
-            try:
-                db.commit()
-            except Exception as commit_exc:
-                logger.warning("strm_scrape 单条提交失败，已回滚继续 rel=%s err=%s", row.rel_path, commit_exc)
-                db.rollback()
     finally:
         with _STATE_LOCK:
             _PROGRESS["running"] = False

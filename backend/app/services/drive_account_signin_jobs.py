@@ -11,6 +11,11 @@ from app.db.session import SessionLocal
 from app.services.drive_accounts import sign_in_drive_account
 
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="drive-signin")
+
+
+def shutdown_drive_signin_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭网盘签到后台线程池。"""
+    _executor.shutdown(wait=wait, cancel_futures=True)
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _JOB_RETENTION = timedelta(hours=6)

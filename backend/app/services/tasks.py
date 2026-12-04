@@ -422,8 +422,17 @@ def set_task_enabled(db: Session, task_id: int, enabled: bool) -> Task:
 
 
 def delete_task(db: Session, task_id: int) -> None:
+    from sqlalchemy import update as sa_update
+    from app.models.subreq import SubreqRequest
+    from app.models.subscriptions import DoubanSubscriptionItem, MoviePilotSubscription
+
     task = get_task(db, task_id)
+    tid = int(task.id)
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == str(task.task_uid)).delete(synchronize_session=False)
+    # v2.42.0: 清除外部求片/豆瓣/MoviePilot 订阅表中的悬空 linked_task_id
+    db.execute(sa_update(SubreqRequest).where(SubreqRequest.linked_task_id == tid).values(linked_task_id=None))
+    db.execute(sa_update(DoubanSubscriptionItem).where(DoubanSubscriptionItem.linked_task_id == tid).values(linked_task_id=None))
+    db.execute(sa_update(MoviePilotSubscription).where(MoviePilotSubscription.linked_task_id == tid).values(linked_task_id=None))
     db.delete(task)
     db.flush()
 

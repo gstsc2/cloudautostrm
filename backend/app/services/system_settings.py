@@ -240,10 +240,42 @@ def resolve_task_variety_extra_config(db: Session, task_id: int) -> tuple[str, l
 
 TV_SPECIAL_POLICIES = ("season00", "same_season", "exclude")
 NAMING_STYLE_PRESETS = ("standard", "multi_version", "custom")
+MAX_CUSTOM_NAMING_TEMPLATES = 20
+
+
+def _normalize_custom_naming_templates(raw_list: Any) -> list[dict[str, str]]:
+    """规范化自定义命名模板集合，确保每条均有唯一 id、非空名称与模板字符串。"""
+    if not isinstance(raw_list, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(raw_list):
+        if len(result) >= MAX_CUSTOM_NAMING_TEMPLATES:
+            break
+        if not isinstance(entry, dict):
+            continue
+        tpl_id = str(entry.get("id") or f"custom_{idx + 1}").strip()[:64]
+        if not tpl_id or tpl_id in seen_ids:
+            continue
+        name = str(entry.get("name") or "").strip()[:60]
+        tv_tpl = str(entry.get("tv_template") or "").strip()[:240]
+        movie_tpl = str(entry.get("movie_template") or "").strip()[:240]
+        if not name or (not tv_tpl and not movie_tpl):
+            continue
+        seen_ids.add(tpl_id)
+        result.append(
+            {
+                "id": tpl_id,
+                "name": name,
+                "tv_template": tv_tpl or "{title}.S{season}E{episode}{ext}",
+                "movie_template": movie_tpl or "{title_dot}.{year}{ext}",
+            }
+        )
+    return result
 
 
 def get_naming_center_advanced_config(db: Session) -> dict[str, Any]:
-    """v2.39.11: 读取「识别与命名中心」扩展策略（零 DB 迁移，复用 monitor_organize_settings JSON）。"""
+    """v2.39.11 / v2.42.0: 读取「识别与命名中心」扩展策略（零 DB 迁移，复用 monitor_organize_settings JSON）。"""
     _item, raw = _monitor_organize_payload(db)
     tv_sp = str(raw.get("tv_special_policy") or "season00").strip().lower()
     if tv_sp not in TV_SPECIAL_POLICIES:
@@ -251,11 +283,17 @@ def get_naming_center_advanced_config(db: Session) -> dict[str, Any]:
     style = str(raw.get("naming_style_preset") or "standard").strip().lower()
     if style not in NAMING_STYLE_PRESETS:
         style = "standard"
+    custom_templates = _normalize_custom_naming_templates(raw.get("custom_naming_templates"))
+    active_custom_id = str(raw.get("active_custom_template_id") or "").strip() or None
+    if active_custom_id and not any(t["id"] == active_custom_id for t in custom_templates):
+        active_custom_id = None
     return {
         "naming_style_preset": style,
         "tv_special_policy": tv_sp,
         "allow_hdr_variants_coexist": bool(raw.get("allow_hdr_variants_coexist", False)),
         "restore_disguised_iso": bool(raw.get("restore_disguised_iso", False)),
+        "custom_naming_templates": custom_templates,
+        "active_custom_template_id": active_custom_id,
     }
 
 
@@ -266,8 +304,11 @@ def update_naming_center_advanced_config(
     tv_special_policy: str | None = None,
     allow_hdr_variants_coexist: bool | None = None,
     restore_disguised_iso: bool | None = None,
+    custom_naming_templates: list[dict[str, Any]] | None = None,
+    active_custom_template_id: str | None = None,
+    clear_active_custom_template_id: bool = False,
 ) -> dict[str, Any]:
-    """v2.39.11: 保存「识别与命名中心」扩展策略（剧集/动漫特别篇、DV/HDR共存、伪装ISO还原、命名风格预设）。"""
+    """v2.39.11 / v2.42.0: 保存「识别与命名中心」扩展策略（含多套自定义命名模板与重命名）。"""
     item, raw = _monitor_organize_payload(db)
     if naming_style_preset is not None:
         st = str(naming_style_preset or "").strip().lower()
@@ -283,6 +324,12 @@ def update_naming_center_advanced_config(
         raw["allow_hdr_variants_coexist"] = bool(allow_hdr_variants_coexist)
     if restore_disguised_iso is not None:
         raw["restore_disguised_iso"] = bool(restore_disguised_iso)
+    if custom_naming_templates is not None:
+        raw["custom_naming_templates"] = _normalize_custom_naming_templates(custom_naming_templates)
+    if clear_active_custom_template_id:
+        raw["active_custom_template_id"] = None
+    elif active_custom_template_id is not None:
+        raw["active_custom_template_id"] = str(active_custom_template_id or "").strip()[:64] or None
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
     return get_naming_center_advanced_config(db)

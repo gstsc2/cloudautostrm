@@ -3285,6 +3285,14 @@ _STRM_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="strm
 _MAX_RETAINED_STRM_SYNC_JOBS = 20
 
 
+def shutdown_strm_sync_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭 STRM 后台同步线程池并通知运行中任务取消。"""
+    with _STRM_SYNC_JOBS_LOCK:
+        for ev in _STRM_SYNC_CANCEL_EVENTS.values():
+            ev.set()
+    _STRM_SYNC_EXECUTOR.shutdown(wait=wait, cancel_futures=True)
+
+
 def _now_utc_z() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 

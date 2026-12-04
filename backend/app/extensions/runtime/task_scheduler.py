@@ -726,6 +726,22 @@ def run_tmdb_cache_refresh() -> None:
 
 
 def run_drive_account_probe() -> None:
+    from app.services import task_heartbeat
+
+    with task_heartbeat.start_task(
+        "scheduler:run_drive_account_probe",
+        kind="scheduler",
+        module="drive_probe",
+        action="probe_all",
+        name="网盘账号定时探活",
+        stage="probing",
+        progress="开始检查网盘账号登录态...",
+        timeout_seconds=300.0,
+    ) as hb_probe:
+        _run_drive_account_probe_body(hb_probe)
+
+
+def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
     def _is_sqlite_locked(exc: Exception) -> bool:
         if not isinstance(exc, OperationalError):
             return False
@@ -755,7 +771,14 @@ def run_drive_account_probe() -> None:
     ok = 0
     failed = 0
 
-    for account_id in account_ids:
+    for idx_acc, account_id in enumerate(account_ids, start=1):
+        if hb_probe is not None:
+            hb_probe.beat(
+                stage="probing",
+                progress=f"探活账号 {idx_acc}/{len(account_ids)} (#{account_id})",
+                done=idx_acc - 1,
+                total=len(account_ids),
+            )
         probed_status: str | None = None
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
@@ -980,20 +1003,32 @@ def run_hdhive_daily_checkin() -> None:
 
 def run_daily_strm_reconcile() -> None:
     """R2-52: 每日 04:17 轻量孤儿 .strm 对账，孤儿移入 .trash/ 不硬删。"""
-    with SessionLocal() as db:
-        try:
-            from app.services.dl302_strm import reconcile_orphan_strm_files
+    from app.services import task_heartbeat
 
-            res = reconcile_orphan_strm_files(db, dry_run=False, trigger="scheduler")
-            db.commit()
-            logger.info(
-                "每日 STRM 孤儿对账完成 orphans=%s trashed=%s",
-                res.get("orphan_count"),
-                res.get("trashed_count"),
-            )
-        except Exception as exc:
-            db.rollback()
-            logger.warning("每日 STRM 孤儿对账失败: %s", exc)
+    with task_heartbeat.start_task(
+        "scheduler:run_daily_strm_reconcile",
+        kind="scheduler",
+        module="dl302_strm",
+        action="reconcile",
+        name="每日 STRM 孤儿对账",
+        stage="reconciling",
+        progress="正在对账本地 .strm 与云盘缓存...",
+        timeout_seconds=600.0,
+    ):
+        with SessionLocal() as db:
+            try:
+                from app.services.dl302_strm import reconcile_orphan_strm_files
+
+                res = reconcile_orphan_strm_files(db, dry_run=False, trigger="scheduler")
+                db.commit()
+                logger.info(
+                    "每日 STRM 孤儿对账完成 orphans=%s trashed=%s",
+                    res.get("orphan_count"),
+                    res.get("trashed_count"),
+                )
+            except Exception as exc:
+                db.rollback()
+                logger.warning("每日 STRM 孤儿对账失败: %s", exc)
 
 
 def run_daily_retention_cleanup() -> None:
@@ -1050,42 +1085,66 @@ def run_daily_backup() -> None:
 
 def run_offline_download_poll() -> None:
     """v2.9.0 / F-067: 定时轮询 115 等磁力离线下载进度，完成自动唤醒对应离线监控整理。"""
-    with SessionLocal() as db:
-        try:
-            from app.services.offline_downloads import poll_offline_tasks
+    from app.services import task_heartbeat
 
-            res = poll_offline_tasks(db, trigger="scheduler")
-            if int(res.get("checked") or 0) > 0:
-                logger.info(
-                    "磁力离线进度轮询完成 checked=%s completed=%s woken=%s",
-                    res.get("checked"),
-                    res.get("completed"),
-                    res.get("organize_woken"),
-                )
-        except Exception as exc:
-            db.rollback()
-            logger.warning("磁力离线进度轮询失败: %s", exc)
+    with task_heartbeat.start_task(
+        "scheduler:run_offline_download_poll",
+        kind="scheduler",
+        module="offline_downloads",
+        action="poll",
+        name="磁力离线下载进度轮询",
+        stage="polling",
+        progress="正在检查离线下载任务状态...",
+        timeout_seconds=180.0,
+    ):
+        with SessionLocal() as db:
+            try:
+                from app.services.offline_downloads import poll_offline_tasks
+
+                res = poll_offline_tasks(db, trigger="scheduler")
+                if int(res.get("checked") or 0) > 0:
+                    logger.info(
+                        "磁力离线进度轮询完成 checked=%s completed=%s woken=%s",
+                        res.get("checked"),
+                        res.get("completed"),
+                        res.get("organize_woken"),
+                    )
+            except Exception as exc:
+                db.rollback()
+                logger.warning("磁力离线进度轮询失败: %s", exc)
 
 
 def run_library_health_weekly() -> None:
     """v2.15.2 / F-072: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知。"""
-    try:
-        from app.services.library_health import run_library_health_job
+    from app.services import task_heartbeat
 
-        res = run_library_health_job(
-            root="/",
-            trigger="scheduler",
-            action="weekly",
-            send_notify=True,
-        )
-        logger.info(
-            "媒体库健康周报完成 videos=%s works=%s counts=%s",
-            res.get("total_videos"),
-            res.get("total_works"),
-            res.get("counts"),
-        )
-    except Exception as exc:
-        logger.warning("媒体库健康周报执行失败: %s", exc)
+    with task_heartbeat.start_task(
+        "scheduler:run_library_health_weekly",
+        kind="scheduler",
+        module="library_health",
+        action="weekly",
+        name="媒体库健康周报扫描",
+        stage="scanning",
+        progress="正在执行媒体库健康五类只读体检...",
+        timeout_seconds=900.0,
+    ):
+        try:
+            from app.services.library_health import run_library_health_job
+
+            res = run_library_health_job(
+                root="/",
+                trigger="scheduler",
+                action="weekly",
+                send_notify=True,
+            )
+            logger.info(
+                "媒体库健康周报完成 videos=%s works=%s counts=%s",
+                res.get("total_videos"),
+                res.get("total_works"),
+                res.get("counts"),
+            )
+        except Exception as exc:
+            logger.warning("媒体库健康周报执行失败: %s", exc)
 
 
 def run_flush_quiet_notifications() -> None:

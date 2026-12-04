@@ -1186,7 +1186,11 @@ def _apply_manual_organize_locked(
         adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
 
     touched_cloud_paths: list[str] = []
+    touched_local_paths: list[str] = []
     cloud_dir_cache: dict[str, str] = {}
+    sidecar_source_entries_cache: dict[str, list[dict[str, Any]]] = {}
+    moved_src_dirs: list[str] = []
+    sidecars_moved = 0
     total_items = len(plan_res["items"])
 
     for idx, item in enumerate(plan_res["items"]):
@@ -1230,6 +1234,18 @@ def _apply_manual_organize_locked(
                     shutil.copy2(src_p, dst_p)
                 else:
                     shutil.move(str(src_p), str(dst_p))
+                # v2.42.0: 联动搬移/复制同目录伴随字幕
+                sub_outcomes = applier.move_companion_sidecars_local(
+                    source_dir=str(src_p.parent),
+                    target_dir=str(dst_p.parent),
+                    video_origin_name=item["origin_name"],
+                    video_target_name=item["target_name"],
+                    eff_action=eff_act,
+                )
+                sidecars_moved += sum(1 for o in sub_outcomes if o.status == "applied")
+                if eff_act == "move" and str(src_p.parent) != str(dst_p.parent):
+                    moved_src_dirs.append(str(src_p.parent))
+                touched_local_paths.extend([item["origin_path"], item["target_path"]])
                 succeeded += 1
                 moves_log.append(
                     {
@@ -1265,6 +1281,25 @@ def _apply_manual_organize_locked(
                     rresp = adapter.rename(fid, item["target_name"])
                     if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
                         raise ValueError(f"云盘重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
+                # v2.42.0: 云盘伴随字幕同步移动/改名
+                try:
+                    sub_outcomes = applier.move_companion_sidecars(
+                        adapter,
+                        source_dir=origin_dir,
+                        video_origin_name=item["origin_name"],
+                        video_target_name=item["target_name"],
+                        rel_dir="",
+                        target_root=item["target_dir"] if need_move else origin_dir,
+                        conflict_policy="skip",
+                        dir_cache=cloud_dir_cache,
+                        in_place=not need_move,
+                        source_entries_cache=sidecar_source_entries_cache,
+                    )
+                    sidecars_moved += sum(1 for o in sub_outcomes if o.status == "applied")
+                except Exception as sub_exc:
+                    logger.warning("manual_organize cloud sidecar sync warning path=%s: %s", item["origin_path"], sub_exc)
+                if need_move:
+                    moved_src_dirs.append(origin_dir)
                 touched_cloud_paths.extend([item["origin_path"], item["target_path"]])
                 succeeded += 1
                 moves_log.append(
@@ -1281,6 +1316,26 @@ def _apply_manual_organize_locked(
             except Exception as exc:
                 failed += 1
                 results.append({**item, "status": "failed", "message": str(exc)})
+
+    cleaned_dirs: list[str] = []
+    if moved_src_dirs and bool(payload.get("cleanup_empty_dirs", True)):
+        try:
+            raw_source_root = str(payload.get("source_root") or "").strip()
+            if not raw_source_root:
+                # 兜底用目标共同祖先的上一级（永不删除顶层根目录或 target_root）
+                if storage_kind == "local":
+                    raw_source_root = str(Path(moved_src_dirs[0]).parent)
+                else:
+                    raw_source_root = "/"
+            cleaned_dirs = applier.clean_empty_dirs(
+                adapter,
+                source_root=raw_source_root,
+                dir_paths=moved_src_dirs,
+                local=(storage_kind == "local"),
+                clean_sidecar_only=(storage_kind == "cloud"),
+            )
+        except Exception as clean_exc:
+            logger.warning("manual_organize cleanup_empty_dirs warning: %s", clean_exc)
 
     if callable(progress_cb):
         try:
@@ -1320,7 +1375,7 @@ def _apply_manual_organize_locked(
         all_touched = (
             touched_cloud_paths
             if storage_kind == "cloud"
-            else [str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"]
+            else (touched_local_paths or [str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"])
         )
         pending_sync = {
             "storage_kind": storage_kind,
@@ -1354,6 +1409,8 @@ def _apply_manual_organize_locked(
             "skipped": skipped,
             "failed": failed,
             "stopped": stopped,
+            "sidecars_moved": sidecars_moved,
+            "cleaned_dirs": cleaned_dirs,
             "moves": moves_log[:500],
         },
     )
@@ -1367,6 +1424,8 @@ def _apply_manual_organize_locked(
         "skipped": skipped,
         "failed": failed,
         "stopped": stopped,
+        "sidecars_moved": sidecars_moved,
+        "cleaned_dirs": cleaned_dirs,
         "results": results,
     }
     if scrape_summary is not None:

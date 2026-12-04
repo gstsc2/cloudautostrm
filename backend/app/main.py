@@ -123,6 +123,12 @@ def create_app() -> FastAPI:
             recover_incomplete_drive_account_static_scans()
         except Exception as e:
             logger.warning("静态 lsdir 扫描恢复失败: %s", e, exc_info=True)
+        try:
+            from app.services.library_repair.service import recover_library_repair_jobs_on_startup
+
+            recover_library_repair_jobs_on_startup(mark_running_interrupted=True)
+        except Exception as e:
+            logger.warning("库内重整历史任务恢复失败: %s", e, exc_info=True)
         if bool(getattr(settings, "scheduler_enabled", True)):
             task_scheduler_manager.start()
         telegram_bot_manager.start()
@@ -155,6 +161,19 @@ def create_app() -> FastAPI:
             background_job_manager.shutdown(wait_seconds=10.0)
         except Exception as e:
             logger.debug("后台异步作业管理器关闭异常: %s", e)
+        for _shutdown_label, _mod_path, _fn_name in (
+            ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
+            ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
+            ("sync_task_triggers", "app.services.sync_task_triggers", "shutdown_sync_trigger_executor"),
+            ("drive_signin", "app.services.drive_account_signin_jobs", "shutdown_drive_signin_executor"),
+        ):
+            try:
+                import importlib
+
+                _mod = importlib.import_module(_mod_path)
+                getattr(_mod, _fn_name)(wait=False)
+            except Exception as _sd_exc:
+                logger.debug("后台线程池关闭异常 (%s): %s", _shutdown_label, _sd_exc)
 
     from app.core.deps import require_permissions
     from app.core.json_utc import UTCJSONResponse

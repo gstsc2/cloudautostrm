@@ -92,6 +92,26 @@ def _summary_line(step: str, result: dict[str, Any]) -> str:
     return f"后处理 {step}：完成"
 
 
+def _resolve_source_context(db: Session, task: Any) -> tuple[bool, str | None]:
+    """根据整理任务解析来源类型（是否本地）与网盘账号名，供 NFO 路径对齐使用。"""
+    source_id = getattr(task, "source_id", None) if task is not None else None
+    if not source_id:
+        return False, None
+    try:
+        from app.models.monitor_source import MonitorSource
+
+        src = db.get(MonitorSource, int(source_id))
+        if src is None:
+            return False, None
+        stype = str(getattr(src, "source_type", "") or "").strip().lower()
+        is_local = stype == "local"
+        acc_name = str(getattr(src, "account_name", "") or "").strip() or None
+        return is_local, acc_name
+    except Exception as exc:
+        logger.debug("_resolve_source_context fallback source_id=%s: %s", source_id, exc)
+        return False, None
+
+
 def _run_step(
     step: str,
     db: Session,
@@ -103,9 +123,10 @@ def _run_step(
     results: dict[str, Any],
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
-    if step == STRM:
-        import inspect
+    import inspect
+    import posixpath
 
+    if step == STRM:
         sig = inspect.signature(strm_module.generate_strm)
         kwargs: dict[str, Any] = {}
         if "task" in sig.parameters:
@@ -115,21 +136,32 @@ def _run_step(
             kwargs["skip_async_nfo_backfill"] = True
         return strm_module.generate_strm(db, log, **kwargs)
     if step == NFO:
-        return nfo_module.write_nfo_for_items(
-            db,
-            items,
-            log=log,
-            run=run,
-            target_root=getattr(task, "target_root", None),
-            download_images=True,
-        )
+        is_local, acc_name = _resolve_source_context(db, task)
+        nfo_kwargs: dict[str, Any] = {
+            "log": log,
+            "run": run,
+            "target_root": getattr(task, "target_root", None),
+            "download_images": True,
+        }
+        nfo_sig = inspect.signature(nfo_module.write_nfo_for_items)
+        if "account_name" in nfo_sig.parameters:
+            nfo_kwargs["account_name"] = acc_name
+        if "is_local" in nfo_sig.parameters:
+            nfo_kwargs["is_local"] = is_local
+        return nfo_module.write_nfo_for_items(db, items, **nfo_kwargs)
     if step == REFRESH:
+        # v2.42.0: 同时通知旧目录（清理移除残留）与新目录（扫描新入库），双路径去重刷新
         applied_dirs: list[str] = []
         seen_dirs: set[str] = set()
         for item in (items or []):
             status = str(getattr(item, "status", "") or "").lower()
             if status != "applied":
                 continue
+            origin_path = str(getattr(item, "origin_path", "") or "").strip().replace("\\", "/")
+            origin_dir = posixpath.dirname(origin_path) if origin_path else ""
+            if origin_dir and origin_dir != "/" and origin_dir not in seen_dirs:
+                seen_dirs.add(origin_dir)
+                applied_dirs.append(origin_dir)
             tdir = str(getattr(item, "target_dir", "") or "").strip()
             if tdir and tdir not in seen_dirs:
                 seen_dirs.add(tdir)

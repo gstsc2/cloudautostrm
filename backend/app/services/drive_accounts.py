@@ -57,15 +57,43 @@ def _validate_priority(raw: Any, *, default: int = 100) -> int:
     return val
 
 
-def count_account_references(db: Session, name: str) -> dict[str, int]:
-    """R2-49: 统计全仓按名称引用该网盘账号的配置数量。"""
+def count_account_references(db: Session, name: str, *, account_id: int | None = None) -> dict[str, int]:
+    """R2-49 / v2.42.0: 统计全仓按名称或 ID 引用该网盘账号的配置数量（含监控整理任务与同步任务）。"""
     clean_name = str(name or "").strip()
-    if not clean_name:
-        return {label: 0 for _, _, label in ACCOUNT_NAME_REFS}
     counts: dict[str, int] = {}
-    for model, col, label in ACCOUNT_NAME_REFS:
-        n = db.execute(select(func.count()).select_from(model).where(getattr(model, col) == clean_name)).scalar()
-        counts[label] = int(n or 0)
+    if not clean_name:
+        for _, _, label in ACCOUNT_NAME_REFS:
+            counts[label] = 0
+    else:
+        for model, col, label in ACCOUNT_NAME_REFS:
+            n = db.execute(select(func.count()).select_from(model).where(getattr(model, col) == clean_name)).scalar()
+            counts[label] = int(n or 0)
+        # 监控整理任务通过 MonitorSource.source_id 间接绑定账号
+        from app.models.monitor_organize_task import MonitorOrganizeTask
+
+        src_ids = list(
+            db.execute(select(MonitorSource.id).where(MonitorSource.account_name == clean_name)).scalars().all()
+        )
+        if src_ids:
+            mt_cnt = db.execute(
+                select(func.count())
+                .select_from(MonitorOrganizeTask)
+                .where(MonitorOrganizeTask.source_id.in_(src_ids))
+            ).scalar()
+            counts["监控整理任务"] = int(mt_cnt or 0)
+        else:
+            counts["监控整理任务"] = 0
+
+    if account_id is not None:
+        from sqlalchemy import or_
+        from app.models.sync_task import SyncTask
+
+        st_cnt = db.execute(
+            select(func.count())
+            .select_from(SyncTask)
+            .where(or_(SyncTask.source_account_id == int(account_id), SyncTask.target_account_id == int(account_id)))
+        ).scalar()
+        counts["云盘同步任务"] = int(st_cnt or 0)
     return counts
 
 
@@ -412,9 +440,15 @@ def set_default_drive_account(db: Session, account_id: int) -> DriveAccount:
 
 
 def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -> dict[str, Any]:
-    """R2-49: 删除账号前检查引用；存在引用且未传 force=true 返回 409 DRIVE_ACCOUNT_IN_USE。"""
+    """R2-49 / v2.42.0: 删除账号前检查全表引用；force=True 时级联停用关联任务并清理孤儿状态表。"""
+    from sqlalchemy import or_
+    from app.models.drive_account_token_lock import DriveAccountTokenLock
+    from app.models.monitor_organize_task import MonitorOrganizeTask
+    from app.models.strm_sync_state import StrmSyncState
+    from app.models.sync_task import SyncTask
+
     account = get_drive_account(db, account_id)
-    refs = count_account_references(db, account.name)
+    refs = count_account_references(db, account.name, account_id=int(account.id))
     total_refs = sum(refs.values())
     if total_refs > 0 and not force:
         non_zero = {k: v for k, v in refs.items() if v > 0}
@@ -435,7 +469,36 @@ def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -
                 cnt = int(res.rowcount or 0)
                 if cnt > 0:
                     disabled[label] = cnt
+        # 级联停用绑定到该账号监控源的监控整理任务
+        src_ids = list(
+            db.execute(select(MonitorSource.id).where(MonitorSource.account_name == account.name)).scalars().all()
+        )
+        if src_ids:
+            mt_res = db.execute(
+                update(MonitorOrganizeTask)
+                .where(MonitorOrganizeTask.source_id.in_(src_ids), MonitorOrganizeTask.enabled.is_(True))
+                .values(enabled=False)
+            )
+            mt_cnt = int(mt_res.rowcount or 0)
+            if mt_cnt > 0:
+                disabled["监控整理任务"] = mt_cnt
+        # 级联停用绑定该账号 ID 的云盘同步任务
+        st_res = db.execute(
+            update(SyncTask)
+            .where(
+                or_(SyncTask.source_account_id == int(account_id), SyncTask.target_account_id == int(account_id)),
+                SyncTask.enabled.is_(True),
+            )
+            .values(enabled=False)
+        )
+        st_cnt = int(st_res.rowcount or 0)
+        if st_cnt > 0:
+            disabled["云盘同步任务"] = st_cnt
+
+    # 清理该账号独占的运行态表（lsdir 缓存 / STRM 同步水位 / Token 锁）
     db.execute(delete(DriveAccountLsdirCache).where(DriveAccountLsdirCache.account_id == account_id))
+    db.execute(delete(StrmSyncState).where(StrmSyncState.account_id == account_id))
+    db.execute(delete(DriveAccountTokenLock).where(DriveAccountTokenLock.account_id == account_id))
     _write_drive_account_oplog(
         db,
         action="delete",

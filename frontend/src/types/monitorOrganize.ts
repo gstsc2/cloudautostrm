@@ -409,11 +409,20 @@ export type IdentifyOverridePayload = {
   archive_unindexed_as_is?: boolean
 }
 
+export type CustomNamingTemplate = {
+  id: string
+  name: string
+  tv_template: string
+  movie_template: string
+}
+
 export type NamingCenterAdvancedConfig = {
   naming_style_preset: 'standard' | 'multi_version' | 'custom'
   tv_special_policy: 'season00' | 'same_season' | 'exclude'
   allow_hdr_variants_coexist: boolean
   restore_disguised_iso: boolean
+  custom_naming_templates?: CustomNamingTemplate[]
+  active_custom_template_id?: string | null
 }
 
 export type NamingCenterAdvancedPayload = Partial<NamingCenterAdvancedConfig>

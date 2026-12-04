@@ -7,10 +7,15 @@ import {
   Clapperboard,
   FolderTree,
   Loader2,
+  Pencil,
+  Plus,
+  RotateCcw,
   Save,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Wand2,
+  X,
 } from 'lucide-vue-next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,7 +33,7 @@ import { useTMDBConfigQuery } from '@/hooks/queries/settings'
 import { usePatchTMDBConfigMutation } from '@/hooks/mutations/settings'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
-import type { VarietyEpisodeMode, VarietyExtraPolicy } from '@/types/monitorOrganize'
+import type { CustomNamingTemplate, VarietyEpisodeMode, VarietyExtraPolicy } from '@/types/monitorOrganize'
 
 const route = useRoute()
 const router = useRouter()
@@ -71,11 +76,34 @@ function switchTab(tab: CenterTab) {
 const { data: tmdbData } = useTMDBConfigQuery()
 const tmdbMutation = usePatchTMDBConfigMutation()
 
+const BUILTIN_TEMPLATES = {
+  standard: {
+    label: '标准简洁',
+    tv: '{title}.S{season}E{episode}{ext}',
+    movie: '{title_dot}.{year}{ext}',
+  },
+  multi_version: {
+    label: '多版本留画质',
+    tv: '{title}.S{season}E{episode}.{media_tags}{ext}',
+    movie: '{title_dot}.{year}.{media_tags}{ext}',
+  },
+} as const
+
 const namingForm = reactive({
   preset: 'standard' as 'standard' | 'multi_version' | 'custom',
-  tvTemplate: '{title}.S{season}E{episode}{ext}',
-  movieTemplate: '{title_dot}.{year}{ext}',
+  tvTemplate: BUILTIN_TEMPLATES.standard.tv as string,
+  movieTemplate: BUILTIN_TEMPLATES.standard.movie as string,
 })
+
+// 多套自定义命名模板（持久化于 naming-center/advanced JSON，零迁移）
+const customTemplates = ref<CustomNamingTemplate[]>([])
+const activeCustomTemplateId = ref<string | null>(null)
+const creatingCustomTpl = ref(false)
+const newCustomTplName = ref('')
+const renamingTplId = ref<string | null>(null)
+const renamingTplName = ref('')
+const savingCustomList = ref(false)
+const restoringStyle = ref(false)
 
 const TEMPLATE_CHIPS = [
   { token: '{title}', label: '片名' },
@@ -94,13 +122,16 @@ watch(
   tmdbData,
   (d) => {
     if (!d) return
-    namingForm.tvTemplate = d.guessit_tmdb_tv_rename_template || '{title}.S{season}E{episode}{ext}'
-    namingForm.movieTemplate = d.guessit_tmdb_movie_rename_template || '{title_dot}.{year}{ext}'
-    if (namingForm.tvTemplate.includes('{media_tags}')) {
+    namingForm.tvTemplate = d.guessit_tmdb_tv_rename_template || BUILTIN_TEMPLATES.standard.tv
+    namingForm.movieTemplate = d.guessit_tmdb_movie_rename_template || BUILTIN_TEMPLATES.standard.movie
+    if (
+      namingForm.tvTemplate === BUILTIN_TEMPLATES.multi_version.tv
+      && namingForm.movieTemplate === BUILTIN_TEMPLATES.multi_version.movie
+    ) {
       namingForm.preset = 'multi_version'
     } else if (
-      namingForm.tvTemplate === '{title}.S{season}E{episode}{ext}'
-      && namingForm.movieTemplate === '{title_dot}.{year}{ext}'
+      namingForm.tvTemplate === BUILTIN_TEMPLATES.standard.tv
+      && namingForm.movieTemplate === BUILTIN_TEMPLATES.standard.movie
     ) {
       namingForm.preset = 'standard'
     } else {
@@ -113,11 +144,144 @@ watch(
 function pickNamingStyle(preset: 'standard' | 'multi_version' | 'custom') {
   namingForm.preset = preset
   if (preset === 'standard') {
-    namingForm.tvTemplate = '{title}.S{season}E{episode}{ext}'
-    namingForm.movieTemplate = '{title_dot}.{year}{ext}'
+    activeCustomTemplateId.value = null
+    namingForm.tvTemplate = BUILTIN_TEMPLATES.standard.tv
+    namingForm.movieTemplate = BUILTIN_TEMPLATES.standard.movie
   } else if (preset === 'multi_version') {
-    namingForm.tvTemplate = '{title}.S{season}E{episode}.{media_tags}{ext}'
-    namingForm.movieTemplate = '{title_dot}.{year}.{media_tags}{ext}'
+    activeCustomTemplateId.value = null
+    namingForm.tvTemplate = BUILTIN_TEMPLATES.multi_version.tv
+    namingForm.movieTemplate = BUILTIN_TEMPLATES.multi_version.movie
+  } else if (preset === 'custom' && !activeCustomTemplateId.value && customTemplates.value.length > 0) {
+    const first = customTemplates.value[0]
+    if (first) {
+      selectCustomTemplate(first)
+    }
+  }
+}
+
+function selectCustomTemplate(tpl: CustomNamingTemplate) {
+  namingForm.preset = 'custom'
+  activeCustomTemplateId.value = tpl.id
+  namingForm.tvTemplate = tpl.tv_template
+  namingForm.movieTemplate = tpl.movie_template
+}
+
+async function persistCustomTemplates(nextList: CustomNamingTemplate[], nextActiveId: string | null) {
+  savingCustomList.value = true
+  try {
+    const saved = await updateNamingCenterAdvanced({
+      custom_naming_templates: nextList,
+      active_custom_template_id: nextActiveId,
+    })
+    customTemplates.value = saved.custom_naming_templates || []
+    activeCustomTemplateId.value = saved.active_custom_template_id ?? null
+  } finally {
+    savingCustomList.value = false
+  }
+}
+
+function openCreateCustomTemplate() {
+  creatingCustomTpl.value = true
+  newCustomTplName.value = `自定义模板 ${customTemplates.value.length + 1}`
+}
+
+async function confirmCreateCustomTemplate() {
+  const name = newCustomTplName.value.trim()
+  if (!name) {
+    toast.error('请填写自定义模板名称')
+    return
+  }
+  const tvTpl = namingForm.tvTemplate.trim() || BUILTIN_TEMPLATES.standard.tv
+  const mvTpl = namingForm.movieTemplate.trim() || BUILTIN_TEMPLATES.standard.movie
+  const newItem: CustomNamingTemplate = {
+    id: `tpl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    tv_template: tvTpl,
+    movie_template: mvTpl,
+  }
+  try {
+    await persistCustomTemplates([...customTemplates.value, newItem], newItem.id)
+    namingForm.preset = 'custom'
+    creatingCustomTpl.value = false
+    newCustomTplName.value = ''
+    toast.success(`已添加自定义模板「${name}」`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '添加自定义模板失败'))
+  }
+}
+
+function startRenameCustomTemplate(tpl: CustomNamingTemplate) {
+  renamingTplId.value = tpl.id
+  renamingTplName.value = tpl.name
+}
+
+function cancelRenameCustomTemplate() {
+  renamingTplId.value = null
+  renamingTplName.value = ''
+}
+
+async function confirmRenameCustomTemplate(tpl: CustomNamingTemplate) {
+  const nextName = renamingTplName.value.trim()
+  if (!nextName) {
+    toast.error('模板名称不能为空')
+    return
+  }
+  const nextList = customTemplates.value.map((item) => (
+    item.id === tpl.id ? { ...item, name: nextName } : item
+  ))
+  try {
+    await persistCustomTemplates(nextList, activeCustomTemplateId.value)
+    cancelRenameCustomTemplate()
+    toast.success(`已重命名为「${nextName}」`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '重命名自定义模板失败'))
+  }
+}
+
+async function deleteCustomTemplate(tpl: CustomNamingTemplate) {
+  const nextList = customTemplates.value.filter((item) => item.id !== tpl.id)
+  const nextActive = activeCustomTemplateId.value === tpl.id ? null : activeCustomTemplateId.value
+  try {
+    await persistCustomTemplates(nextList, nextActive)
+    if (renamingTplId.value === tpl.id) {
+      cancelRenameCustomTemplate()
+    }
+    toast.success(`已删除自定义模板「${tpl.name}」`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '删除自定义模板失败'))
+  }
+}
+
+async function restoreBuiltinDefault(target: 'standard' | 'multi_version' = 'standard', autoSave = true) {
+  const def = BUILTIN_TEMPLATES[target]
+  namingForm.preset = target
+  activeCustomTemplateId.value = null
+  namingForm.tvTemplate = def.tv
+  namingForm.movieTemplate = def.movie
+  if (!autoSave) {
+    toast.success(`已还原编辑区为「${def.label}」内置默认模板`)
+    return
+  }
+  restoringStyle.value = true
+  try {
+    await new Promise<void>((resolve, reject) => {
+      tmdbMutation.mutate(
+        {
+          guessit_tmdb_tv_rename_template: def.tv,
+          guessit_tmdb_movie_rename_template: def.movie,
+        },
+        { onSuccess: () => resolve(), onError: (err) => reject(err) },
+      )
+    })
+    await updateNamingCenterAdvanced({
+      naming_style_preset: target,
+      active_custom_template_id: null,
+    })
+    toast.success(`已一键还原为「${def.label}」内置默认模板并保存生效`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '还原内置默认模板失败'))
+  } finally {
+    restoringStyle.value = false
   }
 }
 
@@ -189,16 +353,32 @@ const savingStyle = ref(false)
 async function saveNamingStyle() {
   savingStyle.value = true
   try {
+    const tvTpl = namingForm.tvTemplate.trim() || BUILTIN_TEMPLATES.standard.tv
+    const mvTpl = namingForm.movieTemplate.trim() || BUILTIN_TEMPLATES.standard.movie
     await new Promise<void>((resolve, reject) => {
       tmdbMutation.mutate(
         {
-          guessit_tmdb_tv_rename_template: namingForm.tvTemplate.trim() || null,
-          guessit_tmdb_movie_rename_template: namingForm.movieTemplate.trim() || null,
+          guessit_tmdb_tv_rename_template: tvTpl,
+          guessit_tmdb_movie_rename_template: mvTpl,
         },
         { onSuccess: () => resolve(), onError: (err) => reject(err) },
       )
     })
-    await updateNamingCenterAdvanced({ naming_style_preset: namingForm.preset })
+    let nextCustomList = customTemplates.value
+    if (namingForm.preset === 'custom' && activeCustomTemplateId.value) {
+      nextCustomList = customTemplates.value.map((item) => (
+        item.id === activeCustomTemplateId.value
+          ? { ...item, tv_template: tvTpl, movie_template: mvTpl }
+          : item
+      ))
+    }
+    const savedAdv = await updateNamingCenterAdvanced({
+      naming_style_preset: namingForm.preset,
+      custom_naming_templates: nextCustomList,
+      active_custom_template_id: namingForm.preset === 'custom' ? activeCustomTemplateId.value : null,
+    })
+    customTemplates.value = savedAdv.custom_naming_templates || []
+    activeCustomTemplateId.value = savedAdv.active_custom_template_id ?? null
     toast.success('全站输出命名风格已保存（追剧转存与监控整理立即同步生效）')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存输出命名风格失败'))
@@ -232,6 +412,8 @@ async function loadPolicies() {
     if (adv.naming_style_preset) {
       namingForm.preset = adv.naming_style_preset
     }
+    customTemplates.value = adv.custom_naming_templates || []
+    activeCustomTemplateId.value = adv.active_custom_template_id ?? null
   } catch (error) {
     toast.error(extractErrorMessage(error, '加载分版与特别篇策略失败'))
   } finally {
@@ -342,62 +524,221 @@ onMounted(() => void loadPolicies())
               一次设定，全站通用；无需再分别配置追剧模板和整理模板。单文件最长自动安全截断在 220 字节以内。
             </p>
           </div>
-          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="savingStyle" @click="saveNamingStyle">
-            <Loader2 v-if="savingStyle" class="h-3.5 w-3.5 animate-spin" />
-            <Save v-else class="h-3.5 w-3.5" />
-            保存命名风格
-          </Button>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-8 gap-1 text-xs"
+              :disabled="savingStyle || restoringStyle"
+              title="将剧集与电影模板一键恢复为系统内置默认（标准简洁）并保存"
+              @click="restoreBuiltinDefault('standard', true)"
+            >
+              <Loader2 v-if="restoringStyle" class="h-3.5 w-3.5 animate-spin" />
+              <RotateCcw v-else class="h-3.5 w-3.5" />
+              一键还原默认模板
+            </Button>
+            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="savingStyle || restoringStyle" @click="saveNamingStyle">
+              <Loader2 v-if="savingStyle" class="h-3.5 w-3.5 animate-spin" />
+              <Save v-else class="h-3.5 w-3.5" />
+              保存命名风格
+            </Button>
+          </div>
         </div>
 
         <!-- 3 张人话风格卡 -->
         <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <button
-            type="button"
+          <div
+            role="button"
+            tabindex="0"
             class="rounded-xl border p-3.5 text-left transition cursor-pointer"
             :class="namingForm.preset === 'standard' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card)/0.5)] hover:border-[hsl(var(--primary)/0.5)]'"
             @click="pickNamingStyle('standard')"
+            @keydown.enter.prevent="pickNamingStyle('standard')"
           >
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-2">
               <span class="text-sm font-semibold text-[hsl(var(--foreground))]">标准简洁</span>
-              <Badge variant="outline" class="text-[10px]">Emby 推荐</Badge>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                  title="还原为「标准简洁」内置模板"
+                  @click.stop="restoreBuiltinDefault('standard', false)"
+                >
+                  <RotateCcw class="h-2.5 w-2.5" />
+                  还原
+                </button>
+                <Badge variant="outline" class="text-[10px]">Emby 推荐</Badge>
+              </div>
             </div>
             <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
               干净利落，只保留片名、年份与标准季集号，最适合绝大多数家庭媒体库。
             </p>
             <div class="mt-2 font-mono text-[11px] text-[hsl(var(--primary))]">庆余年.S02E03.mkv</div>
-          </button>
+          </div>
 
-          <button
-            type="button"
+          <div
+            role="button"
+            tabindex="0"
             class="rounded-xl border p-3.5 text-left transition cursor-pointer"
             :class="namingForm.preset === 'multi_version' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card)/0.5)] hover:border-[hsl(var(--primary)/0.5)]'"
             @click="pickNamingStyle('multi_version')"
+            @keydown.enter.prevent="pickNamingStyle('multi_version')"
           >
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-2">
               <span class="text-sm font-semibold text-[hsl(var(--foreground))]">多版本留画质</span>
-              <Badge variant="outline" class="text-[10px]">MP 风格推荐</Badge>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                  title="还原为「多版本留画质」内置模板"
+                  @click.stop="restoreBuiltinDefault('multi_version', false)"
+                >
+                  <RotateCcw class="h-2.5 w-2.5" />
+                  还原
+                </button>
+                <Badge variant="outline" class="text-[10px]">MP 风格推荐</Badge>
+              </div>
             </div>
             <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
               自动保留 4K / HDR / DV / 60fps / 编码 / 音轨标记，同集不同画质自动分开不撞名。
             </p>
             <div class="mt-2 font-mono text-[11px] text-[hsl(var(--primary))]">庆余年.S02E03.2160p.HDR.mkv</div>
-          </button>
+          </div>
 
-          <button
-            type="button"
+          <div
+            role="button"
+            tabindex="0"
             class="rounded-xl border p-3.5 text-left transition cursor-pointer"
             :class="namingForm.preset === 'custom' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card)/0.5)] hover:border-[hsl(var(--primary)/0.5)]'"
             @click="pickNamingStyle('custom')"
+            @keydown.enter.prevent="pickNamingStyle('custom')"
           >
             <div class="flex items-center justify-between">
               <span class="text-sm font-semibold text-[hsl(var(--foreground))]">自定义模板</span>
-              <Check v-if="namingForm.preset === 'custom'" class="h-4 w-4 text-[hsl(var(--primary))]" />
+              <div class="flex items-center gap-1.5">
+                <Badge v-if="customTemplates.length > 0" variant="outline" class="text-[10px]">
+                  已存 {{ customTemplates.length }} 套
+                </Badge>
+                <Check v-if="namingForm.preset === 'custom'" class="h-4 w-4 text-[hsl(var(--primary))]" />
+              </div>
             </div>
             <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-              点击下方变量胶囊自由拼接模板，下方 3 条真实中文示例实时预览。
+              支持添加多套自定义方案并随时重命名切换，下方 3 条真实中文示例实时预览。
             </p>
-            <div class="mt-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">自由组合变量</div>
-          </button>
+            <div class="mt-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">多套方案 · 自由组合</div>
+          </div>
+        </div>
+
+        <!-- 多套自定义模板方案管理区 -->
+        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] p-3 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-semibold text-[hsl(var(--foreground))]">我的自定义模板方案</span>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                可保存多套剧集/电影组合、点击切换、随时重命名；选中后修改下方输入框再点「保存命名风格」会同步更新该方案。
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1 px-2.5 text-[11px]"
+              :disabled="savingCustomList"
+              @click="openCreateCustomTemplate"
+            >
+              <Plus class="h-3.5 w-3.5" />
+              添加为新模板
+            </Button>
+          </div>
+
+          <div
+            v-if="creatingCustomTpl"
+            class="flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card))] p-2"
+          >
+            <Input
+              v-model="newCustomTplName"
+              class="h-7 max-w-xs text-xs"
+              placeholder="输入模板名称，例如：动漫保留帧率版"
+              @keyup.enter="confirmCreateCustomTemplate"
+            />
+            <Button size="sm" class="h-7 px-2.5 text-[11px]" :disabled="savingCustomList" @click="confirmCreateCustomTemplate">
+              <Check class="mr-1 h-3 w-3" />
+              保存此套模板
+            </Button>
+            <Button size="sm" variant="ghost" class="h-7 px-2 text-[11px]" @click="creatingCustomTpl = false">
+              取消
+            </Button>
+          </div>
+
+          <div v-if="customTemplates.length > 0" class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <div
+              v-for="tpl in customTemplates"
+              :key="tpl.id"
+              class="rounded-lg border p-2.5 transition cursor-pointer"
+              :class="
+                namingForm.preset === 'custom' && activeCustomTemplateId === tpl.id
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--card)/0.7)] hover:border-[hsl(var(--primary)/0.45)]'
+              "
+              @click="selectCustomTemplate(tpl)"
+            >
+              <div class="flex items-center justify-between gap-1.5">
+                <template v-if="renamingTplId === tpl.id">
+                  <div class="flex flex-1 items-center gap-1" @click.stop>
+                    <Input
+                      v-model="renamingTplName"
+                      class="h-6 flex-1 px-1.5 text-xs"
+                      @keyup.enter="confirmRenameCustomTemplate(tpl)"
+                      @keyup.esc="cancelRenameCustomTemplate"
+                    />
+                    <button
+                      type="button"
+                      class="rounded p-1 text-emerald-600 hover:bg-emerald-500/10 cursor-pointer"
+                      title="确认重命名"
+                      @click="confirmRenameCustomTemplate(tpl)"
+                    >
+                      <Check class="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+                      title="取消"
+                      @click="cancelRenameCustomTemplate"
+                    >
+                      <X class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </template>
+                <template v-else>
+                  <span class="truncate text-xs font-semibold text-[hsl(var(--foreground))]">{{ tpl.name }}</span>
+                  <div class="flex shrink-0 items-center gap-0.5" @click.stop>
+                    <button
+                      type="button"
+                      class="rounded p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                      title="重命名模板"
+                      @click="startRenameCustomTemplate(tpl)"
+                    >
+                      <Pencil class="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded p-1 text-[hsl(var(--muted-foreground))] hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
+                      title="删除模板"
+                      @click="deleteCustomTemplate(tpl)"
+                    >
+                      <Trash2 class="h-3 w-3" />
+                    </button>
+                  </div>
+                </template>
+              </div>
+              <div class="mt-1 space-y-0.5 font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
+                <div class="truncate">剧：{{ tpl.tv_template }}</div>
+                <div class="truncate">影：{{ tpl.movie_template }}</div>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="!creatingCustomTpl" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            暂无已保存的自定义方案。在下方编辑好剧集/电影模板后，点击右上角「添加为新模板」即可保存多套并命名复用。
+          </div>
         </div>
 
         <!-- 模板编辑区 + 变量胶囊 -->

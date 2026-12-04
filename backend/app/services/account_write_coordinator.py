@@ -120,10 +120,8 @@ def acquire_account_write(
         yield
     finally:
         with _COND:
-            try:
+            if lease in _ACTIVE_LEASES:
                 _ACTIVE_LEASES.remove(lease)
-            except ValueError:
-                pass
             _COND.notify_all()
 
 

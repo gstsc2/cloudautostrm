@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import AgentWorkspace from './AgentWorkspace.vue'
 
 const route = useRoute()
-const { drawerOpen, closeDrawer } = useAgentDrawer()
+const { drawerOpen, closeDrawer, retainOverlayObserver, releaseOverlayObserver } = useAgentDrawer()
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && drawerOpen.value) {
@@ -13,13 +13,32 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+watch(
+  () => route.fullPath,
+  () => {
+    if (drawerOpen.value) {
+      closeDrawer()
+    }
+  },
+)
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  retainOverlayObserver()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  releaseOverlayObserver()
+})
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="drawerOpen && route.path !== '/agent'" class="fixed inset-0 z-50 flex justify-end">
+    <div
+      v-if="drawerOpen && route.path !== '/agent'"
+      data-agent-overlay="drawer"
+      class="fixed inset-0 z-50 flex justify-end"
+    >
       <div
         class="fixed inset-0 bg-black/40 backdrop-blur-[2px] transition-opacity"
         @click="closeDrawer"

@@ -1024,7 +1024,7 @@ def post_account_lsdir_cache_refresh(
 def get_account_references(account_id: int, db: Session = Depends(get_db)):
     """R2-49: 查询网盘账号在监控源/追剧任务/订阅中的引用计数。"""
     account = get_drive_account(db, account_id)
-    refs = count_account_references(db, account.name)
+    refs = count_account_references(db, account.name, account_id=int(account.id))
     return {
         "account_id": int(account.id),
         "account_name": account.name,
