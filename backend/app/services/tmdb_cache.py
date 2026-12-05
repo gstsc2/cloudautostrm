@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import threading
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.exc import OperationalError
@@ -52,7 +55,8 @@ def _touch_last_accessed_at_best_effort(*, row_id: int, accessed_at: datetime) -
                 time.sleep(0.05 * attempt)
                 continue
             return
-        except Exception:
+        except Exception as exc:
+            logger.debug("tmdb_cache touch write skipped: %s", exc)
             return
 
 
@@ -95,7 +99,8 @@ def _load_json(payload: str | None) -> Any:
         return None
     try:
         return json.loads(payload)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("tmdb_cache json loads skipped: %s", exc)
         return None
 
 
@@ -122,7 +127,8 @@ def _parse_date(value: Any) -> date | None:
         if not ds:
             return None
         return date.fromisoformat(ds)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("tmdb_cache parse date skipped value=%r: %s", value, exc)
         return None
 
 
@@ -258,7 +264,8 @@ def infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBCl
                 continue
             try:
                 n = int(s.get("season_number") or 0)
-            except Exception:
+            except (TypeError, ValueError) as exc:
+                logger.debug("tmdb_cache parse best season_number skipped: %s", exc)
                 continue
             if n > best:
                 best = n
@@ -273,7 +280,8 @@ def infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBCl
                 continue
             try:
                 sn = int(s.get("season_number") or 0)
-            except Exception:
+            except (TypeError, ValueError) as exc:
+                logger.debug("tmdb_cache parse picked season_number skipped: %s", exc)
                 continue
             if sn == int(season_number):
                 picked = s
@@ -388,7 +396,8 @@ def _fetch_tmdb_detail(
                 continue
             try:
                 sn = int(s.get("season_number"))
-            except Exception:
+            except (TypeError, ValueError) as exc:
+                logger.debug("tmdb_cache parse season_numbers entry skipped: %s", exc)
                 continue
             if sn >= 0:
                 season_numbers.append(sn)
@@ -542,8 +551,8 @@ def refresh_tmdb_detail_sync(
     except Exception as e:
         try:
             db.rollback()
-        except Exception:
-            pass
+        except Exception as rb_exc:
+            logger.debug("tmdb_cache rollback skipped: %s", rb_exc)
         row = db.get(TMDBMediaCache, row_id)
         if row is None:
             return None, None, [], []
@@ -571,8 +580,8 @@ def refresh_tmdb_detail_sync(
         except Exception:
             try:
                 db.rollback()
-            except Exception:
-                pass
+            except Exception as rb_exc:
+                logger.debug("tmdb_cache finalize rollback skipped: %s", rb_exc)
 
 
 def _refresh_tmdb_detail_background(media_type: MediaType, tmdb_id: int, language: str, poster_language: str) -> None:

@@ -18,6 +18,15 @@ from app.services.drive_token_lock import acquire_token_lock_with_wait, release_
 logger = logging.getLogger(__name__)
 
 _persist_lock = threading.Lock()
+_thread_state = threading.local()
+
+
+def _held_refresh_account_ids() -> set[int]:
+    held = getattr(_thread_state, "held_account_ids", None)
+    if held is None:
+        held = set()
+        _thread_state.held_account_ids = held
+    return held
 
 
 def _merge_runtime_values(
@@ -76,34 +85,36 @@ def persist_adapter_runtime_config(
                 )
                 return False
 
+            already_held = int(account.id) in _held_refresh_account_ids()
             lock_acquired = False
             lock_table_available = True
             refresh_tok = str(payload.get("refresh_token") or payload.get("token") or "")[:255] or None
-            try:
-                lock_acquired = acquire_token_lock_with_wait(
-                    db,
-                    account_id=int(account.id),
-                    owner=owner,
-                    refresh_token=refresh_tok,
-                    ttl_seconds=20.0,
-                    wait_seconds=2.0,
-                )
-                if lock_acquired:
-                    db.commit()
-            except OperationalError:
-                lock_table_available = False
-                db.rollback()
-            except Exception as lock_exc:
-                lock_table_available = False
-                logger.debug("[credential_store] 令牌锁降级跳过 account_id=%s err=%s", account.id, lock_exc)
+            if not already_held:
+                try:
+                    lock_acquired = acquire_token_lock_with_wait(
+                        db,
+                        account_id=int(account.id),
+                        owner=owner,
+                        refresh_token=refresh_tok,
+                        ttl_seconds=20.0,
+                        wait_seconds=2.0,
+                    )
+                    if lock_acquired:
+                        db.commit()
+                except OperationalError:
+                    lock_table_available = False
+                    db.rollback()
+                except Exception as lock_exc:
+                    lock_table_available = False
+                    logger.debug("[credential_store] 令牌锁降级跳过 account_id=%s err=%s", account.id, lock_exc)
 
-            if lock_table_available and not lock_acquired:
-                logger.warning(
-                    "[credential_store] 账号令牌锁竞争超时，放弃本次覆盖落库 drive_type=%s account=%s",
-                    dt,
-                    account.name,
-                )
-                return False
+                if lock_table_available and not lock_acquired:
+                    logger.warning(
+                        "[credential_store] 账号令牌锁竞争超时，放弃本次覆盖落库 drive_type=%s account=%s",
+                        dt,
+                        account.name,
+                    )
+                    return False
 
             try:
                 db.refresh(account)
@@ -114,7 +125,7 @@ def persist_adapter_runtime_config(
                 logger.info("[credential_store] 凭证已落库 drive_type=%s account=%s", dt, account.name)
                 return True
             finally:
-                if lock_acquired:
+                if lock_acquired and not already_held:
                     try:
                         release_token_lock(db, account_id=int(account.id), owner=owner)
                         db.commit()
@@ -160,6 +171,7 @@ def token_refresh_lock_context(
     owner = f"refresh:{os.getpid()}:{threading.get_ident()}"
     account_id: int | None = None
     lock_acquired = False
+    lock_table_available = True
     latest_cfg: dict[str, Any] | None = None
 
     try:
@@ -181,21 +193,38 @@ def token_refresh_lock_context(
                     if lock_acquired:
                         db.commit()
                 except OperationalError:
+                    lock_table_available = False
                     db.rollback()
                 except Exception as lock_exc:
+                    lock_table_available = False
                     db.rollback()
                     logger.debug("[credential_store] 前置刷新锁降级 drive_type=%s err=%s", dt, lock_exc)
-                # 持锁后回读最新 DB 凭据（双检：若前序 worker 刚刷新过则可直接复用）
+                # 持锁后（或超时后）回读最新 DB 凭据（双检：若前序 worker 刚刷新过则可直接复用）
                 db.expire_all()
                 fresh = db.get(DriveAccount, account_id)
                 if fresh is not None:
                     latest_cfg = AdapterRegistry.parse_config_json(dt, fresh.config_json, fresh.cookie)
+                if lock_table_available and not lock_acquired:
+                    logger.warning(
+                        "[credential_store] 前置刷新锁竞争超时，禁止并发发起上游刷新 drive_type=%s account=%s",
+                        dt,
+                        account.name,
+                    )
+                    latest_cfg = {"__lock_timeout__": True, **(latest_cfg or {})}
     except Exception as exc:
         logger.debug("[credential_store] 前置刷新锁初始化降级 drive_type=%s err=%s", dt, exc)
+
+    held_set = _held_refresh_account_ids()
+    marked_held = False
+    if lock_acquired and account_id is not None and account_id not in held_set:
+        held_set.add(account_id)
+        marked_held = True
 
     try:
         yield latest_cfg
     finally:
+        if marked_held and account_id is not None:
+            held_set.discard(account_id)
         if lock_acquired and account_id is not None:
             try:
                 with SessionLocal() as rel_db:

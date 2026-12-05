@@ -504,7 +504,21 @@ class TaskExecutor:
         from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
         log = log or ExecutionLog()
-        acc_key = normalize_account_key(getattr(task, "account_name", None), is_local=False)
+        raw_acc_name = str(getattr(task, "account_name", None) or "").strip()
+        if not raw_acc_name:
+            try:
+                from app.services.drive_accounts import account_sort_key
+
+                drive_hint = self._detect_drive_type_for_task(task) if hasattr(self, "_detect_drive_type_for_task") else None
+                q = select(DriveAccount).where(DriveAccount.enabled.is_(True))
+                if drive_hint:
+                    q = q.where(DriveAccount.drive_type == drive_hint)
+                candidates = sorted(self.db.execute(q).scalars().all(), key=account_sort_key)
+                if candidates:
+                    raw_acc_name = str(candidates[0].name or "").strip()
+            except Exception as acc_exc:
+                logger.debug("task_executor resolve default account_name skipped: %s", acc_exc)
+        acc_key = normalize_account_key(raw_acc_name or None, is_local=False)
         save_dir = str(getattr(task, "savepath", "") or "/")
         try:
             with acquire_account_write(
@@ -961,6 +975,23 @@ class TaskExecutor:
             setattr(task, "_runtime_task_data", task_data)
             setattr(task, "_runtime_adapter", adapter)
             setattr(task, "_runtime_has_new_files", has_new_files)
+
+            # 原生自动云解压（zip / rar / 7z）：无需手动启用旧插件，只要追剧任务开启自动解压即自动执行
+            _addition_cfg = task_data.get("addition") if isinstance(task_data.get("addition"), dict) else {}
+            _unarchive_cfg = _addition_cfg.get("auto_unarchive") if isinstance(_addition_cfg.get("auto_unarchive"), dict) else {}
+            _extra_cfg = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
+            if has_new_files and (bool(_unarchive_cfg.get("enable")) or bool(_extra_cfg.get("auto_unzip"))):
+                log.set_stage("auto_unarchive")
+                log.section("自动云解压")
+                try:
+                    from app.extensions.plugins.auto_unarchive import Auto_unarchive
+
+                    unarchiver = Auto_unarchive(global_enable=False, max_concurrent=3)
+                    task_data = unarchiver.run(task_data, account=adapter, tree=tree, emit_line=log.line) or task_data
+                except Exception as unarchive_exc:
+                    logger.warning("任务自动云解压失败 task_id=%s err=%s", task_id, unarchive_exc)
+                    log.line(f"WARN: 自动云解压失败 err={str(unarchive_exc).strip() or type(unarchive_exc).__name__}")
+
             if not defer_plugins:
                 if is_drama_task and should_run_drama_plugins:
                     if not has_new_files:

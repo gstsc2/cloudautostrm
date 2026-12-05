@@ -202,15 +202,33 @@ def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any
             src_fid = _resolve_strm_source_fid(full, rel, by_full, by_stem)
             discovered.append((rel, name, dir_rel, src_fid))
 
+    # v2.42.1 (Minor-3): 按 (账号前缀, source_fid) 隔离待迁移旧行，避免多账号同 fid 跨账号误迁移
+    known_account_names: set[str] = set()
+    try:
+        from app.models.drive_account import DriveAccount
+
+        known_account_names = {
+            str(n or "").strip()
+            for n in db.execute(select(DriveAccount.name)).scalars().all()
+            if str(n or "").strip()
+        }
+    except Exception as exc:
+        logger.debug("refresh_index load account names skipped: %s", exc)
+
+    def _fid_scope_key(rel_p: str, fid_val: str) -> tuple[str, str]:
+        first_seg = str(rel_p or "").strip().replace("\\", "/").lstrip("/").split("/", 1)[0]
+        acc_prefix = first_seg if first_seg in known_account_names else ""
+        return (acc_prefix, str(fid_val))
+
     existing_map = {
         row.rel_path: row
         for row in db.scalars(select(StrmScrapeItem)).all()
     }
     # 找出即将被删掉但带有 source_fid 的旧行，供改名/移动原地迁移保留锁定状态
-    missing_by_fid: dict[str, StrmScrapeItem] = {}
+    missing_by_fid: dict[tuple[str, str], StrmScrapeItem] = {}
     for old_rel, old_row in existing_map.items():
         if old_rel not in found_paths and getattr(old_row, "source_fid", None):
-            missing_by_fid.setdefault(str(old_row.source_fid), old_row)
+            missing_by_fid.setdefault(_fid_scope_key(old_rel, str(old_row.source_fid)), old_row)
 
     added = 0
     updated = 0
@@ -218,9 +236,10 @@ def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any
 
     for rel, name, dir_rel, src_fid in discovered:
         row = existing_map.get(rel)
-        if row is None and src_fid and src_fid in missing_by_fid:
-            # 命中同 fid 改名/移动：原地迁移 rel_path，保留 locked / tmdb_id 等手工元数据
-            migrated = missing_by_fid.pop(src_fid)
+        scope_key = _fid_scope_key(rel, src_fid) if src_fid else None
+        if row is None and scope_key is not None and scope_key in missing_by_fid:
+            # 命中同账号同 fid 改名/移动：原地迁移 rel_path，保留 locked / tmdb_id 等手工元数据
+            migrated = missing_by_fid.pop(scope_key)
             migrated_old_rels.add(migrated.rel_path)
             migrated.rel_path = rel
             migrated.file_name = name

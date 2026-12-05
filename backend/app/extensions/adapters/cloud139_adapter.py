@@ -319,7 +319,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             raw = re.sub(r"^Basic\s+", "", auth, flags=re.I)
             padded = raw + ("=" * ((4 - len(raw) % 4) % 4))
             decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            logger.debug("[cloud139] decode basic auth skipped: %s", exc)
             return []
         return decoded.split(":")
 
@@ -877,8 +878,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     return self._normalize_basic_auth(self._authorization)
                 if expiration <= int(time.time() * 1000):
                     raise RuntimeError("authorization 已过期")
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("[cloud139] parse authorization expiration skipped: %s", exc)
         try:
             refresh_headers = {
                 "Content-Type": "application/json",
@@ -1257,7 +1258,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 sub = json.loads(sub)
             if isinstance(sub, dict):
                 return str(sub.get("userDomainId") or "")
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            logger.debug("[cloud139] parse jwt userDomainId skipped: %s", exc)
             return ""
         return ""
 
@@ -1424,7 +1426,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 session=self._market_session,
             )
             return True
-        except Exception:
+        except Exception as exc:
+            logger.debug("[cloud139] market request skipped: %s", exc)
             return False
 
     def _build_receive_headers(self, jwt_token: str, source_id: str | None = None) -> dict[str, str]:
@@ -1455,8 +1458,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     timeout=20,
                     session=self._market_session,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[cloud139] market warm-up request skipped: %s", exc)
             for keyword in (
                 "newsignin_index_pv",
                 "newsignin_index_client",
@@ -1487,7 +1490,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 value = payload.get(key)
                 try:
                     return int(value) if value is not None else 0
-                except Exception:
+                except (TypeError, ValueError) as exc:
+                    logger.debug("[cloud139] parse signin reward key=%s skipped: %s", key, exc)
                     continue
             for value in payload.values():
                 reward = self._extract_signin_reward(value)
@@ -1998,7 +2002,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 continue
             try:
                 data = json.loads(payload)
-            except ValueError:
+            except ValueError as exc:
+                logger.debug("[cloud139] parse sse payload skipped: %s", exc)
                 continue
             if data.get("success") or data.get("code") == "0000":
                 return True
@@ -2945,18 +2950,21 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             if len(text) == 14:
                 try:
                     return int(datetime.strptime(text, "%Y%m%d%H%M%S").timestamp())
-                except Exception:
+                except (ValueError, OSError) as exc:
+                    logger.debug("[cloud139] parse 14-digit timestamp skipped: %s", exc)
                     return 0
             if len(text) == 8:
                 try:
                     return int(datetime.strptime(text, "%Y%m%d").timestamp())
-                except Exception:
+                except (ValueError, OSError) as exc:
+                    logger.debug("[cloud139] parse 8-digit timestamp skipped: %s", exc)
                     return 0
             return int(text)
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
             try:
                 return int(datetime.strptime(text[:19], fmt).timestamp())
-            except Exception:
+            except (ValueError, OSError) as exc:
+                logger.debug("[cloud139] parse datetime fmt=%s skipped: %s", fmt, exc)
                 continue
         return 0
 
@@ -2969,8 +2977,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         compact = re.sub(r"\s+", "", text)
         try:
             compact = unquote(compact)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud139] unquote share url skipped: %s", exc)
 
         passwd = ""
         pwd_patterns = [

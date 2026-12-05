@@ -916,7 +916,7 @@ def move_companion_sidecars_local(
         logger.warning("本地字幕扫描失败 dir=%s: %s", src_root, exc)
         return []
     for entry in entries:
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         new_name = match_sidecar_target_name(video_origin_name, video_target_name, entry.name, exts=exts)
         if not new_name:

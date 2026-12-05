@@ -35,7 +35,7 @@ function selectSub(key: SubKey) {
 <template>
   <div class="space-y-4">
     <div>
-      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">媒体库与刮削</h2>
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">媒体库与刮削补全</h2>
       <p class="text-xs text-[hsl(var(--muted-foreground))]">
         统一管理本地 STRM 的 NFO 与海报刮削、库健康巡检周报，以及 Emby / Plex / 飞牛影视自动刷库连接
       </p>

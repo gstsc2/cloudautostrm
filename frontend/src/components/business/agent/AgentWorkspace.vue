@@ -31,6 +31,7 @@ import {
   fetchAgentSessions,
   fetchAgentSettings,
   fetchAgentTools,
+  fetchAgentUploadBlob,
   rejectAgentAction,
   sendAgentChat,
   type AgentApprovalItem,
@@ -216,10 +217,55 @@ function onChatDrop(ev: DragEvent) {
   }
 }
 
+const uploadBlobUrls = ref<Record<string, string>>({})
+const uploadBlobLoading = new Set<string>()
+const uploadBlobFailed = new Set<string>()
+
+function ensureUploadBlobUrl(sessionId: number, filename: string): string | null {
+  const key = `${sessionId}/${filename}`
+  const cached = uploadBlobUrls.value[key]
+  if (cached) return cached
+  if (uploadBlobFailed.has(key)) return null
+  if (!uploadBlobLoading.has(key)) {
+    uploadBlobLoading.add(key)
+    void fetchAgentUploadBlob(sessionId, filename)
+      .then((blob) => {
+        uploadBlobUrls.value = {
+          ...uploadBlobUrls.value,
+          [key]: URL.createObjectURL(blob),
+        }
+      })
+      .catch(() => {
+        // 附件已过期或被清理时记录失败缓存，避免重渲染反复请求 404
+        uploadBlobFailed.add(key)
+      })
+      .finally(() => {
+        uploadBlobLoading.delete(key)
+      })
+  }
+  return null
+}
+
 function messageImages(msg: AgentMessageItem): string[] {
-  const raw = (msg.meta as any)?.images
-  if (!Array.isArray(raw)) return []
-  return raw.filter((x): x is string => typeof x === 'string' && x.startsWith('data:image/'))
+  const out: string[] = []
+  const legacy = (msg.meta as any)?.images
+  if (Array.isArray(legacy)) {
+    for (const x of legacy) {
+      if (typeof x === 'string' && x.startsWith('data:image/')) {
+        out.push(x)
+      }
+    }
+  }
+  const refs = (msg.meta as any)?.image_refs
+  if (Array.isArray(refs) && msg.session_id) {
+    for (const refItem of refs) {
+      const fname = typeof refItem?.file === 'string' ? refItem.file : ''
+      if (!fname) continue
+      const url = ensureUploadBlobUrl(msg.session_id, fname)
+      if (url) out.push(url)
+    }
+  }
+  return out
 }
 const expandedTools = ref<Record<number, boolean>>({})
 const chatScrollRef = ref<HTMLElement | null>(null)
@@ -761,6 +807,10 @@ onBeforeUnmount(() => {
     scrollRafId = null
   }
   saveScrollPosition(currentSessionId.value)
+  for (const url of Object.values(uploadBlobUrls.value)) {
+    URL.revokeObjectURL(url)
+  }
+  uploadBlobUrls.value = {}
 })
 </script>
 

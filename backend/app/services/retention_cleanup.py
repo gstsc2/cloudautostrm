@@ -117,6 +117,14 @@ def run_retention_cleanup(
             logger.warning("写入 maintenance 清理运行日志失败", exc_info=True)
         db.commit()
 
+    agent_uploads_cleaned = 0
+    try:
+        from app.services.ai_agent.runtime import purge_expired_agent_uploads
+
+        agent_uploads_cleaned = purge_expired_agent_uploads(retention_days=op_days, dry_run=dry_run)
+    except Exception as exc:
+        logger.debug("purge_expired_agent_uploads skipped: %s", exc)
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -129,9 +137,12 @@ def run_retention_cleanup(
         "deleted_operation_logs": deleted_ops,
         "deleted_monitor_file_records": deleted_mfr,
         "deleted_playback_records": deleted_pb,
+        "deleted_agent_uploads": 0 if dry_run else agent_uploads_cleaned,
+        "would_delete_agent_uploads": agent_uploads_cleaned,
         "deleted": {
             "operation_logs": deleted_ops,
             "monitor_file_records": deleted_mfr,
             "playback_records": deleted_pb,
+            "agent_uploads": 0 if dry_run else agent_uploads_cleaned,
         },
     }

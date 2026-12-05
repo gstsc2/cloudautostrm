@@ -317,7 +317,7 @@ def test_v2290_alembic_single_head_and_agent_tables(tmp_path: Path):
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["20260912_schema_align_bigint"]
+    assert len(heads) == 1, f"Alembic 必须保持单一 head，当前={heads}"
 
     eng, _ = _make_db(tmp_path)
     tables = set(inspect(eng).get_table_names())

@@ -489,7 +489,7 @@ onBeforeUnmount(() => {
               <img src="/logo.png" alt="cloudautostrm" class="t-border h-9 w-9 rounded-xl border shadow-xs" />
               <div>
                 <div class="t-ink text-base font-bold">cloudautostrm</div>
-                <div class="t-muted text-xs font-medium">v2.42.0 · 网盘自动追剧、整理与 302 播放</div>
+                <div class="t-muted text-xs font-medium">v2.43.0 · 网盘自动追剧、整理与 302 播放</div>
               </div>
             </div>
             <p class="t-muted mt-4 max-w-md text-xs leading-relaxed">
@@ -556,7 +556,7 @@ onBeforeUnmount(() => {
                 <li>SQLite / MySQL 8.0 双库</li>
                 <li>自研 /dl2/ &amp; Native CAS</li>
                 <li>12 表 Fernet 凭据加密</li>
-                <li>OpenAPI 437 条接口</li>
+                <li>OpenAPI 442 条接口</li>
               </ul>
             </div>
           </div>
@@ -564,7 +564,7 @@ onBeforeUnmount(() => {
 
         <div class="t-border t-muted mt-12 flex flex-col items-center justify-between gap-4 border-t pt-8 text-xs sm:flex-row">
           <div>© 2026 cloudautostrm · AGPL-3.0 开源 · 仅供个人学习研究与家庭影音整理</div>
-          <div class="t-body font-mono text-[11px] font-medium">Liquid Glass × Vibe Docs · v2.42.0</div>
+          <div class="t-body font-mono text-[11px] font-medium">Liquid Glass × Vibe Docs · v2.43.0</div>
         </div>
       </div>
     </footer>

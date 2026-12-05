@@ -1255,7 +1255,7 @@ export async function previewLibraryRepair(payload: {
   use_tmdb?: boolean
   ai_enabled?: boolean
   include_variety?: boolean
-  variety_mode?: 'auto' | 'date_seq' | 'slot' | 'keep_name'
+  variety_mode?: 'auto' | 'date_seq' | 'slot' | 'tmdb_season' | 'keep_name'
   variety_extra_policy?: 'same_season' | 'season00' | 'exclude'
   ignore_path_prior?: boolean
   do_rename?: boolean

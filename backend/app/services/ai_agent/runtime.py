@@ -7,7 +7,10 @@ import base64
 import binascii
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import shutil
 import time
 import uuid
 from typing import Any
@@ -35,11 +38,123 @@ logger = logging.getLogger(__name__)
 _MAX_HISTORY_MESSAGES = 30
 _MAX_CHAT_IMAGES = 3
 _MAX_CHAT_IMAGE_BYTES = 4 * 1024 * 1024  # 单张解码上限 4 MiB 防 OOM
+_MAX_META_JSON_BYTES = 48 * 1024  # 严格 < MySQL 8.0 TEXT 64 KiB 上限，避免 DataError 1406
 _DATA_IMAGE_URI_RE = re.compile(
     r"^data:(image/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$",
     re.I,
 )
+_UPLOAD_FILENAME_RE = re.compile(r"^[a-f0-9]{32}\.(?:png|jpg|jpeg|webp|gif)$")
+_MIME_TO_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+_EXT_TO_MIME: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
 _JSON_TOOL_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+def resolve_agent_uploads_dir() -> Path:
+    from app.core.settings import settings
+
+    return Path(settings.resolved_app_data_dir) / "agent_uploads"
+
+
+def save_chat_images_to_disk(session_id: int, cleaned_images: list[str]) -> list[dict[str, Any]]:
+    """v2.42.1 (Major-4): 将校验通过的 base64 图片落盘至 data/agent_uploads/<session_id>/，
+    AgentMessage.meta_json 仅存轻量引用元数据（严格 < 48 KB），彻底规避 MySQL TEXT 64KB 爆列与 SQLite 膨胀。
+    """
+    if not cleaned_images:
+        return []
+    session_dir = resolve_agent_uploads_dir() / str(int(session_id))
+    session_dir.mkdir(parents=True, exist_ok=True)
+    refs: list[dict[str, Any]] = []
+    for uri in cleaned_images:
+        m = _DATA_IMAGE_URI_RE.match(uri)
+        if not m:
+            continue
+        mime = m.group(1).lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        ext = _MIME_TO_EXT.get(mime, "png")
+        raw = base64.b64decode(m.group(2), validate=True)
+        fname = f"{uuid.uuid4().hex}.{ext}"
+        fpath = session_dir / fname
+        fpath.write_bytes(raw)
+        try:
+            os.chmod(fpath, 0o600)
+        except OSError as exc:
+            logger.debug("agent_uploads chmod skipped path=%s: %s", fpath, exc)
+        refs.append({"file": fname, "mime": mime, "bytes": len(raw)})
+    return refs
+
+
+def read_agent_upload_file(
+    db: Session,
+    current: CurrentUser,
+    *,
+    session_id: int,
+    filename: str,
+) -> tuple[bytes, str]:
+    """鉴权并校验会话归属后读取用户上传的图片附件。"""
+    from app.core.net_safety import is_path_within
+
+    _get_owned_session(db, current, session_id)
+    clean_name = str(filename or "").strip()
+    if not _UPLOAD_FILENAME_RE.match(clean_name):
+        raise not_found("AI_AGENT_UPLOAD_NOT_FOUND", "图片附件不存在")
+    base_dir = resolve_agent_uploads_dir() / str(int(session_id))
+    target = base_dir / clean_name
+    if not target.is_file() or target.is_symlink() or not is_path_within(target, base_dir, strict_child=True):
+        raise not_found("AI_AGENT_UPLOAD_NOT_FOUND", "图片附件不存在或已被清理")
+    ext = clean_name.rsplit(".", 1)[-1].lower()
+    return target.read_bytes(), _EXT_TO_MIME.get(ext, "application/octet-stream")
+
+
+def cleanup_session_uploads(session_id: int) -> None:
+    """删除会话时同步清理对应磁盘图片附件目录。"""
+    session_dir = resolve_agent_uploads_dir() / str(int(session_id))
+    if session_dir.is_dir():
+        try:
+            shutil.rmtree(session_dir, ignore_errors=True)
+        except OSError as exc:
+            logger.debug("cleanup_session_uploads skipped session=%s: %s", session_id, exc)
+
+
+def purge_expired_agent_uploads(*, retention_days: int = 30, dry_run: bool = False) -> int:
+    """按保留期清理过期的 AI 多模态图片附件（并清理空会话目录）。"""
+    root = resolve_agent_uploads_dir()
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max(1, int(retention_days)) * 86400
+    removed = 0
+    for session_dir in list(root.iterdir()):
+        if not session_dir.is_dir() or session_dir.is_symlink():
+            continue
+        for fpath in list(session_dir.iterdir()):
+            if not fpath.is_file() or fpath.is_symlink():
+                continue
+            try:
+                if fpath.stat().st_mtime < cutoff:
+                    if not dry_run:
+                        fpath.unlink(missing_ok=True)
+                    removed += 1
+            except OSError as exc:
+                logger.debug("purge_expired_agent_uploads stat/unlink skipped %s: %s", fpath, exc)
+        if not dry_run:
+            try:
+                if not any(session_dir.iterdir()):
+                    session_dir.rmdir()
+            except OSError as exc:
+                logger.debug("purge_expired_agent_uploads rmdir skipped %s: %s", session_dir, exc)
+    return removed
 
 
 def validate_chat_images(raw_images: list[str] | None) -> list[str]:
@@ -398,6 +513,7 @@ def delete_session(db: Session, current: CurrentUser, session_id: int) -> dict[s
     db.execute(delete(AgentMessage).where(AgentMessage.session_id == sid))
     db.delete(sess)
     db.commit()
+    cleanup_session_uploads(sid)
     return {"ok": True, "deleted_session_id": sid}
 
 
@@ -859,11 +975,14 @@ def send_chat_message(
 
     if sess.title == "新对话":
         sess.title = text.replace("\n", " ")[:40]
+    image_refs = save_chat_images_to_disk(int(sess.id), cleaned_images) if cleaned_images else []
     user_meta = (
-        json.dumps({"images": cleaned_images, "image_count": len(cleaned_images)}, ensure_ascii=False)
-        if cleaned_images
+        json.dumps({"image_refs": image_refs, "image_count": len(image_refs)}, ensure_ascii=False)
+        if image_refs
         else None
     )
+    if user_meta and len(user_meta.encode("utf-8")) > _MAX_META_JSON_BYTES:
+        user_meta = json.dumps({"image_count": len(image_refs)}, ensure_ascii=False)
     user_msg = AgentMessage(
         session_id=int(sess.id),
         role="user",

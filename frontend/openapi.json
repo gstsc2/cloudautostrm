@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.41.7"
+    "version": "v2.43.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -21804,6 +21804,134 @@
         ]
       }
     },
+    "/api/diagnostics/status": {
+      "get": {
+        "tags": [
+          "diagnostics"
+        ],
+        "summary": "Get Diagnostics Status",
+        "operationId": "get_diagnostics_status_api_diagnostics_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Diagnostics Status Api Diagnostics Status Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/diagnostics/mode": {
+      "put": {
+        "tags": [
+          "diagnostics"
+        ],
+        "summary": "Update Diagnostics Mode",
+        "operationId": "update_diagnostics_mode_api_diagnostics_mode_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiagnosticModeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Diagnostics Mode Api Diagnostics Mode Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/diagnostics/bundle": {
+      "get": {
+        "tags": [
+          "diagnostics"
+        ],
+        "summary": "Download Diagnostics Bundle",
+        "operationId": "download_diagnostics_bundle_api_diagnostics_bundle_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/diagnostics/clear-logs": {
+      "post": {
+        "tags": [
+          "diagnostics"
+        ],
+        "summary": "Post Clear Diagnostics Logs",
+        "operationId": "post_clear_diagnostics_logs_api_diagnostics_clear_logs_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Clear Diagnostics Logs Api Diagnostics Clear Logs Post"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/health": {
       "get": {
         "tags": [
@@ -23327,6 +23455,61 @@
                   "additionalProperties": true,
                   "title": "Response Post Agent Chat Api Ai Agent Sessions  Session Id  Chat Post"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai-agent/sessions/{session_id}/uploads/{filename}": {
+      "get": {
+        "tags": [
+          "ai-agent"
+        ],
+        "summary": "Get Agent Upload Image",
+        "description": "v2.42.1: 鉴权读取 AI 助手多模态图片附件（严格校验会话归属与文件名白名单）。",
+        "operationId": "get_agent_upload_image_api_ai_agent_sessions__session_id__uploads__filename__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -28523,6 +28706,19 @@
           "drive_name"
         ],
         "title": "DL302SupportedDriverOut"
+      },
+      "DiagnosticModeIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "DiagnosticModeIn"
       },
       "Dl2ResolveIn": {
         "properties": {
@@ -33790,6 +33986,7 @@
               "global",
               "date_seq",
               "slot",
+              "tmdb_season",
               "keep_name"
             ],
             "title": "Variety Mode",
@@ -42366,6 +42563,11 @@
               }
             ],
             "title": "Variety Extra Policy"
+          },
+          "allow_archives": {
+            "type": "boolean",
+            "title": "Allow Archives",
+            "default": false
           }
         },
         "type": "object",

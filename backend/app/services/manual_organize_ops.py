@@ -636,6 +636,9 @@ def resolve_manual_target_dir(
             do_rename=True,
         )
     if leaf and re.fullmatch(r"season\s*\d+|specials?", leaf, re.I):
+        if season_folder and leaf != season_folder.strip().lower():
+            parent = root_norm.rstrip("/").rsplit("/", 1)[0] or "/"
+            return _join_path(parent, season_folder)
         return root_norm
     dir_parts = [p for p in (category, folder_name, season_folder) if p]
     return _join_path(root_norm, *dir_parts)
@@ -651,12 +654,14 @@ def apply_variety_batch_overrides(
     action: str,
     category_str: str,
     folder_name_map: dict[int, str],
+    tmdb_id_override: int | None = None,
+    plan_warnings: list[str] | None = None,
 ) -> None:
-    """对手动整理规划结果应用综艺编集覆写（date_seq / slot / keep_name + 加更/先导去向），云盘与本地共用。"""
+    """对手动整理规划结果应用综艺/全季编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向），云盘与本地共用。"""
     raw_mode = str(variety_mode or "global").strip().lower()
     if raw_mode in ("", "global"):
         return
-    if raw_mode not in ("date_seq", "slot", "keep_name"):
+    if raw_mode not in ("date_seq", "slot", "tmdb_season", "keep_name"):
         return
 
     global_extra_policy, extra_kws = sys_settings.get_variety_extra_config(db)
@@ -678,6 +683,7 @@ def apply_variety_batch_overrides(
         members: list[dict[str, Any]] = []
         for idx in idxs:
             row = planned[idx]
+            parent_dir = row["origin_path"].rsplit("/", 1)[0] if "/" in row["origin_path"] else ""
             members.append(
                 {
                     "file": {
@@ -685,20 +691,52 @@ def apply_variety_batch_overrides(
                         "name": row["origin_name"],
                     },
                     "season": row.get("season"),
+                    "parent_dir": parent_dir,
                 }
             )
-        plan_map = library_repair_service._plan_variety_group_renames(
-            members,
-            title=group_title,
-            variety_mode=raw_mode,
-            extra_policy=eff_extra_policy,
-            extra_keywords=extra_kws,
-        )
+        if raw_mode == "tmdb_season":
+            from app.services.monitor_organize import tmdb_season_matcher
+
+            eff_tid = int(tmdb_id_override) if tmdb_id_override not in (None, "") else None
+            if eff_tid is None:
+                if plan_warnings is not None:
+                    plan_warnings.append("已选「TMDB 全季与特别篇精准归档」，请先填写或通过「搜片」锁定 TMDB ID 后再预览")
+                for idx in idxs:
+                    row = planned[idx]
+                    row["needs_confirm"] = True
+                    row["match_reason"] = "未锁定 TMDB ID，无法拉取全季分集表"
+                    row["target_dir"] = row["origin_path"].rsplit("/", 1)[0] or "/"
+                    row["target_name"] = row["origin_name"]
+                    row["target_path"] = row["origin_path"]
+                continue
+            plan_map = tmdb_season_matcher.plan_tmdb_season_group(
+                db,
+                members,
+                tmdb_id=eff_tid,
+                show_title=group_title,
+                extra_policy=eff_extra_policy,
+            )
+        else:
+            plan_map = library_repair_service._plan_variety_group_renames(
+                members,
+                title=group_title,
+                variety_mode=raw_mode,
+                extra_policy=eff_extra_policy,
+                extra_keywords=extra_kws,
+            )
         for idx in idxs:
             row = planned[idx]
             vplan = plan_map.get(str(idx))
             if not vplan:
                 continue
+            if "confidence" in vplan:
+                row["confidence"] = vplan["confidence"]
+            if vplan.get("tmdb_title"):
+                row["tmdb_title"] = vplan["tmdb_title"]
+            if vplan.get("tmdb_air_date"):
+                row["tmdb_air_date"] = vplan["tmdb_air_date"]
+            if vplan.get("reason"):
+                row["match_reason"] = str(vplan["reason"])
             if vplan.get("excluded"):
                 row["excluded"] = True
                 row["excluded_reason"] = str(vplan.get("reason") or "按衍生策略跳过")
@@ -706,7 +744,15 @@ def apply_variety_batch_overrides(
                 row["target_name"] = row["origin_name"]
                 row["target_path"] = row["origin_path"]
                 continue
+            if vplan.get("needs_confirm"):
+                row["needs_confirm"] = True
+                row["target_dir"] = row["origin_path"].rsplit("/", 1)[0] or "/"
+                row["target_name"] = row["origin_name"]
+                row["target_path"] = row["origin_path"]
+                continue
             new_season = int(vplan.get("season") if vplan.get("season") is not None else (row.get("season") or 1))
+            if vplan.get("episode") is not None:
+                row["episode"] = int(vplan["episode"])
             new_name = row["origin_name"] if raw_mode == "keep_name" else str(vplan.get("file_name") or row["target_name"])
             season_folder = f"Season {new_season:02d}"
             parent_dir = row["origin_path"].rsplit("/", 1)[0] if "/" in row["origin_path"] else "/"

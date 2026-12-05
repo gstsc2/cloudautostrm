@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
@@ -24,6 +24,7 @@ import {
   applyManualOrganize,
   browseStorageDir,
   fetchManualOrganizeOptions,
+  fetchStorageSources,
   previewManualOrganize,
 } from '@/api/organizeHub'
 import { searchTMDB } from '@/api/media'
@@ -127,36 +128,27 @@ const tmdbResults = ref<TMDBBrief[]>([])
 // 单条 plan_item AI 看图识片
 const visionLoading = ref(false)
 
-const isCloud = computed(() => (props.context?.storage_kind || 'cloud') === 'cloud')
-const itemCount = computed(() => props.context?.items?.length || 0)
-const dirItemCount = computed(() => (props.context?.items || []).filter((i) => i.is_dir).length)
+// 保留关闭过渡期间的展示上下文，防止收起动画中途内容闪烁消失
+const displayContext = ref<ManualOrganizeContext | null>(props.context)
+const resolvedSourceKey = ref('')
+
+const activeCtx = computed(() => props.context ?? displayContext.value)
+const isCloud = computed(() => (activeCtx.value?.storage_kind || 'cloud') === 'cloud')
+const itemCount = computed(() => activeCtx.value?.items?.length || 0)
+const dirItemCount = computed(() => (activeCtx.value?.items || []).filter((i) => i.is_dir).length)
 const hasDirItems = computed(() => dirItemCount.value > 0)
 
 const effectiveSourceKey = computed(() => {
-  if (props.context?.source_key) return props.context.source_key
-  if (isCloud.value && props.context?.account_id) return `cloud:${props.context.account_id}`
+  if (activeCtx.value?.source_key) return activeCtx.value.source_key
+  if (resolvedSourceKey.value) return resolvedSourceKey.value
+  if (isCloud.value && activeCtx.value?.account_id) return `account:${activeCtx.value.account_id}`
   return ''
 })
 
-const filteredTargetPresets = computed(() => {
-  const all = optionsData.value?.target_presets || []
-  const kind = props.context?.storage_kind || 'cloud'
-  const accId = props.context?.account_id
-  const accName = (props.context?.account_name || '').trim()
-  return all.filter((p) => {
-    if (p.storage_kind !== kind) return false
-    if (kind === 'cloud') {
-      // 严格绑定当前云盘账号，严禁回退展示其他云盘的目标库，杜绝跨账号路径串台
-      if (accId) return p.account_id === accId
-      if (accName) return p.account_name === accName
-      return false
-    }
-    return true
-  })
-})
+const canPickDir = computed(() => Boolean(effectiveSourceKey.value || activeCtx.value?.account_name || !isCloud.value))
 
 const currentCloudDisplayName = computed(
-  () => props.context?.account_name || props.context?.storage_label || '当前云盘',
+  () => activeCtx.value?.account_name || activeCtx.value?.storage_label || '当前云盘',
 )
 
 const suspiciousLocalPathInCloud = computed(() => {
@@ -165,12 +157,6 @@ const suspiciousLocalPathInCloud = computed(() => {
   if (!raw) return false
   if (/^[A-Za-z]:[\\/]/.test(raw)) return true
   return /^\/(?:vol\d+|mnt|media\/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:\/|$)/i.test(raw)
-})
-
-const targetPresetSelectValue = computed(() => {
-  const tr = form.target_root.trim()
-  if (!tr) return ''
-  return filteredTargetPresets.value.some((p) => p.path === tr) ? tr : '__custom__'
 })
 
 const magicRegexRules = computed(() => optionsData.value?.magic_regex_rules || [])
@@ -212,22 +198,24 @@ async function ensureOptionsLoaded() {
 }
 
 watch(
-  () => [props.open, props.context],
-  ([isOpen]) => {
-    if (!isOpen || !props.context) return
+  () => [props.open, props.context] as const,
+  ([isOpen, ctx]) => {
+    if (!isOpen || !ctx) return
+    displayContext.value = ctx
+    resolvedSourceKey.value = ''
     void ensureOptionsLoaded()
     form.action = 'auto'
-    form.target_root = props.context.target_root || ''
-    form.media_type = props.context.media_type === 'movie' ? 'movie' : 'tv'
-    form.title = props.context.title || ''
-    form.year = props.context.year ?? ''
-    form.season = props.context.season ?? ''
-    form.episode = props.context.items.length === 1 && !props.context.items[0]?.is_dir ? (props.context.episode ?? '') : ''
+    form.target_root = ctx.target_root || ''
+    form.media_type = ctx.media_type === 'movie' ? 'movie' : 'tv'
+    form.title = ctx.title || ''
+    form.year = ctx.year ?? ''
+    form.season = ctx.season ?? ''
+    form.episode = ctx.items.length === 1 && !ctx.items[0]?.is_dir ? (ctx.episode ?? '') : ''
     form.episode_offset = ''
     form.part = ''
     form.version_tag = ''
-    form.tmdb_id = props.context.tmdb_id ?? ''
-    form.category = props.context.category || ''
+    form.tmdb_id = ctx.tmdb_id ?? ''
+    form.category = ctx.category || ''
     form.naming_preset = 'global'
     form.custom_tv_template = ''
     form.custom_movie_template = ''
@@ -240,12 +228,12 @@ watch(
     form.sync_strm = true
     form.scrape_nfo = true
     form.save_as_identify_word = false
-    form.async_mode = props.context.items.some((i) => i.is_dir) || props.context.items.length > 15
+    form.async_mode = ctx.items.some((i) => i.is_dir) || ctx.items.length > 15
     previewResult.value = null
     applyResult.value = null
     showDirPicker.value = false
     showTmdbSearch.value = false
-    tmdbQuery.value = props.context.title || inferTitleFromFirstItem(props.context.items)
+    tmdbQuery.value = ctx.title || inferTitleFromFirstItem(ctx.items)
     tmdbResults.value = []
   },
   { immediate: true },
@@ -259,24 +247,61 @@ function inferTitleFromFirstItem(items: ManualOrganizeItemInput[]): string {
   return leaf.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/\s*\(\d{4}\)\s*$/, '').trim()
 }
 
+async function resolvePickerSourceKey(): Promise<string> {
+  if (effectiveSourceKey.value) return effectiveSourceKey.value
+  const ctx = activeCtx.value
+  if (!ctx) return ''
+  try {
+    const sources = await fetchStorageSources()
+    if (isCloud.value) {
+      const matched = sources.find(
+        (s) =>
+          s.storage_kind === 'cloud' &&
+          ((ctx.account_id && s.account_id === ctx.account_id) ||
+            (ctx.account_name && s.account_name === ctx.account_name)),
+      )
+      if (matched) {
+        resolvedSourceKey.value = matched.source_key
+        return matched.source_key
+      }
+    } else {
+      const locals = sources.filter((s) => s.storage_kind === 'local')
+      const probePath = (form.target_root.trim() || ctx.items[0]?.path || '').replace(/\\/g, '/')
+      const matched =
+        locals.find((s) => probePath && probePath.startsWith(s.root_path.replace(/\\/g, '/'))) || locals[0]
+      if (matched) {
+        resolvedSourceKey.value = matched.source_key
+        return matched.source_key
+      }
+    }
+  } catch {
+    // 交由外层提示处理
+  }
+  return ''
+}
+
 async function openDirPicker() {
-  if (!effectiveSourceKey.value) {
-    toast.info('当前上下文未绑定存储源，请直接下拉选择预设或手动输入路径')
+  if (showDirPicker.value) {
+    showDirPicker.value = false
     return
   }
-  showDirPicker.value = !showDirPicker.value
-  if (showDirPicker.value) {
-    const startPath = suspiciousLocalPathInCloud.value ? '/' : (form.target_root.trim() || (isCloud.value ? '/' : ''))
-    await loadPickerDir(startPath, true)
+  const sourceKey = await resolvePickerSourceKey()
+  if (!sourceKey) {
+    toast.info('当前上下文未绑定可浏览的存储源，请直接输入目的路径')
+    return
   }
+  showDirPicker.value = true
+  const startPath = suspiciousLocalPathInCloud.value ? '/' : (form.target_root.trim() || (isCloud.value ? '/' : ''))
+  await loadPickerDir(startPath, true)
 }
 
 async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
-  if (!effectiveSourceKey.value) return
+  const sourceKey = effectiveSourceKey.value
+  if (!sourceKey) return
   pickerLoading.value = true
   try {
     const res = await browseStorageDir({
-      source_key: effectiveSourceKey.value,
+      source_key: sourceKey,
       path: targetPath,
       refresh: false,
     })
@@ -288,7 +313,7 @@ async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
     if (fallbackToRoot && targetPath !== rootFallback) {
       try {
         const res = await browseStorageDir({
-          source_key: effectiveSourceKey.value,
+          source_key: sourceKey,
           path: rootFallback,
           refresh: false,
         })
@@ -309,7 +334,7 @@ async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
 function confirmPickDir(pathVal?: string) {
   form.target_root = pathVal ?? pickerPath.value
   showDirPicker.value = false
-  toast.success(`已选定目标目录：${form.target_root || '自动（原地）'}`)
+  toast.success(`已选定目标目录：${form.target_root || '留空（原地整理）'}`)
 }
 
 function buildPayload(useAsync = false) {
@@ -438,542 +463,850 @@ async function handleApply() {
 function close() {
   emit('update:open', false)
 }
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && props.open) {
+    close()
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (typeof document === 'undefined') return
+    document.body.style.overflow = isOpen ? 'hidden' : ''
+  },
+)
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown)
+  if (typeof document !== 'undefined' && document.body.style.overflow === 'hidden') {
+    document.body.style.overflow = ''
+  }
+})
 </script>
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="open && context"
-      class="fixed inset-0 z-[80] flex justify-end bg-black/50 backdrop-blur-[2px]"
-      @click.self="close"
-    >
-      <div class="flex h-full w-full max-w-2xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
-        <!-- Header -->
-        <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <Wand2 class="h-4 w-4 text-[hsl(var(--primary))]" />
-              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">手动整理</h3>
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                :class="
-                  isCloud
-                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                "
-              >
-                <Cloud v-if="isCloud" class="h-3 w-3" />
-                <HardDrive v-else class="h-3 w-3" />
-                {{ isCloud ? `${context.storage_label || context.account_name || '云盘'} · 云端整理` : '本地 · 硬盘媒体整理' }}
-              </span>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                <template v-if="hasDirItems">含 {{ dirItemCount }} 个文件夹 · 将自动递归展开</template>
-                <template v-else>共 {{ itemCount }} 项</template>
-              </span>
+    <Transition name="organize-modal">
+      <div
+        v-if="open && activeCtx"
+        role="dialog"
+        aria-modal="true"
+        aria-label="手动整理"
+        class="organize-modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5"
+        @click.self="close"
+      >
+        <div
+          class="organize-glass-modal relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
+        >
+          <!-- Header（局部渐变底 + 清晰高对比文字） -->
+          <div class="organize-glass-header relative z-10 flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                  <Wand2 class="h-3.5 w-3.5" />
+                </span>
+                <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">手动整理</h3>
+                <span
+                  class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium backdrop-blur-sm"
+                  :class="
+                    isCloud
+                      ? 'border-sky-500/25 bg-sky-500/14 text-sky-700 dark:text-sky-300'
+                      : 'border-emerald-500/25 bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                  "
+                >
+                  <Cloud v-if="isCloud" class="h-3 w-3" />
+                  <HardDrive v-else class="h-3 w-3" />
+                  {{ isCloud ? `${activeCtx.storage_label || activeCtx.account_name || '云盘'} · 云端整理` : '本地 · 硬盘媒体整理' }}
+                </span>
+                <span class="rounded-full border border-[hsl(var(--border)/0.55)] bg-[hsl(var(--muted)/0.6)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <template v-if="hasDirItems">含 {{ dirItemCount }} 个文件夹 · 自动展开</template>
+                  <template v-else>共 {{ itemCount }} 项</template>
+                </span>
+              </div>
+              <p class="mt-1 truncate text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
+                {{ activeCtx.items[0]?.origin_path || activeCtx.items[0]?.path || activeCtx.items[0]?.name }}
+                <template v-if="itemCount > 1"> 等 {{ itemCount }} 项</template>
+              </p>
             </div>
-            <p class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
-              {{ context.items[0]?.origin_path || context.items[0]?.path || context.items[0]?.name }}
-              <template v-if="itemCount > 1"> 等 {{ itemCount }} 项</template>
-            </p>
+            <button
+              type="button"
+              aria-label="关闭弹窗"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              @click="close"
+            >
+              <X class="h-4 w-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            class="rounded-full p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-            @click="close"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        </div>
 
-        <!-- Body -->
-        <div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          <!-- 1. 整理方式 & 可视化目标路径选择 -->
-          <div class="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">整理方式</label>
-              <select
-                v-model="form.action"
-                class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
-              >
-                <option v-for="opt in actionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-              </select>
-            </div>
-            <div class="sm:col-span-2">
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
-                {{
-                  isCloud
-                    ? `目的路径（严格绑定「${currentCloudDisplayName}」云盘内路径，留空原地整理）`
-                    : '目的路径（仅限已授权本地目录，留空原地整理）'
-                }}
-              </label>
-              <div class="flex gap-1.5">
+          <!-- Body（通透滚动区） -->
+          <div class="organize-glass-body relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-3.5 sm:px-5 sm:py-4 sm:space-y-4">
+            <!-- 1. 整理方式 & 极简目的路径 -->
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">整理方式</label>
                 <select
-                  class="h-9 w-36 shrink-0 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs"
-                  :value="targetPresetSelectValue"
-                  @change="(e) => { const v = (e.target as HTMLSelectElement).value; if (v !== '__custom__') form.target_root = v }"
+                  v-model="form.action"
+                  class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
                 >
-                  <option value="">自动（原地）</option>
-                  <option v-for="preset in filteredTargetPresets" :key="preset.path" :value="preset.path">
-                    {{ preset.label }}
-                  </option>
-                  <option value="__custom__">自定义路径</option>
+                  <option v-for="opt in actionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                 </select>
-                <Input
-                  v-model="form.target_root"
-                  :placeholder="isCloud ? `留空原地整理，或点右侧「选目录」选「${currentCloudDisplayName}」目录` : '留空原地整理，或点右侧「选目录」选本地目录'"
-                  class="h-9 min-w-0 flex-1 text-xs"
-                />
-                <Button
-                  v-if="effectiveSourceKey"
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  class="h-9 shrink-0 px-2.5 text-xs"
-                  :title="isCloud ? `浏览「${currentCloudDisplayName}」云盘目录树选择目标路径` : '浏览授权本地目录树选择目标路径'"
-                  @click="openDirPicker"
-                >
-                  <FolderTree class="mr-1 h-3.5 w-3.5" />
-                  选目录
-                </Button>
               </div>
-              <div
-                v-if="suspiciousLocalPathInCloud"
-                class="mt-1.5 flex items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
-              >
-                <div class="flex items-start gap-1.5 min-w-0">
-                  <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    检测到疑似本地/宿主机路径：当前仅在「{{ currentCloudDisplayName }}」云盘内移动，不会写入本地磁盘；若直接执行会在云盘内新建同名目录，建议改用「选目录」选择云盘真实路径。
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  class="shrink-0 rounded border border-amber-500/40 px-1.5 py-0.5 font-medium hover:bg-amber-500/15 cursor-pointer"
-                  @click="form.target_root = ''; openDirPicker()"
-                >
-                  改选云盘目录
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 内嵌可视化目录树选择器 -->
-          <div
-            v-if="showDirPicker"
-            class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--muted)/0.3)] p-3 space-y-2.5 text-xs"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-1 text-[11px]">
-                <FolderOpen class="h-3.5 w-3.5 text-amber-500" />
-                <template v-for="(crumb, idx) in pickerBreadcrumbs" :key="crumb.path">
-                  <ChevronRight v-if="idx > 0" class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
-                  <button
+              <div class="sm:col-span-2">
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
+                  {{
+                    isCloud
+                      ? `目的路径（绑定「${currentCloudDisplayName}」云盘，留空原地整理）`
+                      : '目的路径（已授权本地目录，留空原地整理）'
+                  }}
+                </label>
+                <div class="flex gap-1.5">
+                  <div class="relative min-w-0 flex-1">
+                    <Input
+                      v-model="form.target_root"
+                      :placeholder="isCloud ? `留空原地整理，或点「选目录」选「${currentCloudDisplayName}」目录` : '留空原地整理，或点「选目录」选本地目录'"
+                      class="organize-glass-field h-9 w-full rounded-xl text-xs"
+                      :class="form.target_root ? 'pr-7' : ''"
+                    />
+                    <button
+                      v-if="form.target_root"
+                      type="button"
+                      title="清空路径（改为原地整理）"
+                      class="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                      @click="form.target_root = ''"
+                    >
+                      <X class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <Button
+                    v-if="canPickDir"
                     type="button"
-                    class="rounded px-1 py-0.5 hover:bg-[hsl(var(--accent))] cursor-pointer"
-                    :class="idx === pickerBreadcrumbs.length - 1 ? 'font-semibold text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))]'"
-                    @click="loadPickerDir(crumb.path)"
+                    variant="outline"
+                    size="sm"
+                    class="organize-glass-btn h-9 shrink-0 rounded-xl px-3 text-xs"
+                    :title="isCloud ? `浏览「${currentCloudDisplayName}」云盘目录树选择目标路径` : '浏览授权本地目录树选择目标路径'"
+                    @click="openDirPicker"
                   >
-                    {{ crumb.name }}
-                  </button>
-                </template>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <Button type="button" size="sm" class="h-7 px-2.5 text-[11px]" @click="confirmPickDir()">
-                  <Check class="mr-1 h-3 w-3" />
-                  选中此目录
-                </Button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                  @click="showDirPicker = false"
+                    <FolderTree class="mr-1 h-3.5 w-3.5" />
+                    选目录
+                  </Button>
+                </div>
+                <div
+                  v-if="suspiciousLocalPathInCloud"
+                  class="mt-1.5 flex items-start justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/12 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 backdrop-blur-sm"
                 >
-                  <X class="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <div v-if="pickerLoading" class="flex items-center justify-center py-6 text-[hsl(var(--muted-foreground))]">
-              <Loader2 class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              加载目录中...
-            </div>
-            <div
-              v-else-if="!pickerDirs.length"
-              class="rounded-lg border border-dashed border-[hsl(var(--border))] py-4 text-center text-[11px] text-[hsl(var(--muted-foreground))]"
-            >
-              当前目录下无子文件夹，可直接点击右上角「选中此目录」
-            </div>
-            <div
-              v-else
-              class="max-h-40 divide-y divide-[hsl(var(--border)/0.5)] overflow-y-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))]"
-            >
-              <div
-                v-for="d in pickerDirs"
-                :key="d.path"
-                class="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[hsl(var(--accent))]"
-              >
-                <button
-                  type="button"
-                  class="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                  @click="loadPickerDir(d.path)"
-                >
-                  <Folder class="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                  <span class="truncate">{{ d.name }}</span>
-                </button>
-                <button
-                  type="button"
-                  class="shrink-0 rounded border border-[hsl(var(--border))] px-2 py-0.5 text-[10px] hover:bg-[hsl(var(--primary))] hover:text-[hsl(var(--primary-foreground))] cursor-pointer"
-                  @click="confirmPickDir(d.path)"
-                >
-                  选用
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 2. 类型 / TMDB ID + 内嵌搜片 + AI 看图识片 -->
-          <div class="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">媒体类型</label>
-              <div class="grid grid-cols-2 gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] p-1">
-                <button
-                  type="button"
-                  class="rounded-md py-1 text-xs font-medium transition cursor-pointer"
-                  :class="form.media_type === 'tv' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
-                  @click="form.media_type = 'tv'"
-                >
-                  剧集 / 综艺
-                </button>
-                <button
-                  type="button"
-                  class="rounded-md py-1 text-xs font-medium transition cursor-pointer"
-                  :class="form.media_type === 'movie' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
-                  @click="form.media_type = 'movie'"
-                >
-                  电影
-                </button>
-              </div>
-            </div>
-            <div class="sm:col-span-2">
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">TMDB ID（可选强锁定，留空自动识别）</label>
-              <div class="flex gap-1.5">
-                <Input v-model="form.tmdb_id" type="number" placeholder="输入 TMDB ID 或点击搜片" class="h-9 text-xs" />
-                <Button type="button" variant="outline" size="sm" class="h-9 shrink-0" @click="showTmdbSearch = !showTmdbSearch">
-                  <Search class="mr-1 h-3.5 w-3.5" />
-                  搜片
-                </Button>
-                <Button
-                  v-if="context.plan_item_id && itemCount === 1"
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  class="h-9 shrink-0"
-                  :disabled="visionLoading"
-                  @click="handleVisionIdentify"
-                >
-                  <Loader2 v-if="visionLoading" class="mr-1 h-3.5 w-3.5 animate-spin" />
-                  <Sparkles v-else class="mr-1 h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-                  AI 看图
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 内嵌 TMDB 搜片小浮层 -->
-          <div v-if="showTmdbSearch" class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--muted)/0.35)] p-3 space-y-2.5">
-            <div class="flex gap-2">
-              <Input
-                v-model="tmdbQuery"
-                placeholder="输入中文或英文片名搜 TMDB..."
-                class="h-8 text-xs"
-                @keyup.enter="handleTmdbSearch"
-              />
-              <Button type="button" size="sm" class="h-8" :disabled="tmdbSearching" @click="handleTmdbSearch">
-                <Loader2 v-if="tmdbSearching" class="mr-1 h-3.5 w-3.5 animate-spin" />
-                搜索
-              </Button>
-            </div>
-            <div v-if="tmdbResults.length" class="max-h-44 overflow-y-auto divide-y divide-[hsl(var(--border)/0.5)] rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-              <button
-                v-for="m in tmdbResults"
-                :key="`${m.media_type}-${m.id}`"
-                type="button"
-                class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[hsl(var(--accent))] cursor-pointer"
-                @click="pickTmdb(m)"
-              >
-                <div class="min-w-0">
-                  <div class="truncate font-medium text-[hsl(var(--foreground))]">
-                    {{ m.title || m.name }}
-                    <span class="ml-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                      ({{ (m.release_date || m.first_air_date || '').slice(0, 4) || '未知' }})
+                  <div class="flex items-start gap-1.5 min-w-0">
+                    <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      检测到疑似本地/宿主机路径：当前仅在「{{ currentCloudDisplayName }}」云盘内移动，不会写入本地磁盘；若直接执行会在云盘内新建同名目录，建议改用「选目录」选择云盘真实路径。
                     </span>
                   </div>
-                  <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ m.overview || '暂无简介' }}</div>
-                </div>
-                <span class="shrink-0 rounded bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--primary))]">
-                  #{{ m.id }}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 3. 本次命名模板 & 综艺编集策略（独立于全局配置，可按次自由切换） -->
-          <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3 space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-[hsl(var(--foreground))]">本次命名模板与综艺编集策略</span>
-              <span v-if="optionsData?.global_naming" class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
-                全局默认：{{ form.media_type === 'movie' ? optionsData.global_naming.movie_file : optionsData.global_naming.tv_file }}
-              </span>
-            </div>
-
-            <div class="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">输出命名模板</label>
-                <select
-                  v-model="form.naming_preset"
-                  class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
-                >
-                  <option value="global">跟随全局命名配置</option>
-                  <option value="standard">标准简洁（片名.S01E01）</option>
-                  <option value="multi_version">MP 自动多版本（保留 4K·HDR·杜比·帧率）</option>
-                  <option value="magic_regex">使用 $魔法正则规则</option>
-                  <option value="custom">本次自定义模板</option>
-                </select>
-              </div>
-
-              <div v-if="form.media_type === 'tv'">
-                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">综艺编集模式</label>
-                <select
-                  v-model="form.variety_mode"
-                  class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
-                >
-                  <option value="global">跟随全局 / 常规剧集命名</option>
-                  <option value="date_seq">按发布时间顺序独立编集（推荐综艺上下集/加更）</option>
-                  <option value="slot">Emby 4 位槽位（同日多版本不撞集）</option>
-                  <option value="keep_name">仅移目录、保留原文件名</option>
-                </select>
-              </div>
-            </div>
-
-            <div v-if="form.naming_preset === 'magic_regex'" class="grid gap-2">
-              <label class="text-xs font-medium text-[hsl(var(--foreground))]">选择 $魔法正则规则</label>
-              <select
-                v-model="form.magic_regex_key"
-                class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
-              >
-                <option v-for="rule in magicRegexRules" :key="rule.key" :value="rule.key">
-                  {{ rule.key }} — {{ rule.label }}
-                </option>
-                <option v-if="!magicRegexRules.length" value="$AUTO_MEDIA_TAGS">$AUTO_MEDIA_TAGS — 自动多版本</option>
-              </select>
-            </div>
-
-            <div v-if="form.naming_preset === 'custom'" class="grid gap-2.5 sm:grid-cols-2">
-              <div>
-                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">剧集文件名模板</label>
-                <Input
-                  v-model="form.custom_tv_template"
-                  placeholder="{title}.S{season}E{episode}.{media_tags}{ext}"
-                  class="h-9 font-mono text-xs"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">电影文件名模板</label>
-                <Input
-                  v-model="form.custom_movie_template"
-                  placeholder="{title_dot}.{year}.{media_tags}{ext}"
-                  class="h-9 font-mono text-xs"
-                />
-              </div>
-            </div>
-
-            <div v-if="form.media_type === 'tv' && form.variety_mode !== 'global'" class="grid gap-2 sm:grid-cols-2">
-              <div>
-                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">加更 / 先导 / 彩蛋去向</label>
-                <select
-                  v-model="form.variety_extra_policy"
-                  class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
-                >
-                  <option value="">跟随全局默认</option>
-                  <option value="same_season">与正片放同一季（顺序排列）</option>
-                  <option value="season00">单独归入 Season 00 特别篇</option>
-                  <option value="exclude">跳过衍生片段（不移动不改名）</option>
-                </select>
-              </div>
-              <div class="flex items-end text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                按发布时间顺序编集会自动识别先导片、第 N 期上/下、加更、还有加更、超前彩蛋并去重排号。
-              </div>
-            </div>
-          </div>
-
-          <!-- 4. 片名 / 年份 / 分类 / 最小文件大小 -->
-          <div class="grid gap-3 sm:grid-cols-4">
-            <div class="sm:col-span-2">
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">规范片名（留空自动识别）</label>
-              <Input v-model="form.title" placeholder="如：现在就出发" class="h-9 text-xs" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">年份</label>
-              <Input v-model="form.year" type="number" placeholder="2026" class="h-9 text-xs" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">最小文件 (MB)</label>
-              <Input v-model="form.min_file_size_mb" type="number" min="0" placeholder="0 表示不限" class="h-9 text-xs" />
-            </div>
-          </div>
-
-          <div v-if="form.media_type === 'tv'" class="grid gap-3 sm:grid-cols-4">
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">季号 (S)</label>
-              <Input v-model="form.season" type="number" min="0" placeholder="自动识别" class="h-9 text-xs" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
-                {{ itemCount > 1 || hasDirItems ? '起始集号 (递增)' : '集号 (E)' }}
-              </label>
-              <Input v-model="form.episode" type="number" min="1" placeholder="自动识别" class="h-9 text-xs" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">集号偏移</label>
-              <Input v-model="form.episode_offset" placeholder="-12 或 EP*2" class="h-9 text-xs font-mono" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">指定 Part / 版本</label>
-              <div class="flex gap-1">
-                <Input v-model="form.part" placeholder="上/下" class="h-9 text-xs" />
-                <Input v-model="form.version_tag" placeholder="加更版" class="h-9 text-xs" />
-              </div>
-            </div>
-          </div>
-
-          <!-- 5. 分类与联动开关（对齐 MP v2） -->
-          <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-3 space-y-2.5 text-xs">
-            <div class="grid gap-2 sm:grid-cols-2">
-              <label class="flex items-center gap-2 cursor-pointer">
-                <input v-model="form.classify_by_type" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                <span>按类型分类（自动加「电影 / 电视剧」子目录）</span>
-              </label>
-              <label class="flex items-center gap-2 cursor-pointer">
-                <input v-model="form.classify_by_category" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                <span>按类别分类（按二级分类规则自动归类并去套娃）</span>
-              </label>
-              <label v-if="isCloud" class="flex items-center gap-2 cursor-pointer">
-                <input v-model="form.sync_strm" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                <span>云端整理后同步刷新缓存与 STRM</span>
-              </label>
-              <label v-else class="flex items-center gap-2 cursor-pointer">
-                <input v-model="form.scrape_nfo" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                <span>整理完成后自动刮削本地 NFO / 海报</span>
-              </label>
-              <label class="flex items-center gap-2 cursor-pointer">
-                <input v-model="form.async_mode" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                <span>后台异步执行（顶栏进度条 + 可安全停止）</span>
-              </label>
-            </div>
-
-            <div class="grid gap-2 sm:grid-cols-2 items-center border-t border-[hsl(var(--border)/0.6)] pt-2">
-              <div>
-                <Input v-model="form.category" placeholder="手动指定分类目录（可选，如：综艺）" class="h-8 text-xs" />
-              </div>
-              <label class="flex items-center gap-2 cursor-pointer">
-                <input
-                  v-model="form.save_as_identify_word"
-                  type="checkbox"
-                  :disabled="!form.tmdb_id"
-                  class="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
-                />
-                <span :class="!form.tmdb_id ? 'text-[hsl(var(--muted-foreground))]' : ''">
-                  同时存为「片名纠正」直绑规则
-                </span>
-              </label>
-            </div>
-          </div>
-
-          <!-- 6. 预览计划表 -->
-          <div v-if="previewResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3.5 py-2 text-xs">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-semibold">Dry-Run 预览计划（{{ previewResult.total }} 个视频）</span>
-                <span v-if="previewResult.expanded_dir_count" class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
-                  已展开 {{ previewResult.expanded_dir_count }} 个目录
-                </span>
-                <span v-if="previewResult.filtered_small_count" class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                  过滤小文件 {{ previewResult.filtered_small_count }}
-                </span>
-                <span v-if="previewResult.excluded_count" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-                  跳过衍生 {{ previewResult.excluded_count }}
-                </span>
-              </div>
-              <span
-                v-if="previewResult.conflict_count > 0"
-                class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300"
-              >
-                <AlertTriangle class="h-3 w-3" />
-                {{ previewResult.conflict_count }} 项撞名将跳过
-              </span>
-              <span v-else class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                <CheckCircle2 class="h-3.5 w-3.5" />
-                零冲突
-              </span>
-            </div>
-            <div class="max-h-64 divide-y divide-[hsl(var(--border)/0.5)] overflow-y-auto text-xs">
-              <div
-                v-for="(row, i) in previewResult.items"
-                :key="i"
-                class="px-3.5 py-2 space-y-0.5"
-                :class="row.conflict ? 'bg-amber-500/8' : row.excluded ? 'opacity-60' : ''"
-              >
-                <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">原：{{ row.origin_path || row.origin_name }}</div>
-                <div class="flex items-center justify-between gap-2">
-                  <span class="truncate font-medium text-[hsl(var(--foreground))]">
-                    {{ row.excluded ? '跳过：' + (row.excluded_reason || '按策略排除') : '新：' + row.target_path }}
-                  </span>
-                  <span
-                    v-if="!row.excluded && row.orig_episode && row.episode && row.orig_episode !== row.episode"
-                    class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-600 dark:text-sky-300"
+                  <button
+                    type="button"
+                    class="shrink-0 rounded-lg border border-amber-500/40 px-1.5 py-0.5 font-medium hover:bg-amber-500/15 cursor-pointer"
+                    @click="form.target_root = ''; openDirPicker()"
                   >
-                    E{{ String(row.orig_episode).padStart(2, '0') }} → E{{ String(row.episode).padStart(2, '0') }}
-                  </span>
+                    改选云盘目录
+                  </button>
                 </div>
-                <div v-if="row.conflict" class="text-[11px] text-amber-600 dark:text-amber-400">⚠ {{ row.conflict_reason }}</div>
               </div>
             </div>
-          </div>
 
-          <!-- 7. 同步执行结果 -->
-          <div v-if="applyResult" class="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3 text-xs space-y-1.5">
-            <div class="font-semibold text-emerald-700 dark:text-emerald-300">
-              执行完毕：成功 {{ applyResult.succeeded }} / 跳过 {{ applyResult.skipped }} / 失败 {{ applyResult.failed }}
-              <span v-if="applyResult.batch_id" class="ml-1 font-mono text-[11px] opacity-80">（批次 #{{ applyResult.batch_id }}，支持随时回滚）</span>
-            </div>
-            <div v-for="(r, idx) in applyResult.results.slice(0, 12)" :key="idx" class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="truncate">{{ r.target_name || r.origin_name }}</span>
-              <span
-                class="shrink-0 font-medium"
-                :class="r.status === 'success' ? 'text-emerald-600' : r.status === 'failed' ? 'text-rose-500' : 'text-amber-600'"
+            <!-- 内嵌可视化目录树选择器（自然展开/收起） -->
+            <Transition name="organize-fold">
+              <div
+                v-if="showDirPicker"
+                class="organize-glass-inset rounded-2xl border border-[hsl(var(--primary)/0.38)] p-3 space-y-2.5 text-xs"
               >
-                {{ r.message }}
-              </span>
-            </div>
-          </div>
-        </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1 text-[11px]">
+                    <FolderOpen class="h-3.5 w-3.5 text-amber-500" />
+                    <template v-for="(crumb, idx) in pickerBreadcrumbs" :key="crumb.path">
+                      <ChevronRight v-if="idx > 0" class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
+                      <button
+                        type="button"
+                        class="rounded-md px-1.5 py-0.5 hover:bg-[hsl(var(--accent))] cursor-pointer"
+                        :class="idx === pickerBreadcrumbs.length - 1 ? 'font-semibold text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))]'"
+                        @click="loadPickerDir(crumb.path)"
+                      >
+                        {{ crumb.name }}
+                      </button>
+                    </template>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <Button type="button" size="sm" class="h-7 rounded-lg px-2.5 text-[11px]" @click="confirmPickDir()">
+                      <Check class="mr-1 h-3 w-3" />
+                      选中此目录
+                    </Button>
+                    <button
+                      type="button"
+                      class="rounded-lg p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                      @click="showDirPicker = false"
+                    >
+                      <X class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
 
-        <!-- Footer -->
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
-          <Button type="button" variant="outline" size="sm" @click="close">关闭</Button>
-          <div class="flex items-center gap-2">
-            <Button type="button" variant="outline" size="sm" :disabled="previewing || applying" @click="handlePreview">
-              <Loader2 v-if="previewing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              <Eye v-else class="mr-1.5 h-3.5 w-3.5" />
-              预览（Dry-Run）
-            </Button>
-            <Button type="button" size="sm" :disabled="applying || previewing" @click="handleApply">
-              <Loader2 v-if="applying" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              <Play v-else class="mr-1.5 h-3.5 w-3.5" />
-              {{ shouldRunAsync ? '后台异步整理' : '执行整理' }}
-            </Button>
+                <div v-if="pickerLoading" class="flex items-center justify-center py-6 text-[hsl(var(--muted-foreground))]">
+                  <Loader2 class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  加载目录中...
+                </div>
+                <div
+                  v-else-if="!pickerDirs.length"
+                  class="rounded-xl border border-dashed border-[hsl(var(--border)/0.75)] py-4 text-center text-[11px] text-[hsl(var(--muted-foreground))]"
+                >
+                  当前目录下无子文件夹，可直接点击右上角「选中此目录」
+                </div>
+                <div
+                  v-else
+                  class="max-h-44 divide-y divide-[hsl(var(--border)/0.45)] overflow-y-auto rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--background)/0.6)] dark:bg-black/30"
+                >
+                  <div
+                    v-for="d in pickerDirs"
+                    :key="d.path"
+                    class="flex items-center justify-between gap-2 px-3 py-2 hover:bg-[hsl(var(--accent)/0.7)]"
+                  >
+                    <button
+                      type="button"
+                      class="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                      @click="loadPickerDir(d.path)"
+                    >
+                      <Folder class="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      <span class="truncate">{{ d.name }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="shrink-0 rounded-lg border border-[hsl(var(--border)/0.75)] px-2 py-0.5 text-[10px] hover:bg-[hsl(var(--primary))] hover:text-[hsl(var(--primary-foreground))] cursor-pointer"
+                      @click="confirmPickDir(d.path)"
+                    >
+                      选用
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+
+            <!-- 2. 类型 / TMDB ID + 内嵌搜片 + AI 看图识片 -->
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">媒体类型</label>
+                <div class="organize-glass-inset grid grid-cols-2 gap-1 rounded-xl p-1">
+                  <button
+                    type="button"
+                    class="rounded-lg py-1.5 text-xs font-medium transition cursor-pointer"
+                    :class="form.media_type === 'tv' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                    @click="form.media_type = 'tv'"
+                  >
+                    剧集 / 综艺
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-lg py-1.5 text-xs font-medium transition cursor-pointer"
+                    :class="form.media_type === 'movie' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                    @click="form.media_type = 'movie'"
+                  >
+                    电影
+                  </button>
+                </div>
+              </div>
+              <div class="sm:col-span-2">
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">TMDB ID（可选强锁定，留空自动识别）</label>
+                <div class="flex gap-1.5">
+                  <Input v-model="form.tmdb_id" type="number" placeholder="输入 TMDB ID 或点击搜片" class="organize-glass-field h-9 rounded-xl text-xs" />
+                  <Button type="button" variant="outline" size="sm" class="organize-glass-btn h-9 shrink-0 rounded-xl" @click="showTmdbSearch = !showTmdbSearch">
+                    <Search class="mr-1 h-3.5 w-3.5" />
+                    搜片
+                  </Button>
+                  <Button
+                    v-if="activeCtx.plan_item_id && itemCount === 1"
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    class="organize-glass-btn h-9 shrink-0 rounded-xl"
+                    :disabled="visionLoading"
+                    @click="handleVisionIdentify"
+                  >
+                    <Loader2 v-if="visionLoading" class="mr-1 h-3.5 w-3.5 animate-spin" />
+                    <Sparkles v-else class="mr-1 h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                    AI 看图
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 内嵌 TMDB 搜片小浮层（自然展开/收起） -->
+            <Transition name="organize-fold">
+              <div v-if="showTmdbSearch" class="organize-glass-inset rounded-2xl border border-[hsl(var(--primary)/0.38)] p-3 space-y-2.5">
+                <div class="flex gap-2">
+                  <Input
+                    v-model="tmdbQuery"
+                    placeholder="输入中文或英文片名搜 TMDB..."
+                    class="organize-glass-field h-8 rounded-xl text-xs"
+                    @keyup.enter="handleTmdbSearch"
+                  />
+                  <Button type="button" size="sm" class="h-8 shrink-0 rounded-xl" :disabled="tmdbSearching" @click="handleTmdbSearch">
+                    <Loader2 v-if="tmdbSearching" class="mr-1 h-3.5 w-3.5 animate-spin" />
+                    搜索
+                  </Button>
+                </div>
+                <div v-if="tmdbResults.length" class="max-h-44 overflow-y-auto divide-y divide-[hsl(var(--border)/0.45)] rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--background)/0.65)] dark:bg-black/30">
+                  <button
+                    v-for="m in tmdbResults"
+                    :key="`${m.media_type}-${m.id}`"
+                    type="button"
+                    class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[hsl(var(--accent)/0.7)] cursor-pointer"
+                    @click="pickTmdb(m)"
+                  >
+                    <div class="min-w-0">
+                      <div class="truncate font-medium text-[hsl(var(--foreground))]">
+                        {{ m.title || m.name }}
+                        <span class="ml-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                          ({{ (m.release_date || m.first_air_date || '').slice(0, 4) || '未知' }})
+                        </span>
+                      </div>
+                      <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ m.overview || '暂无简介' }}</div>
+                    </div>
+                    <span class="shrink-0 rounded-md bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 font-mono text-[10px] text-[hsl(var(--primary))]">
+                      #{{ m.id }}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </Transition>
+
+            <!-- 3. 本次命名模板 & 综艺编集策略 -->
+            <div class="organize-glass-inset rounded-2xl p-3 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-[hsl(var(--foreground))]">本次命名模板与综艺编集策略</span>
+                <span v-if="optionsData?.global_naming" class="max-w-full truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+                  全局默认：{{ form.media_type === 'movie' ? optionsData.global_naming.movie_file : optionsData.global_naming.tv_file }}
+                </span>
+              </div>
+
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">输出命名模板</label>
+                  <select
+                    v-model="form.naming_preset"
+                    class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
+                  >
+                    <option value="global">跟随全局命名配置</option>
+                    <option value="standard">标准简洁（片名.S01E01）</option>
+                    <option value="multi_version">MP 自动多版本（保留 4K·HDR·杜比·帧率）</option>
+                    <option value="magic_regex">使用 $魔法正则规则</option>
+                    <option value="custom">本次自定义模板</option>
+                  </select>
+                </div>
+
+                <div v-if="form.media_type === 'tv'">
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">综艺编集模式</label>
+                  <select
+                    v-model="form.variety_mode"
+                    class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
+                  >
+                    <option value="global">跟随全局 / 常规剧集命名</option>
+                    <option value="date_seq">按发布时间顺序独立编集（推荐综艺上下集/加更）</option>
+                    <option value="tmdb_season">TMDB 全季与特别篇精准归档（按播出日期+标题对齐 S00E131 / Season 00）</option>
+                    <option value="slot">Emby 4 位槽位（同日多版本不撞集）</option>
+                    <option value="keep_name">仅移目录、保留原文件名</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="form.naming_preset === 'magic_regex'" class="grid gap-2">
+                <label class="text-xs font-medium text-[hsl(var(--foreground))]">选择 $魔法正则规则</label>
+                <select
+                  v-model="form.magic_regex_key"
+                  class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
+                >
+                  <option v-for="rule in magicRegexRules" :key="rule.key" :value="rule.key">
+                    {{ rule.key }} — {{ rule.label }}
+                  </option>
+                  <option v-if="!magicRegexRules.length" value="$AUTO_MEDIA_TAGS">$AUTO_MEDIA_TAGS — 自动多版本</option>
+                </select>
+              </div>
+
+              <div v-if="form.naming_preset === 'custom'" class="grid gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">剧集文件名模板</label>
+                  <Input
+                    v-model="form.custom_tv_template"
+                    placeholder="{title}.S{season}E{episode}.{media_tags}{ext}"
+                    class="organize-glass-field h-9 rounded-xl font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">电影文件名模板</label>
+                  <Input
+                    v-model="form.custom_movie_template"
+                    placeholder="{title_dot}.{year}.{media_tags}{ext}"
+                    class="organize-glass-field h-9 rounded-xl font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div v-if="form.media_type === 'tv' && form.variety_mode !== 'global'" class="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">加更 / 先导 / 彩蛋去向</label>
+                  <select
+                    v-model="form.variety_extra_policy"
+                    class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
+                  >
+                    <option value="">跟随全局默认</option>
+                    <option value="same_season">与正片放同一季（顺序排列）</option>
+                    <option value="season00">单独归入 Season 00 特别篇</option>
+                    <option value="exclude">跳过衍生片段（不移动不改名）</option>
+                  </select>
+                </div>
+                <div class="flex items-end text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  <template v-if="form.variety_mode === 'tmdb_season'">
+                    自动拉取 TMDB 全季分集（含 Season 0 特别篇），按播出日期与标题打分归入 Season 00 / Season XX 并使用 TMDB 绝对集号（如 S00E131）；低置信度自动标「待确认」防误改（请先锁定 TMDB ID）。
+                  </template>
+                  <template v-else>
+                    按发布时间顺序编集会自动识别先导片、第 N 期上/下、加更、还有加更、超前彩蛋并去重排号。
+                  </template>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. 片名 / 年份 / 最小文件大小（手机端 2 列自适应） -->
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div class="col-span-2">
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">规范片名（留空自动识别）</label>
+                <Input v-model="form.title" placeholder="如：现在就出发" class="organize-glass-field h-9 rounded-xl text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">年份</label>
+                <Input v-model="form.year" type="number" placeholder="2026" class="organize-glass-field h-9 rounded-xl text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">最小文件 (MB)</label>
+                <Input v-model="form.min_file_size_mb" type="number" min="0" placeholder="0 表示不限" class="organize-glass-field h-9 rounded-xl text-xs" />
+              </div>
+            </div>
+
+            <div v-if="form.media_type === 'tv'" class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">季号 (S)</label>
+                <Input v-model="form.season" type="number" min="0" placeholder="自动识别" class="organize-glass-field h-9 rounded-xl text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
+                  {{ itemCount > 1 || hasDirItems ? '起始集号 (递增)' : '集号 (E)' }}
+                </label>
+                <Input v-model="form.episode" type="number" min="1" placeholder="自动识别" class="organize-glass-field h-9 rounded-xl text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">集号偏移</label>
+                <Input v-model="form.episode_offset" placeholder="-12 或 EP*2" class="organize-glass-field h-9 rounded-xl text-xs font-mono" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">指定 Part / 版本</label>
+                <div class="flex gap-1">
+                  <Input v-model="form.part" placeholder="上/下" class="organize-glass-field h-9 rounded-xl text-xs" />
+                  <Input v-model="form.version_tag" placeholder="加更版" class="organize-glass-field h-9 rounded-xl text-xs" />
+                </div>
+              </div>
+            </div>
+
+            <!-- 5. 分类与联动开关 -->
+            <div class="organize-glass-inset rounded-2xl p-3 space-y-2.5 text-xs">
+              <div class="grid gap-2 sm:grid-cols-2">
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="form.classify_by_type" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+                  <span>按类型分类（自动加「电影 / 电视剧」子目录）</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="form.classify_by_category" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+                  <span>按类别分类（按二级分类规则自动归类并去套娃）</span>
+                </label>
+                <label v-if="isCloud" class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="form.sync_strm" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+                  <span>云端整理后同步刷新缓存与 STRM</span>
+                </label>
+                <label v-else class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="form.scrape_nfo" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+                  <span>整理完成后自动刮削本地 NFO / 海报</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="form.async_mode" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
+                  <span>后台异步执行（顶栏进度条 + 可安全停止）</span>
+                </label>
+              </div>
+
+              <div class="grid gap-2 sm:grid-cols-2 items-center border-t border-[hsl(var(--border)/0.45)] pt-2">
+                <div>
+                  <Input v-model="form.category" placeholder="手动指定分类目录（可选，如：综艺）" class="organize-glass-field h-8 rounded-xl text-xs" />
+                </div>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input
+                    v-model="form.save_as_identify_word"
+                    type="checkbox"
+                    :disabled="!form.tmdb_id"
+                    class="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+                  />
+                  <span :class="!form.tmdb_id ? 'text-[hsl(var(--muted-foreground))]' : ''">
+                    同时存为「片名纠正」直绑规则
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 6. 预览计划表 -->
+            <Transition name="organize-fold">
+              <div v-if="previewResult" class="organize-glass-inset rounded-2xl overflow-hidden">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.5)] bg-[hsl(var(--muted)/0.38)] px-3.5 py-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-semibold">Dry-Run 预览计划（{{ previewResult.total }} 个视频）</span>
+                    <span v-if="previewResult.expanded_dir_count" class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+                      已展开 {{ previewResult.expanded_dir_count }} 个目录
+                    </span>
+                    <span v-if="previewResult.filtered_small_count" class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                      过滤小文件 {{ previewResult.filtered_small_count }}
+                    </span>
+                    <span v-if="previewResult.excluded_count" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                      跳过衍生 {{ previewResult.excluded_count }}
+                    </span>
+                    <span v-if="previewResult.needs_confirm_count" class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      待确认 {{ previewResult.needs_confirm_count }}（执行时自动跳过）
+                    </span>
+                  </div>
+                  <span
+                    v-if="previewResult.conflict_count > 0"
+                    class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertTriangle class="h-3 w-3" />
+                    {{ previewResult.conflict_count }} 项撞名将跳过
+                  </span>
+                  <span v-else class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 class="h-3.5 w-3.5" />
+                    零冲突
+                  </span>
+                </div>
+                <div class="max-h-64 divide-y divide-[hsl(var(--border)/0.45)] overflow-y-auto text-xs">
+                  <div
+                    v-for="(row, i) in previewResult.items"
+                    :key="i"
+                    class="px-3.5 py-2 space-y-0.5"
+                    :class="row.conflict || row.needs_confirm ? 'bg-amber-500/10' : row.excluded ? 'opacity-60' : ''"
+                  >
+                    <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">原：{{ row.origin_path || row.origin_name }}</div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="truncate font-medium text-[hsl(var(--foreground))]">
+                        {{
+                          row.excluded
+                            ? '跳过：' + (row.excluded_reason || '按策略排除')
+                            : row.needs_confirm
+                              ? '待确认（保护不移动）：' + row.origin_name
+                              : '新：' + row.target_path
+                        }}
+                      </span>
+                      <div class="flex shrink-0 items-center gap-1">
+                        <span
+                          v-if="typeof row.confidence === 'number'"
+                          class="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                          :class="row.confidence >= 0.8 && !row.needs_confirm ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'"
+                        >
+                          {{ Math.round(row.confidence * 100) }}%
+                        </span>
+                        <span
+                          v-if="!row.excluded && !row.needs_confirm && row.orig_episode && row.episode && row.orig_episode !== row.episode"
+                          class="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-600 dark:text-sky-300"
+                        >
+                          E{{ String(row.orig_episode).padStart(2, '0') }} → E{{ String(row.episode).padStart(2, '0') }}
+                        </span>
+                      </div>
+                    </div>
+                    <div v-if="row.match_reason" class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ row.match_reason }}</div>
+                    <div v-if="row.conflict" class="text-[11px] text-amber-600 dark:text-amber-400">⚠ {{ row.conflict_reason }}</div>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+
+            <!-- 7. 同步执行结果 -->
+            <Transition name="organize-fold">
+              <div v-if="applyResult" class="rounded-2xl border border-emerald-500/35 bg-emerald-500/12 p-3 text-xs space-y-1.5 backdrop-blur-sm">
+                <div class="font-semibold text-emerald-700 dark:text-emerald-300">
+                  执行完毕：成功 {{ applyResult.succeeded }} / 跳过 {{ applyResult.skipped }} / 失败 {{ applyResult.failed }}
+                  <span v-if="applyResult.batch_id" class="ml-1 font-mono text-[11px] opacity-80">（批次 #{{ applyResult.batch_id }}，支持随时回滚）</span>
+                </div>
+                <div v-for="(r, idx) in applyResult.results.slice(0, 12)" :key="idx" class="flex items-center justify-between gap-2 text-[11px]">
+                  <span class="truncate">{{ r.target_name || r.origin_name }}</span>
+                  <span
+                    class="shrink-0 font-medium"
+                    :class="r.status === 'success' ? 'text-emerald-600' : r.status === 'failed' ? 'text-rose-500' : 'text-amber-600'"
+                  >
+                    {{ r.message }}
+                  </span>
+                </div>
+              </div>
+            </Transition>
+          </div>
+
+          <!-- Footer（局部渐变托底 + 手机安全区适配） -->
+          <div class="organize-glass-footer relative z-10 flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] px-4 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-3.5">
+            <Button type="button" variant="outline" size="sm" class="organize-glass-btn rounded-xl" @click="close">关闭</Button>
+            <div class="flex flex-1 justify-end items-center gap-2 sm:flex-initial">
+              <Button type="button" variant="outline" size="sm" class="organize-glass-btn rounded-xl" :disabled="previewing || applying" @click="handlePreview">
+                <Loader2 v-if="previewing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                <Eye v-else class="mr-1.5 h-3.5 w-3.5" />
+                预览
+              </Button>
+              <Button type="button" size="sm" class="rounded-xl shadow-md" :disabled="applying || previewing" @click="handleApply">
+                <Loader2 v-if="applying" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                <Play v-else class="mr-1.5 h-3.5 w-3.5" />
+                {{ shouldRunAsync ? '后台异步整理' : '执行整理' }}
+              </Button>
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+/* 背景渐暗遮罩：让背后页面色彩自然透出同时突出悬浮玻璃卡 */
+.organize-modal-backdrop {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 14, 20, 0.34) 0%,
+    rgba(10, 12, 18, 0.48) 55%,
+    rgba(8, 10, 15, 0.62) 100%
+  );
+  backdrop-filter: blur(7px) saturate(135%);
+  -webkit-backdrop-filter: blur(7px) saturate(135%);
+}
+
+/* 统一全站悬浮卡片玻璃材质：半透明磨砂 + 局部渐暗可读性梯度 + 圆角边缘高光 */
+.organize-glass-modal {
+  background:
+    radial-gradient(120% 55% at 50% 0%, rgba(255, 255, 255, 0.42) 0%, transparent 65%),
+    linear-gradient(
+      180deg,
+      rgba(255, 253, 249, 0.82) 0%,
+      rgba(250, 247, 241, 0.74) 48%,
+      rgba(240, 236, 228, 0.84) 100%
+    );
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid var(--mobile-glass-border, rgba(29, 29, 31, 0.12));
+  box-shadow:
+    inset 0 1px 0 var(--mobile-glass-top-specular, rgba(255, 255, 255, 0.9)),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.45),
+    0 28px 64px -16px rgba(15, 17, 24, 0.36),
+    0 8px 20px -6px rgba(15, 17, 24, 0.16);
+}
+
+/* 顶部折射边缘高光线 */
+.organize-glass-modal::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  pointer-events: none;
+  z-index: 20;
+  background: linear-gradient(
+    90deg,
+    transparent 6%,
+    rgba(255, 255, 255, 0.88) 38%,
+    rgba(255, 255, 255, 0.95) 50%,
+    rgba(255, 255, 255, 0.88) 62%,
+    transparent 94%
+  );
+}
+
+/* 局部顶/底轻微暗度渐变衬托，保证背景透色时文字始终清晰可读 */
+.organize-glass-header {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 254, 251, 0.56) 0%,
+    rgba(245, 242, 236, 0.22) 100%
+  );
+}
+
+.organize-glass-footer {
+  background: linear-gradient(
+    0deg,
+    rgba(232, 227, 219, 0.55) 0%,
+    rgba(248, 245, 240, 0.2) 100%
+  );
+}
+
+.organize-glass-inset {
+  border: 1px solid hsl(var(--border) / 0.6);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.56) 0%,
+    rgba(246, 243, 237, 0.42) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+.organize-glass-field {
+  border: 1px solid hsl(var(--input) / 0.78);
+  background: rgba(255, 255, 255, 0.72);
+  color: hsl(var(--foreground));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.organize-glass-field:focus {
+  outline: none;
+  border-color: hsl(var(--primary) / 0.75);
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.14);
+}
+
+.organize-glass-btn {
+  background: rgba(255, 255, 255, 0.62);
+  border-color: hsl(var(--border) / 0.75);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* 暗色主题：通透黑曜石磨砂 + 局部暗色可读性渐变 + 香槟金微高光 */
+:global(.dark) .organize-glass-modal {
+  background:
+    radial-gradient(120% 50% at 50% 0%, rgba(255, 245, 224, 0.09) 0%, transparent 62%),
+    linear-gradient(
+      180deg,
+      rgba(26, 28, 36, 0.68) 0%,
+      rgba(17, 19, 25, 0.76) 48%,
+      rgba(10, 11, 16, 0.86) 100%
+    );
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 248, 232, 0.22),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08),
+    0 32px 76px -14px rgba(0, 0, 0, 0.82),
+    0 8px 24px -6px rgba(0, 0, 0, 0.55);
+}
+
+:global(.dark) .organize-glass-modal::before {
+  background: linear-gradient(
+    90deg,
+    transparent 6%,
+    rgba(255, 244, 218, 0.34) 36%,
+    rgba(255, 250, 238, 0.48) 50%,
+    rgba(255, 244, 218, 0.34) 64%,
+    transparent 94%
+  );
+}
+
+:global(.dark) .organize-glass-header {
+  background: linear-gradient(
+    180deg,
+    rgba(8, 10, 14, 0.44) 0%,
+    rgba(14, 16, 22, 0.14) 100%
+  );
+}
+
+:global(.dark) .organize-glass-footer {
+  background: linear-gradient(
+    0deg,
+    rgba(6, 7, 11, 0.62) 0%,
+    rgba(12, 14, 20, 0.22) 100%
+  );
+}
+
+:global(.dark) .organize-glass-inset {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: linear-gradient(
+    180deg,
+    rgba(10, 12, 18, 0.42) 0%,
+    rgba(6, 8, 12, 0.54) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+:global(.dark) .organize-glass-field {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(8, 10, 15, 0.52);
+  color: hsl(var(--foreground));
+}
+
+:global(.dark) .organize-glass-field:focus {
+  border-color: hsl(var(--primary) / 0.7);
+  background: rgba(12, 14, 20, 0.72);
+}
+
+:global(.dark) .organize-glass-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+/* 自然展开 / 收起特效（桌面端居中弹性缩放 + 手机端丝滑上浮回落） */
+.organize-modal-enter-active {
+  transition: opacity 0.26s ease-out;
+}
+.organize-modal-leave-active {
+  transition: opacity 0.22s ease-in;
+}
+.organize-modal-enter-from,
+.organize-modal-leave-to {
+  opacity: 0;
+}
+
+.organize-modal-enter-active .organize-glass-modal {
+  transition:
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.26s ease-out,
+    filter 0.28s ease-out;
+}
+.organize-modal-leave-active .organize-glass-modal {
+  transition:
+    transform 0.22s cubic-bezier(0.4, 0, 1, 1),
+    opacity 0.2s ease-in,
+    filter 0.2s ease-in;
+}
+
+.organize-modal-enter-from .organize-glass-modal {
+  opacity: 0;
+  transform: translateY(16px) scale(0.955);
+  filter: blur(4px);
+}
+.organize-modal-leave-to .organize-glass-modal {
+  opacity: 0;
+  transform: translateY(12px) scale(0.965);
+  filter: blur(3px);
+}
+
+@media (max-width: 639px) {
+  .organize-modal-enter-from .organize-glass-modal {
+    opacity: 0;
+    transform: translateY(34px) scale(0.985);
+    filter: blur(2px);
+  }
+  .organize-modal-leave-to .organize-glass-modal {
+    opacity: 0;
+    transform: translateY(28px) scale(0.985);
+    filter: blur(2px);
+  }
+}
+
+/* 子区块（目录树 / TMDB 搜片 / 预览结果）自然展开收起过渡 */
+.organize-fold-enter-active {
+  transition:
+    opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.organize-fold-leave-active {
+  transition:
+    opacity 0.16s ease-in,
+    transform 0.18s ease-in;
+}
+.organize-fold-enter-from,
+.organize-fold-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.985);
+}
+</style>

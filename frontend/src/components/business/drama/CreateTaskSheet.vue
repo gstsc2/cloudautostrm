@@ -67,6 +67,9 @@ const state = reactive({
   account_choice: '__AUTO__' as string,
   preferred_accounts: [] as string[],
   ai_fallback_enabled: false,
+  auto_unarchive_enable: false,
+  auto_unarchive_clean: true,
+  auto_unarchive_clean_zipdir: true,
   tmdb_id: null as number | null,
   tmdb_media_type: 'tv' as 'tv' | 'movie',
   pattern: '',
@@ -325,7 +328,6 @@ const DRAMA_VARIETY_MODE_DESC: Record<string, { title: string; example: string; 
   },
 }
 const activeVarietyDesc = computed(() => DRAMA_VARIETY_MODE_DESC[state.variety_episode_mode] || DRAMA_VARIETY_MODE_DESC[''])
-const showTaskNamingOverride = ref(false)
 const hasCustomNamingOverride = computed(() =>
   Boolean(state.pattern.trim() || state.replace.trim() || state.variety_episode_mode || state.variety_extra_policy),
 )
@@ -528,6 +530,14 @@ watch(
         ? prefRaw.map((x: any) => String(x || '').trim()).filter(Boolean)
         : []
       state.ai_fallback_enabled = Boolean((task.extra as any)?.ai_fallback_enabled)
+      const uaAdd = (task.addition as any)?.auto_unarchive || {}
+      state.auto_unarchive_enable = Boolean(uaAdd.enable || (task.extra as any)?.auto_unzip)
+      state.auto_unarchive_clean = uaAdd.auto_clean !== undefined
+        ? Boolean(uaAdd.auto_clean)
+        : ((task.extra as any)?.auto_unzip_clean !== undefined ? Boolean((task.extra as any)?.auto_unzip_clean) : true)
+      state.auto_unarchive_clean_zipdir = uaAdd.auto_clean_zipdir !== undefined
+        ? Boolean(uaAdd.auto_clean_zipdir)
+        : ((task.extra as any)?.auto_unzip_clean_dir !== undefined ? Boolean((task.extra as any)?.auto_unzip_clean_dir) : true)
       state.tmdb_id = task.tmdb_id ?? null
       state.tmdb_media_type = (task.tmdb_media_type as 'tv' | 'movie') || 'tv'
       state.pattern = task.pattern || ''
@@ -550,9 +560,6 @@ watch(
       state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
       state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
       state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
-      showTaskNamingOverride.value = Boolean(
-        (task.pattern || '').trim() || (task.replace || '').trim() || state.variety_episode_mode || state.variety_extra_policy,
-      )
       syncUnifiedNamingChoice()
       const rawOnlyAfter = (task.extra as any)?.only_after_episode
       state.only_after_episode = rawOnlyAfter != null && Number(rawOnlyAfter) > 0 ? Number(rawOnlyAfter) : null
@@ -638,6 +645,9 @@ function resetForm() {
   state.account_choice = '__AUTO__'
   state.preferred_accounts = []
   state.ai_fallback_enabled = false
+  state.auto_unarchive_enable = false
+  state.auto_unarchive_clean = true
+  state.auto_unarchive_clean_zipdir = true
   preferredAccountPicker.value = ''
   state.tmdb_id = null
   state.tmdb_media_type = 'tv'
@@ -656,7 +666,6 @@ function resetForm() {
   state.dedup_library_episodes = true
   state.variety_episode_mode = ''
   state.variety_extra_policy = ''
-  showTaskNamingOverride.value = false
   unifiedNamingChoice.value = 'default'
   state.only_after_episode = null
   state.auto_delete_on_complete = false
@@ -971,6 +980,7 @@ const sharePreviewContext = computed(() => ({
   account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null,
   variety_episode_mode: state.variety_episode_mode || null,
   variety_extra_policy: state.variety_extra_policy || null,
+  allow_archives: Boolean(state.auto_unarchive_enable),
 }))
 
 function statusLabel(status: string): string {
@@ -1632,6 +1642,7 @@ function buildPreviewParams(overrides: Record<string, any> = {}) {
     startfid: state.startfid || undefined,
     tmdb_id: state.tmdb_id ?? undefined,
     tmdb_media_type: state.tmdb_media_type || undefined,
+    allow_archives: Boolean(state.auto_unarchive_enable),
     ...overrides,
   }
 }
@@ -1914,6 +1925,9 @@ function buildPayload() {
     dedup_library_episodes: Boolean(state.dedup_library_episodes),
     auto_delete_on_complete: Boolean(state.auto_delete_on_complete),
     ai_fallback_enabled: Boolean(state.ai_fallback_enabled),
+    auto_unzip: Boolean(state.auto_unarchive_enable),
+    auto_unzip_clean: Boolean(state.auto_unarchive_clean),
+    auto_unzip_clean_dir: Boolean(state.auto_unarchive_clean_zipdir),
     ...(state.preferred_accounts.length ? { preferred_accounts: [...state.preferred_accounts] } : {}),
     ...(state.variety_episode_mode ? { variety_episode_mode: state.variety_episode_mode } : {}),
     ...(state.variety_extra_policy ? { variety_extra_policy: state.variety_extra_policy } : {}),
@@ -1945,7 +1959,14 @@ function buildPayload() {
     tmdb_id: state.tmdb_id,
     tmdb_media_type: state.tmdb_id ? state.tmdb_media_type : null,
     enabled: state.enabled,
-    addition: state.addition,
+    addition: {
+      ...state.addition,
+      auto_unarchive: {
+        enable: Boolean(state.auto_unarchive_enable),
+        auto_clean: Boolean(state.auto_unarchive_clean),
+        auto_clean_zipdir: Boolean(state.auto_unarchive_clean_zipdir),
+      },
+    },
     extra,
   }
 }
@@ -2845,155 +2866,185 @@ function getTmdbPoster(item: TMDBBrief): string {
               </div>
             </section>
 
-            <!-- ===== 命名与识别（默认继承全站「识别与命名中心」，高级覆写可折叠） ===== -->
-            <section class="space-y-3">
-              <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="font-semibold text-[hsl(var(--foreground))]">命名与识别：</span>
-                    <span v-if="!hasCustomNamingOverride" class="text-[hsl(var(--muted-foreground))]">
-                      跟随全站默认（识别与命名中心）
-                    </span>
-                    <span v-else class="font-medium text-amber-600 dark:text-amber-400">
-                      已单独覆写本任务规则
-                    </span>
-                    <router-link
-                      to="/settings?section=magic_regex"
-                      class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
-                    >
-                      去设置全局默认
-                    </router-link>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.5)] cursor-pointer"
-                    @click="showTaskNamingOverride = !showTaskNamingOverride"
+            <!-- ===== 命名与识别（直接展示单下拉选单：默认跟随全站，单击即可切换本任务规则） ===== -->
+            <section class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] p-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">命名与识别</span>
+                  <span
+                    v-if="hasCustomNamingOverride"
+                    class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
                   >
-                    <span>{{ showTaskNamingOverride ? '收起高级覆写' : '仅对本任务单独覆写（高级）' }}</span>
-                    <ChevronRight class="h-3 w-3 transition-transform" :class="showTaskNamingOverride ? 'rotate-90' : ''" />
-                  </button>
+                    已单独覆写
+                  </span>
                 </div>
-                <!-- 任务级 AI 识别兜底开关（v2.40.0） -->
-                <div class="mt-2 border-t border-[hsl(var(--border)/0.7)] pt-2">
-                  <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
-                    <input
-                      v-model="state.ai_fallback_enabled"
-                      type="checkbox"
-                      class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
-                    />
-                    启用 AI 识别兜底（可选，默认关闭）
-                  </label>
-                  <p class="mt-0.5 pl-5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                    仅当魔法规则与本地正则无法解析剧名/季集号时，自动调用全站「搜索与 AI 引擎」辅助识别重命名（连续失败 3 次自动熔断，不阻塞转存）。
-                  </p>
+                <div class="flex items-center gap-3">
+                  <router-link
+                    to="/settings?section=magic_regex"
+                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                  >
+                    修改全站默认
+                  </router-link>
+                  <a
+                    href="/docs#regex"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="查看正则与模板变量说明（新页面打开）"
+                    class="inline-flex items-center gap-1 text-[11px] font-normal text-[hsl(var(--primary))] hover:underline"
+                  >
+                    <BookOpen class="h-3.5 w-3.5" />
+                    使用说明
+                  </a>
                 </div>
               </div>
 
-              <div v-if="showTaskNamingOverride" class="space-y-3.5 rounded-xl border border-[hsl(var(--border))] p-3.5">
-                <h3 class="flex items-center justify-between section-heading !text-xs">
-                  <span>单任务命名方式（默认跟随全站）</span>
-                  <div class="flex items-center gap-3">
-                    <router-link
-                      to="/settings?section=magic_regex"
-                      class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
-                    >
-                      修改全站默认
-                    </router-link>
-                    <a
-                      href="/docs#regex"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="查看正则与模板变量说明（新页面打开）"
-                      class="inline-flex items-center gap-1 text-xs font-normal text-[hsl(var(--primary))] hover:underline"
-                    >
-                      <BookOpen class="h-3.5 w-3.5" />
-                      使用说明
-                    </a>
+              <!-- 唯一主下拉框：默认跟随全站，单击直接选本任务规则并按需展开细项 -->
+              <div>
+                <select
+                  :value="unifiedNamingChoice"
+                  class="field-input"
+                  @change="handleUnifiedNamingChange"
+                >
+                  <option v-for="opt in unifiedNamingOptions" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <p
+                  v-if="unifiedNamingChoice === 'default'"
+                  class="mt-1.5 text-[11px] text-[hsl(var(--muted-foreground))]"
+                >
+                  默认自动套用「系统设置 → 识别与命名中心」全局规则，单击上方下拉框即可仅对本任务切换规则。
+                </p>
+                <div
+                  v-else-if="selectedUnifiedNamingInfo && unifiedNamingChoice !== 'variety'"
+                  class="mt-1.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+                >
+                  <div class="text-[hsl(var(--foreground)/0.9)]">{{ selectedUnifiedNamingInfo.desc }}</div>
+                  <div v-if="selectedUnifiedNamingInfo.example" class="mt-0.5 font-mono text-[10.5px] text-[hsl(var(--primary))]">
+                    {{ selectedUnifiedNamingInfo.example }}
                   </div>
-                </h3>
+                </div>
+              </div>
 
-                <!-- v2.41.5: 唯一主下拉框「命名方式」，按需展开对应子项，杜绝两套入口打架 -->
+              <!-- 仅当选中「🎭 单独自定义综艺命名策略」时按需展开 -->
+              <div
+                v-if="unifiedNamingChoice === 'variety'"
+                class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] p-3"
+              >
+                <div class="grid gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
+                    <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
+                      <option value="">跟随全站默认</option>
+                      <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
+                      <option value="per_file">每文件顺延 (per_file)</option>
+                      <option value="per_period">每期同号 (per_period)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">加更/衍生版处理</label>
+                    <select v-model="state.variety_extra_policy" class="field-input !h-9 !text-xs">
+                      <option value="">跟随全站默认</option>
+                      <option value="same_season">同季保留（默认）</option>
+                      <option value="season00">独立归入 Season 00 (S00E...)</option>
+                      <option value="exclude">排除跳过（加更/纯享/花絮不转存）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="space-y-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  <div class="font-medium text-[hsl(var(--foreground))]">{{ activeVarietyDesc.title }}</div>
+                  <p>{{ activeVarietyDesc.desc }}</p>
+                  <p class="font-mono text-[10.5px] text-[hsl(var(--primary))]">示例：{{ activeVarietyDesc.example }}</p>
+                </div>
+              </div>
+
+              <!-- 仅当选中「自定义正则改名（高级）」时按需展开 pattern / replace 与忽略扩展名 -->
+              <div
+                v-if="unifiedNamingChoice === 'custom_regex'"
+                class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] p-3 text-xs"
+              >
                 <div>
-                  <select
-                    :value="unifiedNamingChoice"
-                    class="field-input"
-                    @change="handleUnifiedNamingChange"
-                  >
-                    <option v-for="opt in unifiedNamingOptions" :key="opt.value" :value="opt.value">
-                      {{ opt.label }}
-                    </option>
-                  </select>
-                  <div
-                    v-if="selectedUnifiedNamingInfo && unifiedNamingChoice !== 'variety'"
-                    class="mt-1.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.32)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
-                  >
-                    <div class="text-[hsl(var(--foreground)/0.9)]">{{ selectedUnifiedNamingInfo.desc }}</div>
-                    <div v-if="selectedUnifiedNamingInfo.example" class="mt-0.5 font-mono text-[10.5px] text-[hsl(var(--primary))]">
-                      {{ selectedUnifiedNamingInfo.example }}
-                    </div>
-                  </div>
+                  <label class="field-label">匹配正则 (pattern)</label>
+                  <Input v-model="state.pattern" placeholder="填写自定义正则表达式" />
                 </div>
-
-                <!-- 仅当选中「🎭 单独自定义综艺命名策略」时按需展开 -->
-                <div
-                  v-if="unifiedNamingChoice === 'variety'"
-                  class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3"
-                >
-                  <div class="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
-                      <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
-                        <option value="">跟随全站默认</option>
-                        <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
-                        <option value="per_file">每文件顺延 (per_file)</option>
-                        <option value="per_period">每期同号 (per_period)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">加更/衍生版处理</label>
-                      <select v-model="state.variety_extra_policy" class="field-input !h-9 !text-xs">
-                        <option value="">跟随全站默认</option>
-                        <option value="same_season">同季保留（默认）</option>
-                        <option value="season00">独立归入 Season 00 (S00E...)</option>
-                        <option value="exclude">排除跳过（加更/纯享/花絮不转存）</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="space-y-1 rounded-lg bg-[hsl(var(--background))]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                    <div class="font-medium text-[hsl(var(--foreground))]">{{ activeVarietyDesc.title }}</div>
-                    <p>{{ activeVarietyDesc.desc }}</p>
-                    <p class="font-mono text-[10.5px] text-[hsl(var(--primary))]">示例：{{ activeVarietyDesc.example }}</p>
-                  </div>
+                <div>
+                  <label class="field-label">替换字符串 (replace)</label>
+                  <Input v-model="state.replace" placeholder="例如：{TASKNAME}.{SXX}E{E}.{EXT}" />
                 </div>
+                <label class="flex items-center gap-2 pt-0.5 text-xs text-[hsl(var(--foreground))] cursor-pointer">
+                  <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
+                  忽略扩展名（匹配与替换时不把 .mkv / .mp4 算入正则）
+                </label>
+              </div>
 
-                <!-- 仅当选中「自定义正则改名（高级）」时按需展开 pattern / replace 与忽略扩展名 -->
+              <!-- 任务级 AI 识别兜底开关（v2.40.0） -->
+              <div class="border-t border-[hsl(var(--border)/0.7)] pt-2.5">
+                <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+                  <input
+                    v-model="state.ai_fallback_enabled"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+                  />
+                  启用 AI 识别兜底（可选，默认关闭）
+                </label>
+                <p class="mt-0.5 pl-5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  仅当魔法规则与本地正则无法解析剧名/季集号时，自动调用全站「搜索与 AI 引擎」辅助识别重命名（连续失败 3 次自动熔断，不阻塞转存）。
+                </p>
+              </div>
+            </section>
+
+            <!-- ===== 自动解压（识别 zip / rar / 7z 压缩包并在转存后提交网盘云解压） ===== -->
+            <section class="space-y-3">
+              <h3 class="section-heading">自动解压</h3>
+              <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] p-3.5 space-y-2.5">
+                <label class="flex items-start justify-between gap-3 cursor-pointer">
+                  <div class="min-w-0">
+                    <div class="text-xs font-semibold text-[hsl(var(--foreground))]">自动解压压缩包</div>
+                    <p class="mt-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                      自动识别分享中的 <code class="rounded bg-[hsl(var(--muted))] px-1">zip / rar / 7z</code> 压缩包并允许转存，转存成功后自动提交网盘云解压（夸克 / UC 网盘原生支持，需网盘 SVIP 权益；单视频产物自动按任务规则重命名并刷新 STRM）。
+                    </p>
+                  </div>
+                  <input
+                    v-model="state.auto_unarchive_enable"
+                    type="checkbox"
+                    class="mt-0.5 h-4 w-4 shrink-0 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+                  />
+                </label>
+
                 <div
-                  v-if="unifiedNamingChoice === 'custom_regex'"
-                  class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.2)] p-3 text-xs"
+                  v-if="state.auto_unarchive_enable"
+                  class="space-y-2 border-t border-[hsl(var(--border)/0.7)] pt-2.5 pl-1"
                 >
-                  <div>
-                    <label class="field-label">匹配正则 (pattern)</label>
-                    <Input v-model="state.pattern" placeholder="填写自定义正则表达式" />
-                  </div>
-                  <div>
-                    <label class="field-label">替换字符串 (replace)</label>
-                    <Input v-model="state.replace" placeholder="例如：{TASKNAME}.{SXX}E{E}.{EXT}" />
-                  </div>
-                  <label class="flex items-center gap-2 pt-0.5 text-xs text-[hsl(var(--foreground))] cursor-pointer">
-                    <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
-                    忽略扩展名（匹配与替换时不把 .mkv / .mp4 算入正则）
+                  <label class="flex items-center gap-2 text-xs text-[hsl(var(--foreground))] cursor-pointer">
+                    <input
+                      v-model="state.auto_unarchive_clean"
+                      type="checkbox"
+                      class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+                    />
+                    解压完成后删除原始压缩包
+                  </label>
+                  <label class="flex items-center gap-2 text-xs text-[hsl(var(--foreground))] cursor-pointer">
+                    <input
+                      v-model="state.auto_unarchive_clean_zipdir"
+                      type="checkbox"
+                      :disabled="!state.auto_unarchive_clean"
+                      class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+                    />
+                    <span :class="!state.auto_unarchive_clean ? 'text-[hsl(var(--muted-foreground))]' : ''">
+                      同时删除解压产生的同名占位目录
+                    </span>
                   </label>
                 </div>
               </div>
             </section>
 
-            <!-- ===== 插件选项（紧凑折叠式） ===== -->
-            <section v-if="plugins.length > 0" class="space-y-4">
+            <!-- ===== 插件选项（紧凑折叠式，已内置的 auto_unarchive 不再重复展示） ===== -->
+            <section v-if="plugins.filter((p) => p.plugin_key !== 'auto_unarchive').length > 0" class="space-y-4">
               <h3 class="section-heading">
                 插件选项
               </h3>
               <div class="space-y-2">
-                <div v-for="plugin in plugins" :key="plugin.plugin_key"
+                <div v-for="plugin in plugins.filter((p) => p.plugin_key !== 'auto_unarchive')" :key="plugin.plugin_key"
                   class="overflow-hidden rounded-[0.6rem] border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30">
                   <!-- 标题行：点击展开/折叠 -->
                   <div class="flex items-center justify-between px-3 py-2 cursor-pointer transition-colors hover:bg-[hsl(var(--accent))]"

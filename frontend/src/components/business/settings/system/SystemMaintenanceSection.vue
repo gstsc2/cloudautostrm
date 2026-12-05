@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Database, Image as ImageIcon, Network } from 'lucide-vue-next'
+import { Database, Image as ImageIcon, Network, Stethoscope } from 'lucide-vue-next'
 import NetworkAndConnectionsSection from '@/components/business/settings/system/NetworkAndConnectionsSection.vue'
 import CacheSection from '@/components/business/settings/CacheSection.vue'
 import LoginBackgroundSection from '@/components/business/settings/system/LoginBackgroundSection.vue'
+import DiagnosticsSection from '@/components/business/settings/system/DiagnosticsSection.vue'
 
-type SystemTab = 'network' | 'cache' | 'appearance'
+type SystemTab = 'network' | 'cache' | 'diagnostics' | 'appearance'
 
 const route = useRoute()
 const router = useRouter()
@@ -14,6 +15,7 @@ const router = useRouter()
 function resolveSub(): SystemTab {
   const s = String(route.query.sub || route.query.section || '').toLowerCase()
   if (s === 'cache') return 'cache'
+  if (s === 'diagnostics') return 'diagnostics'
   if (s === 'appearance' || s === 'login_background') return 'appearance'
   return 'network'
 }
@@ -24,10 +26,12 @@ watch(
   () => [route.query.sub, route.query.section],
   () => {
     const s = String(route.query.sub || '').toLowerCase()
-    if (s === 'network' || s === 'cache' || s === 'appearance') {
+    if (s === 'network' || s === 'cache' || s === 'diagnostics' || s === 'appearance') {
       activeSub.value = s
     } else if (route.query.section === 'cache') {
       activeSub.value = 'cache'
+    } else if (route.query.section === 'diagnostics') {
+      activeSub.value = 'diagnostics'
     } else if (route.query.section === 'login_background') {
       activeSub.value = 'appearance'
     } else if (route.query.section === 'outbound_proxy' || route.query.section === 'openlist') {
@@ -48,7 +52,7 @@ function selectSub(tab: SystemTab) {
       <div>
         <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">系统与维护</h2>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          管理网络出站代理、目录缓存/数据库维护及登录页外观主题
+          管理网络出站代理、目录缓存/数据库维护、诊断模式/一键诊断包及登录页外观主题
         </p>
       </div>
 
@@ -83,6 +87,19 @@ function selectSub(tab: SystemTab) {
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
           :class="
+            activeSub === 'diagnostics'
+              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
+              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="selectSub('diagnostics')"
+        >
+          <Stethoscope class="h-3.5 w-3.5" />
+          诊断模式
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+          :class="
             activeSub === 'appearance'
               ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
               : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
@@ -97,6 +114,7 @@ function selectSub(tab: SystemTab) {
 
     <NetworkAndConnectionsSection v-if="activeSub === 'network'" />
     <CacheSection v-else-if="activeSub === 'cache'" />
+    <DiagnosticsSection v-else-if="activeSub === 'diagnostics'" />
     <LoginBackgroundSection v-else />
   </div>
 </template>

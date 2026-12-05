@@ -75,7 +75,7 @@ class ManualOrganizeIn(BaseModel):
     custom_tv_template: str = ""
     custom_movie_template: str = ""
     magic_regex_key: str = ""
-    variety_mode: Literal["global", "date_seq", "slot", "keep_name"] = "global"
+    variety_mode: Literal["global", "date_seq", "slot", "tmdb_season", "keep_name"] = "global"
     variety_extra_policy: Literal["", "same_season", "season00", "exclude"] = ""
     classify_by_type: bool = False
     classify_by_category: bool = False

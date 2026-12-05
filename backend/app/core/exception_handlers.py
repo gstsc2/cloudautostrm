@@ -96,8 +96,23 @@ def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
     # R2-65 / R2-66 / R2-74 / R2-76 / T14: 数据库写锁冲突快速返回 503 DB_BUSY + 明确提示，并输出 rid / path / writer_holder 便于归因
     from app.db.session import is_lock_error
     from app.services import task_heartbeat
+    from app.services.account_write_coordinator import AccountWriteBusyError
 
     rid = _request_rid(request)
+    if isinstance(exc, AccountWriteBusyError):
+        info = lookup_error("ACCOUNT_WRITE_BUSY", fallback_message=str(exc) or "同账号写入任务正在进行中，请稍后重试")
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "code": info["code"],
+                "message": str(exc) or info["message"],
+                "hint": info["hint"],
+                "retryable": True,
+                "doc": info["doc"],
+                "rid": rid,
+                "detail": None,
+            },
+        )
     if is_lock_error(exc):
         method = getattr(request, "method", "-") if request is not None else "-"
         path = request.url.path if request is not None and getattr(request, "url", None) else "-"

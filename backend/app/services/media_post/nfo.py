@@ -475,17 +475,18 @@ def resolve_strm_rel_dir(
         if cand and (root / cand).exists():
             return cand
 
-    # 3) 兼容 dl302 把 STRM 放在 /strm/<账号名>/<相对目录> 的布局（未显式传 account_name 时扫描一级子目录）
-    try:
-        if root.is_dir():
-            for child in sorted(root.iterdir()):
-                if not child.is_dir():
-                    continue
-                for cand in (full_rel, rel):
-                    if cand and (child / cand).is_dir():
-                        return f"{child.name}/{cand}"
-    except OSError as exc:
-        logger.debug("resolve_strm_rel_dir iterdir skipped root=%s: %s", root, exc)
+    # 3) 兼容 dl302 把 STRM 放在 /strm/<账号名>/<相对目录> 的布局（仅未显式传 account_name 时扫描一级子目录，防多账号串写）
+    if not account_seg:
+        try:
+            if root.is_dir():
+                for child in sorted(root.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    for cand in (full_rel, rel):
+                        if cand and (child / cand).is_dir():
+                            return f"{child.name}/{cand}"
+        except OSError as exc:
+            logger.debug("resolve_strm_rel_dir iterdir skipped root=%s: %s", root, exc)
 
     # 4) 目录尚未创建时的确定性兜底：
     #    - account 布局 + 已知账号名 → 落到 <account>/<full_rel or rel>，与 dl302_strm 对齐
@@ -588,6 +589,8 @@ def _media_type_of(item: Any) -> str | None:
 
 
 def _safe_local_dir(target_dir: Any) -> Path | None:
+    from app.core.net_safety import validate_local_organize_path
+
     raw = str(target_dir or "").strip()
     if not raw:
         return None
@@ -595,9 +598,10 @@ def _safe_local_dir(target_dir: Any) -> Path | None:
     if any(seg == ".." for seg in norm.split("/")):
         return None
     try:
+        validate_local_organize_path(raw, field_name="target_dir")
         return Path(raw).resolve()
-    except OSError as exc:
-        logger.debug("_safe_local_dir resolve failed dir=%s: %s", raw, exc)
+    except (OSError, ValueError) as exc:
+        logger.debug("_safe_local_dir rejected dir=%s: %s", raw, exc)
         return None
 
 

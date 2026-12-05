@@ -831,7 +831,7 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削 → NFO 刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削补全 → NFO 与海报刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
             <li><strong class="text-[hsl(var(--foreground))]">计划校对与原生联动</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先点「生成计划」，再到<strong>「整理记录 / 计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后执行落盘；常规「追剧转存 → 整理 → STRM → NFO → 刷库 → 通知」均由系统原生主链路自动完成。</li>
             <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
           </ul>

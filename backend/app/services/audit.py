@@ -148,6 +148,9 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "tmdb.cache.purge": ("tmdb", "清空 TMDB 缓存"),
     "tmdb.cache.set_ttl": ("tmdb", "设置缓存 TTL"),
     "tmdb.cache.scheduler.update": ("tmdb", "更新缓存调度"),
+    "diagnostics.mode": ("system_settings", "切换诊断模式"),
+    "diagnostics.bundle_download": ("system_settings", "下载诊断包"),
+    "diagnostics.clear_logs": ("system_settings", "清理诊断日志"),
 }
 
 

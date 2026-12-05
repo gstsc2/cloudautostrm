@@ -284,3 +284,11 @@ export async function deleteWecomAgentMenu() {
   const { data } = await http.delete<{ ok: boolean; message: string }>('/ai-agent/wecom/menu')
   return data
 }
+
+export async function fetchAgentUploadBlob(sessionId: number, filename: string): Promise<Blob> {
+  const { data } = await http.get<Blob>(
+    `/ai-agent/sessions/${sessionId}/uploads/${encodeURIComponent(filename)}`,
+    { responseType: 'blob' },
+  )
+  return data
+}

@@ -436,6 +436,18 @@ def scan_source(
             continue
 
         changed = record.size != item.size or (record.updated_at_raw or "") != item.updated_at
+        # v2.42.1 (Major-1): 若历史 status="applied" 的文件被移走后又回流源目录（dest_path != 当前源路径），
+        # 直接重置为 pending 重新识别整理，而不在文件移走后误删 applied 台账
+        reentered = False
+        if not changed and str(record.status or "").strip().lower() == "applied":
+            dest_norm = str(record.dest_path or "").strip().replace("\\", "/").rstrip("/")
+            cur_full = (
+                os.path.join(str(source.dir_path or "").strip(), item.rel_path).replace("\\", "/").rstrip("/")
+                if is_local_source(source)
+                else f"{str(source.dir_path or '').strip().replace(chr(92), '/').rstrip('/')}/{item.rel_path.lstrip('/')}"
+            )
+            if dest_norm and dest_norm != cur_full:
+                reentered = True
         record.name = item.name
         record.rel_path = item.rel_path
         record.parent_rel = item.parent_rel
@@ -443,8 +455,8 @@ def scan_source(
         record.updated_at_raw = item.updated_at
         record.fingerprint = item.fingerprint
         record.scanned_at = now
-        if changed:
-            # 文件被替换/重传或仍在下载增长：清零停稳计数并重新识别
+        if changed or reentered:
+            # 文件被替换/重传、仍在下载增长或从目标库回流源目录：清零停稳计数并重新识别
             record.stable_scans = 0
             record.status = "pending"
             record.identified_json = None
@@ -456,12 +468,12 @@ def scan_source(
             outcome.unchanged += 1
         outcome.seen.append(record)
 
-    # v2.42.0: 仅当本次目录扫描完整无误（无错误、未触发上限截断）时，淘汰源目录中已消失的旧记录，
-    # 防止文件移走后同名/同 fid 再次进入监控目录时被历史 applied 记录永久跳过
+    # v2.42.1 (Major-1): 仅当本次目录扫描完整无误时，驱逐源目录中已消失的非 applied 记录
+    # （保留 status="applied" 已入库台账供按集判重与漂移对账使用）
     if not outcome.errors and not outcome.truncated:
         seen_fids = {item.fid for item in files}
         for old_fid, old_rec in existing.items():
-            if old_fid not in seen_fids:
+            if old_fid not in seen_fids and str(old_rec.status or "").strip().lower() != "applied":
                 db.delete(old_rec)
                 outcome.evicted += 1
 

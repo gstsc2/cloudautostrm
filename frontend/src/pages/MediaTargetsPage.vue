@@ -40,7 +40,7 @@ const refreshKey = ref(0)
 <template>
   <div class="flex h-full flex-col">
     <PageHeader
-      title="媒体库与刮削"
+      title="媒体库与刮削补全"
       subtitle="统一管理本地 STRM 的 NFO 与海报刮削、每周库健康巡检周报，以及 Emby / Plex / 飞牛影视连接目标"
       :icon="Database"
     >

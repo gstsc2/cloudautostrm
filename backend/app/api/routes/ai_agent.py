@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -29,6 +30,7 @@ from app.services.ai_agent import (
     list_sessions,
     list_tool_catalog,
     load_agent_config,
+    read_agent_upload_file,
     reject_action,
     save_agent_config,
     send_chat_message,
@@ -136,6 +138,25 @@ def post_agent_chat(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     return send_chat_message(db, current, session_id=session_id, content=payload.content, images=payload.images)
+
+
+@router.get("/sessions/{session_id:int}/uploads/{filename}", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_agent_upload_image(
+    session_id: int,
+    filename: str,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """v2.42.1: 鉴权读取 AI 助手多模态图片附件（严格校验会话归属与文件名白名单）。"""
+    raw, mime = read_agent_upload_file(db, current, session_id=session_id, filename=filename)
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/approvals/{approval_id:int}/approve", dependencies=[Depends(require_permissions(TASK_READ))])

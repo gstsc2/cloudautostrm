@@ -502,19 +502,9 @@ def test_audit_info1_architecture_bounds_detects_aliased_imports(tmp_path: Path)
     assert any("NO_ROUTE_RAW_THREAD" in e for e in errs)
 
 
-def test_audit_major1_workflow_step_commit_inside_heavy_write_slot(tmp_path: Path):
-    """验证 workflows/engine.py 的 step_db.commit() 在 heavy_write_slot 写锁内部执行。"""
-    import ast
+def test_audit_major1_workflows_fully_removed_and_write_coordinator_present(tmp_path: Path):
+    """v2.41.7/v2.42.1: 验证已下线的工作流引擎已彻底移除，且统一写协调器模块存在。"""
     engine_path = BACKEND_DIR / "app" / "services" / "workflows" / "engine.py"
-    tree = ast.parse(engine_path.read_text(encoding="utf-8"))
-    found_nested = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_step_worker":
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.With):
-                    outer_src = ast.unparse(inner.items[0].context_expr)
-                    if "heavy_write_slot" in outer_src:
-                        for child in inner.body:
-                            if isinstance(child, ast.With) and "session_scope" in ast.unparse(child.items[0].context_expr):
-                                found_nested = True
-    assert found_nested, "workflows/engine.py _run_step_worker 必须在 heavy_write_slot 内包裹 session_scope"
+    assert not engine_path.exists(), "已下线的 workflows/engine.py 不应残留"
+    coord_path = BACKEND_DIR / "app" / "services" / "account_write_coordinator.py"
+    assert coord_path.is_file(), "统一写协调器 account_write_coordinator.py 必须存在"

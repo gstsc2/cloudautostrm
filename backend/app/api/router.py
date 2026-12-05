@@ -8,6 +8,7 @@ from app.api.routes import (
     cache_management,
     credentials,
     dashboard,
+    diagnostics,
     dl2,
     dl302_settings,
     drive_accounts,
@@ -100,6 +101,7 @@ api_router.include_router(operation_logs.router, prefix="/operation-logs", tags=
 api_router.include_router(outbound.router, prefix="/outbound", tags=["outbound"])
 api_router.include_router(quota_scheduler.router, prefix="/scheduler-quota", tags=["scheduler-quota"])
 api_router.include_router(backup.router, prefix="/backup", tags=["backup"])
+api_router.include_router(diagnostics.router, prefix="/diagnostics", tags=["diagnostics"])
 api_router.include_router(health.router, tags=["health"])
 api_router.include_router(metrics.router, tags=["metrics"])
 api_router.include_router(errors_catalog.router, prefix="/errors", tags=["errors"])

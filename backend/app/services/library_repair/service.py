@@ -689,7 +689,7 @@ def _resolve_preview_scope(root_norm: str, scope: str | None) -> tuple[str, str]
     return scan_root, rel
 
 
-_VARIETY_REPAIR_MODES = ("auto", "date_seq", "per_file", "slot", "keep_name")
+_VARIETY_REPAIR_MODES = ("auto", "date_seq", "per_file", "slot", "tmdb_season", "keep_name")
 _SEASON_DIR_LEAF_RE = re.compile(r"^(?:Season\s*\d{1,2}|S\d{1,2}|Specials)$", re.IGNORECASE)
 
 
@@ -1326,10 +1326,34 @@ def _preview_library_repair_impl(
         distinct_work_dirs = {posixpath.dirname(m["file"]["full_path"]) for m in members}
         is_multi_dir = len(distinct_work_dirs) > 1
 
-        # 综艺作品组且开启了 include_variety + do_rename 且未选 keep_name 时，预计算全组无冲突改名表
+        # 综艺/TMDB 全季精准归档：预计算全组无冲突改名与季度归档表
         variety_rename_map: dict[str, dict[str, Any]] = {}
         group_has_variety = any(bool(m.get("is_variety")) for m in members)
         if (
+            eff_variety_mode == "tmdb_season"
+            and mt == "tv"
+            and do_rename
+            and a_tmdb_id
+            and (include_variety or not group_has_variety)
+        ):
+            from app.services.monitor_organize import tmdb_season_matcher
+
+            tmdb_members = [
+                {
+                    "file": m["file"],
+                    "season": m.get("season"),
+                    "parent_dir": posixpath.dirname(m["file"]["full_path"]),
+                }
+                for m in members
+            ]
+            variety_rename_map = tmdb_season_matcher.plan_tmdb_season_group(
+                db,
+                tmdb_members,
+                tmdb_id=int(a_tmdb_id),
+                show_title=a_title,
+                extra_policy=eff_variety_extra_policy,
+            )
+        elif (
             group_has_variety
             and include_variety
             and do_rename
@@ -1367,8 +1391,13 @@ def _preview_library_repair_impl(
                 action = "same"
                 dst_path = src_path
                 item_reason = (item_reason + "；" if item_reason else "") + str(vplan.get("reason") or "按加更/衍生策略排除跳过")
+            elif vplan and vplan.get("needs_confirm"):
+                action = "needs_confirm"
+                dst_path = src_path
+                item_reason = str(vplan.get("reason") or "TMDB 全季匹配置信度不足，需人工确认")
             else:
                 eff_season_for_plan = vplan["season"] if vplan is not None else m["season"]
+                eff_ep_for_plan = vplan["episode"] if (vplan is not None and vplan.get("episode") is not None) else m["episode"]
                 plan = None
                 if effective_title and not identify._is_residue_title(effective_title):
                     plan = naming.build_name_plan(
@@ -1376,7 +1405,7 @@ def _preview_library_repair_impl(
                         title=effective_title,
                         year=effective_year,
                         season=eff_season_for_plan,
-                        episode=m["episode"],
+                        episode=eff_ep_for_plan,
                         ext=ext,
                         category=deduped_cat,
                         tmdb_id=a_tmdb_id,
@@ -1385,7 +1414,7 @@ def _preview_library_repair_impl(
                         origin_name=posixpath.basename(src_path),
                     )
 
-                if plan is None or (m["needs_confirm"] and anchor["needs_confirm"]) or (m["stage"] == "rule" and anchor["stage"] == "rule" and anchor["confidence"] < 0.75) or identify._is_residue_title(effective_title):
+                if plan is None or (m["needs_confirm"] and anchor["needs_confirm"] and not (vplan and vplan.get("status") == "matched")) or (m["stage"] == "rule" and anchor["stage"] == "rule" and anchor["confidence"] < 0.75 and not (vplan and vplan.get("status") == "matched")) or identify._is_residue_title(effective_title):
                     action = "needs_confirm"
                     dst_path = src_path
                 else:
@@ -1418,15 +1447,12 @@ def _preview_library_repair_impl(
                     target_dir_sample = dst_dir
                     if not do_rename:
                         planned_file_name = f["name"]
-                    elif is_variety_row:
-                        if vplan is not None:
-                            planned_file_name = str(vplan["file_name"])
-                            if vplan.get("reason"):
-                                item_reason = (item_reason + "；" if item_reason else "") + str(vplan["reason"])
-                        elif eff_variety_mode == "keep_name":
-                            planned_file_name = f["name"]
-                        else:
-                            planned_file_name = plan.file_name
+                    elif vplan is not None:
+                        planned_file_name = str(vplan["file_name"])
+                        if vplan.get("reason"):
+                            item_reason = str(vplan["reason"]) if eff_variety_mode == "tmdb_season" else ((item_reason + "；" if item_reason else "") + str(vplan["reason"]))
+                    elif is_variety_row and eff_variety_mode == "keep_name":
+                        planned_file_name = f["name"]
                     else:
                         planned_file_name = plan.file_name
                     dst_path = applier.norm_join(dst_dir, planned_file_name)
@@ -1464,7 +1490,7 @@ def _preview_library_repair_impl(
                 "year": effective_year,
                 "tmdb_id": a_tmdb_id,
                 "stage": m["stage"],
-                "confidence": round(m["confidence"], 3),
+                "confidence": round(float(vplan["confidence"]) if (vplan and "confidence" in vplan) else m["confidence"], 3),
                 "reason": item_reason,
                 "size": f["size"],
                 "selected": action in ("rename_only", "move", "merge", "scrape_only"),
@@ -1696,10 +1722,24 @@ def apply_library_repair(
     from app.services import task_heartbeat
     from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
-    write_key_pre = normalize_account_key(
-        account_name or (str(db.get(DriveAccount, int(account_id)).name) if account_id and db.get(DriveAccount, int(account_id)) else None),
-        is_local=False,
-    )
+    resolved_acc_name_pre = str(account_name or "").strip()
+    if not resolved_acc_name_pre and account_id:
+        acc_row_pre = db.get(DriveAccount, int(account_id))
+        if acc_row_pre is not None:
+            resolved_acc_name_pre = str(acc_row_pre.name or "").strip()
+    if not resolved_acc_name_pre and adapter_override is None:
+        try:
+            from app.services.drive_accounts import account_sort_key
+
+            enabled_accs = sorted(
+                db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True))).scalars().all(),
+                key=account_sort_key,
+            )
+            if enabled_accs:
+                resolved_acc_name_pre = str(enabled_accs[0].name or "").strip()
+        except Exception as acc_exc:
+            logger.debug("library_repair resolve default account_name skipped: %s", acc_exc)
+    write_key_pre = normalize_account_key(resolved_acc_name_pre or None, is_local=False)
     write_paths_pre = [root_norm] + ([_norm_root(target_dir or plan_target_dir)] if (target_dir or plan_target_dir) else [])
 
     try:

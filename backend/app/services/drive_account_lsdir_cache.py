@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import posixpath
 from typing import Any
 
@@ -8,6 +9,8 @@ from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+
+logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
@@ -91,7 +94,8 @@ def _pick_size(payload: dict[str, Any]) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("lsdir_cache parse size skipped value=%r: %s", value, exc)
         return None
 
 
@@ -99,15 +103,16 @@ def _pick_children_count(payload: dict[str, Any]) -> int | None:
     if payload.get("include_items") is not None:
         try:
             return int(payload.get("include_items"))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("lsdir_cache parse include_items skipped: %s", exc)
     for key in ("children_count", "child_count", "child_cnt", "count", "cnt", "total"):
         value = payload.get(key)
         if value is None:
             continue
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("lsdir_cache parse %s skipped: %s", key, exc)
             continue
     file_count = None
     dir_count = None
@@ -118,7 +123,8 @@ def _pick_children_count(payload: dict[str, Any]) -> int | None:
         try:
             file_count = int(value)
             break
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("lsdir_cache parse %s skipped: %s", key, exc)
             continue
     for key in ("dir_count", "dir_cnt", "dirs", "dirCount", "dirCnt", "sub_dir_cnt", "subDirCount"):
         value = payload.get(key)
@@ -127,7 +133,8 @@ def _pick_children_count(payload: dict[str, Any]) -> int | None:
         try:
             dir_count = int(value)
             break
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            logger.debug("lsdir_cache parse %s skipped: %s", key, exc)
             continue
     if file_count is None and dir_count is None:
         return None
@@ -145,7 +152,8 @@ def _parse_remote_datetime(value: Any) -> datetime | None:
             ts = ts / 1000.0
         try:
             return datetime.fromtimestamp(ts, tz=timezone.utc)
-        except (OSError, OverflowError, ValueError):
+        except (OSError, OverflowError, ValueError) as exc:
+            logger.debug("lsdir_cache parse timestamp skipped ts=%r: %s", ts, exc)
             return None
     text = str(value).strip()
     if not text:
@@ -153,13 +161,15 @@ def _parse_remote_datetime(value: Any) -> datetime | None:
     if text.isdigit():
         try:
             return _parse_remote_datetime(int(text))
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("lsdir_cache parse digit datetime skipped: %s", exc)
             return None
     normalized = text.replace("Z", "+00:00")
     for candidate in (normalized, normalized.replace(" ", "T", 1)):
         try:
             return datetime.fromisoformat(candidate)
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("lsdir_cache parse iso datetime skipped candidate=%r: %s", candidate, exc)
             continue
     return None
 

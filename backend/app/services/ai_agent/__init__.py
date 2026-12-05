@@ -13,6 +13,7 @@ from app.services.ai_agent.runtime import (
     delete_session,
     get_session_detail,
     list_sessions,
+    read_agent_upload_file,
     reject_action,
     send_chat_message,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "get_session_detail",
     "delete_session",
     "send_chat_message",
+    "read_agent_upload_file",
     "approve_action",
     "reject_action",
 ]

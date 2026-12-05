@@ -173,9 +173,14 @@ def list_storage_sources(db: Session) -> dict[str, Any]:
 
 
 def _resolve_source(db: Session, source_key: str) -> dict[str, Any]:
+    raw_key = str(source_key or "").strip()
+    candidates = [raw_key]
+    # 兼容历史/缓存前端传入的 cloud:<id> 别名，统一映射到真实 account:<id>
+    if raw_key.startswith("cloud:"):
+        candidates.append(f"account:{raw_key.split(':', 1)[1]}")
     all_src = list_storage_sources(db)["sources"]
     for s in all_src:
-        if s["source_key"] == source_key:
+        if s["source_key"] in candidates:
             return s
     raise not_found("FILE_MANAGER_SOURCE_NOT_FOUND", f"未找到存储源：{source_key}")
 

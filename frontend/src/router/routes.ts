@@ -124,7 +124,7 @@ export const appRoutes: RouteRecordRaw[] = [
         redirect: (to) => ({ path: '/organize/files', query: { ...to.query, tab: 'browse' } }),
       },
       {
-        // v2.39.12: 媒体库与刮削已归入「系统设置 → 媒体库与刮削」，旧书签自动跳转
+        // v2.39.12: 媒体库与刮削补全已归入「系统设置 → 媒体库与刮削补全」，旧书签自动跳转
         path: 'tools/media-targets',
         name: 'MediaTargets',
         redirect: (to) => ({
@@ -133,7 +133,7 @@ export const appRoutes: RouteRecordRaw[] = [
         }),
       },
       {
-        // v2.39.0/v2.39.12: NFO 刮削自动跳转到媒体库与刮削
+        // v2.39.0/v2.39.12: NFO 刮削自动跳转到媒体库与刮削补全
         path: 'tools/strm-scrape',
         name: 'StrmScrape',
         redirect: () => ({ path: '/settings', query: { section: 'media_library', sub: 'scrape' } }),

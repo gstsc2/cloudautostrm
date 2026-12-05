@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,7 +10,6 @@ import {
   Clock,
   Cloud,
   Film,
-  FolderCog,
   FolderOpen,
   HardDrive,
   Layers,
@@ -42,7 +41,6 @@ import type {
 } from '@/types/organizeHub'
 
 const route = useRoute()
-const router = useRouter()
 const { toast } = useToast()
 const { openDrawer: openAgentDrawer } = useAgentDrawer()
 
@@ -356,10 +354,6 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" @click="router.push('/organize/directories')">
-            <FolderCog class="mr-1.5 h-3.5 w-3.5" />
-            监控与整理目录
-          </Button>
           <Button variant="outline" size="sm" :disabled="loading" @click="loadRecords">
             <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
             刷新

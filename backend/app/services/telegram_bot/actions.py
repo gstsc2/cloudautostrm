@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -107,7 +110,8 @@ def _loads(value: str | None) -> dict[str, Any]:
         return {}
     try:
         payload = json.loads(value)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("telegram_bot.actions parse json skipped: %s", exc)
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -125,7 +129,8 @@ def _loads_json_detail(value: str | None) -> dict[str, Any]:
         return {}
     try:
         payload = json.loads(value)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("telegram_bot.actions parse json skipped: %s", exc)
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -246,7 +251,8 @@ def _pick_size(payload: dict[str, Any]) -> int | None:
         return None
     try:
         return int(value)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("telegram_bot.actions parse int skipped value=%r: %s", value, exc)
         return None
 
 
@@ -346,12 +352,13 @@ def share_sort_timestamp(value: Any) -> float:
     try:
         number = float(value)
         return number if number > 1e12 else number * 1000
-    except Exception:
-        pass
+    except (TypeError, ValueError) as exc:
+        logger.debug("telegram_bot.actions share_sort_timestamp numeric skipped: %s", exc)
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return parsed.timestamp() * 1000
-    except Exception:
+    except (TypeError, ValueError, OSError) as exc:
+        logger.debug("telegram_bot.actions share_sort_timestamp iso skipped: %s", exc)
         return 0.0
 
 
@@ -371,16 +378,16 @@ def _format_display_datetime(value: Any) -> str:
                 number /= 1000.0
             if number > 0:
                 return datetime.fromtimestamp(number).strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            pass
+        except (TypeError, ValueError, OSError, OverflowError) as exc:
+            logger.debug("telegram_bot.actions format numeric timestamp skipped: %s", exc)
     try:
         number = float(raw)
         while number > 1e12:
             number /= 1000.0
         if number > 0:
             return datetime.fromtimestamp(number).strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        pass
+    except (TypeError, ValueError, OSError, OverflowError) as exc:
+        logger.debug("telegram_bot.actions format float timestamp skipped: %s", exc)
     try:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M")
     except Exception:
@@ -1024,7 +1031,8 @@ class TelegramBotActions:
             try:
                 valid = validate_netdisk_sync_account(self.db, int(account.id))
                 base_path = get_netdisk_sync_base_path(valid)
-            except Exception:
+            except Exception as exc:
+                logger.debug("telegram_bot.actions skip invalid sync account id=%s: %s", getattr(account, "id", None), exc)
                 continue
             items.append(
                 {

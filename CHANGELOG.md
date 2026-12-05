@@ -5,6 +5,48 @@
 
 ---
 
+## [v2.43.0] - 2026-12-05（TMDB 全季与特别篇绝对集号智能匹配 + 追剧压缩包识别与原生自动云解压 + 诊断模式与一键脱敏诊断包 + 手动整理毛玻璃悬浮重构与多项交互精简，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI **`442`** 路由，新增 4 个 `/api/diagnostics/*` 接口；静默吞错基线进一步降至 **`156/159`**）。
+>
+> 1. **TMDB 全季与特别篇绝对集号智能匹配（`tmdb_season`）并入手动整理与库内重整**：
+>    - 新增 [tmdb_season_matcher.py](./backend/app/services/monitor_organize/tmdb_season_matcher.py)，自动索引 TMDB 全部季（含 `Season 0` 特别篇）剧集列表，综合日期、已有 `SxxExx`、期数、上下集与加更/先导/花絮关键词进行多信号打分（0–1.0，近分差 `< 0.05` 自动标 `needs_confirm` 防误配），统一格式化为 `{show}.S{ss}E{ee}.{date}.{tmdb_title}.{quality}{ext}`；
+>    - 全链路接入 [organize_hub.py](./backend/app/api/routes/organize_hub.py)、[manual_organize_ops.py](./backend/app/services/manual_organize_ops.py)、[organize_records.py](./backend/app/services/organize_records.py) 与 [library_repair/service.py](./backend/app/services/library_repair/service.py)，前端 [ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 与 [LibraryRepairSection.vue](./frontend/src/components/business/tools/LibraryRepairSection.vue) 同步展示置信度、匹配依据与待确认徽标。
+> 2. **追剧任务压缩包识别 + 原生自动云解压（`zip / rar / 7z`）**：
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 新增独立「自动解压」配置卡（开启自动解压压缩包、解压完成后删除原始压缩包、同时删除解压产生的同名占位目录）并从底部插件选项去重；
+>    - [task_share_preview.py](./backend/app/services/task_share_preview.py)、[task_transfer_plan.py](./backend/app/services/task_transfer_plan.py) 与 [drama_executor.py](./backend/app/extensions/runtime/drama_executor.py) 放行根目录与子目录中的 `.zip/.rar/.7z`（修复绑定 TMDB 兜底误丢压缩包的问题）；
+>    - [task_executor.py](./backend/app/extensions/runtime/task_executor.py) 与 [auto_unarchive.py](./backend/app/extensions/plugins/auto_unarchive.py) 改为原生阶段幂等执行网盘云解压（原生支持夸克 / UC 网盘 SVIP，其他网盘显式输出 `WARN` 保留原包），单视频产物自动按 TMDB 规则重命名并触发定向 `lsdir` 刷新与 `.strm` 生成。
+> 3. **诊断模式 + 一键收集并下载脱敏诊断包（ZIP）+ 清理日志**：
+>    - 新增 [diagnostics.py (service)](./backend/app/services/diagnostics.py) 与 [diagnostics.py (routes)](./backend/app/api/routes/diagnostics.py)（`GET /api/diagnostics/status`、`PUT /api/diagnostics/mode`、`GET /api/diagnostics/bundle`、`POST /api/diagnostics/clear-logs`）：开关持久化至 `SystemConfig` 且重启自动恢复，开启后以 16 MB × 4 轮转（64 MB 上界）镜像采集 `DEBUG` 日志并保持终端 `INFO` 防刷屏；一键打包系统信息、近期失败摘要、脱敏配置快照与脱敏日志文件（128 MB 上限，自动打码敏感键与 `Cookie`/`Authorization`/`__pus`/`token`）；
+>    - 前端新增 [DiagnosticsSection.vue](./frontend/src/components/business/settings/system/DiagnosticsSection.vue)，接入「设置 → 系统与维护 → 诊断模式」、设置页快捷搜索与命令面板。
+> 4. **手动整理悬浮毛玻璃重构 + `cloud:<id>` 选目录修复 + 多处前端精简**：
+>    - [ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 重构为悬浮居中统一毛玻璃面板（半透明自然渗透、明暗双主题可读渐变、圆角高光、丝滑展开收起动效、Esc 关闭与手机端全适配），精简目的路径为全宽输入框 + `[选目录]`，并同步在 [file_manager.py](./backend/app/services/file_manager.py) 兼容 `cloud:<id>` → `account:<id>` 彻底修复选目录报错；
+>    - [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 顶栏调整为「媒体库与刮削补全」第 1 位、「播放与 302」第 2 位；[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 收敛为 `同步与巡检` + `STRM 开关与配置` 双主组（直叠地址迁移）；[TmdbSection.vue](./frontend/src/components/business/settings/system/TmdbSection.vue) 补齐多套自定义模板管理并统一「追剧任务、监控整理与手动整理共享同步」说明；[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 精简命名覆盖为单卡片下拉；[OrganizeRecordsPage.vue](./frontend/src/pages/OrganizeRecordsPage.vue) 移除冗余顶栏按钮；
+>    - 补齐 3 项非阻塞审计打磨：`organize_records.py` 本地空目录清理保护嵌套受保护根、`routes/ai_agent.py` 图片下载补 `X-Content-Type-Options: nosniff`、`AgentWorkspace.vue` 为 404 过期图片加失败缓存防重复请求。
+>    - 新增回归测试 [test_tmdb_season_matcher.py](./backend/tests/test_tmdb_season_matcher.py)、[test_drama_auto_unarchive.py](./backend/tests/test_drama_auto_unarchive.py) 与 [test_diagnostics.py](./backend/tests/test_diagnostics.py)。
+
+---
+
+## [v2.42.1] - 2026-12-04（线上审计紧急热更：清零 1 Blocker + 4 Major + 3 Minor，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI **`438`** 路由，新增鉴权附件读取接口 `GET /api/ai-agent/sessions/{session_id}/uploads/{filename}`；静默吞错基线保持 **`159/159`**）。
+>
+> 1. **[Blocker-1] 根治阿里云盘 / 迅雷云盘 OAuth 前置刷新锁自死锁与轮转 Token 丢弃**：
+>    - [adapter_credential_store.py](./backend/app/extensions/runtime/adapter_credential_store.py) 维护线程局部已持锁账号集合（`threading.local()`），当本线程已在 `token_refresh_lock_context()` 内持有该 `account_id` 锁时，`persist_adapter_runtime_config()` 直接复用锁且绝不提前释放，彻底消除 `refresh:` vs `cred:` 双重抢锁 2 秒自死锁；
+>    - `token_refresh_lock_context()` 在锁竞争超时时标记 `__lock_timeout__` 并由 [aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py) / [xunlei_adapter.py](./backend/app/extensions/adapters/xunlei_adapter.py) 终止并发重复刷新；`xunlei_adapter._token_lock` 升级为 `threading.RLock()` 并保护 `_refresh_access_token()` 全程。
+> 2. **[Major-1] 保留 `MonitorFileRecord` 已入库 `applied` 台账并支持回流重置**：
+>    - [monitor_organize/scanner.py](./backend/app/services/monitor_organize/scanner.py) 完整扫描后仅驱逐非 `applied` 的消失源记录，避免移库后下轮扫描清空 `applied` 台账击穿按集去重；若历史 `applied` 文件再次回流源目录且 `dest_path != 当前源路径`，自动重置为 `pending` 重新识别整理。
+> 3. **[Major-2] 修复手动整理空目录清理双面故障（云盘死代码 + 本地误删授权根）**：
+>    - [organize_records.py](./backend/app/services/organize_records.py) 新增 `_collect_cleanup_protected_roots()` 与 `_cleanup_manual_organize_empty_dirs()`，统一将监控源根、账号默认转存/媒体库目录、本地授权根目录与 `target_root` 纳入不可删除边界，严禁删除受保护根自身并确保云盘内部空子目录正常清理。
+> 4. **[Major-3] 阻断多账号 `account` 布局 NFO 跨账号串写 + 本地目录校验加固**：
+>    - [media_post/nfo.py](./backend/app/services/media_post/nfo.py) `resolve_strm_rel_dir()` 第 3 步一级子目录兜底严格限定 `if not account_seg:`，防止多账号同名剧首次整理串写他号目录；`_safe_local_dir()` 补齐 `validate_local_organize_path()` 纵深校验。
+> 5. **[Major-4] AI 助手多模态图片改为受控落盘 + 轻量引用（彻底根治 MySQL 64KB `TEXT` 爆列）**：
+>    - [ai_agent/runtime.py](./backend/app/services/ai_agent/runtime.py) 将用户上传图片原图落盘至 `data/agent_uploads/<session_id>/<uuid>.<ext>`，`AgentMessage.meta_json` 仅存轻量 `image_refs`（< 1 KB，严格 < 48 KB）；新增会话归属鉴权读取路由 `GET /api/ai-agent/sessions/{session_id}/uploads/{filename}`，联动删除会话清理与 [retention_cleanup.py](./backend/app/services/retention_cleanup.py) 定时保留期回收；前端 [AgentWorkspace.vue](./frontend/src/components/business/agent/AgentWorkspace.vue) 兼容旧 `data:image/` 与新鉴权 Blob 懒加载预览。
+> 6. **[Minor-1~3] 细节与回归基线收口**：
+>    - [exception_handlers.py](./backend/app/core/exception_handlers.py) & [error_catalog.py](./backend/app/core/error_catalog.py) 全局捕获 `AccountWriteBusyError` 返回 `409 ACCOUNT_WRITE_BUSY`；`task_executor` 与 `library_repair` 在 `account_name` 为空时先解析默认账号真实名称对齐写协调锁键；`organize_records` 写锁源目录去重采样不再截断于前 20 条；`applier.move_companion_sidecars_local` 跳过符号链接；`strm_scrape` 改名迁移 `missing_by_fid` 增加账号前缀隔离；修复 `test_arch_foundation.py` / `test_v2290_ai_agent.py` 2 条过期断言，并新增 [test_v2421_hotfix.py](./backend/tests/test_v2421_hotfix.py) 全覆盖回归。
+
+---
+
 ## [v2.42.0] - 2026-12-04（后端四大架构加固支柱 + Agent 快捷抽屉防重叠 + 输出命名风格多套自定义模板/重命名/一键还原默认）
 
 > **数据库迁移**：新增单一 Alembic head `20260914_strm_scrape_source_fid`（为 `strm_scrape_items` 增加可空索引列 `source_fid VARCHAR(128)`，支持完整幂等升降级，SQLite / MySQL 8.0 双库零差异；OpenAPI **`437`** 路由；静默吞错基线进一步收紧至 **`159`**）。

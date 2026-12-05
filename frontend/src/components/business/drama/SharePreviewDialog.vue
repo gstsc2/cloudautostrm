@@ -21,6 +21,7 @@ export interface SharePreviewContext {
   account_name?: string | null
   variety_episode_mode?: string | null
   variety_extra_policy?: string | null
+  allow_archives?: boolean
 }
 
 /** 预览详情弹窗底部直达动作（如：替换主链接 / 添加到备用链接） */
@@ -250,6 +251,7 @@ function buildParams(overrides: Record<string, any> = {}) {
     tmdb_media_type: ctx.tmdb_media_type || undefined,
     variety_episode_mode: ctx.variety_episode_mode || undefined,
     variety_extra_policy: ctx.variety_extra_policy || undefined,
+    allow_archives: Boolean(ctx.allow_archives),
     ...overrides,
   }
 }

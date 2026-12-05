@@ -212,8 +212,19 @@ def plan_drama_task_transfer(
         except Exception:
             extra = {}
 
+    addition: dict[str, Any] = {}
+    if getattr(task, "addition_json", None):
+        try:
+            parsed_add = json.loads(task.addition_json)
+            if isinstance(parsed_add, dict):
+                addition = parsed_add
+        except Exception as exc:
+            logger.debug("task_transfer_plan parse addition_json skipped: %s", exc)
+            addition = {}
+    auto_unarchive_cfg = addition.get("auto_unarchive") if isinstance(addition.get("auto_unarchive"), dict) else {}
+
     dedup_enabled = bool(extra.get("dedup_library_episodes", True))
-    allow_archives = bool(extra.get("auto_unzip") or extra.get("include_archives"))
+    allow_archives = bool(extra.get("auto_unzip") or extra.get("include_archives") or auto_unarchive_cfg.get("enable"))
     only_after_episode = extra.get("only_after_episode")
     try:
         only_after_int = int(only_after_episode) if only_after_episode not in (None, "", 0, "0") else None

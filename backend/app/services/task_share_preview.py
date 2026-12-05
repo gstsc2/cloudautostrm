@@ -30,9 +30,15 @@ _VIDEO_EXTS = frozenset(
         ".3g2", ".3gp", ".asf", ".mp4", ".mkv", ".avi", ".divx", ".f4v", ".flv",
         ".m4v", ".m2t", ".m2ts", ".mk3d", ".mov", ".mp2ts", ".mpeg", ".mpg", ".mts",
         ".ogm", ".ogv", ".qt", ".rm", ".rmvb", ".tp", ".trp", ".ts", ".vob",
-        ".webm", ".wmv", ".xvid", ".iso", ".cas", ".zip",
+        ".webm", ".wmv", ".xvid", ".iso", ".cas",
     }
 )
+_ARCHIVE_EXTS = frozenset({".zip", ".rar", ".7z"})
+
+
+def _is_archive_name(name: str) -> bool:
+    _base, ext = os.path.splitext(str(name or "").strip())
+    return bool(ext) and ext.lower() in _ARCHIVE_EXTS
 
 
 def bool_is_dir(payload: dict) -> bool:
@@ -316,6 +322,7 @@ def _evaluate_preview_item(
     start_ts: float | None,
     fid_keep: set[str] | None,
     tmdb_meta: _TmdbPreviewMeta,
+    allow_archives: bool = False,
 ) -> dict | None:
     fid = pick_fid(raw)
     file_name = pick_name(raw)
@@ -344,7 +351,11 @@ def _evaluate_preview_item(
             item["file_name_saved"] = "未启用目录转存"
         return item
 
+    is_archive = _is_archive_name(file_name)
     if filter_only_mode or default_transfer_all_mode:
+        if is_archive and not allow_archives:
+            item["file_name_saved"] = "压缩包（开启自动解压后可转存）"
+            return item
         if _is_before_startfid(fid, updated_at, startfid=startfid, start_ts=start_ts, fid_keep=fid_keep):
             item["file_name_saved"] = "起始及之前"
             return item
@@ -358,7 +369,11 @@ def _evaluate_preview_item(
             item["file_name_re"] = file_name
         return item
 
-    if not _is_video_name(file_name):
+    if is_archive:
+        if not allow_archives:
+            item["file_name_saved"] = "压缩包（开启自动解压后可转存）"
+            return item
+    elif not _is_video_name(file_name):
         return item
     if _is_before_startfid(fid, updated_at, startfid=startfid, start_ts=start_ts, fid_keep=fid_keep):
         item["file_name_saved"] = "起始及之前"
@@ -522,6 +537,7 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
             start_ts=start_ts,
             fid_keep=fid_keep,
             tmdb_meta=tmdb_meta,
+            allow_archives=bool(payload.allow_archives),
         )
         if evaluated is not None:
             preview_list.append(evaluated)

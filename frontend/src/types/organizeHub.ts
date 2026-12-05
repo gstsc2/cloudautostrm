@@ -105,7 +105,7 @@ export interface ThoroughDeleteExecuteResult {
 }
 
 export type ManualNamingPreset = 'global' | 'standard' | 'multi_version' | 'magic_regex' | 'custom'
-export type ManualVarietyMode = 'global' | 'date_seq' | 'slot' | 'keep_name'
+export type ManualVarietyMode = 'global' | 'date_seq' | 'slot' | 'tmdb_season' | 'keep_name'
 export type ManualVarietyExtraPolicy = '' | 'same_season' | 'season00' | 'exclude'
 
 export interface ManualOrganizeItemInput {
@@ -169,6 +169,11 @@ export interface ManualOrganizePlanRow {
   category?: string
   excluded?: boolean
   excluded_reason?: string
+  needs_confirm?: boolean
+  confidence?: number
+  match_reason?: string
+  tmdb_title?: string
+  tmdb_air_date?: string
   conflict: boolean
   conflict_reason: string
   status?: 'success' | 'skipped' | 'failed'
@@ -181,6 +186,7 @@ export interface ManualOrganizePreviewResult {
   total: number
   conflict_count: number
   excluded_count?: number
+  needs_confirm_count?: number
   expanded_dir_count?: number
   filtered_small_count?: number
   truncated?: boolean

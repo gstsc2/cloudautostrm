@@ -1025,8 +1025,8 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             }
         )
 
-    # 综艺整组编集覆写（date_seq / slot / keep_name + 加更/先导去向）
-    if variety_mode in ("date_seq", "slot", "keep_name") and planned:
+    # 综艺/TMDB全季整组编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向）
+    if variety_mode in ("date_seq", "slot", "tmdb_season", "keep_name") and planned:
         first_cat = eff_category_by_idx.get(0, "")
         manual_organize_ops.apply_variety_batch_overrides(
             db,
@@ -1037,12 +1037,14 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             action=action,
             category_str=first_cat,
             folder_name_map=folder_name_map,
+            tmdb_id_override=int(tmdb_id_override) if tmdb_id_override not in (None, "") else None,
+            plan_warnings=plan_warnings,
         )
 
-    # 最终统一碰撞检测（确保综艺覆写后的路径也做撞名校验）
+    # 最终统一碰撞检测（确保综艺/TMDB全季覆写后的路径也做撞名校验）
     seen_targets: set[str] = set()
     for row in planned:
-        if row.get("excluded"):
+        if row.get("excluded") or row.get("needs_confirm"):
             continue
         dst_path = row["target_path"]
         origin_path = row["origin_path"]
@@ -1064,6 +1066,7 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         "total": len(planned),
         "conflict_count": sum(1 for x in planned if x["conflict"]),
         "excluded_count": sum(1 for x in planned if x.get("excluded")),
+        "needs_confirm_count": sum(1 for x in planned if x.get("needs_confirm")),
         "expanded_dir_count": int(expand_meta.get("expanded_dir_count") or 0),
         "filtered_small_count": int(expand_meta.get("filtered_small_count") or 0),
         "truncated": bool(expand_meta.get("truncated")),
@@ -1098,11 +1101,13 @@ def apply_manual_organize(
             acc_name_raw = str(acc_row.name or "").strip()
     write_key = normalize_account_key(acc_name_raw, is_local=(storage_kind != "cloud"))
     target_root_raw = _norm_path(payload.get("target_root") or "")
-    src_roots = [
-        _norm_path(os.path.dirname(str(it.get("origin_path") or "")))
-        for it in (plan_res.get("items") or [])[:20]
-        if it.get("origin_path")
-    ]
+    src_roots = list(
+        dict.fromkeys(
+            _norm_path(os.path.dirname(str(it.get("origin_path") or "")))
+            for it in (plan_res.get("items") or [])
+            if it.get("origin_path")
+        )
+    )
     write_paths = [p for p in ([target_root_raw] + src_roots) if p] or ["/"]
     with acquire_account_write(
         write_key,
@@ -1119,6 +1124,142 @@ def apply_manual_organize(
             progress_cb=progress_cb,
             cancel_event=cancel_event,
         )
+
+
+def _collect_cleanup_protected_roots(
+    db: Session,
+    *,
+    storage_kind: str,
+    account_id: int | None,
+    account_name: str,
+    explicit_source_root: str,
+    target_root: str,
+) -> list[str]:
+    """v2.42.1 (Major-2): 汇总手动整理后空目录清理的受保护根边界（严禁删掉任何受保护根自身）。"""
+    protected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        val = str(raw or "").strip()
+        if not val:
+            return
+        if storage_kind == "local":
+            try:
+                norm = str(Path(val).resolve())
+            except OSError as exc:
+                logger.debug("cleanup protected root resolve skipped path=%s: %s", val, exc)
+                return
+        else:
+            norm = "/" + val.replace("\\", "/").strip("/")
+            if norm == "/":
+                return
+        if norm not in seen:
+            seen.add(norm)
+            protected.append(norm)
+
+    _add(explicit_source_root)
+    _add(target_root)
+
+    if storage_kind == "local":
+        from app.core.net_safety import get_allowed_local_roots
+        from app.services.file_manager import _collect_authorized_local_roots
+
+        for item in _collect_authorized_local_roots(db):
+            _add(item.get("path"))
+        for p in get_allowed_local_roots():
+            _add(str(p))
+    else:
+        if account_name:
+            for src in db.execute(
+                select(MonitorSource).where(MonitorSource.account_name == account_name)
+            ).scalars().all():
+                _add(src.dir_path)
+        acc = db.get(DriveAccount, int(account_id)) if account_id else None
+        if acc is not None and getattr(acc, "config_json", None):
+            try:
+                import json as _json
+
+                cfg = _json.loads(str(acc.config_json or "{}"))
+                if isinstance(cfg, dict):
+                    _add(cfg.get("default_transfer_dir"))
+                    _add(cfg.get("default_library_root"))
+            except Exception as exc:
+                logger.debug("manual_organize parse account default dirs skipped: %s", exc)
+    return protected
+
+
+def _cleanup_manual_organize_empty_dirs(
+    db: Session,
+    *,
+    adapter: Any,
+    storage_kind: str,
+    account_id: int | None,
+    account_name: str,
+    explicit_source_root: str,
+    target_root: str,
+    moved_src_dirs: list[str],
+) -> list[str]:
+    """按受保护边界自底向上安全清理手动整理搬空的子目录。"""
+    if not moved_src_dirs:
+        return []
+    is_local = storage_kind == "local"
+    protected_roots = _collect_cleanup_protected_roots(
+        db,
+        storage_kind=storage_kind,
+        account_id=account_id,
+        account_name=account_name,
+        explicit_source_root=explicit_source_root,
+        target_root=target_root,
+    )
+    # 按每个搬空源目录匹配其最深层受保护根（严禁删除受保护根本身，含嵌套受保护根）
+    protected_set = set(protected_roots)
+    by_root: dict[str, list[str]] = {}
+    for raw_dir in moved_src_dirs:
+        if is_local:
+            try:
+                cand = str(Path(raw_dir).resolve())
+            except OSError as exc:
+                logger.debug("cleanup moved_src_dir resolve skipped path=%s: %s", raw_dir, exc)
+                continue
+            # 若自身就是受保护根（即便嵌套在更外层受保护根内），绝不删除
+            if cand in protected_set:
+                continue
+            matched = [r for r in protected_roots if applier._path_inside(cand, r, local=True)]
+            if not matched:
+                # 严禁回退到 Path(cand).parent（否则会把授权根目录本身删掉）
+                continue
+            deepest = max(matched, key=lambda r: len(Path(r).parts))
+            by_root.setdefault(deepest, []).append(cand)
+        else:
+            cand = "/" + str(raw_dir or "").replace("\\", "/").strip("/")
+            if cand == "/":
+                continue
+            # 若自身就是受保护根，绝不删除
+            if cand in protected_set:
+                continue
+            matched = [r for r in protected_roots if applier._path_inside(cand, r, local=False)]
+            if matched:
+                deepest = max(matched, key=lambda r: (r.count("/"), len(r)))
+                by_root.setdefault(deepest, []).append(cand)
+            else:
+                # 未命中已登记根目录时，以一级顶层目录为受保护边界（仅清理 depth >= 2 的子目录，绝不删一级根与 /）
+                segs = [s for s in cand.strip("/").split("/") if s]
+                if len(segs) >= 2:
+                    top_root = f"/{segs[0]}"
+                    by_root.setdefault(top_root, []).append(cand)
+
+    cleaned: list[str] = []
+    for root_bound, dirs in by_root.items():
+        cleaned.extend(
+            applier.clean_empty_dirs(
+                adapter,
+                source_root=root_bound,
+                dir_paths=dirs,
+                local=is_local,
+                clean_sidecar_only=(not is_local),
+            )
+        )
+    return cleaned
 
 
 def _apply_manual_organize_locked(
@@ -1206,6 +1347,10 @@ def _apply_manual_organize_locked(
         if item.get("excluded"):
             skipped += 1
             results.append({**item, "status": "skipped", "message": item.get("excluded_reason") or "按规则跳过"})
+            continue
+        if item.get("needs_confirm"):
+            skipped += 1
+            results.append({**item, "status": "skipped", "message": f"待确认已保护跳过：{item.get('match_reason') or '置信度不足'}"})
             continue
         if item["conflict"]:
             skipped += 1
@@ -1320,19 +1465,15 @@ def _apply_manual_organize_locked(
     cleaned_dirs: list[str] = []
     if moved_src_dirs and bool(payload.get("cleanup_empty_dirs", True)):
         try:
-            raw_source_root = str(payload.get("source_root") or "").strip()
-            if not raw_source_root:
-                # 兜底用目标共同祖先的上一级（永不删除顶层根目录或 target_root）
-                if storage_kind == "local":
-                    raw_source_root = str(Path(moved_src_dirs[0]).parent)
-                else:
-                    raw_source_root = "/"
-            cleaned_dirs = applier.clean_empty_dirs(
-                adapter,
-                source_root=raw_source_root,
-                dir_paths=moved_src_dirs,
-                local=(storage_kind == "local"),
-                clean_sidecar_only=(storage_kind == "cloud"),
+            cleaned_dirs = _cleanup_manual_organize_empty_dirs(
+                db,
+                adapter=adapter,
+                storage_kind=storage_kind,
+                account_id=resolved_acc_id,
+                account_name=resolved_acc_name,
+                explicit_source_root=str(payload.get("source_root") or "").strip(),
+                target_root=target_root,
+                moved_src_dirs=moved_src_dirs,
             )
         except Exception as clean_exc:
             logger.warning("manual_organize cleanup_empty_dirs warning: %s", clean_exc)

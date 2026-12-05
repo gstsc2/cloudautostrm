@@ -1,0 +1,546 @@
+"""诊断模式与一键诊断包收集服务（零新表，复用 SystemConfig）。
+
+能力：
+1. 诊断模式开关（持久化到 SystemConfig，进程重启后自动恢复）：
+   - 开启后将日志镜像写入 `<app_data_dir>/logs/diagnostic.log`（单文件 16 MB，保留 3 份备份，总上界 64 MB），
+     并将日志级别提升至 DEBUG，同时保持终端 stdout handler 为 INFO（避免容器日志刷屏）；
+   - 关闭后停止写入并恢复默认日志级别（INFO），保留已采集文件便于事后导出；
+2. 一键收集并下载脱敏诊断包 ZIP（不清理原日志，支持重复下载）：
+   - 包含 `system_info.json`、`recent_failures.json`、`config_snapshot.json` 与 `logs/` 下日志文件；
+   - 所有配置值与异常文本均经过敏感字段过滤与 `mask_secrets` 脱敏；
+3. 手动清理诊断日志：安全截断/删除 `logs/` 下的诊断日志文件。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import platform
+import re
+import sys
+import threading
+from typing import Any
+import zipfile
+
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.core.settings import settings
+from app.core.net_safety import mask_secrets
+from app.core.version import APP_VERSION
+from app.models.audit_log import AuditLog
+from app.models.drive_account import DriveAccount
+from app.models.operation_log import OperationLog
+from app.models.sync_execution import SyncExecution
+from app.models.system_config import SystemConfig
+from app.models.task_execution import TaskExecution
+
+logger = logging.getLogger(__name__)
+
+DIAGNOSTIC_CONFIG_KEY = "diagnostic_mode_config"
+DIAGNOSTIC_LOG_FILENAME = "diagnostic.log"
+MAX_FILE_BYTES = 16 * 1024 * 1024  # 单文件 16.0 MB
+BACKUP_COUNT = 3  # 保留 3 个备份，总磁盘上界 64.0 MB
+DISK_CAP_BYTES = MAX_FILE_BYTES * (BACKUP_COUNT + 1)
+BUNDLE_LOGS_CAP_BYTES = 128 * 1024 * 1024  # 诊断包内日志源总量上限 128 MB
+
+_MANAGED_LOGGER_NAMES = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "app.access")
+_SENSITIVE_KEY_PARTS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "cookie",
+    "api_key",
+    "apikey",
+    "private",
+    "webhook",
+    "authorization",
+    "auth",
+    "aes_key",
+    "bot_token",
+    "passcode",
+)
+
+_LOCK = threading.Lock()
+_ACTIVE_HANDLER: RotatingFileHandler | None = None
+_DIAGNOSTIC_ENABLED = False
+_DEFAULT_LEVEL_NAME = (os.getenv("LOG_LEVEL") or ("DEBUG" if os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes", "on"} else "INFO")).strip().upper() or "INFO"
+
+
+_DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # HTTP Header 形式：Cookie: ... / Set-Cookie: ... / Authorization: ...
+    (re.compile(r"(?i)(\b(?:set-cookie|cookie|authorization)\s*:\s*)([^\r\n]+)"), r"\1***"),
+    # key=value 形式：cookie=... / __pus=... / __puus=... / b-user-id=... / uid=...
+    (re.compile(r"(?i)(\b(?:cookie|__pus|__puus|b-user-id|refresh_token|access_token)\s*=\s*)([^\s;,&\"']+)"), r"\1***"),
+)
+
+
+def _mask_diagnostic_text(text: str) -> str:
+    masked = mask_secrets(str(text or ""))
+    for pat, repl in _DIAG_EXTRA_MASK_PATTERNS:
+        masked = pat.sub(repl, masked)
+    return masked
+
+
+class _MaskingFormatter(logging.Formatter):
+    """写入诊断文件前自动脱敏 Cookie / Token / API Key，防止凭据落入诊断包。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        raw = super().format(record)
+        return _mask_diagnostic_text(raw)
+
+
+def resolve_logs_dir() -> Path:
+    base = Path(str(settings.resolved_app_data_dir or ".")).resolve()
+    return base / "logs"
+
+
+def _is_safe_log_file(path: Path, logs_dir: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(logs_dir.resolve())
+    except (OSError, ValueError) as exc:
+        logger.debug("diagnostics unsafe log path skipped path=%s: %s", path, exc)
+        return False
+    name = path.name.lower()
+    return name.endswith(".log") or ".log." in name
+
+
+def _list_log_sources(logs_dir: Path) -> list[dict[str, Any]]:
+    if not logs_dir.exists() or not logs_dir.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        children = sorted(logs_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        logger.debug("diagnostics list logs_dir failed: %s", exc)
+        return []
+    for p in children:
+        if not _is_safe_log_file(p, logs_dir):
+            continue
+        try:
+            st = p.stat()
+            size = int(st.st_size)
+            mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        except OSError as exc:
+            logger.debug("diagnostics stat log file skipped path=%s: %s", p, exc)
+            continue
+        entries.append(
+            {
+                "name": p.name,
+                "rel_path": f"logs/{p.name}",
+                "size_bytes": size,
+                "updated_at": mtime,
+                "is_diagnostic": p.name.startswith(DIAGNOSTIC_LOG_FILENAME),
+            }
+        )
+    return entries
+
+
+def _base_level_int() -> int:
+    return getattr(logging, _DEFAULT_LEVEL_NAME, logging.INFO)
+
+
+def _apply_runtime_diagnostic_mode(enabled: bool) -> None:
+    """动态切换进程内诊断日志镜像与 DEBUG 级别，保持控制台 handler 级别不变避免刷屏。"""
+    global _ACTIVE_HANDLER, _DIAGNOSTIC_ENABLED
+
+    with _LOCK:
+        base_lvl = _base_level_int()
+        # 先移除旧 handler
+        if _ACTIVE_HANDLER is not None:
+            for lname in _MANAGED_LOGGER_NAMES:
+                lg = logging.getLogger(lname)
+                if _ACTIVE_HANDLER in lg.handlers:
+                    lg.removeHandler(_ACTIVE_HANDLER)
+            try:
+                _ACTIVE_HANDLER.close()
+            except OSError as exc:
+                logger.debug("diagnostics close old handler skipped: %s", exc)
+            _ACTIVE_HANDLER = None
+
+        if enabled:
+            logs_dir = resolve_logs_dir()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_file = logs_dir / DIAGNOSTIC_LOG_FILENAME
+            handler = RotatingFileHandler(
+                filename=str(log_file),
+                maxBytes=MAX_FILE_BYTES,
+                backupCount=BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setLevel(logging.DEBUG)
+            handler.setFormatter(
+                _MaskingFormatter(
+                    fmt="%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+            )
+            for lname in _MANAGED_LOGGER_NAMES:
+                lg = logging.getLogger(lname)
+                # 锁定已有控制台 StreamHandler 在 INFO（或 base_lvl），避免 DEBUG 刷爆 Docker 终端
+                for existing in lg.handlers:
+                    if isinstance(existing, logging.StreamHandler) and not isinstance(existing, logging.FileHandler):
+                        existing.setLevel(max(existing.level or base_lvl, base_lvl))
+                lg.setLevel(logging.DEBUG)
+                lg.addHandler(handler)
+            _ACTIVE_HANDLER = handler
+            _DIAGNOSTIC_ENABLED = True
+        else:
+            for lname in _MANAGED_LOGGER_NAMES:
+                lg = logging.getLogger(lname)
+                lg.setLevel(base_lvl)
+            _DIAGNOSTIC_ENABLED = False
+
+
+def _read_persisted_enabled(db: Session) -> bool:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == DIAGNOSTIC_CONFIG_KEY)
+    ).scalar_one_or_none()
+    if row is None or not row.config_json:
+        return False
+    try:
+        parsed = json.loads(str(row.config_json))
+        return bool(parsed.get("enabled")) if isinstance(parsed, dict) else False
+    except (ValueError, TypeError) as exc:
+        logger.debug("diagnostics parse persisted config skipped: %s", exc)
+        return False
+
+
+def _write_persisted_enabled(db: Session, enabled: bool) -> None:
+    payload = json.dumps(
+        {
+            "enabled": bool(enabled),
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        },
+        ensure_ascii=False,
+    )
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == DIAGNOSTIC_CONFIG_KEY)
+    ).scalar_one_or_none()
+    if row is None:
+        db.add(SystemConfig(config_key=DIAGNOSTIC_CONFIG_KEY, config_json=payload))
+    else:
+        row.config_json = payload
+    db.flush()
+
+
+def restore_diagnostic_mode_on_startup(db: Session) -> bool:
+    """进程启动时从 SystemConfig 自动恢复上次持久化的诊断模式开关。"""
+    enabled = _read_persisted_enabled(db)
+    if enabled:
+        _apply_runtime_diagnostic_mode(True)
+        logger.info("诊断模式已按持久化配置自动恢复（DEBUG -> %s）", resolve_logs_dir() / DIAGNOSTIC_LOG_FILENAME)
+    return enabled
+
+
+def get_diagnostic_status(db: Session) -> dict[str, Any]:
+    persisted = _read_persisted_enabled(db)
+    # 若持久化为开启但运行态尚未挂接（例如单元测试或热重载），自动对齐
+    if persisted and not _DIAGNOSTIC_ENABLED:
+        _apply_runtime_diagnostic_mode(True)
+    logs_dir = resolve_logs_dir()
+    sources = _list_log_sources(logs_dir)
+    diag_files = [s for s in sources if s["is_diagnostic"]]
+    total_diag_bytes = sum(int(s["size_bytes"]) for s in diag_files)
+    total_all_bytes = sum(int(s["size_bytes"]) for s in sources)
+    return {
+        "enabled": bool(_DIAGNOSTIC_ENABLED),
+        "current_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
+        "restore_level": _DEFAULT_LEVEL_NAME,
+        "logs_dir": str(logs_dir),
+        "collected_bytes": total_diag_bytes,
+        "collected_files": len(diag_files),
+        "total_log_bytes": total_all_bytes,
+        "single_file_cap_bytes": MAX_FILE_BYTES,
+        "backup_count": BACKUP_COUNT,
+        "disk_cap_bytes": DISK_CAP_BYTES,
+        "bundle_logs_cap_bytes": BUNDLE_LOGS_CAP_BYTES,
+        "log_sources": sources,
+    }
+
+
+def set_diagnostic_mode(db: Session, *, enabled: bool) -> dict[str, Any]:
+    _write_persisted_enabled(db, bool(enabled))
+    _apply_runtime_diagnostic_mode(bool(enabled))
+    logger.info("诊断模式已切换为 enabled=%s", bool(enabled))
+    return get_diagnostic_status(db)
+
+
+def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
+    """清理落盘目录中的诊断日志文件（不影响当前开启状态；开启中时会自动重建空文件）。"""
+    logs_dir = resolve_logs_dir()
+    was_enabled = bool(_DIAGNOSTIC_ENABLED)
+    deleted_files = 0
+    freed_bytes = 0
+
+    if was_enabled:
+        _apply_runtime_diagnostic_mode(False)
+
+    if logs_dir.exists() and logs_dir.is_dir():
+        for p in list(logs_dir.iterdir()):
+            if not _is_safe_log_file(p, logs_dir):
+                continue
+            if not p.name.startswith(DIAGNOSTIC_LOG_FILENAME):
+                continue
+            try:
+                sz = int(p.stat().st_size)
+                p.unlink()
+                deleted_files += 1
+                freed_bytes += sz
+            except OSError as exc:
+                logger.warning("diagnostics remove log file failed path=%s: %s", p, exc)
+
+    if was_enabled:
+        _apply_runtime_diagnostic_mode(True)
+
+    status = get_diagnostic_status(db)
+    return {
+        "ok": True,
+        "deleted_files": deleted_files,
+        "freed_bytes": freed_bytes,
+        "status": status,
+    }
+
+
+def _sanitize_obj(obj: Any, key_hint: str = "") -> Any:
+    k_low = str(key_hint or "").lower()
+    if any(tok in k_low for tok in _SENSITIVE_KEY_PARTS):
+        return "***REDACTED***" if obj not in (None, "", [], {}) else ""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_obj(v, str(k)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_obj(x, key_hint) for x in obj[:200]]
+    if isinstance(obj, str):
+        return _mask_diagnostic_text(obj)
+    return obj
+
+
+def _iso_utc(dt: Any) -> str | None:
+    if dt is None:
+        return None
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(dt)
+
+
+def _collect_system_info(db: Session) -> dict[str, Any]:
+    conn = db.connection()
+    dialect_name = str(getattr(getattr(conn, "dialect", None), "name", "unknown"))
+    return {
+        "app_name": settings.app_name,
+        "version": APP_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "python_version": sys.version.split()[0],
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "database_dialect": dialect_name,
+        "diagnostic_enabled": bool(_DIAGNOSTIC_ENABLED),
+        "current_log_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
+        "logs_dir": str(resolve_logs_dir()),
+    }
+
+
+def _collect_recent_failures(db: Session) -> dict[str, Any]:
+    task_rows = (
+        db.execute(
+            select(TaskExecution)
+            .where(TaskExecution.status.in_(("failed", "error", "partial")))
+            .order_by(desc(TaskExecution.id))
+            .limit(25)
+        )
+        .scalars()
+        .all()
+    )
+    sync_rows = (
+        db.execute(
+            select(SyncExecution)
+            .where(SyncExecution.status.in_(("failed", "error", "partial")))
+            .order_by(desc(SyncExecution.id))
+            .limit(25)
+        )
+        .scalars()
+        .all()
+    )
+    op_rows = (
+        db.execute(
+            select(OperationLog)
+            .where(OperationLog.status.in_(("failed", "error", "partial")))
+            .order_by(desc(OperationLog.id))
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
+    audit_rows = (
+        db.execute(
+            select(AuditLog)
+            .where(AuditLog.success.is_(False))
+            .order_by(desc(AuditLog.id))
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
+
+    return {
+        "failed_task_executions": [
+            {
+                "id": int(r.id),
+                "task_id": int(r.task_id),
+                "status": str(r.status or ""),
+                "stage": str(getattr(r, "stage", "") or ""),
+                "message": _mask_diagnostic_text(str(r.message or ""))[:500],
+                "started_at": _iso_utc(r.started_at),
+                "finished_at": _iso_utc(r.finished_at),
+                "log_tail": _mask_diagnostic_text(str(getattr(r, "run_log", "") or "")[-2000:]),
+            }
+            for r in task_rows
+        ],
+        "failed_sync_executions": [
+            {
+                "id": int(r.id),
+                "sync_task_id": int(r.sync_task_id),
+                "status": str(r.status or ""),
+                "message": _mask_diagnostic_text(str(r.message or ""))[:500],
+                "started_at": _iso_utc(r.started_at),
+                "finished_at": _iso_utc(r.finished_at),
+            }
+            for r in sync_rows
+        ],
+        "failed_operation_logs": [
+            {
+                "id": int(r.id),
+                "module": str(r.module or ""),
+                "action": str(r.action or ""),
+                "status": str(r.status or ""),
+                "target_name": _mask_diagnostic_text(str(r.target_name or ""))[:160],
+                "summary": _mask_diagnostic_text(str(r.summary or ""))[:400],
+                "error_message": _mask_diagnostic_text(str(r.error_message or ""))[:400],
+                "started_at": _iso_utc(r.started_at),
+            }
+            for r in op_rows
+        ],
+        "failed_audit_logs": [
+            {
+                "id": int(r.id),
+                "action": str(r.action or ""),
+                "target_type": str(r.target_type or ""),
+                "target_id": str(r.target_id or ""),
+                "error_message": _mask_diagnostic_text(str(getattr(r, "error_message", "") or ""))[:400],
+                "created_at": _iso_utc(getattr(r, "created_at", None)),
+            }
+            for r in audit_rows
+        ],
+    }
+
+
+def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
+    cfg_rows = db.execute(select(SystemConfig).order_by(SystemConfig.config_key.asc())).scalars().all()
+    configs: dict[str, Any] = {}
+    for row in cfg_rows:
+        key = str(row.config_key or "")
+        if any(tok in key.lower() for tok in _SENSITIVE_KEY_PARTS):
+            configs[key] = "***REDACTED***"
+            continue
+        raw_val = str(row.config_json or "")
+        try:
+            parsed = json.loads(raw_val)
+            configs[key] = _sanitize_obj(parsed, key)
+        except (ValueError, TypeError):
+            configs[key] = _mask_diagnostic_text(raw_val[:500])
+
+    acc_rows = db.execute(select(DriveAccount).order_by(DriveAccount.id.asc())).scalars().all()
+    accounts = [
+        {
+            "id": int(a.id),
+            "name": str(a.name or ""),
+            "drive_type": str(a.drive_type or ""),
+            "enabled": bool(a.enabled),
+            "is_default": bool(getattr(a, "is_default", False)),
+            "runtime_status": str(getattr(a, "runtime_status", "") or ""),
+            "last_error": _mask_diagnostic_text(str(getattr(a, "last_error", "") or ""))[:300],
+        }
+        for a in acc_rows
+    ]
+    return {
+        "system_configs": configs,
+        "drive_accounts": accounts,
+    }
+
+
+def build_diagnostic_bundle_zip(db: Session) -> tuple[bytes, str]:
+    """一键打包脱敏诊断包 ZIP（不清理日志，返回 `(zip_bytes, filename)`）。"""
+    # 若正在采集日志，先 flush 保证最新日志进入压缩包
+    with _LOCK:
+        if _ACTIVE_HANDLER is not None:
+            try:
+                _ACTIVE_HANDLER.flush()
+            except OSError as exc:
+                logger.debug("diagnostics flush active handler skipped: %s", exc)
+
+    now_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    filename = f"cloudautostrm-diagnostic-{now_tag}.zip"
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr(
+            "system_info.json",
+            json.dumps(_collect_system_info(db), ensure_ascii=False, indent=2),
+        )
+        zf.writestr(
+            "recent_failures.json",
+            json.dumps(_collect_recent_failures(db), ensure_ascii=False, indent=2),
+        )
+        zf.writestr(
+            "config_snapshot.json",
+            json.dumps(_collect_sanitized_config_snapshot(db), ensure_ascii=False, indent=2),
+        )
+
+        logs_dir = resolve_logs_dir()
+        sources = _list_log_sources(logs_dir)
+        remaining = BUNDLE_LOGS_CAP_BYTES
+        included_manifest: list[dict[str, Any]] = []
+        for src in sources:
+            if remaining <= 0:
+                break
+            fpath = logs_dir / src["name"]
+            if not _is_safe_log_file(fpath, logs_dir):
+                continue
+            try:
+                raw_bytes = fpath.read_bytes()
+            except OSError as exc:
+                logger.warning("diagnostics read log file failed path=%s: %s", fpath, exc)
+                continue
+            truncated = False
+            if len(raw_bytes) > remaining:
+                # 优先保留末尾最新日志
+                raw_bytes = raw_bytes[-remaining:]
+                truncated = True
+            text = raw_bytes.decode("utf-8", errors="replace")
+            safe_text = _mask_diagnostic_text(text)
+            zf.writestr(src["rel_path"], safe_text.encode("utf-8"))
+            remaining -= len(raw_bytes)
+            included_manifest.append(
+                {
+                    "rel_path": src["rel_path"],
+                    "bytes": len(raw_bytes),
+                    "truncated": truncated,
+                }
+            )
+        zf.writestr(
+            "logs_manifest.json",
+            json.dumps({"files": included_manifest}, ensure_ascii=False, indent=2),
+        )
+
+    return buf.getvalue(), filename

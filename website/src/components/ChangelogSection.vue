@@ -6,6 +6,25 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.43.0',
+    tag: 'TMDB 全季匹配 · 追剧自动云解压 · 一键脱敏诊断包 · 手动整理毛玻璃重构',
+    title: 'TMDB 全季与特别篇绝对集号智能匹配 + 追剧压缩包识别与原生自动云解压 + 诊断模式与一键脱敏诊断包 + 手动整理毛玻璃悬浮重构（零新迁移 · OpenAPI 442 路由）',
+    highlights: [
+      'TMDB 全季与特别篇智能匹配（tmdb_season）：自动索引全部季与 Season 0 剧集列表，多信号打分（0–1.0，近分差标 needs_confirm 防误配），统一并入手动整理与库内重整',
+      '追剧原生自动云解压（zip/rar/7z）：CreateTaskSheet 独立「自动解压」配置卡，放行根目录与子目录压缩包，原生阶段幂等云解压（支持夸克/UC SVIP，其他盘显式 WARN 保留原包），单视频产物自动重命名并触发定向刷新与 .strm 生成',
+      '诊断模式与一键脱敏诊断包：新增 /api/diagnostics/* 4 接口与设置页入口，持久化 DEBUG 镜像采集（16 MB × 4，终端保持 INFO 防刷屏）并一键导出脱敏诊断 ZIP；手动整理重构为悬浮居中毛玻璃面板并修复 cloud:<id> 选目录报错，设置页顶栏与 STRM/TMDB 细节全面收敛',
+    ],
+  },
+  {
+    version: 'v2.42.1',
+    tag: '线上审计紧急热更 · 清零 1 Blocker + 4 Major + 3 Minor',
+    title: '阿里云/迅雷 OAuth 前置刷新锁自死锁根治 + MonitorFileRecord 已入库保留回流 + 空目录/NFO/AI 传图落盘闭环（OpenAPI 438 路由）',
+    highlights: [
+      'Blocker-1：线程局部持锁集合消除刷新锁自死锁，锁超时终止并发重复刷新；Major-1/2/3：保留 applied 台账并支持回流重置、保护嵌套授权根不误删、阻断 account 布局 NFO 跨账号串写',
+      'Major-4 & Minor：AI 助手多模态图片改为受控落盘 + 轻量引用（根治 MySQL 64KB TEXT 爆列，含鉴权读取与定期清理）；全局捕获 AccountWriteBusyError 返回 409',
+    ],
+  },
+  {
     version: 'v2.42.0',
     tag: '后端四大架构加固支柱 · Agent 抽屉防重叠 · 多套自定义命名模板',
     title: '后端四大架构加固支柱 + Agent 快捷抽屉防重叠 + 输出命名风格多套自定义模板/重命名/一键还原默认（Alembic Head 20260914_strm_scrape_source_fid）',
@@ -534,7 +553,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.42.0）
+                更新记录（最新 v2.43.0）
               </h2>
             </div>
             <button

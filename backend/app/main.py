@@ -105,9 +105,11 @@ def create_app() -> FastAPI:
                 ensure_permissions_and_roles(db)
                 from app.services.backup_scheduler import migrate_legacy_backup_schedule_secrets
                 from app.services.ai_agent.runtime import sanitize_legacy_agent_secrets
+                from app.services.diagnostics import restore_diagnostic_mode_on_startup
 
                 migrate_legacy_backup_schedule_secrets(db)
                 sanitize_legacy_agent_secrets(db)
+                restore_diagnostic_mode_on_startup(db)
                 recover_running_sync_executions_on_startup(db)
                 release_all_sync_task_locks_on_startup(db)
                 recover_running_monitor_organize_runs_on_startup(db)

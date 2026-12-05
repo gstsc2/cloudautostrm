@@ -38,6 +38,7 @@ declare module 'vue' {
     CreateTaskSheet: typeof import('./components/business/drama/CreateTaskSheet.vue')['default']
     CredentialsHealthCard: typeof import('./components/business/settings/CredentialsHealthCard.vue')['default']
     DbMaintenancePanel: typeof import('./components/business/settings/cache/DbMaintenancePanel.vue')['default']
+    DiagnosticsSection: typeof import('./components/business/settings/system/DiagnosticsSection.vue')['default']
     Dl302CasTaskDialog: typeof import('./components/business/settings/Dl302CasTaskDialog.vue')['default']
     Dl302PolicySettingsSection: typeof import('./components/business/settings/system/Dl302PolicySettingsSection.vue')['default']
     Dl302Section: typeof import('./components/business/settings/Dl302Section.vue')['default']

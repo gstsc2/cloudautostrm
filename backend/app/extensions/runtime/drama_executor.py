@@ -59,6 +59,7 @@ _VIDEO_EXTS = {
     ".iso",
     ".cas",
 }
+_ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
 
 
 
@@ -94,7 +95,8 @@ def _parse_enddate(value: str | None) -> date | None:
         return None
     try:
         return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError:
+    except ValueError as exc:
+        logger.debug("drama_executor parse enddate failed value=%r: %s", value, exc)
         return None
 
 
@@ -172,11 +174,13 @@ def _has_file_extension(name: str) -> bool:
 
 
 def _is_video_name(name: str) -> bool:
-    try:
-        _base, ext = os.path.splitext(str(name or "").strip())
-    except Exception:
-        return False
+    _base, ext = os.path.splitext(str(name or "").strip())
     return bool(ext) and ext.lower() in _VIDEO_EXTS
+
+
+def _is_archive_name(name: str) -> bool:
+    _base, ext = os.path.splitext(str(name or "").strip())
+    return bool(ext) and ext.lower() in _ARCHIVE_EXTS
 
 
 def _is_dir(payload: dict[str, Any]) -> bool:
@@ -609,7 +613,7 @@ class DramaTaskExecutor:
                 )
             )
         if not plan:
-            return
+            return []
         saved_fids = self._save_with_saved_fids(
             pwd_id=pwd_id,
             stoken=stoken,
@@ -618,11 +622,13 @@ class DramaTaskExecutor:
             allow_empty_result=all_dirs,
         )
         self._remember_saved_history(saved_fids=saved_fids, plan=plan)
+        return saved_fids
 
     def _save_items_tolerant(self, *, pwd_id: str, stoken: str, to_pdir_fid: str, items: list[dict[str, Any]], context: str) -> bool:
         """子目录同步中的容错转存：单项失败记日志并计数，不中断整个任务。"""
+        self._last_saved_fids: list[str] = []
         try:
-            self._save_items(pwd_id=pwd_id, stoken=stoken, to_pdir_fid=to_pdir_fid, items=items)
+            self._last_saved_fids = self._save_items(pwd_id=pwd_id, stoken=stoken, to_pdir_fid=to_pdir_fid, items=items) or []
             return True
         except Exception as exc:
             self._subdir_sync_failures += 1
@@ -643,8 +649,8 @@ class DramaTaskExecutor:
             params = inspect.signature(self.adapter.save_file).parameters
             if "file_names" in params:
                 return self.adapter.save_file(fid_list, fid_token_list, to_pdir_fid, pwd_id, stoken, file_names=file_names)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("drama_executor inspect save_file signature skipped: %s", exc)
         try:
             return self.adapter.save_file(fid_list, fid_token_list, to_pdir_fid, pwd_id, stoken, file_names=file_names)
         except TypeError:
@@ -843,7 +849,9 @@ class DramaTaskExecutor:
 
     def _allow_archives_for_task(self) -> bool:
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
-        return bool(extra.get("auto_unzip") or extra.get("include_archives"))
+        addition = self.task_data.get("addition") if isinstance(self.task_data.get("addition"), dict) else {}
+        unarchive_cfg = addition.get("auto_unarchive") if isinstance(addition.get("auto_unarchive"), dict) else {}
+        return bool(extra.get("auto_unzip") or extra.get("include_archives") or unarchive_cfg.get("enable"))
 
     def _selected_fid_set(self) -> set[str] | None:
         """一次性「按勾选文件转存」白名单（来自预览弹窗 extra.selected_fids，不持久化到任务配置）。"""
@@ -974,7 +982,16 @@ class DramaTaskExecutor:
                 continue
             self._line(f"转存: {share_dir_name}/{name}")
             target_parent = _ensure_dir_node()
-            tree.create_node(f"{name} -> {name}", f"file-{dest_dir_name}-{fid}", parent=target_parent)
+            saved_fid = str(self._last_saved_fids[0] or "").strip() if getattr(self, "_last_saved_fids", None) else ""
+            node_data = {
+                "fid": saved_fid,
+                "pdir_fid": str(cur_dest_fid or ""),
+                "file_name": name,
+                "file_name_re": name,
+                "is_dir": False,
+                "relative_dir": dest_relative_path,
+            }
+            tree.create_node(f"{name} -> {name}", f"file-{dest_dir_name}-{fid}", parent=target_parent, data=node_data)
 
     def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
         """子目录内容过滤规则：子目录内文件沿用任务 pattern（含魔法正则转换）过滤"""
@@ -1098,9 +1115,11 @@ class DramaTaskExecutor:
             if not _is_dir(raw):
                 from app.services.library_episode_dedup import is_transfer_junk
 
-                if selected_fids is None and is_transfer_junk(origin_name, allow_archives=self._allow_archives_for_task()):
+                allow_archives = self._allow_archives_for_task()
+                if selected_fids is None and is_transfer_junk(origin_name, allow_archives=allow_archives):
                     self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
                     continue
+                is_archive = _is_archive_name(origin_name)
                 v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
                 v_extra_kws = self.task_data.get("variety_extra_keywords")
                 if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
@@ -1117,7 +1136,7 @@ class DramaTaskExecutor:
                 if filter_only_mode:
                     file_name_re = origin_name
                 elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
-                    if selected_fids is None and not _is_video_name(origin_name):
+                    if selected_fids is None and not _is_video_name(origin_name) and not (allow_archives and is_archive):
                         self._line(f"跳过: guessit 兜底仅处理视频文件 {origin_name}")
                         continue
                     try:
@@ -1447,6 +1466,8 @@ class DramaTaskExecutor:
             ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
             ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
         }
+        if self._allow_archives_for_task():
+            _MEDIA_EXTS = _MEDIA_EXTS | _ARCHIVE_EXTS
         has_root_media = any(
             os.path.splitext(_get_name(raw))[1].lower() in _MEDIA_EXTS
             for raw in root_files
@@ -1492,9 +1513,11 @@ class DramaTaskExecutor:
                 saved_fid = str(saved_fids[i] or "").strip()
                 data = {
                     "fid": saved_fid,
+                    "pdir_fid": str(dest_root_fid or ""),
                     "file_name": item.origin_name,
                     "file_name_re": item.target_name,
                     "is_dir": False,
+                    "relative_dir": "",
                 }
                 tree.create_node(f"{i + 1}. {item.origin_name} -> {item.target_name}", f"item-{i + 1}", parent="root", data=data)
 

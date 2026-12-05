@@ -1391,12 +1391,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     def _login_by_username_password(self, username: str, password: str, captcha_code: str = "") -> bool:
         try:
             self._session.cookies.clear()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] clear session cookies skipped: %s", exc)
         try:
             self._session.headers.pop("Cookie", None)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] pop session Cookie header skipped: %s", exc)
         login_params = self._get_login_url_params()
         need = self._need_captcha(login_params, username)
         if need and not captcha_code:
@@ -1585,23 +1585,23 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         for k, v in safe_kv.items():
             try:
                 self._session.cookies.set(k, v)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[cloud189] set saved cookie key=%s skipped: %s", k, exc)
 
         if self._ssoncookie:
             safe_sson, _ = self.sanitize_cookie_header_pairs({"SSON": self._ssoncookie})
             if safe_sson.get("SSON"):
                 try:
                     self._session.cookies.set("SSON", safe_sson["SSON"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("[cloud189] set SSON cookie skipped: %s", exc)
         try:
             d = self._session.cookies.get_dict()
             _, cookie_str = self.sanitize_cookie_header_pairs(d, reserved_keys=reserved)
             if cookie_str:
                 self._session.headers["Cookie"] = cookie_str
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] build session Cookie header skipped: %s", exc)
 
     def _has_valid_unmasked_cookie_creds(self) -> bool:
         """R2-44: 过滤掩码占位符（如 e3ad****282f），防止假 Cookie 阻塞账号密码登录分支。"""
@@ -1655,7 +1655,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
         try:
             j = resp.json()
-        except Exception:
+        except ValueError as exc:
+            logger.debug("[cloud189] parse getLoginedInfos json skipped: %s", exc)
             return None
         if not isinstance(j, dict) or "userId" not in j:
             return None
@@ -1826,11 +1827,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     continue
                 if c.value:
                     return c.value
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] iterate cookies for %s skipped: %s", name, exc)
         try:
             return self._session.cookies.get(name) or ""
-        except Exception:
+        except Exception as exc:
+            logger.debug("[cloud189] cookies.get(%s) skipped: %s", name, exc)
             return ""
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
@@ -1841,8 +1843,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         compact = re.sub(r"\s+", "", normalized)
         try:
             compact = unquote(compact)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] unquote share url skipped: %s", exc)
 
         passcode = ""
         access_patterns = [
@@ -2014,8 +2016,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         res_msg,
                         self._snippet(resp.text),
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[cloud189] parse getShareInfoByCodeV2 json fallback to xml: %s", exc)
 
         text = (resp.text or "").strip()
         if not text.startswith("<?xml"):
@@ -2368,7 +2370,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return False
         try:
             j = resp.json()
-        except Exception:
+        except ValueError as exc:
+            logger.debug("[cloud189] parse check json response skipped: %s", exc)
             return False
         return isinstance(j, dict) and bool(j)
 
@@ -2530,7 +2533,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
         try:
             j = resp.json()
-        except Exception:
+        except ValueError as exc:
+            logger.debug("[cloud189] parse json dict response skipped: %s", exc)
             return None
         if not isinstance(j, dict) or not j:
             return None

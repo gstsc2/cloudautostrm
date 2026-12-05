@@ -318,6 +318,16 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请等待当前批次完成后再发起新的库内重整。",
         retryable=True,
     ),
+    "ACCOUNT_WRITE_BUSY": _entry(
+        "同网盘账号与重叠目录正有其他整理/转存任务写入中",
+        "为防止并发改名或移动互相踩踏，系统已自动隔离冲突写操作，请稍候重试。",
+        retryable=True,
+    ),
+    "AI_AGENT_UPLOAD_NOT_FOUND": _entry(
+        "智能体历史图片附件不存在或已被清理",
+        "图片附件随会话删除或保留期自动清理，必要时可重新上传。",
+        retryable=False,
+    ),
     "LIBRARY_REPAIR_LIMIT_EXCEEDED": _entry(
         "单次重整文件数量超过安全上限",
         "请缩小目录范围（scope）分批预览与应用。",

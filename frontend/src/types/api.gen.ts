@@ -90,6 +90,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ai-agent/sessions/{session_id}/uploads/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agent Upload Image
+         * @description v2.42.1: 鉴权读取 AI 助手多模态图片附件（严格校验会话归属与文件名白名单）。
+         */
+        get: operations["get_agent_upload_image_api_ai_agent_sessions__session_id__uploads__filename__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ai-agent/settings": {
         parameters: {
             query?: never;
@@ -911,6 +931,74 @@ export interface paths {
         };
         /** Get Drama Overview */
         get: operations["get_drama_overview_api_dashboard_drama_overview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/diagnostics/bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download Diagnostics Bundle */
+        get: operations["download_diagnostics_bundle_api_diagnostics_bundle_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/diagnostics/clear-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Clear Diagnostics Logs */
+        post: operations["post_clear_diagnostics_logs_api_diagnostics_clear_logs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/diagnostics/mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Diagnostics Mode */
+        put: operations["update_diagnostics_mode_api_diagnostics_mode_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/diagnostics/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Diagnostics Status */
+        get: operations["get_diagnostics_status_api_diagnostics_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8972,6 +9060,11 @@ export interface components {
             /** Tv Template */
             tv_template: string;
         };
+        /** DiagnosticModeIn */
+        DiagnosticModeIn: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /** Dl2ResolveIn */
         Dl2ResolveIn: {
             /** Drive */
@@ -12113,7 +12206,7 @@ export interface components {
              * @default global
              * @enum {string}
              */
-            variety_mode: "global" | "date_seq" | "slot" | "keep_name";
+            variety_mode: "global" | "date_seq" | "slot" | "tmdb_season" | "keep_name";
             /**
              * Version Tag
              * @default
@@ -14981,6 +15074,11 @@ export interface components {
         SharePreviewIn: {
             /** Account Name */
             account_name?: string | null;
+            /**
+             * Allow Archives
+             * @default false
+             */
+            allow_archives: boolean;
             /** Ignore Extension */
             ignore_extension?: boolean | null;
             /**
@@ -17461,6 +17559,38 @@ export interface operations {
             };
         };
     };
+    get_agent_upload_image_api_ai_agent_sessions__session_id__uploads__filename__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                filename: string;
+                session_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_agent_settings_api_ai_agent_settings_get: {
         parameters: {
             query?: never;
@@ -18818,6 +18948,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_diagnostics_bundle_api_diagnostics_bundle_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    post_clear_diagnostics_logs_api_diagnostics_clear_logs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    update_diagnostics_mode_api_diagnostics_mode_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagnosticModeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_diagnostics_status_api_diagnostics_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };

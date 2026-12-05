@@ -43,6 +43,18 @@ type SearchShortcut = {
 
 const TABS: SettingsTab[] = [
   {
+    key: 'media_library',
+    label: '媒体库与刮削补全',
+    icon: markRaw(FileSearch),
+    component: markRaw(MediaLibrarySettingsSection),
+  },
+  {
+    key: 'dl302',
+    label: '播放与 302',
+    icon: markRaw(Globe),
+    component: markRaw(Dl302PolicySettingsSection),
+  },
+  {
     key: 'category_rules',
     label: '分类规则',
     icon: markRaw(FolderTree),
@@ -53,18 +65,6 @@ const TABS: SettingsTab[] = [
     label: '识别与命名',
     icon: markRaw(Wand2),
     component: markRaw(TransferAndRenameSection),
-  },
-  {
-    key: 'dl302',
-    label: '播放与 302',
-    icon: markRaw(Globe),
-    component: markRaw(Dl302PolicySettingsSection),
-  },
-  {
-    key: 'media_library',
-    label: '媒体库与刮削',
-    icon: markRaw(FileSearch),
-    component: markRaw(MediaLibrarySettingsSection),
   },
   {
     key: 'notifications',
@@ -94,18 +94,11 @@ const TABS: SettingsTab[] = [
 
 const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
-    id: 'category_rules',
-    label: '影视分类规则（电影 / 剧集二级分流）',
-    tabLabel: '分类规则',
-    section: 'category_rules',
-    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', '二级分类', 'category'],
-  },
-  {
-    id: 'magic_regex',
-    label: '全站片名纠正 / 命名模板 / 综艺策略',
-    tabLabel: '识别与命名',
-    section: 'magic_regex',
-    keywords: ['识别', '命名', '正则', '魔法', '纠正', '词表', '试认', '综艺', '槽位', '特别篇', 'regex'],
+    id: 'media_library',
+    label: 'Emby / Plex / 飞牛 / NFO 刮削补全',
+    tabLabel: '媒体库与刮削补全',
+    section: 'media_library',
+    keywords: ['媒体库', 'emby', 'plex', '飞牛', 'nfo', '刮削', '补全', '海报', '周报', '健康'],
   },
   {
     id: 'dl302',
@@ -140,11 +133,18 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
     keywords: ['反代', '8097', 'proxy', '进阶', '劫持', '播放器'],
   },
   {
-    id: 'media_library',
-    label: 'Emby / Plex / 飞牛 / NFO 刮削',
-    tabLabel: '媒体库与刮削',
-    section: 'media_library',
-    keywords: ['媒体库', 'emby', 'plex', '飞牛', 'nfo', '刮削', '海报', '周报', '健康'],
+    id: 'category_rules',
+    label: '影视分类规则（电影 / 剧集二级分流）',
+    tabLabel: '分类规则',
+    section: 'category_rules',
+    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', '二级分类', 'category'],
+  },
+  {
+    id: 'magic_regex',
+    label: '全站片名纠正 / 命名模板 / 综艺策略',
+    tabLabel: '识别与命名',
+    section: 'magic_regex',
+    keywords: ['识别', '命名', '正则', '魔法', '纠正', '词表', '试认', '综艺', '槽位', '特别篇', 'regex'],
   },
   {
     id: 'notify_channels',
@@ -217,6 +217,14 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
     keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护', 'vacuum'],
   },
   {
+    id: 'sys_diagnostics',
+    label: '诊断模式与一键下载诊断包',
+    tabLabel: '系统与维护',
+    section: 'system',
+    sub: 'diagnostics',
+    keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', 'diagnostics'],
+  },
+  {
     id: 'sys_appearance',
     label: '登录页壁纸与外观',
     tabLabel: '系统与维护',
@@ -271,7 +279,7 @@ function redirectMovedSection(value: unknown): boolean {
 function resolveTabKey(value: unknown): string {
   const key = String(value || '')
   if (LEGACY_SECTION_MAP[key]) return LEGACY_SECTION_MAP[key].section
-  return validKeys.has(key) ? key : 'category_rules'
+  return validKeys.has(key) ? key : 'media_library'
 }
 
 redirectMovedSection(route.query.section)
@@ -325,7 +333,7 @@ const matchedShortcuts = computed(() => {
   <div class="flex h-full flex-col">
     <PageHeader
       title="系统设置"
-      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理分类规则、识别命名、302 播放、媒体库、通知与系统运维"
+      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知与系统运维"
       :icon="Settings"
     />
 

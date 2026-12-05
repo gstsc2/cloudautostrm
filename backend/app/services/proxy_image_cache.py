@@ -90,7 +90,8 @@ def _safe_int(value: str | None) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("proxy_image_cache parse int skipped value=%r: %s", value, exc)
         return None
 
 
@@ -120,7 +121,8 @@ def ensure_dir(path: str) -> bool:
     try:
         os.makedirs(path, exist_ok=True)
         return True
-    except OSError:
+    except OSError as exc:
+        logger.debug("proxy_image_cache ensure_dir failed path=%s: %s", path, exc)
         return False
 
 
@@ -145,7 +147,8 @@ def _read_meta(meta_path: str) -> dict | None:
         if isinstance(data, dict):
             return data
         return None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.debug("proxy_image_cache read meta failed: %s", exc)
         return None
 
 
@@ -281,8 +284,8 @@ def fetch_store_and_build_response(
             try:
                 _atomic_write_json(meta_path, meta)
                 _enforce_total_size_limit(cfg=cfg)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("proxy_image_cache write meta/enforce limit skipped: %s", exc)
             resp_headers = {
                 "Cache-Control": cache_control,
                 "ETag": _format_etag(etag_hex),
@@ -310,7 +313,8 @@ def _atomic_write_json(path: str, data: dict) -> None:
 def _best_effort_close(res: requests.Response) -> None:
     try:
         res.close()
-    except Exception:
+    except Exception as exc:
+        logger.debug("proxy_image_cache close response skipped: %s", exc)
         return
 
 
@@ -319,7 +323,8 @@ def _best_effort_delete(path_a: str, path_b: str) -> None:
         try:
             if p and os.path.exists(p):
                 os.remove(p)
-        except OSError:
+        except OSError as exc:
+            logger.debug("proxy_image_cache delete skipped path=%s: %s", p, exc)
             continue
 
 
@@ -469,8 +474,8 @@ def purge_expired_proxy_image_cache(*, cfg: ProxyImageCacheConfig) -> tuple[int,
             try:
                 st = os.stat(bin_path)
                 deleted_bytes += int(st.st_size or 0)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("proxy_image_cache stat bin_path skipped path=%s: %s", bin_path, exc)
             _best_effort_delete(meta_path, bin_path)
             deleted_files += 1
 
@@ -494,8 +499,8 @@ def clear_proxy_image_cache(*, cfg: ProxyImageCacheConfig) -> tuple[int, int]:
             try:
                 st = os.stat(bin_path)
                 deleted_bytes += int(st.st_size or 0)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("proxy_image_cache stat bin_path skipped path=%s: %s", bin_path, exc)
             _best_effort_delete(meta_path, bin_path)
             deleted_files += 1
 

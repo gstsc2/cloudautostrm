@@ -379,7 +379,7 @@ async function saveNamingStyle() {
     })
     customTemplates.value = savedAdv.custom_naming_templates || []
     activeCustomTemplateId.value = savedAdv.active_custom_template_id ?? null
-    toast.success('全站输出命名风格已保存（追剧转存与监控整理立即同步生效）')
+    toast.success('全站输出命名风格已保存（追剧任务、监控整理与手动整理立即同步生效）')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存输出命名风格失败'))
   } finally {
@@ -519,7 +519,7 @@ onMounted(() => void loadPolicies())
       <div class="glass-panel p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全站输出命名风格（追剧转存与监控整理共享）</h3>
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">全站输出命名风格（追剧任务、监控整理与手动整理共享同步）</h3>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
               一次设定，全站通用；无需再分别配置追剧模板和整理模板。单文件最长自动安全截断在 220 字节以内。
             </p>

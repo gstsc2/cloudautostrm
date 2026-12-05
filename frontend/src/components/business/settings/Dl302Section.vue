@@ -186,7 +186,7 @@ const ADVANCED_SUB_TABS: ReadonlyArray<{ key: 'cas' | 'proxy'; label: string; ic
 ]
 
 type StrmSubTabKey = 'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile'
-type StrmGroupKey = 'sync_group' | 'health_group' | 'config_group'
+type StrmGroupKey = 'ops_group' | 'config_group'
 const STRM_SUB_KEYS: readonly string[] = ['sync', 'preview', 'health', 'reconcile', 'config', 'migrate']
 
 const DL302_TAB_KEYS: readonly string[] = ['strm', 'dl302', 'telemetry', 'sessions', 'quality', 'cas', 'proxy']
@@ -197,27 +197,23 @@ const lastAdvancedSub = ref<'cas' | 'proxy'>('cas')
 const strmSubTab = ref<StrmSubTabKey>(
   STRM_SUB_KEYS.includes(String(route.query.sub || '')) ? (String(route.query.sub) as StrmSubTabKey) : 'sync',
 )
-const lastStrmSync = ref<'sync' | 'preview'>('sync')
-const lastStrmHealth = ref<'health' | 'reconcile'>('health')
-const lastStrmConfig = ref<'config' | 'migrate'>('config')
+const lastStrmOps = ref<'sync' | 'preview' | 'health' | 'reconcile'>('sync')
 
 const activeStrmGroup = computed<StrmGroupKey>(() => {
-  if (strmSubTab.value === 'sync' || strmSubTab.value === 'preview') return 'sync_group'
-  if (strmSubTab.value === 'health' || strmSubTab.value === 'reconcile') return 'health_group'
-  return 'config_group'
+  if (strmSubTab.value === 'config' || strmSubTab.value === 'migrate') return 'config_group'
+  return 'ops_group'
 })
 
 function selectStrmSubTab(sub: StrmSubTabKey) {
   strmSubTab.value = sub
-  if (sub === 'sync' || sub === 'preview') lastStrmSync.value = sub
-  else if (sub === 'health' || sub === 'reconcile') lastStrmHealth.value = sub
-  else lastStrmConfig.value = sub
+  if (sub === 'sync' || sub === 'preview' || sub === 'health' || sub === 'reconcile') {
+    lastStrmOps.value = sub
+  }
 }
 
 function selectStrmGroup(group: StrmGroupKey) {
-  if (group === 'sync_group') selectStrmSubTab(lastStrmSync.value)
-  else if (group === 'health_group') selectStrmSubTab(lastStrmHealth.value)
-  else selectStrmSubTab(lastStrmConfig.value)
+  if (group === 'ops_group') selectStrmSubTab(lastStrmOps.value)
+  else selectStrmSubTab('config')
 }
 
 watch(
@@ -2706,7 +2702,7 @@ onBeforeUnmount(() => {
               <Zap class="mr-1 h-3.5 w-3.5" />
               {{ savingStrm ? '开启中...' : '一键开启 STRM' }}
             </Button>
-            <Button v-if="strmSubTab !== 'config'" size="sm" variant="outline" @click="selectStrmSubTab('config')">
+            <Button v-if="activeStrmGroup !== 'config_group'" size="sm" variant="outline" @click="selectStrmSubTab('config')">
               查看开关与配置
             </Button>
           </div>
@@ -2734,20 +2730,11 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="mp-tab text-xs"
-              :class="activeStrmGroup === 'sync_group' ? 'mp-tab--active' : ''"
-              @click="selectStrmGroup('sync_group')"
+              :class="activeStrmGroup === 'ops_group' ? 'mp-tab--active' : ''"
+              @click="selectStrmGroup('ops_group')"
             >
               <RefreshCw class="h-3.5 w-3.5" />
-              同步与预览
-            </button>
-            <button
-              type="button"
-              class="mp-tab text-xs"
-              :class="activeStrmGroup === 'health_group' ? 'mp-tab--active' : ''"
-              @click="selectStrmGroup('health_group')"
-            >
-              <ShieldAlert class="h-3.5 w-3.5" />
-              巡检与对账
+              同步与巡检
             </button>
             <button
               type="button"
@@ -2765,14 +2752,16 @@ onBeforeUnmount(() => {
               </span>
               <span
                 v-else-if="prefixAudit?.mismatch"
-                class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-500"
+                class="ml-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:text-amber-300"
                 title="检测到播放地址前缀不一致"
-              />
+              >
+                待迁移
+              </span>
             </button>
           </div>
 
-          <!-- 当前分区内的 2 项精细切换 -->
-          <div v-if="activeStrmGroup === 'sync_group'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
+          <!-- 「同步与巡检」子视图切换（STRM 开关与配置已整合为单页，无需二级切换） -->
+          <div v-if="activeStrmGroup === 'ops_group'" class="inline-flex flex-wrap items-center gap-1 rounded-2xl bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
@@ -2789,11 +2778,8 @@ onBeforeUnmount(() => {
               @click="selectStrmSubTab('preview')"
             >
               <FolderOpen class="h-3 w-3" />
-              目录预览与缓存对照
+              目录预览与缓存
             </button>
-          </div>
-
-          <div v-else-if="activeStrmGroup === 'health_group'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
@@ -2813,121 +2799,14 @@ onBeforeUnmount(() => {
               三方差集对账
             </button>
           </div>
-
-          <div v-else class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-              :class="strmSubTab === 'config' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="selectStrmSubTab('config')"
-            >
-              <FileCode2 class="h-3 w-3" />
-              STRM 生成与设置
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-              :class="strmSubTab === 'migrate' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="selectStrmSubTab('migrate')"
-            >
-              <Globe class="h-3 w-3" />
-              播放地址迁移（换 IP / 域名）
-              <span
-                v-if="prefixAudit?.mismatch"
-                class="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300"
-              >
-                待迁移
-              </span>
-            </button>
-          </div>
         </div>
 
         <!-- 子卡 0：STRM 生成目录预览与缓存刷新对照 -->
         <StrmDirectoryPreviewCard
           v-if="strmSubTab === 'preview'"
-          @jump-sync="strmSubTab = 'sync'"
-          @jump-config="strmSubTab = 'config'"
+          @jump-sync="selectStrmSubTab('sync')"
+          @jump-config="selectStrmSubTab('config')"
         />
-
-        <!-- 子卡 1：播放地址迁移（首屏可见，3 步向导） -->
-        <SettingCard
-          v-show="strmSubTab === 'migrate'"
-          title="播放地址迁移（换 IP / 换机 / 切域名）"
-          description="三步安全迁移：1 扫描现有前缀 → 2 预览差异（自动拦截错误格式）→ 3 原地替换并自动巡检，支持一键回滚"
-          :icon="Globe"
-        >
-          <div class="space-y-3 text-xs">
-            <div
-              v-if="prefixAudit?.mismatch"
-              class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-700 dark:text-amber-300"
-            >
-              检测到磁盘上有 .strm 文件的播放地址前缀与当前配置的「{{ prefixAudit.configured_prefix }}」不一致，建议按下方步骤一键迁移。
-            </div>
-            <div v-if="prefixAudit" class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-3 space-y-1.5">
-              <div class="font-medium">步骤 1 · 磁盘现有 .strm 分布（共 <strong>{{ prefixAudit.total_files }}</strong> 个，目录 <code>{{ prefixAudit.root_dir }}</code>）</div>
-              <div v-if="!prefixAudit.entries.length" class="text-[hsl(var(--muted-foreground))]">当前目录下暂未发现 .strm 文件</div>
-              <div v-for="ent in prefixAudit.entries" :key="ent.base" class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
-                <span>{{ ent.base }} — {{ ent.count }} 个</span>
-                <button type="button" class="text-[hsl(var(--primary))] hover:underline cursor-pointer" @click="rewriteForm.old_prefix = ent.base">填入旧前缀</button>
-              </div>
-            </div>
-
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label class="block">
-                <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">旧前缀（可选，留空匹配所有 .strm）</span>
-                <Input v-model="rewriteForm.old_prefix" placeholder="例如：http://192.168.1.100:5115" :disabled="!canWrite" />
-              </label>
-              <label class="block">
-                <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">新前缀（必填，仅含协议 + 域名/IP + 端口）</span>
-                <Input v-model="rewriteForm.new_prefix" placeholder="例如：http://192.168.1.200:5115 或 https://vod.example.com" :disabled="!canWrite" />
-                <p v-if="newPrefixValidation.error" class="mt-1 text-[11px] text-rose-500">{{ newPrefixValidation.error }}</p>
-                <p v-else-if="newPrefixValidation.warning" class="mt-1 text-[11px] text-amber-600 dark:text-amber-300">{{ newPrefixValidation.warning }}</p>
-              </label>
-            </div>
-            <div class="flex flex-wrap gap-4">
-              <label class="inline-flex items-center gap-2 cursor-pointer">
-                <input v-model="rewriteForm.backup" type="checkbox" class="rounded" :disabled="!canWrite" />
-                迁移前自动打包 ZIP 备份
-              </label>
-              <label class="inline-flex items-center gap-2 cursor-pointer">
-                <input v-model="rewriteForm.apply_to_config" type="checkbox" class="rounded" :disabled="!canWrite" />
-                同步更新系统 STRM 前缀配置
-              </label>
-            </div>
-
-            <div v-if="rewriteResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-3 space-y-2">
-              <div class="font-medium">{{ rewriteResult.message }}</div>
-              <div v-if="rewriteResult.backup_path" class="font-mono text-[11px] text-emerald-500">
-                备份文件：{{ rewriteResult.backup_path }}
-              </div>
-              <div v-if="rewriteResult.samples.length" class="space-y-1 font-mono text-[11px]">
-                <div v-for="sp in rewriteResult.samples" :key="sp.path" class="rounded bg-[hsl(var(--background)/0.6)] p-2">
-                  <div class="truncate text-[hsl(var(--muted-foreground))]">{{ sp.path }}</div>
-                  <div class="truncate text-rose-400">- {{ sp.before }}</div>
-                  <div class="truncate text-emerald-500">+ {{ sp.after }}</div>
-                </div>
-              </div>
-            </div>
-            <div v-if="strmHealthResult" class="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
-              迁移后自动巡检：检查 {{ strmHealthResult.checked }} / 健康 {{ strmHealthResult.healthy }} / 异常 {{ strmHealthResult.broken }}
-            </div>
-          </div>
-          <template #footer>
-            <Button size="sm" variant="outline" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(true)">
-              步骤 2 · 预览变更
-            </Button>
-            <Button size="sm" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(false)">
-              步骤 3 · 执行迁移并巡检
-            </Button>
-            <Button v-if="lastMigrationSnapshot && canWrite" size="sm" variant="outline" :disabled="rewriteLoading" @click="handleRollbackMigration">
-              一键回滚至 {{ lastMigrationSnapshot.from }}
-            </Button>
-            <Button size="sm" variant="ghost" @click="loadPrefixAudit">
-              <RefreshCw class="mr-1 h-3.5 w-3.5" />
-              重新扫描分布
-            </Button>
-          </template>
-        </SettingCard>
 
         <!-- 子卡 2：全量 / 增量同步 -->
         <SettingCard
@@ -3173,8 +3052,8 @@ onBeforeUnmount(() => {
           </template>
         </SettingCard>
 
-        <!-- 子卡 3：STRM 生成与设置 -->
-        <SettingCard v-show="strmSubTab === 'config'" title="STRM 生成与设置" description="自动生成媒体库可播放的 .strm 文件" :icon="FileCode2">
+        <!-- 子卡 3：STRM 生成与设置（与播放地址迁移合并在同一配置视图） -->
+        <SettingCard v-show="activeStrmGroup === 'config_group'" title="STRM 生成与设置" description="自动生成媒体库可播放的 .strm 文件" :icon="FileCode2">
           <template #actions>
             <a
               href="/docs#strm-settings"
@@ -3261,9 +3140,89 @@ onBeforeUnmount(() => {
               <FolderOutput class="mr-1 h-4 w-4" />
               {{ generatingStrm ? '生成中...' : '立即生成 STRM' }}
             </Button>
-            <Button variant="ghost" size="sm" @click="strmSubTab = 'preview'">
+            <Button variant="ghost" size="sm" @click="selectStrmSubTab('preview')">
               <FolderOpen class="mr-1 h-4 w-4" />
               预览生成目录与缓存
+            </Button>
+          </template>
+        </SettingCard>
+
+        <!-- 子卡 3b：播放地址迁移（直接合并在「STRM 开关与配置」下方） -->
+        <SettingCard
+          v-show="activeStrmGroup === 'config_group'"
+          title="播放地址迁移（换 IP / 换机 / 切域名）"
+          description="三步安全迁移：1 扫描现有前缀 → 2 预览差异（自动拦截错误格式）→ 3 原地替换并自动巡检，支持一键回滚"
+          :icon="Globe"
+        >
+          <div class="space-y-3 text-xs">
+            <div
+              v-if="prefixAudit?.mismatch"
+              class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-700 dark:text-amber-300"
+            >
+              检测到磁盘上有 .strm 文件的播放地址前缀与当前配置的「{{ prefixAudit.configured_prefix }}」不一致，建议按下方步骤一键迁移。
+            </div>
+            <div v-if="prefixAudit" class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-3 space-y-1.5">
+              <div class="font-medium">步骤 1 · 磁盘现有 .strm 分布（共 <strong>{{ prefixAudit.total_files }}</strong> 个，目录 <code>{{ prefixAudit.root_dir }}</code>）</div>
+              <div v-if="!prefixAudit.entries.length" class="text-[hsl(var(--muted-foreground))]">当前目录下暂未发现 .strm 文件</div>
+              <div v-for="ent in prefixAudit.entries" :key="ent.base" class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+                <span>{{ ent.base }} — {{ ent.count }} 个</span>
+                <button type="button" class="text-[hsl(var(--primary))] hover:underline cursor-pointer" @click="rewriteForm.old_prefix = ent.base">填入旧前缀</button>
+              </div>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="block">
+                <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">旧前缀（可选，留空匹配所有 .strm）</span>
+                <Input v-model="rewriteForm.old_prefix" placeholder="例如：http://192.168.1.100:5115" :disabled="!canWrite" />
+              </label>
+              <label class="block">
+                <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">新前缀（必填，仅含协议 + 域名/IP + 端口）</span>
+                <Input v-model="rewriteForm.new_prefix" placeholder="例如：http://192.168.1.200:5115 或 https://vod.example.com" :disabled="!canWrite" />
+                <p v-if="newPrefixValidation.error" class="mt-1 text-[11px] text-rose-500">{{ newPrefixValidation.error }}</p>
+                <p v-else-if="newPrefixValidation.warning" class="mt-1 text-[11px] text-amber-600 dark:text-amber-300">{{ newPrefixValidation.warning }}</p>
+              </label>
+            </div>
+            <div class="flex flex-wrap gap-4">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="rewriteForm.backup" type="checkbox" class="rounded" :disabled="!canWrite" />
+                迁移前自动打包 ZIP 备份
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="rewriteForm.apply_to_config" type="checkbox" class="rounded" :disabled="!canWrite" />
+                同步更新系统 STRM 前缀配置
+              </label>
+            </div>
+
+            <div v-if="rewriteResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-3 space-y-2">
+              <div class="font-medium">{{ rewriteResult.message }}</div>
+              <div v-if="rewriteResult.backup_path" class="font-mono text-[11px] text-emerald-500">
+                备份文件：{{ rewriteResult.backup_path }}
+              </div>
+              <div v-if="rewriteResult.samples.length" class="space-y-1 font-mono text-[11px]">
+                <div v-for="sp in rewriteResult.samples" :key="sp.path" class="rounded bg-[hsl(var(--background)/0.6)] p-2">
+                  <div class="truncate text-[hsl(var(--muted-foreground))]">{{ sp.path }}</div>
+                  <div class="truncate text-rose-400">- {{ sp.before }}</div>
+                  <div class="truncate text-emerald-500">+ {{ sp.after }}</div>
+                </div>
+              </div>
+            </div>
+            <div v-if="strmHealthResult" class="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+              迁移后自动巡检：检查 {{ strmHealthResult.checked }} / 健康 {{ strmHealthResult.healthy }} / 异常 {{ strmHealthResult.broken }}
+            </div>
+          </div>
+          <template #footer>
+            <Button size="sm" variant="outline" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(true)">
+              步骤 2 · 预览变更
+            </Button>
+            <Button size="sm" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(false)">
+              步骤 3 · 执行迁移并巡检
+            </Button>
+            <Button v-if="lastMigrationSnapshot && canWrite" size="sm" variant="outline" :disabled="rewriteLoading" @click="handleRollbackMigration">
+              一键回滚至 {{ lastMigrationSnapshot.from }}
+            </Button>
+            <Button size="sm" variant="ghost" @click="loadPrefixAudit">
+              <RefreshCw class="mr-1 h-3.5 w-3.5" />
+              重新扫描分布
             </Button>
           </template>
         </SettingCard>

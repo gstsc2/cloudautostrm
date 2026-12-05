@@ -284,6 +284,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         return True
                     if db_refresh and db_refresh != self._refresh_token:
                         self._refresh_token = db_refresh
+                    if latest_cfg.get("__lock_timeout__"):
+                        logger.warning("[Aliyun] 获取跨进程令牌刷新锁超时，放弃并发重复刷新")
+                        return False
 
                 try:
                     # 使用 /v2/account/token 端点，与 aligo 保持一致

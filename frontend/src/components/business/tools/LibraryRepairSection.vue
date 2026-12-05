@@ -79,7 +79,7 @@ const form = reactive({
   use_tmdb: true,
   ai_enabled: true,
   include_variety: false,
-  variety_mode: 'date_seq' as 'auto' | 'date_seq' | 'slot' | 'keep_name',
+  variety_mode: 'date_seq' as 'auto' | 'date_seq' | 'slot' | 'tmdb_season' | 'keep_name',
   variety_extra_policy: 'same_season' as 'same_season' | 'season00' | 'exclude',
   ignore_path_prior: false,
   max_items: 200,
@@ -502,7 +502,7 @@ onBeforeUnmount(() => {
   <div class="space-y-5">
     <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]">
       <span class="font-medium text-[hsl(var(--foreground))]">定位说明：</span>
-      「库内重整」专治<strong>已入库旧目录</strong>（修复命名混乱、同剧分家、指定文件夹重命名/移动/定向重刮削，或存量综艺一键槽位重编）；日常新文件持续入库请用<strong>「整理任务」</strong>，全库批量补刮 .nfo 与海报请前往<strong>「媒体库与刮削」</strong>。
+      「库内重整」专治<strong>已入库旧目录</strong>（修复命名混乱、同剧分家、指定文件夹重命名/移动/定向重刮削，或存量综艺一键槽位重编）；日常新文件持续入库请用<strong>「整理任务」</strong>，全库批量补刮 .nfo 与海报请前往<strong>「媒体库与刮削补全」</strong>。
     </div>
     <!-- 库内重整工具切换：常规库内重整 / 存量综艺重编号 -->
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2">
@@ -741,6 +741,7 @@ onBeforeUnmount(() => {
             class="h-8 w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
             <option value="date_seq">按发布时间顺序独立编集（推荐 · S04E01..E40 不折叠上下/加更）</option>
+            <option value="tmdb_season">TMDB 全季与特别篇精准归档（按播出日期+标题对齐 S00E131 / Season 00）</option>
             <option value="slot">Emby 稳定槽位编号（S04E0101 / E0110 / E0140 / E0145）</option>
             <option value="keep_name">仅整理目录结构，保留原文件名</option>
           </select>
