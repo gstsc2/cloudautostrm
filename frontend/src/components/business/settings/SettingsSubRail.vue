@@ -43,9 +43,9 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
 </script>
 
 <template>
-  <div class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-start lg:gap-7">
+  <div class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6 lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5">
     <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题） -->
-    <div class="flex items-center gap-2 border-b border-[hsl(var(--border)/0.75)] lg:hidden">
+    <div class="flex items-center gap-2 border-b border-[hsl(var(--border)/0.8)] lg:hidden">
       <nav
         class="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         :aria-label="ariaLabel"
@@ -86,27 +86,27 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
       </div>
     </div>
 
-    <!-- 桌面端（lg: 及以上）：左侧 196px 无底色轻竖栏（1px 右分隔线 + 香槟金选中竖条 + 标题 + 一句短说明 + 状态点） -->
+    <!-- 桌面端（lg: 及以上）：左侧 216px 轻竖栏（全高 1px 右分隔线 + 选中态边框卡片 + 香槟金选中竖条） -->
     <aside
-      class="hidden lg:flex lg:w-[196px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[hsl(var(--border)/0.75)] lg:pr-4"
+      class="hidden lg:flex lg:w-[216px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[hsl(var(--border)/0.9)] lg:pr-4"
       :aria-label="ariaLabel"
     >
-      <nav class="flex flex-col gap-1">
+      <nav class="flex flex-col gap-1.5">
         <button
           v-for="item in items"
           :key="item.key"
           type="button"
-          class="settings-sub-rail__item group relative flex w-full flex-col gap-0.5 rounded-xl py-2.5 pl-3 pr-2.5 text-left transition-colors cursor-pointer"
+          class="settings-sub-rail__item group relative flex w-full flex-col gap-0.5 rounded-[13px] border py-2.5 pl-3.5 pr-3 text-left transition-all cursor-pointer"
           :class="
             modelValue === item.key
               ? 'settings-sub-rail__item--active text-[hsl(var(--foreground))]'
-              : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted)/0.45)] hover:text-[hsl(var(--foreground))]'
+              : 'border-transparent text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--border)/0.65)] hover:bg-[hsl(var(--muted)/0.45)] hover:text-[hsl(var(--foreground))]'
           "
           @click="selectItem(item.key)"
         >
           <!-- 左侧香槟金选中竖条 -->
           <span
-            class="settings-sub-rail__bar absolute left-0 top-2.5 bottom-2.5 w-[2.5px] rounded-full transition-opacity duration-150"
+            class="settings-sub-rail__bar absolute left-[-1px] top-2.5 bottom-2.5 w-[3px] rounded-full transition-opacity duration-150"
             :class="modelValue === item.key ? 'opacity-100' : 'opacity-0'"
           />
 
@@ -150,7 +150,7 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
 
       <div
         v-if="$slots['rail-footer']"
-        class="mt-4 border-t border-[hsl(var(--border)/0.65)] pt-3"
+        class="mt-4 border-t border-[hsl(var(--border)/0.75)] pt-3"
       >
         <slot name="rail-footer" />
       </div>
@@ -175,7 +175,9 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
 }
 
 .settings-sub-rail__item--active {
-  background-color: transparent;
+  background-color: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.11);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 html.dark .settings-sub-rail__bar,
@@ -190,6 +192,9 @@ html.dark .settings-sub-rail__icon--active {
 }
 
 html.dark .settings-sub-rail__item--active {
+  background-color: rgba(255, 255, 255, 0.048);
+  border-color: rgba(255, 255, 255, 0.13);
   color: #f5f5f7;
+  box-shadow: inset 0 1px 0 rgba(255, 245, 224, 0.06);
 }
 </style>

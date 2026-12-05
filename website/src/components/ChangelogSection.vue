@@ -6,6 +6,15 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.44.3',
+    tag: 'SettingsSubRail 选中边框卡片 · 顶部分隔线与全高竖线 · 拓宽左栏 216px',
+    title: '补齐 SettingsSubRail 选中边框卡片、顶部分隔线与全高右侧分隔线，并清理识别与命名中心多余跳转（零新迁移）',
+    highlights: [
+      '选中项补齐 1px 边框与柔底卡片 + 贴边 3px 香槟金指示条；补齐顶部横向分隔线并将两栏改为 items-stretch 使竖向分隔线贯通工作舱全高',
+      '桌面左栏由 196px 拓宽至 216px 消除文字省略截断，并移除 TransferAndRenameSection 底部历史遗留旧快捷链接',
+    ],
+  },
+  {
     version: 'v2.44.2',
     tag: '系统设置 7 分区升级「左侧轻竖栏 SettingsSubRail」三级导航',
     title: '新增通用三级子导航组件 SettingsSubRail.vue，系统设置 7 大分区全面接入（零新迁移）',
@@ -617,7 +626,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.44.2）
+                更新记录（最新 v2.44.3）
               </h2>
             </div>
             <button

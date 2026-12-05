@@ -4,8 +4,6 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Check,
   ChevronDown,
-  Clapperboard,
-  FolderTree,
   Loader2,
   Pencil,
   Plus,
@@ -473,27 +471,6 @@ onMounted(() => void loadPolicies())
       aria-label="识别与命名中心子设置"
       @update:model-value="switchTab($event as CenterTab)"
     >
-      <template #rail-footer>
-        <div class="flex items-center gap-3 lg:flex-col lg:items-start lg:gap-1.5 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-            @click="router.replace({ path: '/settings', query: { section: 'tmdb' } })"
-          >
-            <Clapperboard class="h-3.5 w-3.5" />
-            <span>TMDB 密钥</span>
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-            @click="router.push('/tasks/monitor-organize?tab=rules')"
-          >
-            <FolderTree class="h-3.5 w-3.5" />
-            <span>二级分类规则</span>
-          </button>
-        </div>
-      </template>
-
       <!-- Step 1: 片名纠正 + 试认沙盒 -->
       <IdentifyWordsSection v-if="activeTab === 'identify_words'" />
 

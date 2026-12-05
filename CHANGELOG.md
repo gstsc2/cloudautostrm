@@ -5,6 +5,18 @@
 
 ---
 
+## [v2.44.3] - 2026-12-05（补齐 SettingsSubRail 选中边框卡片、顶部分隔线与全高右侧分隔线，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **补齐 [SettingsSubRail.vue](./frontend/src/components/business/settings/SettingsSubRail.vue) 边框与分割线细节（对齐预设稿）**：
+>    - 选中项补齐 `1px` 边框与浅冷灰/深曜石柔底卡片（`.settings-sub-rail__item--active`）+ 贴边 `3px` 香槟金指示条；
+>    - 补齐顶部横向分隔线（`lg:border-t`）并将两栏改为 `lg:items-stretch`，使右侧竖向分隔线完整贯通整个工作舱高度；
+>    - 桌面左栏由 `196px` 拓宽至 `216px`，消除「Emby / Plex / 飞牛目标」文字省略截断；
+> 2. **清理「识别与命名中心」左侧栏历史遗留跳转**：移除 [TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue) 底部多余的「TMDB 密钥」「二级分类规则」旧快捷链接（两者均已在顶部 8 Tab 一级直达）。
+
+---
+
 ## [v2.44.2] - 2026-12-05（系统设置 7 分区统一升级「左侧轻竖栏 SettingsSubRail」三级导航，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
