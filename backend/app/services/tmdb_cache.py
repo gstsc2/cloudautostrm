@@ -22,6 +22,7 @@ from app.thirdparty.tmdb_client import TMDBClient
 
 MediaType = Literal["movie", "tv"]
 
+_executors_lock = threading.Lock()
 _executor = ThreadPoolExecutor(max_workers=4)
 _touch_executor = ThreadPoolExecutor(max_workers=1)
 _lock_timeout = timedelta(minutes=10)
@@ -29,6 +30,36 @@ _touch_min_interval = timedelta(minutes=10)
 _touch_state_lock = threading.Lock()
 _touch_inflight_row_ids: set[int] = set()
 _touch_latest_requested_at: dict[int, datetime] = {}
+
+
+def _get_refresh_executor() -> ThreadPoolExecutor:
+    global _executor
+    with _executors_lock:
+        if _executor is None or getattr(_executor, "_shutdown", False):
+            _executor = ThreadPoolExecutor(max_workers=4)
+        return _executor
+
+
+def _get_touch_executor() -> ThreadPoolExecutor:
+    global _touch_executor
+    with _executors_lock:
+        if _touch_executor is None or getattr(_touch_executor, "_shutdown", False):
+            _touch_executor = ThreadPoolExecutor(max_workers=1)
+        return _touch_executor
+
+
+def shutdown_tmdb_cache_executors(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭 TMDB 缓存刷新与访问时间更新线程池（幂等，关后提交自动懒重建）。"""
+    global _executor, _touch_executor
+    with _executors_lock:
+        refresh_pool = _executor
+        touch_pool = _touch_executor
+        _executor = None  # type: ignore[assignment]
+        _touch_executor = None  # type: ignore[assignment]
+    if refresh_pool is not None:
+        refresh_pool.shutdown(wait=wait, cancel_futures=True)
+    if touch_pool is not None:
+        touch_pool.shutdown(wait=wait, cancel_futures=True)
 
 
 def _now() -> datetime:
@@ -72,7 +103,7 @@ def _schedule_last_accessed_at_touch(*, row_id: int, accessed_at: datetime) -> N
             _touch_inflight_row_ids.add(int(row_id))
             should_submit = True
     if should_submit:
-        _touch_executor.submit(_drain_last_accessed_at_touch, int(row_id))
+        _get_touch_executor().submit(_drain_last_accessed_at_touch, int(row_id))
 
 
 def _drain_last_accessed_at_touch(row_id: int) -> None:
@@ -602,7 +633,7 @@ def trigger_refresh_async(db: Session, *, media_type: MediaType, tmdb_id: int, l
     now = _now()
     if row.refresh_in_progress and row.refresh_started_at and row.refresh_started_at > (now - _lock_timeout):
         return
-    _executor.submit(_refresh_tmdb_detail_background, media_type, tmdb_id, language, poster_language)
+    _get_refresh_executor().submit(_refresh_tmdb_detail_background, media_type, tmdb_id, language, poster_language)
 
 
 def get_tmdb_detail_cached(

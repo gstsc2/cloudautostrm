@@ -54,6 +54,7 @@ from app.api.routes import (
     tmdb_cache,
     tmdb_settings,
     users,
+    webdav_settings,
 )
 
 
@@ -109,6 +110,7 @@ api_router.include_router(selfcheck.router, prefix="/selfcheck", tags=["selfchec
 api_router.include_router(credentials.router, prefix="/credentials", tags=["credentials"])
 api_router.include_router(push.router, prefix="/push", tags=["push"])
 api_router.include_router(dl2.stats_router, prefix="/dl2", tags=["dl2"])
+api_router.include_router(webdav_settings.router, prefix="/webdav", tags=["webdav"])
 api_router.include_router(ai_agent.router, prefix="/ai-agent", tags=["ai-agent"])
 api_router.include_router(telegram.router, prefix="/telegram", tags=["telegram"])
 

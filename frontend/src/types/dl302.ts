@@ -81,7 +81,30 @@ export type ProxyTarget = {
   target_url: string
   listen_addr: string
   path_offset: number
+  strm_path_map?: string
+  rewrite_playback_info?: boolean
   enabled: boolean
+}
+
+export type ReverseProxyListener = {
+  host: string
+  port: number
+  listen_addr: string
+  type: string
+  target_url: string
+  rewrite_playback_info?: boolean
+  strm_path_map_count?: number
+  listening: boolean
+  error?: string | null
+}
+
+export type ReverseProxyStatus = {
+  enabled: boolean
+  running: boolean
+  mode: string
+  listeners: ReverseProxyListener[]
+  last_error?: string | null
+  note: string
 }
 
 export type DL302Config = {

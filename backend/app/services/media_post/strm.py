@@ -137,6 +137,15 @@ def _refresh_target_lsdir_cache_if_needed(
                 "error": "scanned_dirs_zero",
             }
         log.append(f"STRM 前置刷新 lsdir 缓存：账号={account.name} 目录={scanned_dirs} 缓存项={cached_items}")
+        try:
+            from app.services.cas_automation import enqueue_cas_auto_paths
+
+            cas_dirs = [
+                f"{str(savepath).rstrip('/')}/{d}" for d in rel_dirs
+            ] if rel_dirs else [str(savepath)]
+            enqueue_cas_auto_paths(int(account.id), dir_paths=cas_dirs, source="monitor_organize")
+        except Exception as cas_exc:
+            logger.debug("监控整理后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", account.id, cas_exc)
         return {
             "attempted": True,
             "ok": True,
@@ -179,8 +188,8 @@ def generate_strm(
             cfg = load_strm_config_snapshot(db)
             if bool(cfg.get("strm_enabled")) and str(cfg.get("strm_prefix_url") or "").strip():
                 cache_info = _refresh_target_lsdir_cache_if_needed(db, task=task, items=items, log=log)
-        except Exception:
-            pass
+        except Exception as cfg_exc:
+            logger.debug("监控整理前置加载 STRM 配置跳过: %s", cfg_exc)
 
     try:
         import inspect as _inspect

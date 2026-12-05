@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
-  ChevronDown,
   FolderCog,
   FolderSync,
   FolderTree,
@@ -11,7 +10,6 @@ import {
   ListChecks,
   RefreshCw,
   ScanSearch,
-  Wrench,
 } from 'lucide-vue-next'
 
 import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
@@ -20,25 +18,21 @@ import LibraryRepairSection from '@/components/business/tools/LibraryRepairSecti
 import OrganizeBoardSection from '@/components/business/monitor/OrganizeBoardSection.vue'
 import OrganizeTasksSection from '@/components/business/monitor/OrganizeTasksSection.vue'
 import RedundantSection from '@/components/business/monitor/RedundantSection.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
 type TabKey = 'tasks' | 'repair' | 'board' | 'rules' | 'redundant' | 'identify'
 
-const PRIMARY_TABS: { key: TabKey; label: string; icon: typeof ListChecks }[] = [
-  { key: 'tasks', label: '监控与整理', icon: ListChecks },
-  { key: 'repair', label: '库内重整', icon: FolderSync },
-  { key: 'board', label: '计划校对', icon: LayoutGrid },
+const RAIL_ITEMS: SettingsSubRailItem[] = [
+  { key: 'tasks', label: '监控与整理', description: '实时目录监控与自动归档任务', icon: ListChecks },
+  { key: 'repair', label: '库内重整', description: '存量媒体库一键重命名与规范化', icon: FolderSync },
+  { key: 'board', label: '计划校对', description: '待执行整理计划与人工校对看板', icon: LayoutGrid },
+  { key: 'rules', label: '分类规则', description: '电影 / 剧集二级目录归类规则', icon: FolderTree, badge: '工具' },
+  { key: 'redundant', label: '冗余区', description: '重复或洗版移入的冗余文件清理', icon: Archive, badge: '工具' },
+  { key: 'identify', label: '识别测试', description: '单文件名三阶识别与 TMDB 命中', icon: ScanSearch, badge: '工具' },
 ]
-
-const TOOL_TABS: { key: TabKey; label: string; desc: string; icon: typeof ListChecks }[] = [
-  { key: 'rules', label: '分类规则', desc: '电影 / 剧集二级目录归类规则', icon: FolderTree },
-  { key: 'redundant', label: '冗余区', desc: '重复或洗版移入的冗余文件清理', icon: Archive },
-  { key: 'identify', label: '识别测试', desc: '单文件名测试三阶识别与 TMDB 命中', icon: ScanSearch },
-]
-
-const ALL_TABS = [...PRIMARY_TABS, ...TOOL_TABS]
 
 /**
  * AI 兜底识别配置由「监控整理」与「AI 助手」共用，唯一入口收敛到「设置 → AI 识别配置」；
@@ -48,8 +42,7 @@ const AI_CONFIG_PATH = '/settings?section=ai'
 
 const route = useRoute()
 const router = useRouter()
-const validTabs: TabKey[] = ALL_TABS.map((tab) => tab.key)
-const toolKeys = new Set<TabKey>(TOOL_TABS.map((t) => t.key))
+const validTabs: TabKey[] = RAIL_ITEMS.map((tab) => tab.key as TabKey)
 
 function resolveTab(val: unknown): TabKey {
   const s = String(val || '') as TabKey
@@ -73,14 +66,9 @@ const repairInitialAccountId = computed<number | null>(() => {
   return Number.isFinite(n) && n > 0 ? n : null
 })
 const repairInitialPath = computed<string>(() => String(route.query.path || '').trim())
-const toolsMenuOpen = ref(false)
-const toolsMenuRef = ref<HTMLElement | null>(null)
-
-const activeToolTab = computed(() => (toolKeys.has(activeTab.value) ? TOOL_TABS.find((t) => t.key === activeTab.value) : null))
 
 function selectTab(tab: TabKey) {
   activeTab.value = tab
-  toolsMenuOpen.value = false
   const nextQuery: Record<string, any> = { ...route.query, tab }
   if (tab !== 'repair') delete nextQuery.sub
   void router.replace({ path: route.path, query: nextQuery })
@@ -113,20 +101,11 @@ const refreshKeys = reactive<Record<TabKey, number>>({
   identify: 0,
 })
 
-const activeLabel = computed(() => ALL_TABS.find((tab) => tab.key === activeTab.value)?.label ?? '')
+const activeLabel = computed(() => RAIL_ITEMS.find((tab) => tab.key === activeTab.value)?.label ?? '')
 
 function refreshActive() {
   refreshKeys[activeTab.value] += 1
 }
-
-function handleDocumentClick(e: MouseEvent) {
-  if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(e.target as Node)) {
-    toolsMenuOpen.value = false
-  }
-}
-
-onMounted(() => document.addEventListener('mousedown', handleDocumentClick))
-onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentClick))
 </script>
 
 <template>
@@ -142,124 +121,69 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
           刷新{{ activeLabel }}
         </Button>
       </template>
-
-      <template #tabs>
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="mp-tabs">
-            <button
-              v-for="tab in PRIMARY_TABS"
-              :key="tab.key"
-              type="button"
-              class="mp-tab"
-              :class="{ 'mp-tab--active': activeTab === tab.key }"
-              @click="selectTab(tab.key)"
-            >
-              <component :is="tab.icon" class="h-4 w-4" />
-              <span>{{ tab.label }}</span>
-            </button>
-          </div>
-
-          <!-- 二级「规则与工具」收纳菜单 -->
-          <div ref="toolsMenuRef" class="relative">
-            <button
-              type="button"
-              class="inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-all cursor-pointer"
-              :class="
-                activeToolTab
-                  ? 'border-[hsl(var(--primary)/0.5)] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
-                  : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
-              "
-              @click="toolsMenuOpen = !toolsMenuOpen"
-            >
-              <component :is="activeToolTab ? activeToolTab.icon : Wrench" class="h-3.5 w-3.5" />
-              <span>{{ activeToolTab ? `工具：${activeToolTab.label}` : '规则与工具' }}</span>
-              <ChevronDown
-                class="h-3.5 w-3.5 opacity-70 transition-transform duration-150"
-                :class="toolsMenuOpen ? 'rotate-180' : ''"
-              />
-            </button>
-
-            <div
-              v-if="toolsMenuOpen"
-              class="cinema-dropdown absolute left-0 top-[calc(100%+8px)] z-40 w-64 p-1.5 sm:left-auto sm:right-0"
-            >
-              <button
-                v-for="tool in TOOL_TABS"
-                :key="tool.key"
-                type="button"
-                class="flex w-full items-start gap-2.5 rounded-xl px-3 py-2 text-left transition-colors cursor-pointer"
-                :class="
-                  activeTab === tool.key
-                    ? 'bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
-                    : 'text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))]'
-                "
-                @click="selectTab(tool.key)"
-              >
-                <component :is="tool.icon" class="mt-0.5 h-4 w-4 shrink-0" />
-                <div class="min-w-0">
-                  <div class="text-xs font-medium">{{ tool.label }}</div>
-                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ tool.desc }}</div>
-                </div>
-              </button>
-            </div>
-          </div>
-        </div>
-      </template>
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
-          <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
-          <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
-          <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
-          <!-- 识别与规则区快捷互通条（对齐规则集中体验：一键横跳全局转存/正则/TMDB 模板） -->
-          <div
-            v-if="activeTab === 'rules' || activeTab === 'identify'"
-            class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.72)] px-4 py-2.5 text-xs"
+          <SettingsSubRail
+            :items="RAIL_ITEMS"
+            :model-value="activeTab"
+            :top-divider="false"
+            aria-label="监控整理功能导航"
+            @update:model-value="selectTab($event as TabKey)"
           >
-            <span class="text-[hsl(var(--muted-foreground))]">关联识别与命名规则：</span>
-            <div class="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                @click="router.push('/settings?section=magic_regex&sub=identify_words')"
-              >
-                全局自定义识别词 →
-              </button>
-              <button
-                type="button"
-                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                @click="router.push('/settings?section=magic_regex')"
-              >
-                设置 · 重命名正则规则 →
-              </button>
-              <button
-                type="button"
-                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                @click="router.push('/settings?section=tmdb')"
-              >
-                设置 · TMDB 命名模板 →
-              </button>
-              <button
-                type="button"
-                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                @click="router.push('/tasks')"
-              >
-                追剧任务 · 调度与转存策略 →
-              </button>
+            <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
+            <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
+            <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
+            <!-- 识别与规则区快捷互通条（对齐规则集中体验：一键横跳全局转存/正则/TMDB 模板） -->
+            <div
+              v-if="activeTab === 'rules' || activeTab === 'identify'"
+              class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.72)] px-4 py-2.5 text-xs"
+            >
+              <span class="text-[hsl(var(--muted-foreground))]">关联识别与命名规则：</span>
+              <div class="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/settings?section=magic_regex&sub=identify_words')"
+                >
+                  全局自定义识别词 →
+                </button>
+                <button
+                  type="button"
+                  class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/settings?section=magic_regex')"
+                >
+                  设置 · 重命名正则规则 →
+                </button>
+                <button
+                  type="button"
+                  class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/settings?section=tmdb')"
+                >
+                  设置 · TMDB 命名模板 →
+                </button>
+                <button
+                  type="button"
+                  class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push('/tasks')"
+                >
+                  追剧任务 · 调度与转存策略 →
+                </button>
+              </div>
             </div>
-          </div>
 
-          <LibraryRepairSection
-            v-if="activeTab === 'repair'"
-            :key="`repair-${refreshKeys.repair}`"
-            :initial-mode="repairInitialMode"
-            :initial-account-id="repairInitialAccountId"
-            :initial-path="repairInitialPath"
-          />
-          <CategoryRulesSection v-show="activeTab === 'rules'" :key="`rules-${refreshKeys.rules}`" />
-          <IdentifyTestSection v-show="activeTab === 'identify'" :key="`identify-${refreshKeys.identify}`" @open-ai-config="openAiConfig" />
+            <LibraryRepairSection
+              v-if="activeTab === 'repair'"
+              :key="`repair-${refreshKeys.repair}`"
+              :initial-mode="repairInitialMode"
+              :initial-account-id="repairInitialAccountId"
+              :initial-path="repairInitialPath"
+            />
+            <CategoryRulesSection v-show="activeTab === 'rules'" :key="`rules-${refreshKeys.rules}`" />
+            <IdentifyTestSection v-show="activeTab === 'identify'" :key="`identify-${refreshKeys.identify}`" @open-ai-config="openAiConfig" />
+          </SettingsSubRail>
         </PageFrame>
       </div>
     </div>

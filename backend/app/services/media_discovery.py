@@ -4,6 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 import logging
+import threading
 from typing import Any, Literal
 
 from cachetools import TTLCache
@@ -23,7 +24,26 @@ _match_cache: TTLCache[tuple[str, str, str], dict[str, Any] | None] = TTLCache(m
 _tmdb_discover_cache: TTLCache[tuple[Any, ...], tuple[list[dict[str, Any]], int, int, int, dict[str, Any]]] = TTLCache(
     maxsize=512, ttl=30 * 60
 )
+_executor_lock = threading.Lock()
 _executor = ThreadPoolExecutor(max_workers=6)
+
+
+def _get_discovery_executor() -> ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None or getattr(_executor, "_shutdown", False):
+            _executor = ThreadPoolExecutor(max_workers=6)
+        return _executor
+
+
+def shutdown_media_discovery_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭媒体发现匹配线程池（幂等，关后提交自动懒重建）。"""
+    global _executor
+    with _executor_lock:
+        pool = _executor
+        _executor = None  # type: ignore[assignment]
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=True)
 
 
 MediaType = Literal["movie", "tv"]
@@ -131,7 +151,7 @@ def enrich_douban_items(db: Session, *, main_category: str, items: list[dict[str
         if not title:
             continue
         year = str(item.get("year") or "").strip() or None
-        futures[_executor.submit(_match_one, client, media_type=media_type, title=title, year=year)] = i
+        futures[_get_discovery_executor().submit(_match_one, client, media_type=media_type, title=title, year=year)] = i
 
     enriched = list(items)
     for f in as_completed(futures):

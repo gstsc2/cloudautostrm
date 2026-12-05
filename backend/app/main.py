@@ -149,6 +149,12 @@ def create_app() -> FastAPI:
             logger.warning("可选纯 Python 反代 302 插件启动失败: %s", e)
         yield
         try:
+            from app.services import dl2_reverse_proxy
+
+            dl2_reverse_proxy.stop_reverse_proxy()
+        except Exception as e:
+            logger.debug("可选纯 Python 反代 302 插件关闭异常: %s", e)
+        try:
             from app.services.telegram_user_monitor import telegram_user_monitor_manager
 
             telegram_user_monitor_manager.shutdown()
@@ -168,6 +174,12 @@ def create_app() -> FastAPI:
             ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
             ("sync_task_triggers", "app.services.sync_task_triggers", "shutdown_sync_trigger_executor"),
             ("drive_signin", "app.services.drive_account_signin_jobs", "shutdown_drive_signin_executor"),
+            ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
+            ("native_cas", "app.services.native_cas", "shutdown_native_cas_executor"),
+            ("tmdb_cache", "app.services.tmdb_cache", "shutdown_tmdb_cache_executors"),
+            ("media_discovery", "app.services.media_discovery", "shutdown_media_discovery_executor"),
+            ("custom_plugins", "app.services.custom_plugins", "shutdown_custom_plugin_executor"),
+            ("telegram_capture", "app.services.telegram_capture", "shutdown_telegram_capture_executor"),
         ):
             try:
                 import importlib
@@ -222,10 +234,19 @@ def create_app() -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.add_exception_handler(Exception, http_error_handler)
 
+    # 兜底确保核心钩子（unknown_error_logger / writer_holder_provider / io_guard）在应用创建期完成注册
+    from app.services import (  # noqa: F401
+        operation_logs as _ensure_op_logs,
+        task_heartbeat as _ensure_task_heartbeat,
+        write_gate as _ensure_write_gate,
+    )
+
     app.include_router(api_router, prefix=settings.api_prefix)
     from app.api.routes.dl2 import router as dl2_router
+    from app.api.routes.webdav import router as webdav_router
 
     app.include_router(dl2_router)
+    app.include_router(webdav_router)
     return app
 
 

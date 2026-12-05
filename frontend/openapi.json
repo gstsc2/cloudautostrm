@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.44.3"
+    "version": "v2.45.3"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -1982,6 +1982,138 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/cas/automation": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Cas Automation",
+        "description": "v2.45.0: 查询 CAS 自动化配置与防抖队列/最近运行状态。",
+        "operationId": "get_dl302_cas_automation_api_dl302_cas_automation_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl302 Cas Automation Api Dl302 Cas Automation Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Put Dl302 Cas Automation",
+        "description": "v2.45.0: 更新 CAS 自动化配置并热重载夜间低峰定时补漏任务。",
+        "operationId": "put_dl302_cas_automation_api_dl302_cas_automation_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CasAutomationConfigIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Put Dl302 Cas Automation Api Dl302 Cas Automation Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/cas/automation/run": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Automation Run",
+        "description": "v2.45.0: 手动立即执行一次 CAS 自动化增量补漏。",
+        "operationId": "post_dl302_cas_automation_run_api_dl302_cas_automation_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CasAutomationRunIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Automation Run Api Dl302 Cas Automation Run Post"
+                }
               }
             }
           },
@@ -23054,6 +23186,264 @@
         }
       }
     },
+    "/api/webdav/config": {
+      "get": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Get Webdav Config",
+        "description": "查询内置只读 WebDAV 全局配置、多子账号、可用媒体目录与 Lucky/FRP 安全反代模板。",
+        "operationId": "get_webdav_config_api_webdav_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Webdav Config Api Webdav Config Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Put Webdav Config",
+        "operationId": "put_webdav_config_api_webdav_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebDavGlobalConfigIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Put Webdav Config Api Webdav Config Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/webdav/accounts": {
+      "post": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Post Webdav Account",
+        "operationId": "post_webdav_account_api_webdav_accounts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebDavAccountCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Webdav Account Api Webdav Accounts Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/webdav/accounts/{account_id}": {
+      "put": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Put Webdav Account",
+        "operationId": "put_webdav_account_api_webdav_accounts__account_id__put",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebDavAccountUpdateIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Put Webdav Account Api Webdav Accounts  Account Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Remove Webdav Account",
+        "operationId": "remove_webdav_account_api_webdav_accounts__account_id__delete",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Remove Webdav Account Api Webdav Accounts  Account Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/webdav/self-test": {
+      "post": {
+        "tags": [
+          "webdav"
+        ],
+        "summary": "Post Webdav Self Test",
+        "description": "一键自检 STRM 融合目录、PROPFIND 列举、虚拟视频 HEAD 200 与真 302 就绪状态。",
+        "operationId": "post_webdav_self_test_api_webdav_self_test_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Webdav Self Test Api Webdav Self Test Post"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/ai-agent/settings": {
       "get": {
         "tags": [
@@ -26496,6 +26886,118 @@
           "warning_account_count"
         ],
         "title": "CapacitySummaryOut"
+      },
+      "CasAutomationConfigIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "event_trigger_enabled": {
+            "type": "boolean",
+            "title": "Event Trigger Enabled",
+            "default": false
+          },
+          "debounce_seconds": {
+            "type": "integer",
+            "maximum": 600.0,
+            "minimum": 10.0,
+            "title": "Debounce Seconds",
+            "default": 60
+          },
+          "schedule_enabled": {
+            "type": "boolean",
+            "title": "Schedule Enabled",
+            "default": false
+          },
+          "schedule_hour": {
+            "type": "integer",
+            "maximum": 23.0,
+            "minimum": 0.0,
+            "title": "Schedule Hour",
+            "default": 3
+          },
+          "schedule_minute": {
+            "type": "integer",
+            "maximum": 59.0,
+            "minimum": 0.0,
+            "title": "Schedule Minute",
+            "default": 30
+          },
+          "fast_compute_only": {
+            "type": "boolean",
+            "title": "Fast Compute Only",
+            "default": true
+          },
+          "max_files_per_run": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Max Files Per Run",
+            "default": 20
+          },
+          "max_bytes_per_run_gb": {
+            "type": "integer",
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Max Bytes Per Run Gb",
+            "default": 50
+          },
+          "quiet_window_enabled": {
+            "type": "boolean",
+            "title": "Quiet Window Enabled",
+            "default": false
+          },
+          "quiet_window_start": {
+            "type": "string",
+            "title": "Quiet Window Start",
+            "default": "01:00"
+          },
+          "quiet_window_end": {
+            "type": "string",
+            "title": "Quiet Window End",
+            "default": "06:30"
+          },
+          "account_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Account Ids"
+          },
+          "target_account_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Target Account Ids"
+          }
+        },
+        "type": "object",
+        "title": "CasAutomationConfigIn"
+      },
+      "CasAutomationRunIn": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "force_ignore_quiet": {
+            "type": "boolean",
+            "title": "Force Ignore Quiet",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "CasAutomationRunIn"
       },
       "CategoryRuleItem": {
         "properties": {
@@ -40182,6 +40684,16 @@
             "title": "Path Offset",
             "default": 0
           },
+          "strm_path_map": {
+            "type": "string",
+            "title": "Strm Path Map",
+            "default": ""
+          },
+          "rewrite_playback_info": {
+            "type": "boolean",
+            "title": "Rewrite Playback Info",
+            "default": true
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled",
@@ -40229,6 +40741,16 @@
             "type": "integer",
             "title": "Path Offset",
             "default": 0
+          },
+          "strm_path_map": {
+            "type": "string",
+            "title": "Strm Path Map",
+            "default": ""
+          },
+          "rewrite_playback_info": {
+            "type": "boolean",
+            "title": "Rewrite Playback Info",
+            "default": true
           },
           "enabled": {
             "type": "boolean",
@@ -48532,6 +49054,170 @@
         },
         "type": "object",
         "title": "VisionIdentifyOut"
+      },
+      "WebDavAccountCreateIn": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 6,
+            "title": "Password"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "allowed_roots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Roots"
+          },
+          "allow_proxy_fallback": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Proxy Fallback"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "WebDavAccountCreateIn"
+      },
+      "WebDavAccountUpdateIn": {
+        "properties": {
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "allowed_roots": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Roots"
+          },
+          "allow_proxy_fallback": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Proxy Fallback"
+          },
+          "clear_proxy_fallback_override": {
+            "type": "boolean",
+            "title": "Clear Proxy Fallback Override",
+            "default": false
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "title": "WebDavAccountUpdateIn"
+      },
+      "WebDavGlobalConfigIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "public_base_url": {
+            "type": "string",
+            "maxLength": 512,
+            "title": "Public Base Url",
+            "default": ""
+          },
+          "default_allow_proxy_fallback": {
+            "type": "boolean",
+            "title": "Default Allow Proxy Fallback",
+            "default": false
+          },
+          "max_auth_failures_per_minute": {
+            "type": "integer",
+            "maximum": 120.0,
+            "minimum": 3.0,
+            "title": "Max Auth Failures Per Minute",
+            "default": 12
+          }
+        },
+        "type": "object",
+        "title": "WebDavGlobalConfigIn"
       },
       "WecomAgentConfigIn": {
         "properties": {

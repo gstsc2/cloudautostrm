@@ -247,6 +247,24 @@ def _pick_share_account(db: Session, drive_type: str, account_map: dict[str, str
 # v2.37.1: Telegram 捕获转存改单通道有界队列 + 任务间节流 + 去重，防止群组刷屏触发线程风暴与网盘风控
 _TG_SHARE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-share-worker")
 _TG_QUEUE_LOCK = threading.Lock()
+
+
+def _get_tg_share_executor() -> ThreadPoolExecutor:
+    global _TG_SHARE_EXECUTOR
+    with _TG_QUEUE_LOCK:
+        if _TG_SHARE_EXECUTOR is None or getattr(_TG_SHARE_EXECUTOR, "_shutdown", False):
+            _TG_SHARE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-share-worker")
+        return _TG_SHARE_EXECUTOR
+
+
+def shutdown_telegram_capture_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭 Telegram 捕获转存单通道线程池（幂等，关后提交自动懒重建）。"""
+    global _TG_SHARE_EXECUTOR
+    with _TG_QUEUE_LOCK:
+        pool = _TG_SHARE_EXECUTOR
+        _TG_SHARE_EXECUTOR = None  # type: ignore[assignment]
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=True)
 _TG_PENDING_TASK_IDS: set[int] = set()
 _TG_LAST_RUN_AT: float = 0.0
 _TG_MIN_INTERVAL_S = 1.5
@@ -315,7 +333,7 @@ def _run_share_task_async(task_id: int) -> bool:
             with _TG_QUEUE_LOCK:
                 _TG_PENDING_TASK_IDS.discard(tid)
 
-    _TG_SHARE_EXECUTOR.submit(_worker)
+    _get_tg_share_executor().submit(_worker)
     return True
 
 

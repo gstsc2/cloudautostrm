@@ -1049,6 +1049,36 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
         "请先拉取并勾选至少一个 Telegram 群组或频道后再扫描。",
         retryable=False,
     ),
+    "CAS_AUTO_CONFIG_INVALID": _entry(
+        "CAS 自动化配置参数无效",
+        "请核对时间窗口格式（HH:MM）、防抖秒数与单轮预算上限后重试。",
+        retryable=False,
+    ),
+    "WEBDAV_CONFIG_INVALID": _entry(
+        "WebDAV 全局配置参数无效",
+        "请检查公网访问基址（需以 http:// 或 https:// 开头）与限流阈值范围。",
+        retryable=False,
+    ),
+    "WEBDAV_USERNAME_INVALID": _entry(
+        "WebDAV 用户名格式无效",
+        "用户名需为 2~64 位字母、数字、点、下划线或连字符。",
+        retryable=False,
+    ),
+    "WEBDAV_PASSWORD_INVALID": _entry(
+        "WebDAV 密码长度不符合要求",
+        "请设置 6~128 位独立只读访问密码。",
+        retryable=False,
+    ),
+    "WEBDAV_ACCOUNT_EXISTS": _entry(
+        "WebDAV 子账号已存在",
+        "请更换其他用户名，或直接编辑现有子账号。",
+        retryable=False,
+    ),
+    "WEBDAV_ACCOUNT_NOT_FOUND": _entry(
+        "WebDAV 子账号不存在",
+        "该子账号可能已被删除，请刷新列表后重试。",
+        retryable=False,
+    ),
 }
 
 CATALOG: dict[str, dict[str, Any]] = {**_EXPLICIT_CATALOG, **_V219_EXTRA_CATALOG}

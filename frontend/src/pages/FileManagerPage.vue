@@ -33,6 +33,7 @@ import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/b
 import ManualScrapeDialog, { type ManualScrapeContext } from '@/components/business/organize/ManualScrapeDialog.vue'
 import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
 import RedundantSection from '@/components/business/monitor/RedundantSection.vue'
+import { fetchRedundantStats } from '@/api/opsCenter'
 import {
   browseStorageDir,
   cancelManualOrganizeJob,
@@ -58,25 +59,55 @@ import type {
   StorageSourceItem,
 } from '@/types/organizeHub'
 
-type FmTab = 'browse' | 'redundant'
 const route = useRoute()
 const router = useRouter()
 const { toast } = useToast()
 
-const activeTab = ref<FmTab>(route.query.tab === 'redundant' ? 'redundant' : 'browse')
+// 整理冗余区收敛为工具栏按钮 + 侧滑抽屉，全宽单面板浏览，并兼容旧 ?tab=redundant 路由
+const redundantDrawerOpen = ref(route.query.tab === 'redundant')
+const redundantCount = ref(0)
+const redundantRoot = ref('/冗余')
+
+async function loadRedundantSummary() {
+  try {
+    const st = await fetchRedundantStats()
+    redundantCount.value = Number(st?.files || 0)
+    if (st?.root) redundantRoot.value = String(st.root).trim() || '/冗余'
+  } catch {
+    // 无权限或暂不可用时静默忽略角标
+  }
+}
+
+function openRedundantDrawer() {
+  redundantDrawerOpen.value = true
+  if (route.query.tab !== 'redundant') {
+    void router.replace({ path: route.path, query: { ...route.query, tab: 'redundant' } })
+  }
+}
+
+function closeRedundantDrawer() {
+  redundantDrawerOpen.value = false
+  if (route.query.tab === 'redundant') {
+    const nextQuery = { ...route.query }
+    delete nextQuery.tab
+    void router.replace({ path: route.path, query: nextQuery })
+  }
+  void loadRedundantSummary()
+}
+
+const isInRedundantDir = computed(() => {
+  const cur = String(currentPath.value || '').trim().replace(/\/+$/, '')
+  const root = String(redundantRoot.value || '/冗余').trim().replace(/\/+$/, '')
+  if (!cur || !root) return false
+  return cur === root || cur.startsWith(`${root}/`)
+})
 
 watch(
   () => route.query.tab,
   (val) => {
-    const s = String(val || '')
-    activeTab.value = s === 'redundant' ? 'redundant' : 'browse'
+    redundantDrawerOpen.value = String(val || '') === 'redundant'
   },
 )
-
-function selectTab(tab: FmTab) {
-  activeTab.value = tab
-  void router.replace({ path: route.path, query: tab === 'browse' ? {} : { ...route.query, tab } })
-}
 
 // ---------------- 统一文件浏览 & 零风控两层搜索 ----------------
 const sources = ref<StorageSourceItem[]>([])
@@ -563,6 +594,7 @@ async function handleEvictGhost(entry: StorageEntryItem) {
 onMounted(() => {
   void loadSources()
   void restoreRunningJobState()
+  void loadRedundantSummary()
 })
 
 onUnmounted(() => {
@@ -577,31 +609,13 @@ onUnmounted(() => {
       title="文件管理"
       subtitle="统一管理 8 大网盘与授权本地媒体目录——支持文件夹一键整理/刮削、自定义模板与综艺重编、大目录自动后台进度与一键回滚"
       :icon="FolderOpen"
-    >
-      <template #tabs>
-        <div class="mp-tabs">
-          <button type="button" class="mp-tab" :class="activeTab === 'browse' ? 'mp-tab--active' : ''" @click="selectTab('browse')">
-            <FolderOpen class="h-3.5 w-3.5" />
-            <span>目录浏览与整理</span>
-          </button>
-          <button type="button" class="mp-tab" :class="activeTab === 'redundant' ? 'mp-tab--active' : ''" @click="selectTab('redundant')">
-            <Archive class="h-3.5 w-3.5" />
-            <span>整理冗余区</span>
-          </button>
-        </div>
-      </template>
-    </PageHeader>
+    />
 
     <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
       <PageFrame>
-      <div class="space-y-4">
-      <!-- Tab 2: 整理冗余区 -->
-      <RedundantSection v-if="activeTab === 'redundant'" />
-
-      <!-- Tab 1: 统一文件管理中心 -->
-      <template v-else>
-        <!-- 云盘 + 本地大目录自动异步进度条与安全停止 -->
-        <LongJobProgressBar
+        <div class="space-y-4">
+          <!-- 云盘 + 本地大目录自动异步进度条与安全停止 -->
+          <LongJobProgressBar
           :running="jobRunning"
           :label="activeJob?.name || '后台手动整理中'"
           :stage="activeJob?.stage"
@@ -681,6 +695,16 @@ onUnmounted(() => {
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="sm" class="h-8 text-xs" @click="openRedundantDrawer">
+                <Archive class="mr-1 h-3.5 w-3.5" />
+                整理冗余区
+                <span
+                  v-if="redundantCount > 0"
+                  class="ml-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                >
+                  {{ redundantCount }}
+                </span>
+              </Button>
               <Button variant="outline" size="sm" class="h-8 text-xs" @click="openHistoryDrawer">
                 <History class="mr-1 h-3.5 w-3.5" />
                 整理历史 / 回滚
@@ -694,6 +718,20 @@ onUnmounted(() => {
                 {{ activeSource?.storage_kind === 'cloud' ? '刷新当前目录（1次请求）' : '刷新目录' }}
               </Button>
             </div>
+          </div>
+
+          <!-- 浏览整理冗余目录时的快捷台账提示条 -->
+          <div
+            v-if="isInRedundantDir"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <Archive class="h-3.5 w-3.5 shrink-0" />
+              <span>当前位于整理冗余隔离目录（{{ redundantRoot }}），可打开台账按保留天数批量清理或一键还原至原路径。</span>
+            </div>
+            <Button variant="outline" size="sm" class="h-7 text-[11px]" @click="openRedundantDrawer">
+              打开整理冗余区台账
+            </Button>
           </div>
 
           <!-- 第十区 A-3：前台防撞横幅（后台监控/追剧/整理正在写入当前重叠目录时温和提示，释放后自动刷新） -->
@@ -915,52 +953,84 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
-      </template>
-    </div>
+        </div>
 
-    <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
-    <div
-      v-if="activeTab === 'browse' && selectedPaths.length > 0"
-      class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:rounded-full"
-    >
-      <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>
-      <Button
-        size="sm"
-        variant="outline"
-        class="h-7 rounded-full text-xs"
-        @click="openOrganizeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
-      >
-        <Wand2 class="mr-1 h-3.5 w-3.5" />
-        手动整理
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        class="h-7 rounded-full text-xs"
-        @click="openScrapeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
-      >
-        <Sparkles class="mr-1 h-3.5 w-3.5 text-amber-500" />
-        手动刮削
-      </Button>
-      <Button
-        size="sm"
-        variant="destructive"
-        class="h-7 rounded-full text-xs"
-        @click="openDeleteForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
-      >
-        <Trash2 class="mr-1 h-3.5 w-3.5" />
-        三档删除
-      </Button>
-      <button
-        type="button"
-        class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-        @click="selectedPaths = []"
-      >
-        <X class="h-3.5 w-3.5" />
-      </button>
-      </div>
+        <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
+        <div
+          v-if="selectedPaths.length > 0"
+          class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:rounded-full"
+        >
+          <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 rounded-full text-xs"
+            @click="openOrganizeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
+          >
+            <Wand2 class="mr-1 h-3.5 w-3.5" />
+            手动整理
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 rounded-full text-xs"
+            @click="openScrapeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
+          >
+            <Sparkles class="mr-1 h-3.5 w-3.5 text-amber-500" />
+            手动刮削
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            class="h-7 rounded-full text-xs"
+            @click="openDeleteForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
+          >
+            <Trash2 class="mr-1 h-3.5 w-3.5" />
+            三档删除
+          </Button>
+          <button
+            type="button"
+            class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+            @click="selectedPaths = []"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
       </PageFrame>
     </div>
+
+    <!-- 整理冗余区侧滑抽屉（收敛原左侧二级栏，兼容 ?tab=redundant） -->
+    <Teleport to="body">
+      <div
+        v-if="redundantDrawerOpen"
+        class="fixed inset-0 z-[84] flex justify-end bg-black/50 backdrop-blur-[2px]"
+        @click.self="closeRedundantDrawer"
+      >
+        <div class="flex h-full w-full max-w-3xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
+          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
+            <div class="flex items-center gap-2">
+              <Archive class="h-4 w-4 text-[hsl(var(--primary))]" />
+              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">整理冗余区</h3>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                洗版 / 重复隔离台账
+              </span>
+            </div>
+            <button
+              type="button"
+              class="rounded-full p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+              aria-label="关闭"
+              @click="closeRedundantDrawer"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+
+          <div class="flex-1 overflow-y-auto px-5 py-4">
+            <RedundantSection />
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- 整理历史 / 一键回滚轻量抽屉（云盘 + 本地 + 兼容旧批次） -->
     <Teleport to="body">

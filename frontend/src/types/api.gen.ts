@@ -1145,6 +1145,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/cas/automation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Cas Automation
+         * @description v2.45.0: 查询 CAS 自动化配置与防抖队列/最近运行状态。
+         */
+        get: operations["get_dl302_cas_automation_api_dl302_cas_automation_get"];
+        /**
+         * Put Dl302 Cas Automation
+         * @description v2.45.0: 更新 CAS 自动化配置并热重载夜间低峰定时补漏任务。
+         */
+        put: operations["put_dl302_cas_automation_api_dl302_cas_automation_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/cas/automation/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Cas Automation Run
+         * @description v2.45.0: 手动立即执行一次 CAS 自动化增量补漏。
+         */
+        post: operations["post_dl302_cas_automation_run_api_dl302_cas_automation_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/cas/engine": {
         parameters: {
             query?: never;
@@ -8148,6 +8192,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/webdav/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Webdav Account */
+        post: operations["post_webdav_account_api_webdav_accounts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/webdav/accounts/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put Webdav Account */
+        put: operations["put_webdav_account_api_webdav_accounts__account_id__put"];
+        post?: never;
+        /** Remove Webdav Account */
+        delete: operations["remove_webdav_account_api_webdav_accounts__account_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/webdav/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Webdav Config
+         * @description 查询内置只读 WebDAV 全局配置、多子账号、可用媒体目录与 Lucky/FRP 安全反代模板。
+         */
+        get: operations["get_webdav_config_api_webdav_config_get"];
+        /** Put Webdav Config */
+        put: operations["put_webdav_config_api_webdav_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/webdav/self-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Webdav Self Test
+         * @description 一键自检 STRM 融合目录、PROPFIND 列举、虚拟视频 HEAD 200 与真 302 就绪状态。
+         */
+        post: operations["post_webdav_self_test_api_webdav_self_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -8952,6 +9072,83 @@ export interface components {
             usage_ratio?: number | null;
             /** Warning Account Count */
             warning_account_count: number;
+        };
+        /** CasAutomationConfigIn */
+        CasAutomationConfigIn: {
+            /** Account Ids */
+            account_ids?: number[];
+            /**
+             * Debounce Seconds
+             * @default 60
+             */
+            debounce_seconds: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Event Trigger Enabled
+             * @default false
+             */
+            event_trigger_enabled: boolean;
+            /**
+             * Fast Compute Only
+             * @default true
+             */
+            fast_compute_only: boolean;
+            /**
+             * Max Bytes Per Run Gb
+             * @default 50
+             */
+            max_bytes_per_run_gb: number;
+            /**
+             * Max Files Per Run
+             * @default 20
+             */
+            max_files_per_run: number;
+            /**
+             * Quiet Window Enabled
+             * @default false
+             */
+            quiet_window_enabled: boolean;
+            /**
+             * Quiet Window End
+             * @default 06:30
+             */
+            quiet_window_end: string;
+            /**
+             * Quiet Window Start
+             * @default 01:00
+             */
+            quiet_window_start: string;
+            /**
+             * Schedule Enabled
+             * @default false
+             */
+            schedule_enabled: boolean;
+            /**
+             * Schedule Hour
+             * @default 3
+             */
+            schedule_hour: number;
+            /**
+             * Schedule Minute
+             * @default 30
+             */
+            schedule_minute: number;
+            /** Target Account Ids */
+            target_account_ids?: number[];
+        };
+        /** CasAutomationRunIn */
+        CasAutomationRunIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Force Ignore Quiet
+             * @default true
+             */
+            force_ignore_quiet: boolean;
         };
         /** CategoryRuleItem */
         CategoryRuleItem: {
@@ -14277,6 +14474,16 @@ export interface components {
              * @default 0
              */
             path_offset: number;
+            /**
+             * Rewrite Playback Info
+             * @default true
+             */
+            rewrite_playback_info: boolean;
+            /**
+             * Strm Path Map
+             * @default
+             */
+            strm_path_map: string;
             /** Target Url */
             target_url: string;
             /**
@@ -14303,6 +14510,16 @@ export interface components {
              * @default 0
              */
             path_offset: number;
+            /**
+             * Rewrite Playback Info
+             * @default true
+             */
+            rewrite_playback_info: boolean;
+            /**
+             * Strm Path Map
+             * @default
+             */
+            strm_path_map: string;
             /** Target Url */
             target_url: string;
             /**
@@ -17268,6 +17485,70 @@ export interface components {
             /** Year */
             year?: number | null;
         };
+        /** WebDavAccountCreateIn */
+        WebDavAccountCreateIn: {
+            /** Allow Proxy Fallback */
+            allow_proxy_fallback?: boolean | null;
+            /** Allowed Roots */
+            allowed_roots?: string[];
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** Password */
+            password: string;
+            /** Username */
+            username: string;
+        };
+        /** WebDavAccountUpdateIn */
+        WebDavAccountUpdateIn: {
+            /** Allow Proxy Fallback */
+            allow_proxy_fallback?: boolean | null;
+            /** Allowed Roots */
+            allowed_roots?: string[] | null;
+            /**
+             * Clear Proxy Fallback Override
+             * @default false
+             */
+            clear_proxy_fallback_override: boolean;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Note */
+            note?: string | null;
+            /** Password */
+            password?: string | null;
+            /** Username */
+            username?: string | null;
+        };
+        /** WebDavGlobalConfigIn */
+        WebDavGlobalConfigIn: {
+            /**
+             * Default Allow Proxy Fallback
+             * @default false
+             */
+            default_allow_proxy_fallback: boolean;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Max Auth Failures Per Minute
+             * @default 12
+             */
+            max_auth_failures_per_minute: number;
+            /**
+             * Public Base Url
+             * @default
+             */
+            public_base_url: string;
+        };
         /** WecomAgentConfigIn */
         WecomAgentConfigIn: {
             /** Agent Id */
@@ -19264,6 +19545,98 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DL302CasGenerateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_cas_automation_api_dl302_cas_automation_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_dl302_cas_automation_api_dl302_cas_automation_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CasAutomationConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_cas_automation_run_api_dl302_cas_automation_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CasAutomationRunIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -32814,6 +33187,190 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_webdav_account_api_webdav_accounts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebDavAccountCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_webdav_account_api_webdav_accounts__account_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebDavAccountUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_webdav_account_api_webdav_accounts__account_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_webdav_config_api_webdav_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_webdav_config_api_webdav_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebDavGlobalConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_webdav_self_test_api_webdav_self_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };

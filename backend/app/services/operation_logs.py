@@ -756,3 +756,22 @@ def list_running_operations(db: Session) -> dict[str, Any]:
         "running_count": len(items),
         "items": items,
     }
+
+
+def _log_unknown_error_code(*, code: str, rid: str | None = None, message: str = "") -> None:
+    write_operation_log(
+        None,
+        module="system",
+        action="unknown_error_code",
+        status="failed",
+        trigger="api",
+        target_type="error_code",
+        target_id=str(code or "")[:64],
+        summary=f"遇到未登记错误码 {code}",
+        detail={"code": code, "rid": rid, "message": message},
+    )
+
+
+from app.core.exception_handlers import register_unknown_error_logger as _register_unknown_error_logger  # noqa: E402
+
+_register_unknown_error_logger(_log_unknown_error_code)

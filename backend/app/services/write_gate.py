@@ -251,3 +251,8 @@ def run_in_write_gate(
                 stack.pop()
             elif gate_meta in stack:
                 stack.remove(gate_meta)
+
+
+from app.core.http import register_io_guard as _register_io_guard  # noqa: E402
+
+_register_io_guard(warn_if_io_in_write_gate)

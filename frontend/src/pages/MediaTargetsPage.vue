@@ -6,11 +6,18 @@ import { Activity, Database, FileSearch, RefreshCw } from 'lucide-vue-next'
 import LibraryHealthSection from '@/components/business/mediaTargets/LibraryHealthSection.vue'
 import MediaTargetsSection from '@/components/business/mediaTargets/MediaTargetsSection.vue'
 import StrmScrapeSection from '@/components/business/scrape/StrmScrapeSection.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
 type MediaTab = 'scrape' | 'health' | 'targets'
+
+const MEDIA_RAIL_ITEMS: SettingsSubRailItem[] = [
+  { key: 'scrape', label: 'NFO 刮削', description: '扫描本地 STRM 补全 NFO 与海报', icon: FileSearch },
+  { key: 'health', label: '库健康周报', description: '缺集、孤立与异常巡检周报', icon: Activity },
+  { key: 'targets', label: '媒体库目标', description: 'Emby / Plex / 飞牛连接配置', icon: Database },
+]
 
 const route = useRoute()
 const router = useRouter()
@@ -51,46 +58,22 @@ const refreshKey = ref(0)
           刷新
         </Button>
       </template>
-
-      <template #tabs>
-        <div class="mp-tabs">
-          <button
-            type="button"
-            class="mp-tab"
-            :class="{ 'mp-tab--active': activeTab === 'scrape' }"
-            @click="selectTab('scrape')"
-          >
-            <FileSearch class="h-4 w-4" />
-            <span>NFO 刮削</span>
-          </button>
-          <button
-            type="button"
-            class="mp-tab"
-            :class="{ 'mp-tab--active': activeTab === 'health' }"
-            @click="selectTab('health')"
-          >
-            <Activity class="h-4 w-4" />
-            <span>库健康周报</span>
-          </button>
-          <button
-            type="button"
-            class="mp-tab"
-            :class="{ 'mp-tab--active': activeTab === 'targets' }"
-            @click="selectTab('targets')"
-          >
-            <Database class="h-4 w-4" />
-            <span>媒体库目标</span>
-          </button>
-        </div>
-      </template>
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
-          <StrmScrapeSection v-if="activeTab === 'scrape'" :key="`scrape-${refreshKey}`" />
-          <LibraryHealthSection v-else-if="activeTab === 'health'" :key="`health-${refreshKey}`" />
-          <MediaTargetsSection v-else :key="`targets-${refreshKey}`" />
+          <SettingsSubRail
+            :items="MEDIA_RAIL_ITEMS"
+            :model-value="activeTab"
+            :top-divider="false"
+            aria-label="媒体库与刮削补全导航"
+            @update:model-value="selectTab($event as MediaTab)"
+          >
+            <StrmScrapeSection v-if="activeTab === 'scrape'" :key="`scrape-${refreshKey}`" />
+            <LibraryHealthSection v-else-if="activeTab === 'health'" :key="`health-${refreshKey}`" />
+            <MediaTargetsSection v-else :key="`targets-${refreshKey}`" />
+          </SettingsSubRail>
         </PageFrame>
       </div>
     </div>

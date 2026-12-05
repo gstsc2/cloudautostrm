@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Save, Play, Pause, XCircle, RefreshCw, Zap, ListChecks, Database, HardDrive, BookOpen } from 'lucide-vue-next'
 import Dl302CasTaskDialog from '../Dl302CasTaskDialog.vue'
+import Dl302CasAutoCard from './Dl302CasAutoCard.vue'
 import { useDl302Context } from './useDl302State'
 
 const {
@@ -78,6 +79,9 @@ const {
           「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：通过单遍流式计算 MD5 / SHA1 / SHA256 / 115 pre_sha1 / 天翼 slice_md5（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute</code> 复用哈希缓存），向其余启用网盘零流量探测秒传并写入 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 多源清单（供 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 多源自动故障转移播放）。
         </div>
       </div>
+
+      <!-- v2.45.0: CAS 自动化增量任务（模式 A 入库防抖 + 模式 B 夜间补漏 + 4 道防风控护栏） -->
+      <Dl302CasAutoCard />
 
       <!-- CAS settings -->
       <SettingCard title="CAS 设置" description="CAS 秒传数据生成的全局参数" :icon="Database">

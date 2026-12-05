@@ -10,6 +10,7 @@ import PlaybackTelemetryTab from '@/components/business/playback/PlaybackTelemet
 import Dl302RoutingPanel from './dl302/Dl302RoutingPanel.vue'
 import Dl302QuarkPanel from './dl302/Dl302QuarkPanel.vue'
 import Dl302CasPanel from './dl302/Dl302CasPanel.vue'
+import Dl302WebDavPanel from './dl302/Dl302WebDavPanel.vue'
 import Dl302ReverseProxyPanel from './dl302/Dl302ReverseProxyPanel.vue'
 import Dl302StrmOpsPanel from './dl302/Dl302StrmOpsPanel.vue'
 import { DL302_CTX_KEY, useDl302State, type Dl302Mode } from './dl302/useDl302State'
@@ -43,7 +44,8 @@ const {
 const POLICY_SUB_DESCRIPTIONS: Record<string, string> = {
   routes: '8 大网盘直链路由与负载均衡',
   quark: '夸克全场景转码与防限速策略',
-  cas: 'CAS 秒传索引与对账维护',
+  webdav: '只读媒体库 /dav/ 与多子账号 302 直连',
+  cas: 'CAS 秒传索引、自动化与对账维护',
   proxy: '8097 播放器透明反代引擎',
 }
 
@@ -198,7 +200,10 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
           <Dl302QuarkPanel />
         </div>
 
-        <!-- ================= CAS 管理（含弹窗） ================= -->
+        <!-- ================= 内置只读 WebDAV（/dav/ 外网直连） ================= -->
+        <Dl302WebDavPanel v-if="props.mode === 'policy' && policySubTab === 'webdav'" />
+
+        <!-- ================= CAS 管理（含弹窗与自动化任务） ================= -->
         <Dl302CasPanel />
 
         <!-- ================= 反代设置 ================= -->

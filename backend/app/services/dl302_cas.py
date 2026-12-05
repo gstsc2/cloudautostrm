@@ -58,6 +58,9 @@ def _extract_account_media_base_paths(account: DriveAccount) -> list[str]:
     return paths
 
 
+extract_account_media_base_paths = _extract_account_media_base_paths
+
+
 def _is_within_any_base(path: str, base_paths: list[str]) -> bool:
     if not base_paths:
         return False

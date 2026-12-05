@@ -27,20 +27,26 @@ def _has_table_and_cols(bind, table: str, cols: tuple[str, ...]) -> bool:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    prep = bind.dialect.identifier_preparer
 
     # 1. 显式清理所有已知 SET NULL 外键（保留历史记录，仅将悬空外键置空，含 audit_logs.actor_user_id -> users.id）
     set_null_checks: tuple[tuple[str, str, str, str], ...] = (
         ("audit_logs", "actor_user_id", "users", "id"),
         ("monitor_organize_overrides", "file_record_id", "monitor_file_records", "id"),
         ("task_savepath_snapshots", "last_execution_id", "task_executions", "id"),
+        ("task_savepath_snapshots", "task_execution_id", "task_executions", "id"),
         ("task_savepath_snapshots", "drive_account_id", "drive_accounts", "id"),
     )
     for child, fk_col, parent, ref_col in set_null_checks:
         if _has_table_and_cols(bind, child, (fk_col,)) and _has_table_and_cols(bind, parent, (ref_col,)):
+            q_child = prep.quote(child)
+            q_fk_col = prep.quote(fk_col)
+            q_parent = prep.quote(parent)
+            q_ref_col = prep.quote(ref_col)
             bind.execute(
                 sa.text(
-                    f"UPDATE {child} SET {fk_col} = NULL "
-                    f"WHERE {fk_col} IS NOT NULL AND {fk_col} NOT IN (SELECT {ref_col} FROM {parent})"
+                    f"UPDATE {q_child} SET {q_fk_col} = NULL "
+                    f"WHERE {q_fk_col} IS NOT NULL AND {q_fk_col} NOT IN (SELECT {q_ref_col} FROM {q_parent})"
                 )
             )
 
@@ -60,10 +66,14 @@ def upgrade() -> None:
     )
     for child, fk_col, parent, ref_col in extra_cascade_checks:
         if _has_table_and_cols(bind, child, (fk_col,)) and _has_table_and_cols(bind, parent, (ref_col,)):
+            q_child = prep.quote(child)
+            q_fk_col = prep.quote(fk_col)
+            q_parent = prep.quote(parent)
+            q_ref_col = prep.quote(ref_col)
             bind.execute(
                 sa.text(
-                    f"DELETE FROM {child} "
-                    f"WHERE {fk_col} IS NOT NULL AND {fk_col} NOT IN (SELECT {ref_col} FROM {parent})"
+                    f"DELETE FROM {q_child} "
+                    f"WHERE {q_fk_col} IS NOT NULL AND {q_fk_col} NOT IN (SELECT {q_ref_col} FROM {q_parent})"
                 )
             )
 
@@ -88,18 +98,29 @@ def upgrade() -> None:
     for _pass in range(3):
         changed = 0
         for tbl, lcol, rtbl, rcol, use_set_null in fk_plan:
+            q_tbl = prep.quote(tbl)
+            q_lcol = prep.quote(lcol)
+            q_rtbl = prep.quote(rtbl)
+            q_rcol = prep.quote(rcol)
+            # MySQL 8.0 默认 derived_merge=on 会合并单层派生表仍报 ER_UPDATE_TABLE_USED (1093)；
+            # 使用 SELECT DISTINCT 强制物化派生表，兼容 SQLite、MySQL 8.0 与 MariaDB。
+            ref_subquery = (
+                f"SELECT _fk_ref.{q_rcol} FROM (SELECT DISTINCT {q_rcol} FROM {q_rtbl}) AS _fk_ref"
+                if tbl == rtbl
+                else f"SELECT {q_rcol} FROM {q_rtbl}"
+            )
             if use_set_null:
                 res = bind.execute(
                     sa.text(
-                        f'UPDATE "{tbl}" SET "{lcol}" = NULL '
-                        f'WHERE "{lcol}" IS NOT NULL AND "{lcol}" NOT IN (SELECT "{rcol}" FROM "{rtbl}")'
+                        f"UPDATE {q_tbl} SET {q_lcol} = NULL "
+                        f"WHERE {q_lcol} IS NOT NULL AND {q_lcol} NOT IN ({ref_subquery})"
                     )
                 )
             else:
                 res = bind.execute(
                     sa.text(
-                        f'DELETE FROM "{tbl}" '
-                        f'WHERE "{lcol}" IS NOT NULL AND "{lcol}" NOT IN (SELECT "{rcol}" FROM "{rtbl}")'
+                        f"DELETE FROM {q_tbl} "
+                        f"WHERE {q_lcol} IS NOT NULL AND {q_lcol} NOT IN ({ref_subquery})"
                     )
                 )
             changed += max(0, int(res.rowcount or 0))

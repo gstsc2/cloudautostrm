@@ -221,6 +221,15 @@ class TaskSchedulerManager:
                 self.apply_daily_digest_job(_ntpl)
             except Exception as _dd_err:
                 logger.warning("加载每日订阅日报定时任务失败: %s", _dd_err)
+            # v2.45.0: CAS 自动化夜间低峰增量补漏任务（默认关闭，按 cas_automation_config 热加载）
+            try:
+                from app.services.cas_automation import load_cas_automation_config
+
+                with SessionLocal() as _cdb:
+                    _ccfg = load_cas_automation_config(_cdb)
+                self.apply_cas_auto_schedule_job(_ccfg)
+            except Exception as _ca_err:
+                logger.warning("加载 CAS 自动化定时补漏任务失败: %s", _ca_err)
         except Exception as e:
             logger.error(f"系统内建周期调度加载失败: {e}")
     def shutdown(self) -> None:
@@ -277,6 +286,28 @@ class TaskSchedulerManager:
             coalesce=True,
             misfire_grace_time=1800,
             jitter=25,
+        )
+
+    def apply_cas_auto_schedule_job(self, cfg: dict[str, Any]) -> None:
+        """v2.45.0: 热重载 CAS 自动化夜间增量补漏定时任务（默认关闭）。"""
+        if self.scheduler is None:
+            return
+        job_id = "cas_auto_reconcile"
+        if not (bool(cfg.get("enabled", False)) and bool(cfg.get("schedule_enabled", False))):
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+            return
+        hour = max(0, min(23, int(cfg.get("schedule_hour", 3) or 0)))
+        minute = max(0, min(59, int(cfg.get("schedule_minute", 30) or 0)))
+        self.scheduler.add_job(
+            run_cas_auto_reconcile_job,
+            trigger=CronTrigger(hour=str(hour), minute=str(minute), timezone="Asia/Shanghai"),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=1800,
+            jitter=45,
         )
 
     def reload(self) -> None:
@@ -1203,6 +1234,17 @@ def run_daily_subscription_digest() -> None:
         except Exception as exc:
             db.rollback()
             logger.warning("每日订阅与入库日报发送失败: %s", exc)
+
+
+def run_cas_auto_reconcile_job() -> None:
+    """v2.45.0: 夜间低峰定时增量补漏 CAS 清单任务。"""
+    try:
+        from app.services.cas_automation import run_cas_auto_reconcile
+
+        res = run_cas_auto_reconcile(trigger="schedule", force_ignore_quiet=False)
+        logger.info("CAS 自动补漏任务执行完成: %s", res.get("summary") or res)
+    except Exception as exc:
+        logger.warning("CAS 自动补漏定时任务执行失败: %s", exc)
 
 
 task_scheduler_manager = TaskSchedulerManager()

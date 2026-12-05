@@ -1,18 +1,25 @@
-"""v2.33.0: 可选纯 Python 播放器反代 302 插件（默认关闭、零开销、复用现有 `proxy_targets` 配置 UI）。
+"""v2.33.0 / v2.45.1: 可选纯 Python 播放器反代 302 插件（默认关闭、零开销、复用现有 `proxy_targets` 配置 UI）。
 
 设计原则：
 1. 默认关闭（`REVERSE_PROXY_302_ENABLED=0`），不监听额外端口、不启动后台线程、零内存/CPU 占用；
 2. 用户显式开启 `REVERSE_PROXY_302_ENABLED=1` 且在「302 设置 → 反代设置」配置 `proxy_targets` 后，
    自动在独立 asyncio 守护线程中为每个目标启动轻量 ASGI 反向代理（复用 `httpx.AsyncClient` 长连接池）；
-3. 支持内网 CIDR 直连旁路（命中内网网段时不做 302 劫持）；
-4. 对 Emby / Jellyfin 播放流接口（`/Videos/{id}/stream`、`/Items/{id}/Download`）自动读取 `.strm` 指向的
-   自研 `/dl2/`（或 `/dl/`）路径，命中真 302 驱动直接 `307` 重定向到网盘 CDN，否则透传或走流式代理。
+3. 支持内网 CIDR 直连旁路（命中内网网段时不做 302 劫持），并兼容 Lucky / Nginx / FRP 前置反代的
+   `X-Forwarded-For` / `X-Real-IP` 真实外网 IP 识别；
+4. 对外网 Emby / Jellyfin 播放自动完成两步透明 302 闭环：
+   - **PlaybackInfo 改写**（`/Items/{id}/PlaybackInfo`）：将 `.strm` 媒体的内网直连改写为走本反代
+     `/Videos/{id}/stream`（`SupportsDirectPlay=False`、`SupportsDirectStream=True`），使 `.strm` 文件
+     可继续保持内网 IP 不变；
+   - **流接口 302 劫持**（`/Videos/{id}/stream`、`/Items/{id}/Download`）：结合 `strm_path_map` 路径映射
+     读取 `.strm` 指向的自研 `/dl2/`（或 `/dl/`）路径，命中真 302 驱动直接 `307` 重定向到网盘 CDN，
+     否则透传或走流式代理。
 """
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 from pathlib import Path
@@ -21,7 +28,7 @@ import socket
 import threading
 import time
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from starlette.applications import Starlette
@@ -36,6 +43,10 @@ _EMBY_STREAM_RE = re.compile(
     r"^(?:/emby|/jellyfin)?/(?:Videos|Items)/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?|Download)$",
     re.IGNORECASE,
 )
+_EMBY_PLAYBACK_INFO_RE = re.compile(
+    r"^(?:/emby|/jellyfin)?/Items/([^/]+)/PlaybackInfo$",
+    re.IGNORECASE,
+)
 _STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 _REQ_HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -48,6 +59,7 @@ _RESP_UNCOMPRESSED_HOP_BY_HOP = _HOP_BY_HOP - frozenset({"content-length"})
 RESERVED_PORTS = frozenset({5115, 8000})
 _RESERVED_PORTS = RESERVED_PORTS
 MAX_REVERSE_PROXY_BODY_BYTES = 50 * 1024 * 1024  # 50 MiB 请求体上限，防止大 POST OOM
+MAX_PLAYBACK_INFO_REWRITE_BYTES = 10 * 1024 * 1024  # 10 MiB PlaybackInfo JSON 缓冲上限
 
 _STATE_LOCK = threading.RLock()
 _LOOP: asyncio.AbstractEventLoop | None = None
@@ -74,34 +86,171 @@ def _parse_cidrs(raw_list: list[str] | None) -> list[Any]:
     return nets
 
 
+def _parse_ip(raw_ip: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    text = str(raw_ip or "").strip()
+    if not text:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError as exc:
+        logger.debug("reverse_proxy invalid client_ip=%s: %s", raw_ip, exc)
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def is_client_intranet(client_ip: str, networks: list[Any]) -> bool:
     if not client_ip or not networks:
         return False
-    try:
-        addr = ipaddress.ip_address(client_ip.strip())
-    except ValueError as exc:
-        logger.debug("reverse_proxy invalid client_ip=%s: %s", client_ip, exc)
+    addr = _parse_ip(client_ip)
+    if addr is None:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
     return any(addr in net for net in networks)
 
 
-def extract_dl_target_from_strm_file(strm_path: str) -> tuple[str, str] | None:
-    """从本地 `.strm` 文件中提取 `(drive_key, rel_path)`，供 Emby/Jellyfin 302 劫持复用自研 `/dl2/`。"""
-    text_path = str(strm_path or "").strip()
-    if not text_path.lower().endswith(".strm"):
+def _is_local_or_private_forwarder(peer_ip: str, networks: list[Any]) -> bool:
+    """判断直连 TCP 对端是否为局域网/本机前置反代（如 Lucky / Nginx / Caddy / FRP）。"""
+    if not peer_ip:
+        return False
+    if is_client_intranet(peer_ip, networks):
+        return True
+    addr = _parse_ip(peer_ip)
+    if addr is None:
+        return False
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def resolve_proxy_client_ip(request: Request, networks: list[Any]) -> str:
+    """解析经 Lucky / Nginx / FRP 前置反代后的真实客户端 IP。
+
+    仅当直连 TCP 对端位于内网/回环网段时采信 `X-Forwarded-For` / `X-Real-IP`，
+    避免公网直连请求伪造 XFF 绕过内网判断。
+    """
+    peer = (request.client.host if request.client else "") or ""
+    if not _is_local_or_private_forwarder(peer, networks):
+        return peer
+
+    xff = str(request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        valid_hops: list[str] = []
+        for raw_hop in xff.split(","):
+            hop = raw_hop.strip()
+            if _parse_ip(hop) is not None:
+                valid_hops.append(hop)
+        if valid_hops:
+            # 从右向左取第一个非内网/非回环的真实外网客户端 IP
+            for hop in reversed(valid_hops):
+                if networks:
+                    if not is_client_intranet(hop, networks):
+                        return hop
+                else:
+                    addr = _parse_ip(hop)
+                    if addr is not None and not (addr.is_loopback or addr.is_private or addr.is_link_local):
+                        return hop
+            # 全部跃点均为内网（例如局域网设备走 Lucky 访问）时，返回最左侧客户端 IP
+            return valid_hops[0]
+
+    xri = str(request.headers.get("x-real-ip") or "").strip()
+    if xri and _parse_ip(xri) is not None:
+        return xri
+    return peer
+
+
+def _norm_posix_prefix(raw: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    if text != "/":
+        text = text.rstrip("/")
+    return text
+
+
+def parse_strm_path_map(raw: Any) -> list[tuple[str, str]]:
+    """解析 Emby/Jellyfin 容器路径 → 本容器 STRM 路径映射规则。
+
+    支持格式：
+    - 多行文本：`/media/strm => /strm`（兼容 `=>`、`->`、`=`，忽略空行与 `#` 注释）
+    - dict：`{"/media/strm": "/strm"}`
+    - list[tuple[str, str]]
+    返回按源前缀长度降序排列的映射列表（最长前缀优先）。
+    """
+    pairs: list[tuple[str, str]] = []
+    if not raw:
+        return pairs
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for entry in raw:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                items.append((entry[0], entry[1]))
+            elif isinstance(entry, str):
+                items.append((entry, ""))
+    else:
+        items = [(line, "") for line in str(raw).replace("\r\n", "\n").split("\n")]
+
+    for left, right in items:
+        if right:
+            src_raw, dst_raw = str(left), str(right)
+        else:
+            line = str(left or "").strip()
+            if not line or line.startswith("#"):
+                continue
+            sep = "=>" if "=>" in line else ("->" if "->" in line else ("=" if "=" in line else ""))
+            if not sep:
+                continue
+            src_raw, dst_raw = line.split(sep, 1)
+        src = _norm_posix_prefix(src_raw)
+        dst = _norm_posix_prefix(dst_raw)
+        if src and dst:
+            pairs.append((src, dst))
+
+    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return pairs
+
+
+def map_emby_strm_path(
+    media_path: str,
+    path_map: list[tuple[str, str]] | None = None,
+    *,
+    fallback_strm_root: str = "",
+) -> str:
+    """将 Emby/Jellyfin 报告的 `.strm` 路径转换为本容器可读取的真实文件路径。"""
+    raw = str(media_path or "").strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/")
+    for src, dst in path_map or ():
+        if norm == src:
+            return dst
+        if src == "/":
+            return f"{dst}{norm}" if dst != "/" else norm
+        if norm.startswith(f"{src}/"):
+            return f"{dst}{norm[len(src):]}"
+    if Path(raw).is_file():
+        return raw
+    fb_root = _norm_posix_prefix(fallback_strm_root)
+    if fb_root:
+        root_name = fb_root.rsplit("/", 1)[-1]
+        if root_name:
+            marker = f"/{root_name}/"
+            idx = norm.find(marker)
+            if idx >= 0:
+                candidate = f"{fb_root}{norm[idx + len(marker) - 1:]}"
+                if Path(candidate).is_file():
+                    return candidate
+    return raw
+
+
+def extract_dl_target_from_url(url_text: str) -> tuple[str, str] | None:
+    """从 `/dl2/{drive}/{path}` 或 `/dl/{drive}/{path}` URL 提取 `(drive_key, rel_path)`。"""
+    text = str(url_text or "").strip()
+    if not text:
         return None
-    p = Path(text_path)
-    if not p.is_file():
-        return None
-    try:
-        content = p.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError as exc:
-        logger.debug("reverse_proxy read strm failed path=%s err=%s", text_path, exc)
-        return None
-    first_line = content.splitlines()[0].strip() if content else ""
-    m = _STRM_DL_RE.search(first_line)
+    m = _STRM_DL_RE.search(text)
     if not m:
         return None
     drive_key = m.group(1).strip().lower()
@@ -109,6 +258,124 @@ def extract_dl_target_from_strm_file(strm_path: str) -> tuple[str, str] | None:
     if not drive_key or not rel_path:
         return None
     return drive_key, rel_path
+
+
+def extract_dl_target_from_strm_file(
+    strm_path: str,
+    *,
+    strm_path_map: Any = None,
+    fallback_strm_root: str = "",
+) -> tuple[str, str] | None:
+    """从本地 `.strm` 文件中提取 `(drive_key, rel_path)`，供 Emby/Jellyfin 302 劫持复用自研 `/dl2/`。"""
+    text_path = str(strm_path or "").strip()
+    if not text_path.lower().endswith(".strm"):
+        return None
+    mapped_path = map_emby_strm_path(
+        text_path,
+        parse_strm_path_map(strm_path_map),
+        fallback_strm_root=fallback_strm_root,
+    )
+    p = Path(mapped_path)
+    if not p.is_file():
+        return None
+    try:
+        content = p.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError as exc:
+        logger.debug("reverse_proxy read strm failed path=%s err=%s", mapped_path, exc)
+        return None
+    first_line = content.splitlines()[0].strip() if content else ""
+    return extract_dl_target_from_url(first_line)
+
+
+def extract_dl_target_from_media_path(
+    media_path: str,
+    *,
+    strm_path_map: Any = None,
+    fallback_strm_root: str = "",
+) -> tuple[str, str] | None:
+    """兼容 Emby/Jellyfin 返回 `.strm` 本地路径或已展开的 `/dl2/` 内网 URL。"""
+    text = str(media_path or "").strip()
+    if not text:
+        return None
+    if text.lower().endswith(".strm"):
+        return extract_dl_target_from_strm_file(
+            text,
+            strm_path_map=strm_path_map,
+            fallback_strm_root=fallback_strm_root,
+        )
+    return extract_dl_target_from_url(text)
+
+
+def _detect_emby_path_prefix(request_path: str) -> str:
+    low = str(request_path or "").lower()
+    if low.startswith("/emby/"):
+        return "/emby"
+    if low.startswith("/jellyfin/"):
+        return "/jellyfin"
+    return ""
+
+
+def rewrite_emby_playback_info_payload(
+    payload: Any,
+    *,
+    item_id: str,
+    request_path: str,
+    token: str = "",
+    strm_path_map: Any = None,
+    fallback_strm_root: str = "",
+) -> tuple[Any, int]:
+    """改写外网 Emby/Jellyfin `PlaybackInfo` JSON 中 `.strm` 媒体的播放路径。
+
+    将指向本服务内网 `/dl2/` 的 `MediaSources` 强制切换为走本反代 `/Videos/{id}/stream`
+    （`SupportsDirectPlay=False`、`SupportsDirectStream=True`、`Protocol="File"`、`IsRemote=False`），
+    让外网客户端不再直连 `.strm` 里的内网 IP，而是经由反代流接口无缝 307 跳转到网盘 CDN。
+    """
+    if not isinstance(payload, dict):
+        return payload, 0
+    media_sources = payload.get("MediaSources")
+    if not isinstance(media_sources, list) or not media_sources:
+        return payload, 0
+
+    path_map = parse_strm_path_map(strm_path_map)
+    path_prefix = _detect_emby_path_prefix(request_path)
+    play_session_id = str(payload.get("PlaySessionId") or "").strip()
+    rewritten = 0
+
+    for ms in media_sources:
+        if not isinstance(ms, dict):
+            continue
+        ms_path = str(ms.get("Path") or "").strip()
+        dl_target = extract_dl_target_from_media_path(
+            ms_path,
+            strm_path_map=path_map,
+            fallback_strm_root=fallback_strm_root,
+        )
+        if dl_target is None:
+            continue
+
+        _drive_key, rel_path = dl_target
+        ms_id = str(ms.get("Id") or item_id).strip() or item_id
+        ms["SupportsDirectPlay"] = False
+        ms["SupportsDirectStream"] = True
+        ms["IsRemote"] = False
+        ms["Protocol"] = "File"
+
+        # 脱敏：绝不把 `.strm` 里的内网 IP 或播放防盗链 ?token= 暴露给外网客户端
+        if ms_path.lower().startswith(("http://", "https://")):
+            ms["Path"] = f"/{rel_path.lstrip('/')}"
+
+        existing_ds_url = str(ms.get("DirectStreamUrl") or "").strip()
+        if not existing_ds_url or existing_ds_url.lower().startswith(("http://", "https://")):
+            qs_parts = ["Static=true", f"MediaSourceId={quote(ms_id, safe='')}"]
+            if play_session_id:
+                qs_parts.append(f"PlaySessionId={quote(play_session_id, safe='')}")
+            if token:
+                qs_parts.append(f"api_key={quote(token, safe='')}")
+            ms["DirectStreamUrl"] = f"{path_prefix}/Videos/{quote(str(item_id), safe='')}/stream?{'&'.join(qs_parts)}"
+
+        rewritten += 1
+
+    return payload, rewritten
 
 
 def _extract_emby_token(request: Request) -> str:
@@ -125,31 +392,76 @@ def _extract_emby_token(request: Request) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starlette:
+def _extract_query_param_ci(request: Request, name: str) -> str:
+    target = name.lower()
+    for k, v in request.query_params.multi_items():
+        if k.lower() == target and str(v or "").strip():
+            return str(v).strip()
+    return ""
+
+
+def _build_proxy_asgi_app(
+    target: dict[str, Any],
+    networks: list[Any],
+    *,
+    default_strm_root: str = "/strm",
+) -> Starlette:
     norm = normalize_proxy_target(target)
     target_url = str(norm.get("target_url") or "").strip().rstrip("/")
     target_type = str(norm.get("type") or "generic").strip().lower()
+    strm_path_map = parse_strm_path_map(norm.get("strm_path_map"))
+    rewrite_playback_info = bool(norm.get("rewrite_playback_info", True))
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0),
         follow_redirects=False,
         limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
     )
 
-    async def _try_hijack_emby_302(request: Request, item_id: str) -> Response | None:
+    async def _try_hijack_emby_302(request: Request, item_id: str, *, client_ip: str) -> Response | None:
         token = _extract_emby_token(request)
         if not token:
             return None
         try:
             info_resp = await client.get(
                 f"{target_url}/Items",
-                params={"Ids": item_id, "Fields": "Path", "api_key": token},
+                params={"Ids": item_id, "Fields": "Path,MediaSources", "api_key": token},
                 timeout=8.0,
             )
             if info_resp.status_code != 200:
                 return None
             items = (info_resp.json() or {}).get("Items") or []
-            media_path = str((items[0] or {}).get("Path") or "") if items else ""
-            dl_target = extract_dl_target_from_strm_file(media_path)
+            item_obj = (items[0] or {}) if items else {}
+            media_source_id = _extract_query_param_ci(request, "MediaSourceId")
+
+            dl_target: tuple[str, str] | None = None
+            media_sources = item_obj.get("MediaSources") or []
+            if media_source_id and isinstance(media_sources, list):
+                for ms in media_sources:
+                    if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == media_source_id:
+                        dl_target = extract_dl_target_from_media_path(
+                            str(ms.get("Path") or ""),
+                            strm_path_map=strm_path_map,
+                            fallback_strm_root=default_strm_root,
+                        )
+                        if dl_target is not None:
+                            break
+            if dl_target is None:
+                media_path = str(item_obj.get("Path") or "")
+                dl_target = extract_dl_target_from_media_path(
+                    media_path,
+                    strm_path_map=strm_path_map,
+                    fallback_strm_root=default_strm_root,
+                )
+            if dl_target is None and isinstance(media_sources, list):
+                for ms in media_sources:
+                    if isinstance(ms, dict):
+                        dl_target = extract_dl_target_from_media_path(
+                            str(ms.get("Path") or ""),
+                            strm_path_map=strm_path_map,
+                            fallback_strm_root=default_strm_root,
+                        )
+                        if dl_target is not None:
+                            break
             if dl_target is None:
                 return None
             drive_key, rel_path = dl_target
@@ -158,7 +470,6 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
 
             ua = str(request.headers.get("user-agent") or "")
             is_head = request.method.upper() == "HEAD"
-            req_client_ip = (request.client.host if request.client else "") or ""
 
             def _resolve_sync():
                 with session_scope(auto_commit=False) as db:
@@ -166,7 +477,7 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
                     eff_quality = dl2_redirect.resolve_effective_quark_quality(
                         drive_key,
                         pb_opts,
-                        client_ip=req_client_ip,
+                        client_ip=client_ip,
                         force_wan=True,
                     )
                     res = dl2_redirect.resolve_for_redirect(
@@ -210,13 +521,14 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
         return None
 
     async def _proxy_handler(request: Request) -> Response:
-        client_ip = (request.client.host if request.client else "") or ""
+        client_ip = resolve_proxy_client_ip(request, networks)
         path = request.url.path or "/"
         query = request.url.query
-        if target_type in ("emby", "jellyfin") and not is_client_intranet(client_ip, networks):
+        is_wan_emby = target_type in ("emby", "jellyfin") and not is_client_intranet(client_ip, networks)
+        if is_wan_emby:
             m = _EMBY_STREAM_RE.match(path)
             if m:
-                hijacked = await _try_hijack_emby_302(request, m.group(1))
+                hijacked = await _try_hijack_emby_302(request, m.group(1), client_ip=client_ip)
                 if hijacked is not None:
                     return hijacked
 
@@ -247,6 +559,82 @@ def _build_proxy_asgi_app(target: dict[str, Any], networks: list[Any]) -> Starle
         except Exception as exc:
             logger.warning("reverse_proxy upstream error target=%s err=%s", target_url, exc)
             return Response(content=f"Bad Gateway: {type(exc).__name__}", status_code=502)
+
+        # v2.45.1: 外网 Emby/Jellyfin PlaybackInfo JSON 改写（保持 .strm 内网地址不变也能外网 302 播放）
+        pb_match = (
+            _EMBY_PLAYBACK_INFO_RE.match(path)
+            if (is_wan_emby and rewrite_playback_info and request.method.upper() in ("GET", "POST"))
+            else None
+        )
+        if (
+            pb_match is not None
+            and up_resp.status_code == 200
+            and "json" in str(up_resp.headers.get("content-type") or "").lower()
+        ):
+            try:
+                raw_buf = bytearray()
+                too_large = False
+                async for chunk in up_resp.aiter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if len(raw_buf) + len(chunk) > MAX_PLAYBACK_INFO_REWRITE_BYTES:
+                        too_large = True
+                        break
+                    raw_buf.extend(chunk)
+                if not too_large:
+                    await up_resp.aclose()
+                    resp_headers = {
+                        k: v for k, v in up_resp.headers.items()
+                        if k.lower() not in _HOP_BY_HOP
+                    }
+                    try:
+                        parsed = json.loads(raw_buf.decode("utf-8"))
+                        new_payload, rewritten_cnt = rewrite_emby_playback_info_payload(
+                            parsed,
+                            item_id=pb_match.group(1),
+                            request_path=path,
+                            token=_extract_emby_token(request),
+                            strm_path_map=strm_path_map,
+                            fallback_strm_root=default_strm_root,
+                        )
+                        if rewritten_cnt > 0:
+                            out_bytes = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
+                            resp_headers["X-CloudAutoStrm-Proxy"] = f"playbackinfo-rewrite:{rewritten_cnt}"
+                            resp_headers["Content-Length"] = str(len(out_bytes))
+                            return Response(
+                                content=out_bytes,
+                                status_code=200,
+                                headers=resp_headers,
+                                media_type="application/json; charset=utf-8",
+                            )
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                        logger.debug("reverse_proxy playbackinfo parse skipped item=%s err=%s", pb_match.group(1), exc)
+                    resp_headers["Content-Length"] = str(len(raw_buf))
+                    return Response(content=bytes(raw_buf), status_code=200, headers=resp_headers)
+                # 罕见超大 JSON：回退流式透传（先吐已缓冲前缀再继续流读）
+                prefix_bytes = bytes(raw_buf)
+                has_ce = bool(str(up_resp.headers.get("content-encoding") or "").strip())
+                is_chunked = "chunked" in str(up_resp.headers.get("transfer-encoding") or "").lower()
+                strip_resp_headers = _HOP_BY_HOP if (has_ce or is_chunked) else _RESP_UNCOMPRESSED_HOP_BY_HOP
+                resp_headers = {
+                    k: v for k, v in up_resp.headers.items()
+                    if k.lower() not in strip_resp_headers
+                }
+
+                async def _stream_with_prefix():
+                    try:
+                        if prefix_bytes:
+                            yield prefix_bytes
+                        async for rest_chunk in up_resp.aiter_bytes(chunk_size=65536):
+                            yield rest_chunk
+                    finally:
+                        await up_resp.aclose()
+
+                return StreamingResponse(_stream_with_prefix(), status_code=up_resp.status_code, headers=resp_headers)
+            except Exception as exc:
+                await up_resp.aclose()
+                logger.warning("reverse_proxy playbackinfo read error item=%s err=%s", pb_match.group(1), exc)
+                return Response(content=f"Bad Gateway: {type(exc).__name__}", status_code=502)
 
         has_ce = bool(str(up_resp.headers.get("content-encoding") or "").strip())
         is_chunked = "chunked" in str(up_resp.headers.get("transfer-encoding") or "").lower()
@@ -362,7 +750,7 @@ def _stop_all_locked() -> None:
 
 
 def normalize_proxy_target(target: dict[str, Any]) -> dict[str, Any]:
-    """将反代目标规整为统一规范字段（target_url + listen_addr），同时向下兼容旧 url / listen_port。"""
+    """将反代目标规整为统一规范字段（target_url + listen_addr + strm_path_map + rewrite_playback_info），同时向下兼容旧 url / listen_port。"""
     if not isinstance(target, dict):
         return {}
     out = dict(target)
@@ -378,6 +766,9 @@ def normalize_proxy_target(target: dict[str, Any]) -> dict[str, Any]:
         raw_addr = f":{raw_addr}"
     out["listen_addr"] = raw_addr
     out.pop("listen_port", None)
+    out["strm_path_map"] = str(target.get("strm_path_map") or "").strip()
+    raw_rewrite = target.get("rewrite_playback_info")
+    out["rewrite_playback_info"] = True if raw_rewrite is None else bool(raw_rewrite)
     return out
 
 
@@ -435,6 +826,12 @@ def _probe_tcp_listening(host: str, port: int, *, timeout: float = 0.8) -> tuple
         return False, str(exc)
 
 
+def stop_reverse_proxy() -> None:
+    """服务退出时优雅关闭可选纯 Python 反代 302 监听服务（幂等）。"""
+    with _STATE_LOCK:
+        _stop_all_locked()
+
+
 def reload_reverse_proxy() -> dict[str, Any]:
     """按配置热重载可选纯 Python 反代 302 插件（默认关闭时零开销立即返回）。"""
     global _LOOP, _THREAD, _LAST_ERROR
@@ -457,6 +854,7 @@ def reload_reverse_proxy() -> dict[str, Any]:
 
         raw_targets = list(cfg.get("proxy_targets") or [])
         networks = _parse_cidrs(cfg.get("intranet_cidrs"))
+        default_strm_root = str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm"
         valid_targets: list[tuple[str, int, dict[str, Any]]] = []
         seen_ports: set[int] = set()
         skipped_reasons: list[str] = []
@@ -487,7 +885,7 @@ def reload_reverse_proxy() -> dict[str, Any]:
         _LOOP = loop
         servers_to_run: list[tuple[str, int, _ThreadedUvicornServer]] = []
         for bind_host, port, t in valid_targets:
-            asgi_app = _build_proxy_asgi_app(t, networks)
+            asgi_app = _build_proxy_asgi_app(t, networks, default_strm_root=default_strm_root)
             u_cfg = uvicorn.Config(
                 asgi_app,
                 host=bind_host,
@@ -505,6 +903,8 @@ def reload_reverse_proxy() -> dict[str, Any]:
                 "listen_addr": f"{'' if bind_host == '0.0.0.0' else bind_host}:{port}",
                 "type": str(t.get("type") or "generic"),
                 "target_url": str(t.get("target_url") or t.get("url") or ""),
+                "rewrite_playback_info": bool(t.get("rewrite_playback_info", True)),
+                "strm_path_map_count": len(parse_strm_path_map(t.get("strm_path_map"))),
                 "server": srv,
                 "listening": False,
                 "error": None,
@@ -622,6 +1022,8 @@ def get_reverse_proxy_status() -> dict[str, Any]:
                     "listen_addr": info.get("listen_addr", f":{info['port']}"),
                     "type": info["type"],
                     "target_url": info["target_url"],
+                    "rewrite_playback_info": bool(info.get("rewrite_playback_info", True)),
+                    "strm_path_map_count": int(info.get("strm_path_map_count") or 0),
                     "listening": is_listening,
                     "error": info.get("error"),
                 }

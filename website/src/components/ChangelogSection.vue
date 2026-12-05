@@ -6,6 +6,41 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.45.3',
+    tag: '后端并发与停机加固 · 清零 core->services 反向依赖 · telegram_bot 拆薄 · 文件管理全宽',
+    title: '剩余 6 处云盘写入口接入写协调锁 + 优雅停机与线程池懒重建 + telegram_bot/handlers.py 拆薄（4036→447行）+ 文件管理全宽收敛（零新迁移 · 吞错基线 52/54）',
+    highlights: [
+      'drive_trash/library_delete/renumber/library_migrate/sync_executor/native_cas 全面接入分阶段短写锁；dl2_reverse_proxy 与 5 个常驻线程池挂入 main.py 优雅停机；彻底清零 core -> services 反向依赖并锁死 NO_CORE_IMPORT_SERVICE=0',
+      '全仓第 1 大文件 telegram_bot/handlers.py 拆薄为 447 行核心 + 6 Mixin + 41 辅助函数；FileManagerPage 释放全宽浏览空间并收敛冗余抽屉；Dl302WebDavPanel 弹窗升级 Teleport z-[90] 并屏蔽根内部备份目录',
+    ],
+  },
+  {
+    version: 'v2.45.2',
+    tag: 'MySQL 8.0 迁移与一键迁库脚本热修复',
+    title: 'migrate-to-mysql.sh 去除旧 Go /app/dl302 报错 + 20260904/20260905 方言引用与自引用 DISTINCT 物化（零新迁移）',
+    highlights: [
+      'migrate-to-mysql.sh 收敛为 alembic upgrade head + migrate_sqlite_to_mysql.py，移除旧 Go dl302 强校验；20260904/20260905 迁移统一使用 dialect.identifier_preparer.quote 并为自引用外键启用 SELECT DISTINCT 物化',
+    ],
+  },
+  {
+    version: 'v2.45.1',
+    tag: '内置 :8097 Emby 302 反代外网改写 · Lucky 真实 IP · 外网播放三大方案手册',
+    title: '内置 :8097 Emby/Jellyfin 302 反代 PlaybackInfo 外网改写 + strm_path_map + Lucky 真实 IP 识别 + 站内外网播放保姆级教程（零新迁移）',
+    highlights: [
+      '新增外网 Items/{id}/PlaybackInfo JSON 改写与 strm_path_map 路径映射，保持内网 .strm 一字不改即可外网 Emby 302 秒播并自动脱敏内网 IP/Token；从右向左解析 XFF 识别 Lucky 真实外网 IP',
+      'DocsPage.vue 新增「外网播放三大方案保姆级教程」（内置只读 WebDAV /dav/、:8097 Emby 反代、纯 .strm 公网前缀）与 CAS 自动化参数说明',
+    ],
+  },
+  {
+    version: 'v2.45.0',
+    tag: 'CAS 自动化增量任务 · 内置只读 WebDAV /dav/ · 全站左侧轻竖栏收官',
+    title: 'CAS 自动化增量任务（4 道防风控护栏）+ 内置只读 WebDAV /dav/（8 大客户端兼容 + 子账号与 FRP 保护）+ 全站 SubRail 收官（OpenAPI 448 路由）',
+    highlights: [
+      'CAS 自动化支持入库 60s 防抖增量与夜间低峰定时补漏，内置纯零流量缓存模式/预算上限/低峰时间窗/写锁避让 4 道防风控护栏',
+      '内置只读 WebDAV（/dav/）映射 StrmRootDir 隐藏 .strm 后缀并零 API 扫库，全面兼容 Infuse/VidHub/SenPlayer 等 8 客户端，支持多子账号权限与 FRP 带宽保护',
+    ],
+  },
+  {
     version: 'v2.44.3',
     tag: 'SettingsSubRail 选中边框卡片 · 顶部分隔线与全高竖线 · 拓宽左栏 216px',
     title: '补齐 SettingsSubRail 选中边框卡片、顶部分隔线与全高右侧分隔线，并清理识别与命名中心多余跳转（零新迁移）',
@@ -626,7 +661,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.44.3）
+                更新记录（最新 v2.45.3）
               </h2>
             </div>
             <button

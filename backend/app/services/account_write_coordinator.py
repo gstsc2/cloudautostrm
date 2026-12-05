@@ -17,9 +17,7 @@ import threading
 import time
 from typing import Any, Iterator
 
-
-class AccountWriteBusyError(RuntimeError):
-    """同账号同/重叠目录写协调锁等待超时。"""
+from app.core.errors import AccountWriteBusyError
 
 
 @dataclass

@@ -30,6 +30,7 @@ import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSu
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
@@ -76,6 +77,10 @@ function resolveOfflineSub(qTab: unknown, qSub: unknown): 'tasks' | 'subs' {
 }
 
 const pageTab = ref<'drama' | 'offline'>(resolvePageTab(route.query.tab))
+const TASK_RAIL_ITEMS: SettingsSubRailItem[] = [
+  { key: 'drama', label: '追剧转存任务', description: 'TMDB 订阅、自动转存与调度管理', icon: Film },
+  { key: 'offline', label: '115 磁力与离线', description: '115 离线下载任务与磁力自动订阅', icon: Magnet },
+]
 const offlineSubTab = ref<'tasks' | 'subs'>(resolveOfflineSub(route.query.tab, route.query.sub))
 const searchQuery = ref(String(route.query.q || ''))
 watch(
@@ -613,40 +618,34 @@ async function handleCloneTask(task: TaskItem) {
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
-      <!-- Page Mode Tabs: 追剧转存 | 115 磁力离线与自动订阅 -->
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div class="mp-tabs">
-          <button type="button" class="mp-tab text-xs" :class="pageTab === 'drama' ? 'mp-tab--active' : ''" @click="pageTab = 'drama'">
-            <Film class="h-3.5 w-3.5" />
-            追剧转存任务
-          </button>
-          <button type="button" class="mp-tab text-xs" :class="pageTab === 'offline' ? 'mp-tab--active' : ''" @click="pageTab = 'offline'">
-            <Magnet class="h-3.5 w-3.5" />
-            115 磁力与离线
-          </button>
-        </div>
-
-        <div v-if="pageTab === 'offline'" class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="offlineSubTab === 'tasks' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="offlineSubTab = 'tasks'"
-          >
-            离线下载任务
-          </button>
-          <button
-            type="button"
-            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="offlineSubTab === 'subs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="offlineSubTab = 'subs'"
-          >
-            磁力订阅与广告过滤
-          </button>
-        </div>
-      </div>
-
+      <SettingsSubRail
+        :items="TASK_RAIL_ITEMS"
+        :model-value="pageTab"
+        :top-divider="false"
+        aria-label="追剧任务主导航"
+        @update:model-value="pageTab = $event as 'drama' | 'offline'"
+      >
       <template v-if="pageTab === 'offline'">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+            <button
+              type="button"
+              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="offlineSubTab === 'tasks' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="offlineSubTab = 'tasks'"
+            >
+              离线下载任务
+            </button>
+            <button
+              type="button"
+              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="offlineSubTab === 'subs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="offlineSubTab = 'subs'"
+            >
+              磁力订阅与广告过滤
+            </button>
+          </div>
+        </div>
         <OfflineTasksSection v-if="offlineSubTab === 'tasks'" />
         <MagnetSubscriptionsTab v-else :can-write="canWriteTask" />
       </template>
@@ -1086,6 +1085,7 @@ async function handleCloneTask(task: TaskItem) {
         </div>
       </div>
       </template>
+      </SettingsSubRail>
       </PageFrame>
       </div>
     </div>

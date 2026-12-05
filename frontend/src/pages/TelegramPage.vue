@@ -28,6 +28,7 @@ import {
 } from '@/api/magnetTelegram'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
@@ -87,6 +88,30 @@ const tgLogs = ref<TelegramLogItem[]>([])
 const botTestResult = ref<TelegramBotTestResult | null>(null)
 
 const failedLogCount = computed(() => tgLogs.value.filter((l) => l.status === 'failed').length)
+const telegramRailItems = computed<SettingsSubRailItem[]>(() => [
+  {
+    key: 'bot',
+    label: 'Telegram 机器人',
+    description: 'Bot 私聊搜片与群组链接捕获',
+    icon: Bot,
+    dot: botStatus.value?.enabled ? (botStatus.value?.last_error ? 'error' : botStatus.value?.healthy ? 'ok' : 'warn') : 'idle',
+  },
+  {
+    key: 'monitor',
+    label: '账号群组监控（MTProto）',
+    description: '个人号实时监听公开/私密频道',
+    icon: Users,
+    dot: monitorStatus.value?.connected ? 'ok' : monitorStatus.value?.logged_in ? 'warn' : 'idle',
+  },
+  {
+    key: 'captures',
+    label: '捕获与诊断日志',
+    description: '链接提取测试、捕获流水与日志',
+    icon: History,
+    badge: failedLogCount.value > 0 ? String(failedLogCount.value) : undefined,
+    dot: failedLogCount.value > 0 ? 'error' : undefined,
+  },
+])
 
 function formatLogAction(action: string): string {
   const map: Record<string, string> = {
@@ -422,44 +447,6 @@ onMounted(() => void loadAll())
           刷新状态
         </Button>
       </template>
-
-      <template #tabs>
-        <div class="mp-tabs flex-wrap">
-          <button
-            type="button"
-            class="mp-tab shrink-0"
-            :class="{ 'mp-tab--active': activeTab === 'bot' }"
-            @click="activeTab = 'bot'"
-          >
-            <Bot class="h-4 w-4" />
-            <span>Telegram 机器人</span>
-          </button>
-          <button
-            type="button"
-            class="mp-tab shrink-0"
-            :class="{ 'mp-tab--active': activeTab === 'monitor' }"
-            @click="activeTab = 'monitor'"
-          >
-            <Users class="h-4 w-4" />
-            <span>账号群组监控（MTProto）</span>
-          </button>
-          <button
-            type="button"
-            class="mp-tab shrink-0"
-            :class="{ 'mp-tab--active': activeTab === 'captures' }"
-            @click="activeTab = 'captures'"
-          >
-            <History class="h-4 w-4" />
-            <span>捕获与诊断日志</span>
-            <span
-              v-if="failedLogCount > 0"
-              class="ml-1 rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
-            >
-              {{ failedLogCount }}
-            </span>
-          </button>
-        </div>
-      </template>
     </PageHeader>
 
     <div v-else class="flex flex-wrap items-center justify-between gap-2">
@@ -507,6 +494,16 @@ onMounted(() => void loadAll())
     <div :class="props.embedded ? 'space-y-4' : 'flex-1 overflow-y-auto px-4 py-6 sm:px-6'">
       <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl'">
         <component :is="!props.embedded ? PageFrame : 'div'" :class="props.embedded ? 'space-y-4' : 'space-y-5'">
+          <component
+            :is="!props.embedded ? SettingsSubRail : 'div'"
+            v-bind="
+              !props.embedded
+                ? { items: telegramRailItems, modelValue: activeTab, topDivider: false, ariaLabel: 'Telegram 导航' }
+                : { class: 'space-y-4' }
+            "
+            @update:model-value="!props.embedded && (activeTab = $event as TabKey)"
+          >
+            <div class="space-y-5">
     <!-- 统一网络出口提示栏（Bot / MTProto / 通知统一复用设置 → 出站代理） -->
     <div
       class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
@@ -978,6 +975,8 @@ onMounted(() => void loadAll())
         </div>
       </div>
     </div>
+            </div>
+          </component>
         </component>
       </div>
     </div>

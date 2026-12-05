@@ -25,6 +25,7 @@ from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.soft_delete_item import SoftDeleteItem
 from app.services import operation_logs
+from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +367,20 @@ def _clean_lsdir_cache(db: Session, account_id: int, fid_list: list[str], target
         db.rollback()
 
 
+def _lock_paths_from_targets(targets: list[dict[str, Any]], *, include_soft_root: bool = False) -> list[str]:
+    paths: list[str] = []
+    for t in targets:
+        raw_p = str(t.get("path") or "").strip()
+        if raw_p:
+            norm_p = _norm_path(raw_p)
+            parent = posixpath.dirname(norm_p) or "/"
+            paths.append(parent)
+    if include_soft_root:
+        paths.append(SOFT_DELETE_ROOT)
+    deduped = list(dict.fromkeys(paths))
+    return deduped or ["/"]
+
+
 def trash_drive_files(
     db: Session,
     *,
@@ -579,71 +594,77 @@ def trash_drive_files(
         dst_paths: list[str] = []
         created_rows: list[SoftDeleteItem] = []
 
-        try:
-            for t in targets:
-                src_path = _norm_path(t.get("path") or f"/{t['name']}")
-                parent_dir = posixpath.dirname(src_path)
-                parent_leaf = posixpath.basename(parent_dir.rstrip("/")) if parent_dir and parent_dir != "/" else ""
-                if parent_leaf:
-                    dst_dir = f"{SOFT_DELETE_ROOT}/{date_str}/{parent_leaf}"
-                else:
-                    dst_dir = f"{SOFT_DELETE_ROOT}/{date_str}"
-                dst_dir_fid = _ensure_remote_dir_fid(adapter, dst_dir, dir_fid_cache)
-                existing_names = _list_dir_names(adapter, dst_dir_fid)
-                orig_name = str(t.get("name") or posixpath.basename(src_path) or t["fid"])
-                final_name = _dedup_name(orig_name, t["fid"], existing_names, is_dir=bool(t.get("is_dir")))
+        with acquire_account_write(
+            normalize_account_key(account.name),
+            paths=_lock_paths_from_targets(targets, include_soft_root=True),
+            owner="drive_trash",
+            wait_seconds=15.0,
+        ):
+            try:
+                for t in targets:
+                    src_path = _norm_path(t.get("path") or f"/{t['name']}")
+                    parent_dir = posixpath.dirname(src_path)
+                    parent_leaf = posixpath.basename(parent_dir.rstrip("/")) if parent_dir and parent_dir != "/" else ""
+                    if parent_leaf:
+                        dst_dir = f"{SOFT_DELETE_ROOT}/{date_str}/{parent_leaf}"
+                    else:
+                        dst_dir = f"{SOFT_DELETE_ROOT}/{date_str}"
+                    dst_dir_fid = _ensure_remote_dir_fid(adapter, dst_dir, dir_fid_cache)
+                    existing_names = _list_dir_names(adapter, dst_dir_fid)
+                    orig_name = str(t.get("name") or posixpath.basename(src_path) or t["fid"])
+                    final_name = _dedup_name(orig_name, t["fid"], existing_names, is_dir=bool(t.get("is_dir")))
 
-                if final_name != orig_name and hasattr(adapter, "rename"):
-                    try:
-                        adapter.rename(t["fid"], final_name)
-                    except Exception as ren_exc:
-                        logger.warning("软删除重名重命名失败 fid=%s -> %s: %s", t["fid"], final_name, ren_exc)
+                    if final_name != orig_name and hasattr(adapter, "rename"):
+                        try:
+                            adapter.rename(t["fid"], final_name)
+                        except Exception as ren_exc:
+                            logger.warning("软删除重名重命名失败 fid=%s -> %s: %s", t["fid"], final_name, ren_exc)
 
-                move_resp = adapter.move_files([t["fid"]], dst_dir_fid)
-                if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
+                    move_resp = adapter.move_files([t["fid"]], dst_dir_fid)
+                    if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
+                        raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
 
-                dst_path = f"{dst_dir}/{final_name}"
-                dst_paths.append(dst_path)
-                row = SoftDeleteItem(
-                    account_id=int(account.id),
-                    account_name=str(account.name or "")[:128],
-                    drive_type=str(account.drive_type or "")[:32],
-                    src_path=src_path[:512],
-                    dst_path=dst_path[:512],
-                    fid=str(t["fid"])[:128],
-                    size=int(t.get("size") or 0),
-                    is_dir=bool(t.get("is_dir")),
-                    deleted_at=now_utc,
-                    deleted_by=str(deleted_by or trigger)[:128],
-                    reason=str(reason or "")[:255] or None,
-                    purge_after=purge_after,
+                    dst_path = f"{dst_dir}/{final_name}"
+                    dst_paths.append(dst_path)
+                    row = SoftDeleteItem(
+                        account_id=int(account.id),
+                        account_name=str(account.name or "")[:128],
+                        drive_type=str(account.drive_type or "")[:32],
+                        src_path=src_path[:512],
+                        dst_path=dst_path[:512],
+                        fid=str(t["fid"])[:128],
+                        size=int(t.get("size") or 0),
+                        is_dir=bool(t.get("is_dir")),
+                        deleted_at=now_utc,
+                        deleted_by=str(deleted_by or trigger)[:128],
+                        reason=str(reason or "")[:255] or None,
+                        purge_after=purge_after,
+                    )
+                    db.add(row)
+                    created_rows.append(row)
+                db.flush()
+                record_ids = [int(r.id) for r in created_rows]
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                err_msg = humanize_adapter_error(exc)
+                operation_logs.write_operation_log(
+                    None,
+                    module="drive_trash",
+                    action="trash",
+                    status="failed",
+                    trigger=trigger,
+                    target_type="drive_account",
+                    target_id=str(account.id),
+                    target_name=account.name,
+                    summary=f"软删除失败（{account.name}，{len(fid_list)} 项）：{err_msg}",
+                    error_message=err_msg,
+                    detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics, "soft_deleted": False},
+                    entries=[("ERROR", "soft_delete", err_msg)],
                 )
-                db.add(row)
-                created_rows.append(row)
-            db.flush()
-            record_ids = [int(r.id) for r in created_rows]
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-            err_msg = humanize_adapter_error(exc)
-            operation_logs.write_operation_log(
-                None,
-                module="drive_trash",
-                action="trash",
-                status="failed",
-                trigger=trigger,
-                target_type="drive_account",
-                target_id=str(account.id),
-                target_name=account.name,
-                summary=f"软删除失败（{account.name}，{len(fid_list)} 项）：{err_msg}",
-                error_message=err_msg,
-                detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics, "soft_deleted": False},
-                entries=[("ERROR", "soft_delete", err_msg)],
-            )
-            raise bad_request("DRIVE_TRASH_FAILED", f"软删除移入隔离区失败：{err_msg}")
+                raise bad_request("DRIVE_TRASH_FAILED", f"软删除移入隔离区失败：{err_msg}")
 
-        _clean_lsdir_cache(db, int(account.id), fid_list, targets)
+            _clean_lsdir_cache(db, int(account.id), fid_list, targets)
         summary_text = (
             f"已软删除 {len(targets)} 项至「{account.name}」隔离区 {dst_paths[0] if len(dst_paths) == 1 else SOFT_DELETE_ROOT}"
             f"（保留 {keep_days} 天，可在回收站页签还原）：{names_preview}"
@@ -697,47 +718,53 @@ def trash_drive_files(
     is_permanent = semantics in ("permanent", "unknown")
     log_stage = "permanent_delete" if is_permanent else "recycle_delete"
 
-    try:
-        resp = adapter.delete(fid_list)
-    except Exception as exc:
-        err_msg = humanize_adapter_error(exc)
-        op_verb = "永久删除" if is_permanent else "移入回收站"
-        operation_logs.write_operation_log(
-            None,
-            module="drive_trash",
-            action="trash",
-            status="failed",
-            trigger=trigger,
-            target_type="drive_account",
-            target_id=str(account.id),
-            target_name=account.name,
-            summary=f"{op_verb}失败（{account.name}，{len(fid_list)} 项）：{err_msg}",
-            error_message=err_msg,
-            detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
-            entries=[("ERROR", log_stage, err_msg)],
-        )
-        raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
+    with acquire_account_write(
+        normalize_account_key(account.name),
+        paths=_lock_paths_from_targets(targets),
+        owner="drive_trash",
+        wait_seconds=15.0,
+    ):
+        try:
+            resp = adapter.delete(fid_list)
+        except Exception as exc:
+            err_msg = humanize_adapter_error(exc)
+            op_verb = "永久删除" if is_permanent else "移入回收站"
+            operation_logs.write_operation_log(
+                None,
+                module="drive_trash",
+                action="trash",
+                status="failed",
+                trigger=trigger,
+                target_type="drive_account",
+                target_id=str(account.id),
+                target_name=account.name,
+                summary=f"{op_verb}失败（{account.name}，{len(fid_list)} 项）：{err_msg}",
+                error_message=err_msg,
+                detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
+                entries=[("ERROR", log_stage, err_msg)],
+            )
+            raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
 
-    if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
-        err_msg = str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}")
-        op_verb = "永久删除" if is_permanent else "移入回收站"
-        operation_logs.write_operation_log(
-            None,
-            module="drive_trash",
-            action="trash",
-            status="failed",
-            trigger=trigger,
-            target_type="drive_account",
-            target_id=str(account.id),
-            target_name=account.name,
-            summary=f"{op_verb}被网盘拒绝（{account.name}）：{err_msg}",
-            error_message=err_msg,
-            detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
-            entries=[("ERROR", log_stage, err_msg)],
-        )
-        raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
+        if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
+            err_msg = str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}")
+            op_verb = "永久删除" if is_permanent else "移入回收站"
+            operation_logs.write_operation_log(
+                None,
+                module="drive_trash",
+                action="trash",
+                status="failed",
+                trigger=trigger,
+                target_type="drive_account",
+                target_id=str(account.id),
+                target_name=account.name,
+                summary=f"{op_verb}被网盘拒绝（{account.name}）：{err_msg}",
+                error_message=err_msg,
+                detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
+                entries=[("ERROR", log_stage, err_msg)],
+            )
+            raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
 
-    _clean_lsdir_cache(db, int(account.id), fid_list, targets)
+        _clean_lsdir_cache(db, int(account.id), fid_list, targets)
 
     if semantics == "permanent":
         summary_text = f"已永久删除 {len(targets)} 项（该网盘开放接口不进回收站，无法恢复）：{names_preview}"
@@ -1029,27 +1056,39 @@ def restore_drive_trash(
         restored_ids: list[str] = []
         errors: list[str] = []
         now_utc = _utcnow()
-        for r in matched_rows:
-            try:
-                src_path = _norm_path(r.src_path)
-                parent_dir = posixpath.dirname(src_path) or "/"
-                parent_fid = _ensure_remote_dir_fid(adapter, parent_dir, dir_fid_cache)
-                move_resp = adapter.move_files([r.fid], parent_fid)
-                if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
-                orig_name = posixpath.basename(src_path)
-                dst_name = posixpath.basename(_norm_path(r.dst_path))
-                if orig_name and dst_name and orig_name != dst_name and hasattr(adapter, "rename"):
-                    try:
-                        adapter.rename(r.fid, orig_name)
-                    except Exception as ren_exc:
-                        logger.warning("软删除还原重命名回原名失败 fid=%s -> %s: %s", r.fid, orig_name, ren_exc)
-                r.restored_at = now_utc
-                restored_ids.append(str(r.id))
-            except Exception as exc:
-                errors.append(f"id={r.id}: {humanize_adapter_error(exc)}")
+        restore_lock_paths = list(
+            dict.fromkeys(
+                [posixpath.dirname(_norm_path(r.src_path)) or "/" for r in matched_rows if r.src_path]
+                + [SOFT_DELETE_ROOT]
+            )
+        ) or ["/"]
+        with acquire_account_write(
+            normalize_account_key(account.name),
+            paths=restore_lock_paths,
+            owner="drive_trash",
+            wait_seconds=15.0,
+        ):
+            for r in matched_rows:
+                try:
+                    src_path = _norm_path(r.src_path)
+                    parent_dir = posixpath.dirname(src_path) or "/"
+                    parent_fid = _ensure_remote_dir_fid(adapter, parent_dir, dir_fid_cache)
+                    move_resp = adapter.move_files([r.fid], parent_fid)
+                    if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
+                        raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
+                    orig_name = posixpath.basename(src_path)
+                    dst_name = posixpath.basename(_norm_path(r.dst_path))
+                    if orig_name and dst_name and orig_name != dst_name and hasattr(adapter, "rename"):
+                        try:
+                            adapter.rename(r.fid, orig_name)
+                        except Exception as ren_exc:
+                            logger.warning("软删除还原重命名回原名失败 fid=%s -> %s: %s", r.fid, orig_name, ren_exc)
+                    r.restored_at = now_utc
+                    restored_ids.append(str(r.id))
+                except Exception as exc:
+                    errors.append(f"id={r.id}: {humanize_adapter_error(exc)}")
 
-        db.commit()
+            db.commit()
         restored_count = len(restored_ids)
         if restored_count == 0:
             msg = f"「{account.name}」软删还原失败：{'；'.join(errors[:3]) or '未知错误'}"
@@ -1150,26 +1189,32 @@ def restore_drive_trash(
                 "message": msg,
             }
 
-    try:
-        resp = adapter.recycle_restore(target_ids)
-    except NotImplementedError as exc:
-        raise bad_request("DRIVE_TRASH_RESTORE_UNSUPPORTED", str(exc))
-    except Exception as exc:
-        err_msg = humanize_adapter_error(exc)
-        operation_logs.write_operation_log(
-            None,
-            module="drive_trash",
-            action="restore",
-            status="failed",
-            trigger=trigger,
-            target_type="drive_account",
-            target_id=str(account.id),
-            target_name=account.name,
-            summary=f"从「{account.name}」回收站还原失败：{err_msg}",
-            error_message=err_msg,
-            detail={"record_ids": target_ids},
-        )
-        raise bad_request("DRIVE_TRASH_RESTORE_FAILED", f"回收站还原失败：{err_msg}")
+    with acquire_account_write(
+        normalize_account_key(account.name),
+        paths="/",
+        owner="drive_trash",
+        wait_seconds=15.0,
+    ):
+        try:
+            resp = adapter.recycle_restore(target_ids)
+        except NotImplementedError as exc:
+            raise bad_request("DRIVE_TRASH_RESTORE_UNSUPPORTED", str(exc))
+        except Exception as exc:
+            err_msg = humanize_adapter_error(exc)
+            operation_logs.write_operation_log(
+                None,
+                module="drive_trash",
+                action="restore",
+                status="failed",
+                trigger=trigger,
+                target_type="drive_account",
+                target_id=str(account.id),
+                target_name=account.name,
+                summary=f"从「{account.name}」回收站还原失败：{err_msg}",
+                error_message=err_msg,
+                detail={"record_ids": target_ids},
+            )
+            raise bad_request("DRIVE_TRASH_RESTORE_FAILED", f"回收站还原失败：{err_msg}")
 
     if isinstance(resp, dict) and (
         resp.get("code") not in (None, 0, "0")
@@ -1313,10 +1358,16 @@ def clean_drive_native_recycle(
         db.rollback()
 
     t0 = time.monotonic()
-    try:
-        resp = adapter.recycle_clean(clean_ids, password=recycle_pwd)
-    except Exception as exc:
-        raise bad_request("DRIVE_TRASH_FAILED", f"清空官方原生回收站失败：{humanize_adapter_error(exc)}")
+    with acquire_account_write(
+        normalize_account_key(account.name),
+        paths="/",
+        owner="drive_trash",
+        wait_seconds=15.0,
+    ):
+        try:
+            resp = adapter.recycle_clean(clean_ids, password=recycle_pwd)
+        except Exception as exc:
+            raise bad_request("DRIVE_TRASH_FAILED", f"清空官方原生回收站失败：{humanize_adapter_error(exc)}")
 
     if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
         raise bad_request(
@@ -1490,14 +1541,20 @@ def purge_expired_soft_delete_items(
         try:
             account, adapter = _load_account_and_adapter(db, acc_id, adapter_override=adapter_override)
             fids = [str(r.fid) for r in rows if str(r.fid or "").strip()]
-            if fids:
-                resp = adapter.delete(fids)
-                if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}"))
-            for r in rows:
-                r.purged_at = now_utc
-                purged_total += 1
-            db.commit()
+            with acquire_account_write(
+                normalize_account_key(account.name),
+                paths=[SOFT_DELETE_ROOT],
+                owner="drive_trash",
+                wait_seconds=15.0,
+            ):
+                if fids:
+                    resp = adapter.delete(fids)
+                    if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
+                        raise RuntimeError(str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}"))
+                for r in rows:
+                    r.purged_at = now_utc
+                    purged_total += 1
+                db.commit()
         except Exception as exc:
             db.rollback()
             failed_total += len(rows)
@@ -1515,7 +1572,13 @@ def purge_expired_soft_delete_items(
             if not hasattr(adapter, "recycle_clean"):
                 raise RuntimeError("适配器未实现 recycle_clean")
             if keep_days == 0:
-                resp = adapter.recycle_clean(record_ids=None, password=recycle_pwd)
+                with acquire_account_write(
+                    normalize_account_key(acc.name),
+                    paths="/",
+                    owner="drive_trash",
+                    wait_seconds=15.0,
+                ):
+                    resp = adapter.recycle_clean(record_ids=None, password=recycle_pwd)
                 if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
                     raise RuntimeError(str((resp or {}).get("message") or f"清空 {dt_label} 回收站失败"))
                 cleaned_n = (resp.get("data") or {}).get("cleaned") if isinstance(resp.get("data"), dict) else None
@@ -1547,7 +1610,13 @@ def purge_expired_soft_delete_items(
                     if len(page_items) < 100:
                         break
                 if expired_rids:
-                    resp = adapter.recycle_clean(record_ids=expired_rids, password=recycle_pwd)
+                    with acquire_account_write(
+                        normalize_account_key(acc.name),
+                        paths="/",
+                        owner="drive_trash",
+                        wait_seconds=15.0,
+                    ):
+                        resp = adapter.recycle_clean(record_ids=expired_rids, password=recycle_pwd)
                     if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
                         raise RuntimeError(str((resp or {}).get("message") or f"清理 {dt_label} 到期回收站条目失败"))
                     purged_total += len(expired_rids)

@@ -27,6 +27,7 @@ def _has_table_and_cols(bind, table: str, cols: tuple[str, ...]) -> bool:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    prep = bind.dialect.identifier_preparer
 
     # 1. SET NULL 语义外键：悬空引用置为 NULL
     set_null_checks: tuple[tuple[str, str, str, str], ...] = (
@@ -34,10 +35,14 @@ def upgrade() -> None:
     )
     for child, fk_col, parent, ref_col in set_null_checks:
         if _has_table_and_cols(bind, child, (fk_col,)) and _has_table_and_cols(bind, parent, (ref_col,)):
+            q_child = prep.quote(child)
+            q_fk_col = prep.quote(fk_col)
+            q_parent = prep.quote(parent)
+            q_ref_col = prep.quote(ref_col)
             bind.execute(
                 sa.text(
-                    f"UPDATE {child} SET {fk_col} = NULL "
-                    f"WHERE {fk_col} IS NOT NULL AND {fk_col} NOT IN (SELECT {ref_col} FROM {parent})"
+                    f"UPDATE {q_child} SET {q_fk_col} = NULL "
+                    f"WHERE {q_fk_col} IS NOT NULL AND {q_fk_col} NOT IN (SELECT {q_ref_col} FROM {q_parent})"
                 )
             )
 
@@ -68,10 +73,14 @@ def upgrade() -> None:
     )
     for child, fk_col, parent, ref_col in cascade_checks:
         if _has_table_and_cols(bind, child, (fk_col,)) and _has_table_and_cols(bind, parent, (ref_col,)):
+            q_child = prep.quote(child)
+            q_fk_col = prep.quote(fk_col)
+            q_parent = prep.quote(parent)
+            q_ref_col = prep.quote(ref_col)
             bind.execute(
                 sa.text(
-                    f"DELETE FROM {child} "
-                    f"WHERE {fk_col} IS NOT NULL AND {fk_col} NOT IN (SELECT {ref_col} FROM {parent})"
+                    f"DELETE FROM {q_child} "
+                    f"WHERE {q_fk_col} IS NOT NULL AND {q_fk_col} NOT IN (SELECT {q_ref_col} FROM {q_parent})"
                 )
             )
 

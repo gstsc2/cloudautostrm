@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
@@ -67,6 +67,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import { SettingCard } from '@/components/ui/setting-card'
 import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
 import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
@@ -100,12 +101,12 @@ const schedulerSubTab = ref<SchedulerSubTab>('calendar')
 const probesSubTab = ref<ProbesSubTab>('health')
 const backupSubTab = ref<BackupSubTab>('snapshots')
 
-const TABS: Array<{ key: OpsTab; label: string; icon: Component }> = [
-  { key: 'logs', label: '日志中心', icon: ScrollText },
-  { key: 'playback', label: '播放记录', icon: PlayCircle },
-  { key: 'scheduler', label: '调度管理', icon: CalendarClock },
-  { key: 'probes', label: '探针与诊断', icon: Activity },
-  { key: 'backup', label: '维护与备份', icon: Archive },
+const TABS: SettingsSubRailItem[] = [
+  { key: 'logs', label: '日志中心', description: '模块运行日志与系统审计日志', icon: ScrollText },
+  { key: 'playback', label: '播放记录', description: '播放质量与 302 会话遥测分析', icon: PlayCircle },
+  { key: 'scheduler', label: '调度管理', description: '全局定时任务日历与冲突视图', icon: CalendarClock },
+  { key: 'probes', label: '探针与诊断', description: '系统健康探针与诊断包导出', icon: Activity },
+  { key: 'backup', label: '维护与备份', description: '缓存维护、数据备份与快照', icon: Archive },
 ]
 
 // ---------------- Tab 1: Operation Logs ----------------
@@ -766,26 +767,17 @@ onBeforeUnmount(() => {
       title="运维与日志中心"
       subtitle="统一汇集运行日志、播放记录、调度日历、健康探针与诊断包、缓存维护、备份快照与审计日志。"
       :icon="ScrollText"
-    >
-      <template #tabs>
-        <div class="mp-tabs flex-wrap">
-          <button
-            v-for="tab in TABS"
-            :key="tab.key"
-            type="button"
-            class="mp-tab shrink-0"
-            :class="activeTab === tab.key ? 'mp-tab--active' : ''"
-            @click="switchTab(tab.key)"
-          >
-            <component :is="tab.icon" class="h-3.5 w-3.5" />
-            <span>{{ tab.label }}</span>
-          </button>
-        </div>
-      </template>
-    </PageHeader>
+    />
 
     <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6">
       <PageFrame>
+      <SettingsSubRail
+        :items="TABS"
+        :model-value="activeTab"
+        :top-divider="false"
+        aria-label="运维与日志导航"
+        @update:model-value="switchTab($event as OpsTab)"
+      >
       <div class="space-y-6">
       <!-- ================= Tab: 播放记录与质量分析（原「播放与 302 → 播放分析」归位） ================= -->
       <div v-if="activeTab === 'playback'">
@@ -1564,6 +1556,7 @@ onBeforeUnmount(() => {
         </template>
       </div>
       </div>
+      </SettingsSubRail>
       </PageFrame>
     </div>
   </div>

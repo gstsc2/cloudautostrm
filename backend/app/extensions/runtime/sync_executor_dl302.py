@@ -29,6 +29,11 @@ from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.thirdparty.dl302_grpc_client import is_grpc_error, is_transient_grpc_error
 from app.models.sync_task_lock import SyncTaskLock
+from app.services.account_write_coordinator import (
+    acquire_account_write,
+    mark_account_write_epoch,
+    normalize_account_key,
+)
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.notifications.sync_notify import send_sync_execution_notification
 from app.services.sync_tasks import (
@@ -699,10 +704,11 @@ class Dl302SyncExecutor:
             # 否则 ORM 实例属性被 expire 后在 session 外读取 config_json/drive_type 必抛 DetachedInstanceError。
             src_row = library_migrate._snapshot_account(library_migrate._account(rdb, source.account_name))
             src_adapter, _ = resolve_write_adapter(rdb, source.account_name)
-            dst_adapter, _ = resolve_write_adapter(rdb, target.account_name)
+            dst_adapter, resolved_dst_name = resolve_write_adapter(rdb, target.account_name)
 
         src_root = library_migrate._clean(source.path)
         dst_root = library_migrate._clean(target.path)
+        dst_account_key = normalize_account_key(resolved_dst_name or target.account_name)
         files, total_bytes = library_migrate._collect(src_adapter, src_root)
         if only_paths:
             filtered = []
@@ -772,23 +778,32 @@ class Dl302SyncExecutor:
 
             _push_native_event(rel, "running", size, 0, "开始同步")
             try:
-                parent_fid = library_migrate._ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
-                if not overwrite:
-                    existing = library_migrate._list_entries(dst_adapter, dst_dir)
-                    if any(
-                        (not e["is_dir"])
-                        and e["name"] == file_name
-                        and (not size or e["size"] == size or (apply_wash and abs(int(e["size"]) - size) <= 64))
-                        for e in existing
-                    ):
-                        stats["done_files"] = int(stats.get("done_files", 0)) + 1
-                        stats["skipped_files"] = int(stats.get("skipped_files", 0)) + 1
-                        done_bytes_base += size
-                        stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
-                        item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="skipped", size=size, done_bytes=size, message="已存在跳过"))
-                        _push_native_event(rel, "skipped", size, size, "已存在跳过")
-                        persist_execution_state(stats_payload=stats)
-                        continue
+                already_exists = False
+                with acquire_account_write(
+                    dst_account_key,
+                    paths=[dst_dir],
+                    owner="sync_task",
+                    wait_seconds=120.0,
+                ):
+                    parent_fid = library_migrate._ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
+                    if not overwrite:
+                        existing = library_migrate._list_entries(dst_adapter, dst_dir)
+                        if any(
+                            (not e["is_dir"])
+                            and e["name"] == file_name
+                            and (not size or e["size"] == size or (apply_wash and abs(int(e["size"]) - size) <= 64))
+                            for e in existing
+                        ):
+                            already_exists = True
+                if already_exists:
+                    stats["done_files"] = int(stats.get("done_files", 0)) + 1
+                    stats["skipped_files"] = int(stats.get("skipped_files", 0)) + 1
+                    done_bytes_base += size
+                    stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
+                    item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="skipped", size=size, done_bytes=size, message="已存在跳过"))
+                    _push_native_event(rel, "skipped", size, size, "已存在跳过")
+                    persist_execution_state(stats_payload=stats)
+                    continue
 
                 def _on_upload_progress(uploaded: int, _expected: int, _rel: str = rel, _sz: int = size) -> None:
                     if cancel_checker.is_cancelled():
@@ -917,6 +932,7 @@ class Dl302SyncExecutor:
                     finally:
                         resp.close()
 
+                mark_account_write_epoch(dst_account_key, paths=[dst_dir])
                 ok_msg_parts = ["ok"]
                 if file_name != orig_file_name:
                     ok_msg_parts.append(f"假后缀:{file_name}")
@@ -1152,6 +1168,12 @@ class Dl302SyncExecutor:
             f"{label}刷新完成: scanned_dirs={int(getattr(stats, 'scanned_dirs', 0) or 0)} "
             f"cached_items={int(getattr(stats, 'cached_items', 0) or 0)}"
         )
+        try:
+            from app.services.cas_automation import enqueue_cas_auto_paths
+
+            enqueue_cas_auto_paths(int(endpoint.account_id), dir_paths=[str(path)], source=f"sync.{label}")
+        except Exception as cas_exc:
+            logger.debug("跨盘同步后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", endpoint.account_id, cas_exc)
         persist_state()
 
     def _is_transient_rpc_error(self, exc: Exception) -> bool:

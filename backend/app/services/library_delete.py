@@ -42,6 +42,7 @@ from app.models.media_post import ExternalMediaTarget
 from app.models.monitor_file_record import MonitorFileRecord
 from app.services import drive_trash, operation_logs
 from app.services.account_resolver import resolve_write_adapter
+from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 from app.services.dl302_strm import load_effective_strm_config, rebuild_dl302_strm
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.media_post import refresh as media_refresh
@@ -398,36 +399,48 @@ def delete_work(
             ),
         }
 
+    is_local_account = (not account_id) and (
+        str(resolved_account or "").strip().lower() == "local"
+        or str(getattr(adapter, "drive_type", "") or "").strip().lower() == "local"
+    )
+    write_account_key = normalize_account_key(resolved_account, is_local=is_local_account)
+
     drive_result: dict[str, Any] = {}
-    try:
-        drive_result = drive_trash.trash_drive_files(
-            db,
-            account_id=account_id,
-            paths=[path],
-            dry_run=False,
-            confirm=True,
-            permanent=bool(permanent),
-            deleted_by=str(deleted_by or ""),
-            reason="library_delete",
-            trigger=str(trigger or "api"),
-            adapter_override=adapter,
-        )
-    except Exception as exc:
-        operation_logs.write_operation_log(
-            db,
-            module="library_delete",
-            action="delete_work",
-            status="failed",
-            trigger=str(trigger or "api"),
-            target_type="drive_path",
-            target_id=path,
-            target_name=work_name,
-            summary=f"删除失败：{path}",
-            detail={"account": resolved_account, "error": str(exc)[:400]},
-            error_message=str(exc)[:1000],
-        )
-        db.commit()
-        raise
+    with acquire_account_write(
+        write_account_key,
+        paths=[path],
+        owner="library_delete",
+        wait_seconds=15.0,
+    ):
+        try:
+            drive_result = drive_trash.trash_drive_files(
+                db,
+                account_id=account_id,
+                paths=[path],
+                dry_run=False,
+                confirm=True,
+                permanent=bool(permanent),
+                deleted_by=str(deleted_by or ""),
+                reason="library_delete",
+                trigger=str(trigger or "api"),
+                adapter_override=adapter,
+            )
+        except Exception as exc:
+            operation_logs.write_operation_log(
+                db,
+                module="library_delete",
+                action="delete_work",
+                status="failed",
+                trigger=str(trigger or "api"),
+                target_type="drive_path",
+                target_id=path,
+                target_name=work_name,
+                summary=f"删除失败：{path}",
+                detail={"account": resolved_account, "error": str(exc)[:400]},
+                error_message=str(exc)[:1000],
+            )
+            db.commit()
+            raise
 
     already_absent = bool(drive_result.get("already_absent")) or (
         not drive_result.get("trashed_count") and not drive_result.get("soft_deleted_count") and cache_files == 0

@@ -52,6 +52,8 @@ import {
   type NativeCasEngineInfo,
   fetchDl2Stats,
   fetchDl2Health,
+  fetchDl2ReverseProxyStatus,
+  reloadDl2ReverseProxy,
   migrateLegacyCasx,
   type Dl2StatsResult,
   type Dl2HealthResult,
@@ -76,7 +78,7 @@ import {
   taskProgressText,
 } from '@/lib/dl302'
 import { useLongJob } from '@/composables/useLongJob'
-import type { DL302Config, DL302CASTask, DL302SkippedAccount, DL302SupportedAccount, DL302SupportedDriver, DL302StrmGenerateResult, ProxyTarget } from '@/types/dl302'
+import type { DL302Config, DL302CASTask, DL302SkippedAccount, DL302SupportedAccount, DL302SupportedDriver, DL302StrmGenerateResult, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export type Dl302Mode = 'full' | 'strm' | 'policy' | 'analytics'
 
@@ -92,8 +94,8 @@ export function useDl302State(props: Dl302SectionProps) {
 
   const showQuarkCompareTable = ref(false)
 
-  type PolicySubTabKey = 'routes' | 'quark' | 'cas' | 'proxy'
-  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'cas', 'proxy']
+  type PolicySubTabKey = 'routes' | 'quark' | 'webdav' | 'cas' | 'proxy'
+  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'webdav', 'cas', 'proxy']
   const policySubTab = ref<PolicySubTabKey>('routes')
 
   const POLICY_SUB_TABS: ReadonlyArray<{
@@ -104,6 +106,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }> = [
     { key: 'routes', label: '302 路由与加速', icon: Zap },
     { key: 'quark', label: '夸克转码策略', icon: Sparkles },
+    { key: 'webdav', label: '外网 WebDAV', icon: Globe },
     { key: 'cas', label: 'CAS 秒传', icon: Database, advanced: true },
     { key: 'proxy', label: '播放器反代', icon: Server, advanced: true },
   ]
@@ -711,16 +714,45 @@ export function useDl302State(props: Dl302SectionProps) {
     { value: 'generic', label: '通用透传' },
   ] as const
   const proxyTargets = ref<(ProxyTarget & { _key: number })[]>([])
+  const reverseProxyStatus = ref<ReverseProxyStatus | null>(null)
+  const reloadingReverseProxy = ref(false)
   let proxyTargetKeySeq = 0
+
+  async function loadReverseProxyStatus() {
+    try {
+      reverseProxyStatus.value = await fetchDl2ReverseProxyStatus()
+    } catch {
+      // ignore silent status fetch failure
+    }
+  }
+
+  async function reloadReverseProxyNow() {
+    if (!canWrite.value) return
+    reloadingReverseProxy.value = true
+    try {
+      reverseProxyStatus.value = await reloadDl2ReverseProxy()
+      if (reverseProxyStatus.value?.running) {
+        toast.success('反代监听器已热重载并运行中')
+      } else {
+        toast.success(reverseProxyStatus.value?.note || '已触发反代热重载')
+      }
+    } catch (e) {
+      toast.error(extractErrorMessage(e, '热重载反代失败'))
+    } finally {
+      reloadingReverseProxy.value = false
+    }
+  }
 
   function addProxyTarget() {
     proxyTargets.value.push({
       id: '',
-      name: '',
-      type: 'generic',
+      name: 'Emby 302 反代',
+      type: 'emby',
       target_url: '',
-      listen_addr: '',
+      listen_addr: ':8097',
       path_offset: 0,
+      strm_path_map: '',
+      rewrite_playback_info: true,
       enabled: true,
       _key: ++proxyTargetKeySeq,
     })
@@ -820,7 +852,12 @@ export function useDl302State(props: Dl302SectionProps) {
     strmSummary.generated_dir_count = Number(s?.generated_dir_count || 0)
     // proxy targets
     if (Array.isArray(data.proxy_targets)) {
-      proxyTargets.value = data.proxy_targets.map((t) => ({ ...t, _key: ++proxyTargetKeySeq }))
+      proxyTargets.value = data.proxy_targets.map((t) => ({
+        ...t,
+        strm_path_map: String(t.strm_path_map || ''),
+        rewrite_playback_info: t.rewrite_playback_info !== false,
+        _key: ++proxyTargetKeySeq,
+      }))
     }
   }
 
@@ -831,6 +868,7 @@ export function useDl302State(props: Dl302SectionProps) {
       const [driverData, configData] = await Promise.all([fetchDL302SupportedDrivers(), fetchDL302Config()])
       drivers.value = driverData
       applyConfig(configData)
+      void loadReverseProxyStatus()
       if (!strmSummary.enabled && !String(route.query.sub || '').trim()) {
         selectStrmSubTab('config')
       }
@@ -1088,7 +1126,8 @@ export function useDl302State(props: Dl302SectionProps) {
         proxy_targets: targets.length > 0 ? targets as any : null,
       })
       applyConfig(data)
-      toast.success('反代设置已保存，已触发 dl302 重载')
+      await loadReverseProxyStatus()
+      toast.success('反代设置已保存并触发监听器热重载')
     } catch (e) {
       toast.error(extractErrorMessage(e, '保存失败'))
     } finally {
@@ -1595,6 +1634,10 @@ export function useDl302State(props: Dl302SectionProps) {
     generatingStrm,
     PROXY_TYPE_OPTIONS,
     proxyTargets,
+    reverseProxyStatus,
+    reloadingReverseProxy,
+    loadReverseProxyStatus,
+    reloadReverseProxyNow,
     addProxyTarget,
     removeProxyTarget,
     casSubmitting,

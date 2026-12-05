@@ -114,6 +114,8 @@ class ProxyTargetOut(BaseModel):
     target_url: str
     listen_addr: str
     path_offset: int = 0
+    strm_path_map: str = ""
+    rewrite_playback_info: bool = True
     enabled: bool = True
 
 
@@ -124,6 +126,8 @@ class ProxyTargetIn(BaseModel):
     target_url: str
     listen_addr: str
     path_offset: int = 0
+    strm_path_map: str = ""
+    rewrite_playback_info: bool = True
     enabled: bool = True
 
 

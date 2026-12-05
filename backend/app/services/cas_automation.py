@@ -1,0 +1,542 @@
+"""v2.45.0: CAS 自动化服务（默认关闭、双模式增量 + 4 道防风控护栏）。
+
+模式 A（入库事件防抖增量）：
+- 追剧转存 / 监控整理 / 跨盘同步完成后，将新增目录或文件投入按账号聚合的防抖队列（默认 60s）；
+- 仅挑选尚无本地可播放 `.cas` 清单的视频文件，复用 `native_cas.submit_native_cas_task` 增量生成，
+  并可选限定跨盘自动秒传备源目标（如天翼 189 / 移动 139）。
+
+模式 B（夜间低峰定时补漏）：
+- 接入 `task_scheduler_manager`（默认 03:30 Asia/Shanghai），按账号媒体根目录增量补齐缺失 `.cas`。
+
+4 道防风控护栏：
+1. `fast_compute_only`（默认开启）：仅命中本地 WAL 哈希缓存时秒建，不发起拉流下载；
+2. 单轮预算上限：`max_files_per_run` 与 `max_bytes_per_run_gb`，超额自动顺延至下轮；
+3. 允许流式算哈希的低峰时间窗（`quiet_window_enabled` + `quiet_window_start/end`）；
+4. 与 `account_write_coordinator` 写协调锁互斥，遇活跃写入自动跳过或延后不撞车。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import logging
+from pathlib import PurePosixPath
+import re
+import threading
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.errors import bad_request
+from app.models.drive_account import DriveAccount
+from app.services import native_cas
+from app.services.account_write_coordinator import find_overlapping_active_writes, normalize_account_key
+from app.services.dl302_cas import extract_account_media_base_paths
+from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+from app.services.system_config_store import TypedConfigStore
+
+logger = logging.getLogger(__name__)
+
+CAS_AUTOMATION_CONFIG_KEY = "cas_automation_config"
+_TIME_HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class CasAutomationConfig(BaseModel):
+    enabled: bool = False
+    event_trigger_enabled: bool = False
+    debounce_seconds: int = Field(default=60, ge=10, le=600)
+    schedule_enabled: bool = False
+    schedule_hour: int = Field(default=3, ge=0, le=23)
+    schedule_minute: int = Field(default=30, ge=0, le=59)
+    fast_compute_only: bool = True
+    max_files_per_run: int = Field(default=20, ge=1, le=500)
+    max_bytes_per_run_gb: int = Field(default=50, ge=1, le=1000)
+    quiet_window_enabled: bool = False
+    quiet_window_start: str = "01:00"
+    quiet_window_end: str = "06:30"
+    account_ids: list[int] = Field(default_factory=list)
+    target_account_ids: list[int] = Field(default_factory=list)
+
+
+_CAS_AUTO_STORE = TypedConfigStore(
+    CAS_AUTOMATION_CONFIG_KEY,
+    CasAutomationConfig,
+    description="CAS 自动化增量任务配置",
+)
+
+_STATE_LOCK = threading.RLock()
+_PENDING_EVENTS: dict[int, dict[str, Any]] = {}
+_TIMERS: dict[int, threading.Timer] = {}
+_SHUTTING_DOWN = False
+_RUNTIME_STATE: dict[str, Any] = {
+    "last_run_at": None,
+    "last_trigger": None,
+    "last_summary": "",
+    "last_submitted_tasks": [],
+    "last_deferred_files": 0,
+    "last_skipped_busy": 0,
+}
+
+
+def _now_utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_hhmm(raw: object, default: str) -> str:
+    text = str(raw or "").strip()
+    m = _TIME_HHMM_RE.match(text)
+    if not m:
+        raise bad_request("CAS_AUTO_CONFIG_INVALID", f"时间格式必须为 HH:MM（如 {default}）")
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def _parse_hhmm_minutes(hhmm: str) -> int:
+    m = _TIME_HHMM_RE.match(str(hhmm or "").strip())
+    if not m:
+        return 0
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def is_within_quiet_window(cfg: dict[str, Any], now_dt: datetime | None = None) -> bool:
+    """判断当前是否处于允许流式算哈希的低峰时间窗内（支持跨零点窗口，如 23:00~06:30）。"""
+    if not bool(cfg.get("quiet_window_enabled", False)):
+        return True
+    cur = now_dt or datetime.now(_SHANGHAI_TZ)
+    if cur.tzinfo is not None:
+        cur = cur.astimezone(_SHANGHAI_TZ)
+    cur_min = cur.hour * 60 + cur.minute
+    start_min = _parse_hhmm_minutes(str(cfg.get("quiet_window_start") or "01:00"))
+    end_min = _parse_hhmm_minutes(str(cfg.get("quiet_window_end") or "06:30"))
+    if start_min == end_min:
+        return True
+    if start_min < end_min:
+        return start_min <= cur_min < end_min
+    return cur_min >= start_min or cur_min < end_min
+
+
+def load_cas_automation_config(db: Session) -> dict[str, Any]:
+    model = _CAS_AUTO_STORE.load(db, strict=False)
+    return model.model_dump()
+
+
+def save_cas_automation_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    current = load_cas_automation_config(db)
+    merged = {**current, **(payload or {})}
+    merged["quiet_window_start"] = _normalize_hhmm(merged.get("quiet_window_start"), "01:00")
+    merged["quiet_window_end"] = _normalize_hhmm(merged.get("quiet_window_end"), "06:30")
+    merged["account_ids"] = sorted({int(x) for x in (merged.get("account_ids") or []) if int(x) > 0})
+    merged["target_account_ids"] = sorted({int(x) for x in (merged.get("target_account_ids") or []) if int(x) > 0})
+    try:
+        model = CasAutomationConfig.model_validate(merged)
+    except Exception as exc:
+        raise bad_request("CAS_AUTO_CONFIG_INVALID", f"CAS 自动化参数无效：{exc}") from exc
+    _CAS_AUTO_STORE.save(db, model, commit=True)
+    result = model.model_dump()
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        task_scheduler_manager.apply_cas_auto_schedule_job(result)
+    except Exception as exc:
+        logger.warning("热重载 CAS 定时补漏任务失败: %s", exc)
+    return result
+
+
+def _normalize_posix_path(raw: object) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    normalized = str(PurePosixPath(text))
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized.rstrip("/") or "/"
+
+
+def _select_missing_cas_files_with_budget(
+    db: Session,
+    *,
+    account_id: int,
+    base_paths: list[str],
+    cas_root_dir: str,
+    dir_paths: list[str] | None = None,
+    file_paths: list[str] | None = None,
+    max_files: int = 20,
+    max_bytes: int = 50 * 1024 * 1024 * 1024,
+) -> tuple[list[str], int, int]:
+    """筛选尚未生成可播放 `.cas` 的视频文件，并严格执行单轮文件数 + 体积预算上限。
+
+    返回 `(selected_file_paths, already_has_cas_count, deferred_by_budget_count)`。
+    """
+    candidates = native_cas.collect_target_files(
+        db,
+        account_id=int(account_id),
+        base_paths=base_paths,
+        dir_paths=dir_paths,
+        file_paths=file_paths,
+    )
+    selected: list[str] = []
+    already_done = 0
+    deferred = 0
+    accumulated_bytes = 0
+    limit_files = max(1, int(max_files or 20))
+    limit_bytes = max(1, int(max_bytes or 1))
+
+    for item in candidates:
+        fpath = str(item.get("file_path") or "").strip()
+        if not fpath:
+            continue
+        rel_path = native_cas.rel_media_path(fpath, base_paths)
+        if rel_path and native_cas.has_playable_local_cas_manifest(rel_path, cas_root_dir=cas_root_dir):
+            already_done += 1
+            continue
+        fsize = max(0, int(item.get("size") or 0))
+        if len(selected) >= limit_files:
+            deferred += 1
+            continue
+        if selected and (accumulated_bytes + fsize) > limit_bytes:
+            deferred += 1
+            continue
+        selected.append(fpath)
+        accumulated_bytes += fsize
+
+    return selected, already_done, deferred
+
+
+def run_cas_automation_for_account(
+    db: Session,
+    *,
+    account_id: int,
+    dir_paths: list[str] | None = None,
+    file_paths: list[str] | None = None,
+    trigger: str = "manual",
+    cfg: dict[str, Any] | None = None,
+    force_ignore_quiet: bool = False,
+    run_async: bool = True,
+) -> dict[str, Any]:
+    effective_cfg = dict(cfg) if cfg is not None else load_cas_automation_config(db)
+    dl_cfg = load_dl302_config(get_or_create_dl302_setting(db))
+    cas_root_dir = str(dl_cfg.get("cas_root_dir") or "").strip()
+    if not cas_root_dir:
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "reason": "cas_root_dir_missing",
+            "message": "尚未配置 CAS 文件生成目录",
+        }
+
+    account = db.execute(
+        select(DriveAccount).where(DriveAccount.id == int(account_id))
+    ).scalars().first()
+    if account is None or not bool(account.enabled):
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "reason": "account_unavailable",
+        }
+
+    base_paths = extract_account_media_base_paths(account)
+    if not base_paths:
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "reason": "no_media_base_paths",
+        }
+
+    # 护栏 4：检查重叠写锁，避免与正在进行的追剧/监控整理撞车
+    scope_paths = [p for p in (dir_paths or []) if p] or base_paths
+    account_key = normalize_account_key(str(account.name or ""))
+    active_writes: list[dict[str, Any]] = []
+    for sp in scope_paths:
+        active_writes.extend(find_overlapping_active_writes(account_key, sp))
+    if active_writes:
+        logger.info(
+            "CAS 自动化跳过账号 #%s（%s）：存在 %d 个活跃写锁",
+            account_id,
+            account.name,
+            len(active_writes),
+        )
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "reason": "write_lock_busy",
+            "active_writes": len(active_writes),
+        }
+
+    # 护栏 3：静默低峰窗判断（窗口外自动切至 fast_compute_only 零拉流模式）
+    fast_only = bool(effective_cfg.get("fast_compute_only", True))
+    quiet_forced_fast = False
+    if not fast_only and not force_ignore_quiet and not is_within_quiet_window(effective_cfg):
+        fast_only = True
+        quiet_forced_fast = True
+
+    max_files = int(effective_cfg.get("max_files_per_run") or 20)
+    max_bytes = int(effective_cfg.get("max_bytes_per_run_gb") or 50) * 1024 * 1024 * 1024
+    selected_files, already_done, deferred = _select_missing_cas_files_with_budget(
+        db,
+        account_id=int(account_id),
+        base_paths=base_paths,
+        cas_root_dir=cas_root_dir,
+        dir_paths=dir_paths,
+        file_paths=file_paths,
+        max_files=max_files,
+        max_bytes=max_bytes,
+    )
+    if not selected_files:
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "reason": "all_up_to_date",
+            "already_has_cas": already_done,
+            "deferred": deferred,
+        }
+
+    target_ids = [
+        int(x) for x in (effective_cfg.get("target_account_ids") or [])
+        if int(x) > 0 and int(x) != int(account_id)
+    ] or None
+
+    task = native_cas.submit_native_cas_task(
+        db,
+        account=account,
+        base_paths=base_paths,
+        cas_root_dir=cas_root_dir,
+        fast_compute=True,
+        fast_compute_only=fast_only,
+        target_account_ids=target_ids,
+        file_paths=selected_files,
+        run_async=run_async,
+    )
+    return {
+        "account_id": int(account_id),
+        "account_name": str(account.name or ""),
+        "submitted": True,
+        "task_id": str(task.get("task_id") or ""),
+        "selected_files": len(selected_files),
+        "already_has_cas": already_done,
+        "deferred": deferred,
+        "fast_compute_only": fast_only,
+        "quiet_forced_fast": quiet_forced_fast,
+        "trigger": trigger,
+    }
+
+
+def run_cas_auto_reconcile(
+    *,
+    trigger: str = "schedule",
+    force_ignore_quiet: bool = False,
+    account_id: int | None = None,
+    run_async: bool = True,
+) -> dict[str, Any]:
+    """模式 B（夜间低峰定时补漏）与手动「立即执行一次」统一入口。"""
+    from app.db.session import SessionLocal
+    from app.services import operation_logs
+    from app.services.task_heartbeat import start_task
+
+    with SessionLocal() as db:
+        cfg = load_cas_automation_config(db)
+        if trigger == "schedule" and (not cfg.get("enabled") or not cfg.get("schedule_enabled")):
+            return {"ok": True, "skipped": True, "reason": "disabled", "results": []}
+
+        if account_id is not None:
+            target_account_ids = [int(account_id)]
+        else:
+            configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
+            if configured_ids:
+                target_account_ids = configured_ids
+            else:
+                rows = db.execute(
+                    select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.id.asc())
+                ).scalars().all()
+                target_account_ids = [int(acc.id) for acc in rows if extract_account_media_base_paths(acc)]
+
+        results: list[dict[str, Any]] = []
+        submitted_tasks: list[str] = []
+        deferred_total = 0
+        busy_total = 0
+        with start_task(
+            "cas_auto_reconcile",
+            kind="cas_auto",
+            name=f"CAS 自动化增量补漏（{len(target_account_ids)} 账号）",
+        ) as hb:
+            for idx, aid in enumerate(target_account_ids, start=1):
+                hb.beat(f"检查账号 #{aid} ({idx}/{len(target_account_ids)})")
+                res = run_cas_automation_for_account(
+                    db,
+                    account_id=aid,
+                    trigger=trigger,
+                    cfg=cfg,
+                    force_ignore_quiet=force_ignore_quiet,
+                    run_async=run_async,
+                )
+                results.append(res)
+                if res.get("submitted") and res.get("task_id"):
+                    submitted_tasks.append(str(res["task_id"]))
+                deferred_total += int(res.get("deferred") or 0)
+                if res.get("reason") == "write_lock_busy":
+                    busy_total += 1
+
+        summary = (
+            f"CAS 自动补漏完成（trigger={trigger}）：检查 {len(target_account_ids)} 账号，"
+            f"提交 {len(submitted_tasks)} 批任务，预算顺延 {deferred_total} 个，写锁避让 {busy_total} 次"
+        )
+        with _STATE_LOCK:
+            _RUNTIME_STATE["last_run_at"] = _now_utc_iso()
+            _RUNTIME_STATE["last_trigger"] = trigger
+            _RUNTIME_STATE["last_summary"] = summary
+            _RUNTIME_STATE["last_submitted_tasks"] = submitted_tasks[:20]
+            _RUNTIME_STATE["last_deferred_files"] = deferred_total
+            _RUNTIME_STATE["last_skipped_busy"] = busy_total
+
+        if submitted_tasks or trigger == "manual":
+            operation_logs.write_operation_log(
+                None,
+                module="dl302_cas",
+                action="auto_reconcile",
+                status="success",
+                trigger=trigger,
+                summary=summary,
+                detail={"results": results},
+            )
+        return {
+            "ok": True,
+            "summary": summary,
+            "submitted_tasks": submitted_tasks,
+            "deferred_files": deferred_total,
+            "skipped_busy": busy_total,
+            "results": results,
+        }
+
+
+def _flush_account_event(account_id: int) -> None:
+    from app.db.session import SessionLocal
+
+    with _STATE_LOCK:
+        _TIMERS.pop(int(account_id), None)
+        entry = _PENDING_EVENTS.pop(int(account_id), None)
+        if _SHUTTING_DOWN or not entry:
+            return
+    dir_paths = sorted(entry.get("dir_paths") or set())
+    file_paths = sorted(entry.get("file_paths") or set())
+    sources = sorted(entry.get("sources") or set())
+    try:
+        with SessionLocal() as db:
+            cfg = load_cas_automation_config(db)
+            if not cfg.get("enabled") or not cfg.get("event_trigger_enabled"):
+                return
+            configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
+            if configured_ids and int(account_id) not in configured_ids:
+                return
+            res = run_cas_automation_for_account(
+                db,
+                account_id=int(account_id),
+                dir_paths=dir_paths or None,
+                file_paths=file_paths or None,
+                trigger=f"event:{','.join(sources[:3]) or 'write'}",
+                cfg=cfg,
+                force_ignore_quiet=False,
+                run_async=True,
+            )
+            with _STATE_LOCK:
+                _RUNTIME_STATE["last_run_at"] = _now_utc_iso()
+                _RUNTIME_STATE["last_trigger"] = "event"
+                if res.get("submitted"):
+                    _RUNTIME_STATE["last_summary"] = (
+                        f"入库事件自动触发 CAS（账号 #{account_id}）：提交 {res.get('selected_files', 0)} 个文件"
+                    )
+                    _RUNTIME_STATE["last_submitted_tasks"] = [str(res.get("task_id") or "")]
+                    _RUNTIME_STATE["last_deferred_files"] = int(res.get("deferred") or 0)
+                elif res.get("reason") == "write_lock_busy":
+                    _RUNTIME_STATE["last_skipped_busy"] = int(_RUNTIME_STATE.get("last_skipped_busy") or 0) + 1
+    except Exception as exc:
+        logger.warning("CAS 入库防抖增量触发异常 account_id=%s err=%s", account_id, exc)
+
+
+def enqueue_cas_auto_paths(
+    account_id: int,
+    *,
+    dir_paths: list[str] | None = None,
+    file_paths: list[str] | None = None,
+    source: str = "event",
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """模式 A 入口：在追剧/监控整理/跨盘同步写盘完成后投入 60s 防抖聚合队列。"""
+    if _SHUTTING_DOWN or int(account_id or 0) <= 0:
+        return {"queued": False, "reason": "inactive"}
+
+    if db is not None:
+        cfg = load_cas_automation_config(db)
+    else:
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as tmp_db:
+            cfg = load_cas_automation_config(tmp_db)
+
+    if not cfg.get("enabled") or not cfg.get("event_trigger_enabled"):
+        return {"queued": False, "reason": "disabled"}
+
+    configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
+    if configured_ids and int(account_id) not in configured_ids:
+        return {"queued": False, "reason": "account_not_selected"}
+
+    norm_dirs = [p for raw in (dir_paths or []) if (p := _normalize_posix_path(raw))]
+    norm_files = [p for raw in (file_paths or []) if (p := _normalize_posix_path(raw))]
+    if not norm_dirs and not norm_files:
+        return {"queued": False, "reason": "empty_paths"}
+
+    delay = max(10, min(600, int(cfg.get("debounce_seconds") or 60)))
+    aid = int(account_id)
+    with _STATE_LOCK:
+        entry = _PENDING_EVENTS.setdefault(
+            aid,
+            {"dir_paths": set(), "file_paths": set(), "sources": set(), "enqueued_at": _now_utc_iso()},
+        )
+        entry["dir_paths"].update(norm_dirs)
+        entry["file_paths"].update(norm_files)
+        entry["sources"].add(str(source or "event"))
+        old_timer = _TIMERS.pop(aid, None)
+        if old_timer is not None:
+            old_timer.cancel()
+        timer = threading.Timer(float(delay), _flush_account_event, args=[aid])
+        timer.daemon = True
+        _TIMERS[aid] = timer
+        timer.start()
+
+    return {
+        "queued": True,
+        "account_id": aid,
+        "debounce_seconds": delay,
+        "dir_count": len(norm_dirs),
+        "file_count": len(norm_files),
+    }
+
+
+def get_cas_automation_status(db: Session) -> dict[str, Any]:
+    cfg = load_cas_automation_config(db)
+    with _STATE_LOCK:
+        pending = [
+            {
+                "account_id": aid,
+                "dir_count": len(info.get("dir_paths") or ()),
+                "file_count": len(info.get("file_paths") or ()),
+                "sources": sorted(info.get("sources") or ()),
+                "enqueued_at": info.get("enqueued_at"),
+            }
+            for aid, info in _PENDING_EVENTS.items()
+        ]
+        runtime = dict(_RUNTIME_STATE)
+    runtime["within_quiet_window"] = is_within_quiet_window(cfg)
+    runtime["pending_debounce"] = pending
+    return {"config": cfg, "runtime": runtime}
+
+
+def shutdown_cas_automation(*, wait: bool = False) -> None:
+    _ = wait
+    global _SHUTTING_DOWN
+    with _STATE_LOCK:
+        _SHUTTING_DOWN = True
+        for timer in list(_TIMERS.values()):
+            timer.cancel()
+        _TIMERS.clear()
+        _PENDING_EVENTS.clear()

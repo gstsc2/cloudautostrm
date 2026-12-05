@@ -140,6 +140,24 @@ _FORBIDDEN_DUNDER_ATTRS = frozenset({
 # 运行时防护：有界线程池 + 滑动窗口频控 + 连续失败自动熔断 + 上传频控
 _CUSTOM_EXEC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="custom-plugin")
 _GUARD_LOCK = threading.RLock()
+
+
+def _get_custom_exec_pool() -> ThreadPoolExecutor:
+    global _CUSTOM_EXEC_POOL
+    with _GUARD_LOCK:
+        if _CUSTOM_EXEC_POOL is None or getattr(_CUSTOM_EXEC_POOL, "_shutdown", False):
+            _CUSTOM_EXEC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="custom-plugin")
+        return _CUSTOM_EXEC_POOL
+
+
+def shutdown_custom_plugin_executor(*, wait: bool = False) -> None:
+    """服务退出时优雅关闭自定义插件执行线程池（幂等，关后提交自动懒重建）。"""
+    global _CUSTOM_EXEC_POOL
+    with _GUARD_LOCK:
+        pool = _CUSTOM_EXEC_POOL
+        _CUSTOM_EXEC_POOL = None  # type: ignore[assignment]
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=True)
 _CALL_TIMESTAMPS: dict[str, deque[float]] = {}
 _CONSECUTIVE_ERRORS: dict[str, int] = {}
 _CIRCUIT_OPEN_REASON: dict[str, str] = {}
@@ -331,7 +349,7 @@ def run_custom_plugin_safely(
         return False, None
 
     t0 = time.monotonic()
-    future = _CUSTOM_EXEC_POOL.submit(fn)
+    future = _get_custom_exec_pool().submit(fn)
     try:
         result = future.result(timeout=eff_timeout)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -695,7 +713,7 @@ def save_and_verify_custom_plugin(
     try:
         tmp_path.write_bytes(normalized)
         tmp_path.replace(target_path)
-        load_future = _CUSTOM_EXEC_POOL.submit(
+        load_future = _get_custom_exec_pool().submit(
             load_custom_plugin_module, kind, meta.module_name, target_path, force_reload=True
         )
         try:
@@ -808,7 +826,7 @@ def dry_run_custom_plugin(
                 "task_before_tested": task_before_tested,
             }
 
-        fut = _CUSTOM_EXEC_POOL.submit(_exec_dry_run)
+        fut = _get_custom_exec_pool().submit(_exec_dry_run)
         info = fut.result(timeout=max(2.0, min(float(timeout_sec), 30.0)))
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         summary = (

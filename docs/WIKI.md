@@ -2,7 +2,7 @@
 
 > 🌐 **官方交互式主页与可视化文档站**：[https://www.hfchfc.top/](https://www.hfchfc.top/)（备用入口：[https://hfchfc.top/](https://hfchfc.top/)）  
 > 💬 **官方 Telegram 交流群**：[https://t.me/cloudautostrm](https://t.me/cloudautostrm)  
-> 📌 **适用版本**：`v2.44.3`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260912_schema_align_bigint`）  
+> 📌 **适用版本**：`v2.45.3`（100% 纯 Python FastAPI + Vue3 + Nginx 双进程架构，SQLite / MySQL 8.0 双数据库，Alembic Head `20260912_schema_align_bigint`）  
 > 📜 **上游开源归属**：基于 `OzoO0/cloud-auto-save-x`（AGPL-3.0）归档前最后公开提交 `8e3ce1c`（2026-08-02）衍生重构，详见根目录 [`ORIGIN.md`](../ORIGIN.md) 与 [`LICENSE`](../LICENSE)。
 
 ---
@@ -246,15 +246,15 @@ TMDB（The Movie Database）驱动海报墙、影视发现与智能改名。在�
 | 源优先级 | 视频优先 vs CAS 优先 | 常规用「视频优先」；重度多盘热备切用「CAS 优先」 |
 | 生成模式 | 自动（统一 /dl/auto）vs 独立（按账号一级目录） | 同片跨号建议「自动」；多号隔离或按盘区分选「独立」 |
 | STRM 生成目录 | .strm 与 NFO/海报落地根目录（默认 /strm） | Emby / Jellyfin / 飞牛容器必须挂载同一宿主机目录 |
-| 前缀 URL | 写入 .strm 首行的播放入口前缀 | 务必填 http://<宿主机IP>:<WEB_PORT>（切勿填 127.0.0.1 或 5225） |
+| 前缀 URL | 写入 .strm 首行的播放入口前缀 | 务必填 http://<宿主机IP>:<WEB_PORT>（切勿填 127.0.0.1 或 8097 反代端口） |
 
 ### Emby / Jellyfin / 飞牛透明反代参数说明（可选插件）
 
 | 参数项 | 含义说明 | 注意事项 |
 | --- | --- | --- |
-| REVERSE_PROXY_302_ENABLED | 是否启动纯 Python 反代插件监听 5225 | v2.33 起默认 0 关闭（零开销）；需透明劫持客户端再设为 1 |
+| REVERSE_PROXY_302_ENABLED | 是否启动纯 Python 反代插件 | v2.33 起默认 0 关闭（零开销）；需透明劫持客户端再设为 1 |
 | 系统类型 / 目标地址 | 飞牛（响应改写） / Emby & Jellyfin（下载 302 拦截） / 透传 | 目标填写实际媒体服地址如 http://192.168.1.100:8096 |
-| 监听端口 / 路径偏移 | 开放给播放器直连的反代端口（默认 5225）与子路径偏移 | 仅使用透明反代连客户端时访问 5225；.strm 本身严禁填 5225 |
+| 监听端口 / 路径偏移 | 开放给播放器直连的反代端口（推荐 :8097，可自定义 1024–65535）与子路径偏移 | 仅使用透明反代连客户端时访问 :8097；.strm 本身严禁填反代端口 |
 | 内网网段（CIDR） | 每行一个 CIDR 网段，全局所有反代目标共享 | 客户端 IP 命中内网网段时直连目标服务、自动绕过 302 |
 
 ---

@@ -35,6 +35,11 @@ from app.models.media_post import ExternalMediaTarget
 from app.models.operation_log import OperationLog
 from app.services import cloud115_upload, cloud139_upload, cloud189_upload
 from app.services.account_resolver import resolve_write_adapter
+from app.services.account_write_coordinator import (
+    acquire_account_write,
+    mark_account_write_epoch,
+    normalize_account_key,
+)
 from app.services.dl302_settings import extract_dl302_cache_base_paths
 from app.services.dl302_strm import DRIVE_TYPE_ROUTE_MAP, iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
@@ -579,6 +584,8 @@ def _run_native_migrate_job(
         dst_row = _snapshot_account(_account(db, dst_account))
         dst_drive_type = str(dst_row.drive_type or "").strip()
         same_account_move = int(src_row.id) == int(dst_row.id)
+        src_account_key = normalize_account_key(src_row.name)
+        dst_account_key = normalize_account_key(dst_row.name)
         src_adapter, _ = resolve_write_adapter(db, src_account)
         dst_adapter = src_adapter if same_account_move else resolve_write_adapter(db, dst_account)[0]
         db.commit()  # 释放读事务再进入长耗时流式搬运
@@ -627,44 +634,71 @@ def _run_native_migrate_job(
             fid = str(item.get("fid") or "")
             full_src = _clean(f"{src_path}/{rel}")
             full_dst = _clean(f"{dst_path}/{rel}")
+            src_dir_item = _parent(full_src)
             dst_dir = _parent(full_dst)
             file_name = full_dst.rsplit("/", 1)[-1]
 
-            parent_fid = _ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
-            if not overwrite:
-                try:
-                    existing = _list_entries(dst_adapter, dst_dir)
-                except Exception as exc:
-                    raise RuntimeError(f"检查目标目录存在性失败（为防误覆盖已中止）dir={dst_dir}：{exc}") from exc
-                if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
-                    done_items += 1
-                    done_bytes_base += size
-                    _flush_progress(0, rel, force=True)
-                    continue
-
-            # D-37: 同盘同账号内整理直接走高速 move_files + 落地核验（零流量）
+            # D-37: 同盘同账号内整理直接走高速 move_files + 落地核验（零流量），锁 [src_dir, dst_dir]
             if same_account_move:
                 from app.services.monitor_organize import applier
 
                 if not fid:
                     raise RuntimeError(f"同盘移动缺少源文件 fid：{full_src}")
-                mv_res = dst_adapter.move_files([fid], parent_fid)
-                if isinstance(mv_res, dict) and mv_res.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(f"同盘移动失败：{mv_res.get('message') or mv_res.get('code')}")
-                verified, verify_err = applier.verify_move_landed(
-                    dst_adapter,
-                    parent_fid,
-                    moved_fid=fid,
-                    expected_name=file_name,
-                )
-                if not verified:
-                    raise RuntimeError(verify_err)
+                already_exists = False
+                with acquire_account_write(
+                    dst_account_key,
+                    paths=[src_dir_item, dst_dir],
+                    owner="library_migrate",
+                    wait_seconds=60.0,
+                ):
+                    parent_fid = _ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
+                    if not overwrite:
+                        try:
+                            existing = _list_entries(dst_adapter, dst_dir)
+                        except Exception as exc:
+                            raise RuntimeError(f"检查目标目录存在性失败（为防误覆盖已中止）dir={dst_dir}：{exc}") from exc
+                        if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
+                            already_exists = True
+                    if not already_exists:
+                        mv_res = dst_adapter.move_files([fid], parent_fid)
+                        if isinstance(mv_res, dict) and mv_res.get("code") not in (None, 0, "0"):
+                            raise RuntimeError(f"同盘移动失败：{mv_res.get('message') or mv_res.get('code')}")
+                        verified, verify_err = applier.verify_move_landed(
+                            dst_adapter,
+                            parent_fid,
+                            moved_fid=fid,
+                            expected_name=file_name,
+                        )
+                        if not verified:
+                            raise RuntimeError(verify_err)
                 done_items += 1
                 done_bytes_base += size
                 _flush_progress(0, rel, force=True)
                 continue
 
-            # v2.32.0 / v2.37.0: 若 CAS 哈希缓存已命中该文件，优先零流量尝试目标盘原生秒传；未命中再平滑降级流式直传
+            # 跨账号搬运：阶段 1 短锁目标目录执行 mkdir + 存在性核验
+            already_exists = False
+            with acquire_account_write(
+                dst_account_key,
+                paths=[dst_dir],
+                owner="library_migrate",
+                wait_seconds=60.0,
+            ):
+                parent_fid = _ensure_dst_dir_fid(dst_adapter, dst_dir, dir_fid_cache)
+                if not overwrite:
+                    try:
+                        existing = _list_entries(dst_adapter, dst_dir)
+                    except Exception as exc:
+                        raise RuntimeError(f"检查目标目录存在性失败（为防误覆盖已中止）dir={dst_dir}：{exc}") from exc
+                    if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
+                        already_exists = True
+            if already_exists:
+                done_items += 1
+                done_bytes_base += size
+                _flush_progress(0, rel, force=True)
+                continue
+
+            # v2.32.0 / v2.37.0: 若 CAS 哈希缓存已命中该文件，短锁目标目录零流量尝试秒传；未命中再不持锁流式直传
             cached_hashes = None
             rapid_done = False
             try:
@@ -672,39 +706,45 @@ def _run_native_migrate_job(
 
                 cached_hashes = native_cas.lookup_cached_hashes(int(src_row.id), full_src, fid, size)
                 if cached_hashes is not None:
-                    if dst_drive_type == "cloud189":
-                        r_res = cloud189_upload.rapid_upload_file(
-                            dst_adapter,
-                            parent_folder_id=parent_fid,
-                            file_name=file_name,
-                            file_size=cached_hashes.size or size,
-                            file_md5=cached_hashes.md5,
-                            slice_md5=cached_hashes.slice_md5,
-                            overwrite=overwrite,
-                        )
-                    elif dst_drive_type == "115" and cached_hashes.sha1:
-                        r_res = cloud115_upload.rapid_upload_file(
-                            dst_adapter,
-                            parent_folder_id=parent_fid,
-                            file_name=file_name,
-                            file_size=cached_hashes.size or size,
-                            file_sha1=cached_hashes.sha1,
-                            pre_sha1=cached_hashes.pre_sha1,
-                            sign_range_reader=lambda s, e, _fp=full_src, _fid=fid: _read_source_range(
-                                src_row, src_adapter, full_path=_fp, fid=_fid, start=s, end=e
-                            ),
-                        )
-                    elif dst_drive_type == "cloud139" and cached_hashes.sha256:
-                        r_res = cloud139_upload.rapid_upload_file(
-                            dst_adapter,
-                            parent_folder_id=parent_fid,
-                            file_name=file_name,
-                            file_size=cached_hashes.size or size,
-                            file_sha256=cached_hashes.sha256,
-                            overwrite=overwrite,
-                        )
-                    else:
-                        r_res = {"matched": False}
+                    with acquire_account_write(
+                        dst_account_key,
+                        paths=[dst_dir],
+                        owner="library_migrate",
+                        wait_seconds=60.0,
+                    ):
+                        if dst_drive_type == "cloud189":
+                            r_res = cloud189_upload.rapid_upload_file(
+                                dst_adapter,
+                                parent_folder_id=parent_fid,
+                                file_name=file_name,
+                                file_size=cached_hashes.size or size,
+                                file_md5=cached_hashes.md5,
+                                slice_md5=cached_hashes.slice_md5,
+                                overwrite=overwrite,
+                            )
+                        elif dst_drive_type == "115" and cached_hashes.sha1:
+                            r_res = cloud115_upload.rapid_upload_file(
+                                dst_adapter,
+                                parent_folder_id=parent_fid,
+                                file_name=file_name,
+                                file_size=cached_hashes.size or size,
+                                file_sha1=cached_hashes.sha1,
+                                pre_sha1=cached_hashes.pre_sha1,
+                                sign_range_reader=lambda s, e, _fp=full_src, _fid=fid: _read_source_range(
+                                    src_row, src_adapter, full_path=_fp, fid=_fid, start=s, end=e
+                                ),
+                            )
+                        elif dst_drive_type == "cloud139" and cached_hashes.sha256:
+                            r_res = cloud139_upload.rapid_upload_file(
+                                dst_adapter,
+                                parent_folder_id=parent_fid,
+                                file_name=file_name,
+                                file_size=cached_hashes.size or size,
+                                file_sha256=cached_hashes.sha256,
+                                overwrite=overwrite,
+                            )
+                        else:
+                            r_res = {"matched": False}
                     if r_res.get("matched"):
                         rapid_done = True
                         logger.info("migrate native 秒传命中，跳过流式传输 dst=%s file=%s size=%s", dst_drive_type, rel, size)
@@ -791,6 +831,8 @@ def _run_native_migrate_job(
                     finally:
                         resp.close()
 
+            if not rapid_done:
+                mark_account_write_epoch(dst_account_key, paths=[dst_dir])
             done_items += 1
             done_bytes_base += size
             _flush_progress(0, rel, force=True)
@@ -799,6 +841,10 @@ def _run_native_migrate_job(
             detail["stage"] = "cancelled"
             _update_job(db, job_id, status="cancelled", detail=detail, summary="入库搬迁已取消", finished=True)
             return
+
+        mark_account_write_epoch(dst_account_key, paths=[dst_path])
+        if same_account_move:
+            mark_account_write_epoch(src_account_key, paths=[src_path])
 
         detail.update(
             {
@@ -1155,17 +1201,27 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
         hooks["strm"] = {"ok": True, "skipped": True, "reason": "switch_strm=false"}
         hooks["emby"] = []
     if bool(detail.get("delete_src")):
+        src_acc_name = str(detail.get("src_account") or "")
+        src_del_path = str(detail.get("src_path") or "")
+        src_acc_key = normalize_account_key(src_acc_name)
         try:
-            hooks["delete_src"] = delete_work(
-                db,
-                work_path=str(detail.get("src_path") or ""),
-                account_name=str(detail.get("src_account") or ""),
-                dry_run=False,
-                permanent=False,
-                refresh_emby=False,
-                deleted_by=str(detail.get("actor") or "library_migrate"),
-                trigger="library_migrate",
-            )
+            with acquire_account_write(
+                src_acc_key,
+                paths=[src_del_path or "/"],
+                owner="library_migrate",
+                wait_seconds=60.0,
+            ):
+                hooks["delete_src"] = delete_work(
+                    db,
+                    work_path=src_del_path,
+                    account_name=src_acc_name,
+                    dry_run=False,
+                    permanent=False,
+                    refresh_emby=False,
+                    deleted_by=str(detail.get("actor") or "library_migrate"),
+                    trigger="library_migrate",
+                )
+            mark_account_write_epoch(src_acc_key, paths=[src_del_path or "/"])
         except Exception as exc:
             logger.warning("migrate 删除源失败 job=%s: %s", job_id, exc)
             hooks["delete_src"] = {"ok": False, "error": str(exc)[:200]}

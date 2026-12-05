@@ -306,16 +306,16 @@ function downloadConfig() {
       <div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div class="glass-card rounded-2xl p-5">
           <Server class="t-accent-text h-5 w-5" />
-          <h3 class="t-ink mt-3 text-sm font-bold">5115 管理与 302 端口</h3>
+          <h3 class="t-ink mt-3 text-sm font-bold">5115 主服务端口</h3>
           <p class="t-muted mt-1.5 text-xs leading-relaxed">
-            Web 管理台、REST API、以及 <code class="t-accent-text font-semibold">/dl/</code> 与 <code class="t-accent-text font-semibold">/dl2/</code> 播放入口统一走此端口（宿主可改映射为 5116）。
+            Web 管理台、REST API、以及 <code class="t-accent-text font-semibold">/dl/</code>、<code class="t-accent-text font-semibold">/dl2/</code> 播放与 <code class="t-accent-text font-semibold">/dav/</code> 只读 WebDAV 入口统一走此端口（宿主机端口冲突时可改映射如 5116:5115）。
           </p>
         </div>
         <div class="glass-card rounded-2xl p-5">
           <Cpu class="h-5 w-5 text-teal-600" />
-          <h3 class="t-ink mt-3 text-sm font-bold">5225 反代端口（可选）</h3>
+          <h3 class="t-ink mt-3 text-sm font-bold">8097 反代端口（可选 · 可自定义）</h3>
           <p class="t-muted mt-1.5 text-xs leading-relaxed">
-            仅当设置 <code class="font-semibold text-teal-600">REVERSE_PROXY_302_ENABLED=1</code> 代理 Emby/Jellyfin 劫持直链时使用，默认关闭零开销。
+            仅当设置 <code class="font-semibold text-teal-600">REVERSE_PROXY_302_ENABLED=1</code> 开启 Emby/Jellyfin 外网 302 反代（保持内网 .strm 不变）时按需映射，端口号须与「反代设置」监听端口一致；默认关闭零开销，普通 STRM / WebDAV 无需映射。
           </p>
         </div>
         <div class="glass-card rounded-2xl p-5">

@@ -4,7 +4,7 @@ import type { components, paths } from '@/types/api.gen'
 // T12: OpenAPI 生成类型锚定（dl302 核心路由与 Schema）
 export type OpenApiDL302ConfigOut = components['schemas']['DL302ConfigOut']
 export type OpenApiDL302ConfigResponse = paths['/api/dl302/config']['get']['responses'][200]['content']['application/json']
-import type { DL302CASTask, DL302CASTaskItem, DL302CASTaskListResult, DL302CasGenerateResult, DL302Config, DL302StrmGenerateResult, DL302SupportedDriver, ProxyTarget } from '@/types/dl302'
+import type { DL302CASTask, DL302CASTaskItem, DL302CASTaskListResult, DL302CasGenerateResult, DL302Config, DL302StrmGenerateResult, DL302SupportedDriver, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export async function fetchDL302SupportedDrivers() {
   const { data } = await http.get<DL302SupportedDriver[]>('/dl302/drivers')
@@ -154,6 +154,18 @@ export async function fetchDL302CasEngine() {
 
 export async function fetchDl2Stats() {
   const { data } = await http.get<Dl2StatsResult>('/dl2/stats')
+  return data
+}
+
+export async function fetchDl2ReverseProxyStatus() {
+  const { data } = await http.get<ReverseProxyStatus>('/dl2/reverse-proxy/status', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function reloadDl2ReverseProxy() {
+  const { data } = await http.post<ReverseProxyStatus>('/dl2/reverse-proxy/reload')
   return data
 }
 

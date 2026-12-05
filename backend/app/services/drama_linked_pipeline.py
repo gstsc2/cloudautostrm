@@ -201,6 +201,16 @@ def _run_pre_sync_lsdir_refresh_stage(
                 include_cas_root_dir=False,
             )
             successful.append(DramaPreRefreshContext(account_id=int(account_id), savepath=str(savepath)))
+            try:
+                from app.services.cas_automation import enqueue_cas_auto_paths
+
+                cas_dirs = [
+                    f"{str(savepath).rstrip('/')}/{str(rd).strip('/')}" if str(rd).strip("/") else str(savepath)
+                    for rd in (relative_dir_paths or [""])
+                ]
+                enqueue_cas_auto_paths(int(account_id), dir_paths=cas_dirs, source=f"{source}.drama")
+            except Exception as cas_exc:
+                logger.debug("追剧后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", account_id, cas_exc)
             log.line(
                 "OK: "
                 f"account_id={int(account_id)} savepath={savepath} "

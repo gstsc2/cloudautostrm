@@ -37,6 +37,7 @@ import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import SubreqSection from '@/components/business/settings/SubreqSection.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -46,31 +47,14 @@ import { useAuthStore } from '@/stores/auth'
 
 type TabKey = 'douban' | 'keyword' | 'rss' | 'tmdb' | 'moviepilot' | 'subreq'
 
-const TABS: { key: TabKey; label: string; icon: typeof Rss }[] = [
-  { key: 'douban', label: '豆瓣订阅', icon: Rss },
-  { key: 'keyword', label: '关键词订阅', icon: Flame },
-  { key: 'rss', label: 'RSS 订阅', icon: Rss },
-  { key: 'tmdb', label: 'TMDB 榜单', icon: BarChart3 },
-  { key: 'moviepilot', label: 'MoviePilot', icon: Rss },
-  { key: 'subreq', label: '求片与审批', icon: Inbox },
+const TABS: SettingsSubRailItem[] = [
+  { key: 'douban', label: '豆瓣订阅', description: '想看/在看/看过与公开豆列片单', icon: Rss },
+  { key: 'keyword', label: '关键词订阅', description: '按关键词匹配网盘资源自动追更', icon: Flame },
+  { key: 'rss', label: 'RSS 订阅', description: '站点 RSS 种子/磁力自动拉取', icon: Rss },
+  { key: 'tmdb', label: 'TMDB 榜单', description: '热门/高分榜单定时巡检入库', icon: BarChart3 },
+  { key: 'moviepilot', label: 'MoviePilot', description: '对接 MP 订阅联动转存', icon: Rss },
+  { key: 'subreq', label: '求片与审批', description: '用户求片提交与管理员审批流', icon: Inbox, badge: '协作' },
 ]
-
-const SUB_GROUPS: Array<{ id: string; label: string; tabs: TabKey[] }> = [
-  { id: 'auto', label: '自动追更规则', tabs: ['douban', 'keyword', 'rss', 'tmdb', 'moviepilot'] },
-  { id: 'collab', label: '求片与审批', tabs: ['subreq'] },
-]
-
-const activeSubGroupId = computed(() => SUB_GROUPS.find((g) => g.tabs.includes(activeTab.value))?.id || 'auto')
-const activeSubGroupTabs = computed(() => {
-  const grp = SUB_GROUPS.find((g) => g.id === activeSubGroupId.value) || SUB_GROUPS[0]
-  return TABS.filter((t) => grp.tabs.includes(t.key))
-})
-
-function selectSubGroup(groupId: string) {
-  const grp = SUB_GROUPS.find((g) => g.id === groupId)
-  if (!grp || grp.tabs.includes(activeTab.value)) return
-  selectTab(grp.tabs[0])
-}
 
 /** 已迁出的旧 Tab 书签自动跳转，保证旧链接零破坏 */
 const MOVED_TABS: Record<string, string> = {
@@ -431,46 +415,18 @@ onMounted(loadTab)
           </Button>
         </div>
       </template>
-
-      <template #tabs>
-        <div class="flex flex-col gap-2">
-          <div class="mp-tabs">
-            <button
-              v-for="grp in SUB_GROUPS"
-              :key="grp.id"
-              type="button"
-              class="mp-tab"
-              :class="{ 'mp-tab--active': activeSubGroupId === grp.id }"
-              @click="selectSubGroup(grp.id)"
-            >
-              <span>{{ grp.label }}</span>
-            </button>
-          </div>
-          <div v-if="activeSubGroupTabs.length > 1" class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">来源：</span>
-            <button
-              v-for="tab in activeSubGroupTabs"
-              :key="tab.key"
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
-              :class="
-                activeTab === tab.key
-                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-semibold'
-                  : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
-              "
-              @click="selectTab(tab.key)"
-            >
-              <component :is="tab.icon" class="h-3.5 w-3.5" />
-              <span>{{ tab.label }}</span>
-            </button>
-          </div>
-        </div>
-      </template>
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
+      <SettingsSubRail
+        :items="TABS"
+        :model-value="activeTab"
+        :top-divider="false"
+        aria-label="自动订阅导航"
+        @update:model-value="selectTab($event as TabKey)"
+      >
       <div class="space-y-4">
       <!-- 豆瓣订阅（支持：用户想看/在看/看过 + 公开豆列片单 + 分类榜单） -->
       <template v-if="activeTab === 'douban'">
@@ -791,6 +747,7 @@ onMounted(loadTab)
         <SubreqSection :key="`subreq-${subreqRefreshKey}`" />
       </template>
       </div>
+      </SettingsSubRail>
       </PageFrame>
       </div>
     </div>

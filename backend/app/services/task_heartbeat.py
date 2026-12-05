@@ -268,3 +268,8 @@ def clear_all_heartbeats() -> None:
         _ACTIVE.clear()
     with _WRITER_LOCK:
         _WRITER_STACK.clear()
+
+
+from app.core.exception_handlers import register_writer_holder_provider as _register_writer_holder_provider  # noqa: E402
+
+_register_writer_holder_provider(snapshot_writer_holder)

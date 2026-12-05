@@ -998,3 +998,88 @@ def post_dl302_strm_backfill_nfo(
     )
     db.commit()
     return res
+
+
+class CasAutomationConfigIn(BaseModel):
+    enabled: bool = False
+    event_trigger_enabled: bool = False
+    debounce_seconds: int = Field(default=60, ge=10, le=600)
+    schedule_enabled: bool = False
+    schedule_hour: int = Field(default=3, ge=0, le=23)
+    schedule_minute: int = Field(default=30, ge=0, le=59)
+    fast_compute_only: bool = True
+    max_files_per_run: int = Field(default=20, ge=1, le=500)
+    max_bytes_per_run_gb: int = Field(default=50, ge=1, le=1000)
+    quiet_window_enabled: bool = False
+    quiet_window_start: str = "01:00"
+    quiet_window_end: str = "06:30"
+    account_ids: list[int] = Field(default_factory=list)
+    target_account_ids: list[int] = Field(default_factory=list)
+
+
+class CasAutomationRunIn(BaseModel):
+    account_id: int | None = None
+    force_ignore_quiet: bool = True
+
+
+@router.get("/cas/automation", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_cas_automation(db: Session = Depends(get_db)) -> dict[str, object]:
+    """v2.45.0: 查询 CAS 自动化配置与防抖队列/最近运行状态。"""
+    from app.services.cas_automation import get_cas_automation_status
+
+    return get_cas_automation_status(db)
+
+
+@router.put("/cas/automation", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def put_dl302_cas_automation(
+    request: Request,
+    payload: CasAutomationConfigIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """v2.45.0: 更新 CAS 自动化配置并热重载夜间低峰定时补漏任务。"""
+    from app.services.cas_automation import get_cas_automation_status, save_cas_automation_config
+
+    save_cas_automation_config(db, payload.model_dump())
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.cas.automation.update",
+        target_type="cas_automation",
+        target_id="global",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return get_cas_automation_status(db)
+
+
+@router.post("/cas/automation/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_cas_automation_run(
+    request: Request,
+    payload: CasAutomationRunIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """v2.45.0: 手动立即执行一次 CAS 自动化增量补漏。"""
+    from app.services.cas_automation import run_cas_auto_reconcile
+
+    body = payload or CasAutomationRunIn()
+    res = run_cas_auto_reconcile(
+        trigger="manual",
+        force_ignore_quiet=bool(body.force_ignore_quiet),
+        account_id=body.account_id,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.cas.automation.run",
+        target_type="cas_automation",
+        target_id=str(body.account_id or "all"),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok", True)),
+    )
+    db.commit()
+    return res

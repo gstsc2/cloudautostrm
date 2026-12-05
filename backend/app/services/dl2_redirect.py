@@ -471,19 +471,28 @@ class _AdapterTTLCache:
         key = int(account_id)
         ttl = max(1.0, float(ttl_seconds if ttl_seconds is not None else self._ttl_seconds))
         expires_at = time.monotonic() + ttl
+        evicted_keys: list[int] = []
         with self._lock:
             self._store[key] = (expires_at, adapter)
             self._store.move_to_end(key)
             while len(self._store) > self._maxsize:
-                self._store.popitem(last=False)
+                old_key, _ = self._store.popitem(last=False)
+                evicted_keys.append(int(old_key))
+        for old_key in evicted_keys:
+            _discard_adapter_init_lock(old_key)
 
     def pop(self, account_id: int) -> None:
+        aid = int(account_id)
         with self._lock:
-            self._store.pop(int(account_id), None)
+            self._store.pop(aid, None)
+        _discard_adapter_init_lock(aid)
 
     def clear(self) -> None:
         with self._lock:
+            keys = list(self._store.keys())
             self._store.clear()
+        for aid in keys:
+            _discard_adapter_init_lock(int(aid))
 
     def size(self) -> int:
         now = time.monotonic()
@@ -1507,8 +1516,30 @@ def _resolve_189_final_cdn_url(url: str, *, user_agent: str = "") -> tuple[str, 
     return target, hop_ms, status_code
 
 
+_ADAPTER_INIT_LOCKS_MAXSIZE = 512
 _ADAPTER_INIT_LOCKS_GUARD = threading.Lock()
 _ADAPTER_INIT_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _discard_adapter_init_lock(account_id: int) -> None:
+    aid = int(account_id)
+    with _ADAPTER_INIT_LOCKS_GUARD:
+        lock = _ADAPTER_INIT_LOCKS.get(aid)
+        if lock is not None and not lock.locked():
+            _ADAPTER_INIT_LOCKS.pop(aid, None)
+
+
+def _prune_adapter_init_locks_locked(*, keep_account_id: int | None = None) -> None:
+    if len(_ADAPTER_INIT_LOCKS) <= _ADAPTER_INIT_LOCKS_MAXSIZE:
+        return
+    for aid in list(_ADAPTER_INIT_LOCKS.keys()):
+        if len(_ADAPTER_INIT_LOCKS) <= _ADAPTER_INIT_LOCKS_MAXSIZE:
+            break
+        if keep_account_id is not None and aid == keep_account_id:
+            continue
+        lock = _ADAPTER_INIT_LOCKS.get(aid)
+        if lock is not None and not lock.locked():
+            _ADAPTER_INIT_LOCKS.pop(aid, None)
 
 
 def _get_adapter_init_lock(account_id: int) -> threading.Lock:
@@ -1518,6 +1549,8 @@ def _get_adapter_init_lock(account_id: int) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _ADAPTER_INIT_LOCKS[aid] = lock
+            if len(_ADAPTER_INIT_LOCKS) > _ADAPTER_INIT_LOCKS_MAXSIZE:
+                _prune_adapter_init_locks_locked(keep_account_id=aid)
         return lock
 
 

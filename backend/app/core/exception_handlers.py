@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Callable
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -8,10 +9,25 @@ from fastapi.responses import JSONResponse
 from starlette import status
 
 from app.core.error_catalog import lookup_error
-from app.core.errors import ApiError, DBBusyError
+from app.core.errors import AccountWriteBusyError, ApiError, DBBusyError
 
 
 logger = logging.getLogger(__name__)
+
+_unknown_error_logger: Callable[..., Any] | None = None
+_writer_holder_provider: Callable[[], dict[str, Any] | None] | None = None
+
+
+def register_unknown_error_logger(fn: Callable[..., Any] | None) -> None:
+    """注册未知错误码操作日志写入回调（由 services/operation_logs 在加载期注册，避免 core 反向依赖 services）。"""
+    global _unknown_error_logger
+    _unknown_error_logger = fn
+
+
+def register_writer_holder_provider(fn: Callable[[], dict[str, Any] | None] | None) -> None:
+    """注册 DB 写锁持有者快照回调（由 services/task_heartbeat 在加载期注册，避免 core 反向依赖 services）。"""
+    global _writer_holder_provider
+    _writer_holder_provider = fn
 
 
 def _request_rid(request: Request | None) -> str | None:
@@ -29,22 +45,12 @@ def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
     info = lookup_error(exc.code, fallback_message=exc.message)
     if info.get("unknown"):
         logger.warning("Unknown API error code=%s rid=%s msg=%s", exc.code, rid or "-", exc.message)
-        try:
-            from app.services import operation_logs
-
-            operation_logs.write_operation_log(
-                None,
-                module="system",
-                action="unknown_error_code",
-                status="failed",
-                trigger="api",
-                target_type="error_code",
-                target_id=str(exc.code or "")[:64],
-                summary=f"遇到未登记错误码 {exc.code}",
-                detail={"code": exc.code, "rid": rid, "message": exc.message},
-            )
-        except Exception as log_exc:
-            logger.debug("unknown error code oplog skipped: %s", log_exc)
+        err_logger = _unknown_error_logger
+        if err_logger is not None:
+            try:
+                err_logger(code=exc.code, rid=rid, message=exc.message)
+            except Exception as log_exc:
+                logger.debug("unknown error code oplog skipped: %s", log_exc)
     if exc.http_status >= 500 and not isinstance(exc, DBBusyError):
         logger.error("API error: %s rid=%s", exc.code, rid or "-", exc_info=True)
     headers: dict[str, str] | None = None
@@ -95,8 +101,6 @@ def validation_error_handler(request: Request, exc: RequestValidationError) -> J
 def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
     # R2-65 / R2-66 / R2-74 / R2-76 / T14: 数据库写锁冲突快速返回 503 DB_BUSY + 明确提示，并输出 rid / path / writer_holder 便于归因
     from app.db.session import is_lock_error
-    from app.services import task_heartbeat
-    from app.services.account_write_coordinator import AccountWriteBusyError
 
     rid = _request_rid(request)
     if isinstance(exc, AccountWriteBusyError):
@@ -116,7 +120,8 @@ def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
     if is_lock_error(exc):
         method = getattr(request, "method", "-") if request is not None else "-"
         path = request.url.path if request is not None and getattr(request, "url", None) else "-"
-        holder = task_heartbeat.snapshot_writer_holder()
+        provider = _writer_holder_provider
+        holder = provider() if provider is not None else None
         holder_desc = (
             f"{holder['module']}.{holder['action']} ({holder['elapsed_seconds']}s)"
             if isinstance(holder, dict)

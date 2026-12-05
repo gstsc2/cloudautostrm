@@ -98,7 +98,7 @@ def load_outbound_proxy_config(db: Session | None = None) -> dict[str, Any]:
                 return dict(_cached_config)
         return dict(DEFAULT_OUTBOUND_PROXY_CONFIG)
 
-    from app.services.system_config_store import read_config_raw
+    from app.db.config_store import read_config_raw
 
     parsed = read_config_raw(db, OUTBOUND_PROXY_CONFIG_KEY)
     raw: dict[str, Any] | None = parsed if isinstance(parsed, dict) else None
@@ -158,7 +158,7 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
     if merged["url"]:
         merged["url"] = _normalize_proxy_url(merged["url"])
 
-    from app.services.system_config_store import write_config_raw
+    from app.db.config_store import write_config_raw
 
     write_config_raw(db, OUTBOUND_PROXY_CONFIG_KEY, merged)
 

@@ -17,9 +17,11 @@ const props = withDefaults(
     items: SettingsSubRailItem[]
     modelValue: string
     ariaLabel?: string
+    topDivider?: boolean
   }>(),
   {
     ariaLabel: '子设置导航',
+    topDivider: true,
   },
 )
 
@@ -43,7 +45,10 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
 </script>
 
 <template>
-  <div class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6 lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5">
+  <div
+    class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6"
+    :class="topDivider ? 'lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5' : ''"
+  >
     <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题） -->
     <div class="flex items-center gap-2 border-b border-[hsl(var(--border)/0.8)] lg:hidden">
       <nav

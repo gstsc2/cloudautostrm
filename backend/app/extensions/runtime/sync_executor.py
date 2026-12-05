@@ -32,6 +32,11 @@ from app.models.sync_file_snapshot import SyncFileSnapshot
 from app.models.sync_task import SyncTask
 from app.models.sync_task_lock import SyncTaskLock
 from app.services import audit
+from app.services.account_write_coordinator import (
+    acquire_account_write,
+    mark_account_write_epoch,
+    normalize_account_key,
+)
 from app.services.notifications.sync_notify import send_sync_execution_notification
 from app.services.openlist_client_factory import get_openlist_client
 
@@ -488,7 +493,13 @@ class SyncExecutor:
                 try:
                     client = self._get_openlist_client()
                     log.line(f"确保目标目录存在: {_join_openlist(target.path, '')}")
-                    self._ensure_openlist_abs_dir(client, target.path, log=log)
+                    with acquire_account_write(
+                        normalize_account_key("openlist"),
+                        paths=[_join_openlist(target.path, "") or "/"],
+                        owner="sync_task",
+                        wait_seconds=120.0,
+                    ):
+                        self._ensure_openlist_abs_dir(client, target.path, log=log)
                     persist_execution_state(stats_payload=initial_stats)
                 except Exception as e:
                     log.line(f"目标目录创建失败: type=openlist path={target.path} err={str(e).strip() or type(e).__name__}")
@@ -497,7 +508,13 @@ class SyncExecutor:
                 try:
                     client = self._get_openlist_client()
                     log.line(f"确保源目录存在: {_join_openlist(source.path, '')}")
-                    self._ensure_openlist_abs_dir(client, source.path, log=log)
+                    with acquire_account_write(
+                        normalize_account_key("openlist"),
+                        paths=[_join_openlist(source.path, "") or "/"],
+                        owner="sync_task",
+                        wait_seconds=120.0,
+                    ):
+                        self._ensure_openlist_abs_dir(client, source.path, log=log)
                     persist_execution_state(stats_payload=initial_stats)
                 except Exception as e:
                     log.line(f"源目录创建失败: type=openlist path={source.path} err={str(e).strip() or type(e).__name__}")
@@ -1520,20 +1537,34 @@ class SyncExecutor:
                 batch_paths = [posixpath.normpath(posixpath.join(group["dst_dir"], str(name))) for name in batch]
                 if strategy.request_interval_seconds > 0:
                     time.sleep(strategy.request_interval_seconds)
-                self._ensure_openlist_abs_dir(client, str(group["dst_dir"]), log=log)
+                dst_dir_str = str(group["dst_dir"]) or "/"
+                openlist_key = normalize_account_key("openlist")
+                with acquire_account_write(
+                    openlist_key,
+                    paths=[dst_dir_str],
+                    owner="sync_task",
+                    wait_seconds=120.0,
+                ):
+                    self._ensure_openlist_abs_dir(client, dst_dir_str, log=log)
                 for p in batch_paths:
                     push_event("copy", "syncing", p)
                 flush_now()
                 try:
                     log.line(f"openlist fs_copy: src_dir={group['src_dir']} dst_dir={group['dst_dir']} count={len(batch)}")
-                    resp = client.fs_copy(
-                        group["src_dir"],
-                        group["dst_dir"],
-                        batch,
-                        overwrite=strategy.overwrite,
-                        skip_existing=not strategy.overwrite,
-                        merge=False,
-                    )
+                    with acquire_account_write(
+                        openlist_key,
+                        paths=[dst_dir_str],
+                        owner="sync_task",
+                        wait_seconds=120.0,
+                    ):
+                        resp = client.fs_copy(
+                            group["src_dir"],
+                            group["dst_dir"],
+                            batch,
+                            overwrite=strategy.overwrite,
+                            skip_existing=not strategy.overwrite,
+                            merge=False,
+                        )
                     tasks = []
                     data = resp.get("data") if isinstance(resp, dict) else None
                     if isinstance(data, dict):
@@ -1624,7 +1655,13 @@ class SyncExecutor:
                     for name in batch:
                         push_event("delete", "syncing", posixpath.normpath(posixpath.join(dst_dir, str(name))))
                     flush_now()
-                    client.fs_remove(dst_dir, batch)
+                    with acquire_account_write(
+                        normalize_account_key("openlist"),
+                        paths=[dst_dir or "/"],
+                        owner="sync_task",
+                        wait_seconds=120.0,
+                    ):
+                        client.fs_remove(dst_dir, batch)
                     for name in batch:
                         push_event("delete", "success", posixpath.normpath(posixpath.join(dst_dir, str(name))))
                 except Exception as e:
@@ -2047,10 +2084,12 @@ class SyncExecutor:
         if not src_path.exists() or not src_path.is_file():
             return "skipped"
         client = self._get_openlist_client()
-        self._ensure_openlist_dirs(client, openlist_base, dst_rel)
         dst_abs = _join_openlist(openlist_base, dst_rel)
         dst_dir = posixpath.dirname(dst_abs) or "/"
         dst_name = posixpath.basename(dst_abs)
+        openlist_key = normalize_account_key("openlist")
+        with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
+            self._ensure_openlist_dirs(client, openlist_base, dst_rel)
         use_tmp = bool(strategy.overwrite and dst_exists)
         tmp_abs = ""
         if use_tmp:
@@ -2075,18 +2114,21 @@ class SyncExecutor:
             else:
                 client.fs_put(upload_abs, f, content_length=int(src_path.stat().st_size))
         if use_tmp and tmp_abs:
-            try:
-                client.fs_remove(dst_dir, [dst_name])
-            except Exception as exc:
-                logger.debug("openlist remove old dst before rename skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
-            try:
-                client.fs_rename(tmp_abs, dst_name, overwrite=False)
-            except Exception:
+            with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
                 try:
-                    client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
+                    client.fs_remove(dst_dir, [dst_name])
                 except Exception as exc:
-                    logger.debug("openlist cleanup tmp after rename failed path=%s err=%s", tmp_abs, exc)
-                raise
+                    logger.debug("openlist remove old dst before rename skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
+                try:
+                    client.fs_rename(tmp_abs, dst_name, overwrite=False)
+                except Exception:
+                    try:
+                        client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
+                    except Exception as exc:
+                        logger.debug("openlist cleanup tmp after rename failed path=%s err=%s", tmp_abs, exc)
+                    raise
+        else:
+            mark_account_write_epoch(openlist_key, paths=[dst_dir])
         if strategy.request_interval_seconds > 0:
             time.sleep(strategy.request_interval_seconds)
         return "success"
@@ -2195,13 +2237,15 @@ class SyncExecutor:
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
         client = self._get_openlist_client()
+        openlist_key = normalize_account_key("openlist")
         if src_rel == dst_rel:
             src_abs = _join_openlist(src_base, src_rel)
             dst_dir = posixpath.dirname(_join_openlist(dst_base, dst_rel)) or "/"
             src_dir = posixpath.dirname(src_abs) or "/"
             name = posixpath.basename(src_abs)
-            self._ensure_openlist_abs_dir(client, dst_dir)
-            client.fs_copy(src_dir, dst_dir, [name], overwrite=strategy.overwrite, skip_existing=not strategy.overwrite, merge=False)
+            with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
+                self._ensure_openlist_abs_dir(client, dst_dir)
+                client.fs_copy(src_dir, dst_dir, [name], overwrite=strategy.overwrite, skip_existing=not strategy.overwrite, merge=False)
             return "success"
 
         root = _local_sync_root()
@@ -2211,10 +2255,11 @@ class SyncExecutor:
         try:
             src_abs = _join_openlist(src_base, src_rel)
             client.download_by_path(src_abs, dst_path=tmp_path, on_chunk=on_chunk)
-            self._ensure_openlist_dirs(client, dst_base, dst_rel)
             dst_abs = _join_openlist(dst_base, dst_rel)
             dst_dir = posixpath.dirname(dst_abs) or "/"
             dst_name = posixpath.basename(dst_abs)
+            with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
+                self._ensure_openlist_dirs(client, dst_base, dst_rel)
             use_tmp = bool(strategy.overwrite and dst_exists)
             tmp_abs = ""
             if use_tmp:
@@ -2223,18 +2268,21 @@ class SyncExecutor:
             with tmp_path.open("rb") as f:
                 client.fs_put(upload_abs, f, content_length=int(tmp_path.stat().st_size))
             if use_tmp and tmp_abs:
-                try:
-                    client.fs_remove(dst_dir, [dst_name])
-                except Exception as exc:
-                    logger.debug("openlist2openlist remove old dst skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
-                try:
-                    client.fs_rename(tmp_abs, dst_name, overwrite=False)
-                except Exception:
+                with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
                     try:
-                        client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
+                        client.fs_remove(dst_dir, [dst_name])
                     except Exception as exc:
-                        logger.debug("openlist2openlist cleanup tmp failed path=%s err=%s", tmp_abs, exc)
-                    raise
+                        logger.debug("openlist2openlist remove old dst skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
+                    try:
+                        client.fs_rename(tmp_abs, dst_name, overwrite=False)
+                    except Exception:
+                        try:
+                            client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
+                        except Exception as exc:
+                            logger.debug("openlist2openlist cleanup tmp failed path=%s err=%s", tmp_abs, exc)
+                        raise
+            else:
+                mark_account_write_epoch(openlist_key, paths=[dst_dir])
         finally:
             try:
                 if tmp_path.exists():
@@ -2250,15 +2298,28 @@ class SyncExecutor:
             abs_path = _join_openlist(dst.path, dst_rel)
             dir_path = posixpath.dirname(abs_path) or "/"
             name = posixpath.basename(abs_path)
-            client.fs_remove(dir_path, [name])
+            with acquire_account_write(
+                normalize_account_key("openlist"),
+                paths=[dir_path],
+                owner="sync_task",
+                wait_seconds=120.0,
+            ):
+                client.fs_remove(dir_path, [name])
             return "success"
         if dst.type == "local":
             root = _local_sync_root()
             base = _resolve_local_path(root, dst.path)
             p = _resolve_local_path(base, dst_rel)
-            if p.exists() and p.is_file():
-                p.unlink()
-                return "success"
+            local_dir = str(p.parent)
+            with acquire_account_write(
+                normalize_account_key(None, is_local=True),
+                paths=[local_dir],
+                owner="sync_task",
+                wait_seconds=120.0,
+            ):
+                if p.exists() and p.is_file():
+                    p.unlink()
+                    return "success"
             return "skipped"
         raise bad_request("SYNC_DELETE_UNSUPPORTED", "不支持的删除方向")
 

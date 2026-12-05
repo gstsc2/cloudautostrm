@@ -302,13 +302,18 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
         target_id = str(item.get("id") or "").strip()
         if not target_id:
             continue
+        target_type = str(item.get("type") or "generic").strip()
+        raw_rewrite = item.get("rewrite_playback_info")
+        rewrite_playback_info = True if raw_rewrite is None else bool(raw_rewrite)
         out.append({
             "id": target_id,
             "name": str(item.get("name") or "").strip(),
-            "type": str(item.get("type") or "generic").strip(),
+            "type": target_type,
             "target_url": str(item.get("target_url") or item.get("url") or "").strip(),
             "listen_addr": _normalize_proxy_listen_addr(item.get("listen_addr"), item.get("listen_port")),
             "path_offset": int(item.get("path_offset") or 0),
+            "strm_path_map": str(item.get("strm_path_map") or "").strip(),
+            "rewrite_playback_info": rewrite_playback_info,
             "enabled": bool(item.get("enabled", True)),
         })
     return out
@@ -350,6 +355,11 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             raise bad_request("DL302_PROXY_TARGET_LISTEN_ADDR_DUPLICATE", f"反代目标监听地址重复: {listen_addr}")
         seen_addrs.add(listen_addr)
         path_offset = int(item.get("path_offset") or 0)
+        strm_path_map = str(item.get("strm_path_map") or "").strip()
+        if len(strm_path_map) > 2000:
+            raise bad_request("VALIDATION_ERROR", "STRM 路径映射长度不能超过 2000 字符")
+        raw_rewrite = item.get("rewrite_playback_info")
+        rewrite_playback_info = True if raw_rewrite is None else bool(raw_rewrite)
         enabled = bool(item.get("enabled", True))
         out.append({
             "id": target_id,
@@ -358,6 +368,8 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             "target_url": target_url,
             "listen_addr": listen_addr,
             "path_offset": path_offset,
+            "strm_path_map": strm_path_map,
+            "rewrite_playback_info": rewrite_playback_info,
             "enabled": enabled,
         })
     return json.dumps(out, ensure_ascii=False)

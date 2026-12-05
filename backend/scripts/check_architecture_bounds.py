@@ -30,7 +30,7 @@ from typing import Iterable
 DEFAULT_APP_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app"
 DEFAULT_BASELINE_PATH = pathlib.Path(__file__).resolve().parent / "architecture_baseline.json"
 
-HARD_ZERO_RULES = ("NO_EAGER_GRPC_IMPORT",)
+HARD_ZERO_RULES = ("NO_EAGER_GRPC_IMPORT", "NO_CORE_IMPORT_SERVICE")
 RATCHET_RULES = ("NO_SERVICE_IMPORT_API", "NO_ROUTE_RAW_THREAD", "NO_ROUTE_RAW_SESSION")
 
 
@@ -189,6 +189,19 @@ def scan_architecture_bounds(root: pathlib.Path) -> list[dict[str, object]]:
                         }
                     )
 
+        # Rule 5: NO_CORE_IMPORT_SERVICE (core/**, hard zero)
+        if rel.startswith("core/"):
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_target(node, "app.services"):
+                    findings.append(
+                        {
+                            "rule": "NO_CORE_IMPORT_SERVICE",
+                            "file": rel,
+                            "line": int(getattr(node, "lineno", 1)),
+                            "detail": ast.unparse(node) if hasattr(ast, "unparse") else "import app.services",
+                        }
+                    )
+
     findings.sort(key=lambda item: (str(item["rule"]), str(item["file"]), int(item["line"])))
     return findings
 
@@ -251,7 +264,7 @@ def check_against_baseline(
 
     print(
         "ARCHITECTURE_BOUNDS_OK "
-        f"(eager_grpc=0, "
+        f"(eager_grpc=0, core_import_service=0, "
         f"service_import_api={totals.get('NO_SERVICE_IMPORT_API', 0)}, "
         f"route_raw_thread={totals.get('NO_ROUTE_RAW_THREAD', 0)}, "
         f"route_raw_session={totals.get('NO_ROUTE_RAW_SESSION', 0)})"

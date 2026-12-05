@@ -25,6 +25,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from app.extensions.runtime.account_manager import DatabaseAccountManager
+from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 from app.services.background_jobs import JobContext, background_job_manager
 from app.services.monitor_organize import applier, episode_seq, identify
 
@@ -777,81 +778,91 @@ def renumber_variety(
     items: list[dict[str, Any]] = []
     dir_cache: dict[str, str] = {}
     total_to_rename = len(pending)
-    for idx, entry in enumerate(pending, start=1):
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            break
-        move_sp = bool(entry.get("move_to_specials"))
-        pair_text = f"{entry['old']} → {'Season 00/' if move_sp else ''}{entry['new']}"
-        _emit(
-            {
-                "stage": "rename",
-                "done": idx - 1,
-                "total": total_to_rename,
-                "current_file": pair_text,
-                "dirs_scanned": dirs_scanned,
-                "files_seen": files_seen,
-                "changed": changed,
-                "skipped": skipped,
-                "failed": failed,
-                "message": f"正在处理 ({idx}/{total_to_rename})：{pair_text}",
-            }
+    if pending:
+        renumber_lock_paths = list(
+            dict.fromkeys([root] + [str(e.get("dst_dir") or e.get("dir") or root) for e in pending])
         )
-        try:
-            cur_fid = str(entry["fid"])
-            dst_dir = str(entry.get("dst_dir") or entry["dir"])
-            if move_sp and getattr(adapter, "supports_move", True) is False:
-                raise RuntimeError("当前网盘不支持移动，无法跨目录移入 Season 00")
-            target_dir_fid = ""
-            if move_sp:
-                target_dir_fid = applier.ensure_dir_path(adapter, dst_dir, dir_cache, create=True) or ""
-                if not target_dir_fid:
-                    raise RuntimeError(f"无法创建目标目录：{dst_dir}")
-                existing_sp_names = set(applier.list_dir_names(adapter, target_dir_fid, only_files=True) or ())
-                if entry["new"] in existing_sp_names:
-                    raise RuntimeError(f"目标目录已存在同名文件（安全不覆盖）：{entry['dst_path']}")
-            if entry["new"] != entry["old"]:
-                res = adapter.rename(cur_fid, entry["new"]) or {}
-                code = res.get("code") if isinstance(res, dict) else 0
-                if code not in (None, 0, "0"):
-                    raise RuntimeError(str(res.get("message") or res)[:200])
-                rdata = res.get("data") if isinstance(res, dict) else None
-                if isinstance(rdata, dict) and rdata.get("fid"):
-                    cur_fid = str(rdata["fid"])
-            if move_sp:
-                r_mv = adapter.move_files([cur_fid], target_dir_fid) or {}
-                m_code = r_mv.get("code") if isinstance(r_mv, dict) else 0
-                if m_code not in (None, 0, "0"):
-                    raise RuntimeError(str(r_mv.get("message") or r_mv)[:200])
-                ok_land, land_err = applier.verify_move_landed(
-                    adapter,
-                    target_dir_fid,
-                    moved_fid=cur_fid,
-                    expected_name=entry["new"],
+        with acquire_account_write(
+            normalize_account_key(resolved),
+            paths=renumber_lock_paths,
+            owner="variety_renumber",
+            wait_seconds=60.0,
+        ):
+            for idx, entry in enumerate(pending, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                move_sp = bool(entry.get("move_to_specials"))
+                pair_text = f"{entry['old']} → {'Season 00/' if move_sp else ''}{entry['new']}"
+                _emit(
+                    {
+                        "stage": "rename",
+                        "done": idx - 1,
+                        "total": total_to_rename,
+                        "current_file": pair_text,
+                        "dirs_scanned": dirs_scanned,
+                        "files_seen": files_seen,
+                        "changed": changed,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "message": f"正在处理 ({idx}/{total_to_rename})：{pair_text}",
+                    }
                 )
-                if not ok_land:
-                    raise RuntimeError(land_err)
-                moved_to_specials += 1
-            changed += 1
-        except Exception as exc:  # noqa: BLE001 单条失败不影响整批
-            entry["error"] = str(exc)[:200]
-            failed += 1
-        items.append(entry)
-        _emit(
-            {
-                "stage": "rename",
-                "done": idx,
-                "total": total_to_rename,
-                "current_file": pair_text,
-                "dirs_scanned": dirs_scanned,
-                "files_seen": files_seen,
-                "changed": changed,
-                "skipped": skipped,
-                "failed": failed,
-                "recent_items": items[-50:],
-                "message": f"已完成 ({idx}/{total_to_rename})：{pair_text}",
-            }
-        )
+                try:
+                    cur_fid = str(entry["fid"])
+                    dst_dir = str(entry.get("dst_dir") or entry["dir"])
+                    if move_sp and getattr(adapter, "supports_move", True) is False:
+                        raise RuntimeError("当前网盘不支持移动，无法跨目录移入 Season 00")
+                    target_dir_fid = ""
+                    if move_sp:
+                        target_dir_fid = applier.ensure_dir_path(adapter, dst_dir, dir_cache, create=True) or ""
+                        if not target_dir_fid:
+                            raise RuntimeError(f"无法创建目标目录：{dst_dir}")
+                        existing_sp_names = set(applier.list_dir_names(adapter, target_dir_fid, only_files=True) or ())
+                        if entry["new"] in existing_sp_names:
+                            raise RuntimeError(f"目标目录已存在同名文件（安全不覆盖）：{entry['dst_path']}")
+                    if entry["new"] != entry["old"]:
+                        res = adapter.rename(cur_fid, entry["new"]) or {}
+                        code = res.get("code") if isinstance(res, dict) else 0
+                        if code not in (None, 0, "0"):
+                            raise RuntimeError(str(res.get("message") or res)[:200])
+                        rdata = res.get("data") if isinstance(res, dict) else None
+                        if isinstance(rdata, dict) and rdata.get("fid"):
+                            cur_fid = str(rdata["fid"])
+                    if move_sp:
+                        r_mv = adapter.move_files([cur_fid], target_dir_fid) or {}
+                        m_code = r_mv.get("code") if isinstance(r_mv, dict) else 0
+                        if m_code not in (None, 0, "0"):
+                            raise RuntimeError(str(r_mv.get("message") or r_mv)[:200])
+                        ok_land, land_err = applier.verify_move_landed(
+                            adapter,
+                            target_dir_fid,
+                            moved_fid=cur_fid,
+                            expected_name=entry["new"],
+                        )
+                        if not ok_land:
+                            raise RuntimeError(land_err)
+                        moved_to_specials += 1
+                    changed += 1
+                except Exception as exc:  # noqa: BLE001 单条失败不影响整批
+                    entry["error"] = str(exc)[:200]
+                    failed += 1
+                items.append(entry)
+                _emit(
+                    {
+                        "stage": "rename",
+                        "done": idx,
+                        "total": total_to_rename,
+                        "current_file": pair_text,
+                        "dirs_scanned": dirs_scanned,
+                        "files_seen": files_seen,
+                        "changed": changed,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "recent_items": items[-50:],
+                        "message": f"已完成 ({idx}/{total_to_rename})：{pair_text}",
+                    }
+                )
 
     final_msg = (
         f"已安全停止：已处理 {changed}/{total_to_rename}，跳过 {skipped}，失败 {failed}"

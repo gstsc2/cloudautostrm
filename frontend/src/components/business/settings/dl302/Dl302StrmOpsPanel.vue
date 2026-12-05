@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import SettingsSubRail, { type SettingsSubRailItem } from '../SettingsSubRail.vue'
 import { Save, FolderOpen, FolderOutput, Play, Pause, RefreshCw, Zap, Globe, FileCode2, Trash2, BookOpen, History, ShieldAlert, GitCompareArrows, AlertTriangle } from 'lucide-vue-next'
 import ThreeWayReconcileCard from '../ThreeWayReconcileCard.vue'
 import StrmDirectoryPreviewCard from '../StrmDirectoryPreviewCard.vue'
@@ -60,6 +62,27 @@ const {
   formatTime,
   formatBytes,
 } = useDl302Context()
+
+const strmRailItems = computed<SettingsSubRailItem[]>(() => [
+  {
+    key: 'ops_group',
+    label: '同步与巡检',
+    description: '全量/增量同步、预览、死链与对账',
+    icon: RefreshCw,
+  },
+  {
+    key: 'config_group',
+    label: 'STRM 开关与配置',
+    description: '根目录、播放前缀与生成模式',
+    icon: FileCode2,
+    badge: !loading.value && !strmSummary.enabled
+      ? '未开启'
+      : prefixAudit.value?.mismatch
+        ? '待迁移'
+        : undefined,
+    dot: !loading.value && (!strmSummary.enabled || prefixAudit.value?.mismatch) ? 'warn' : 'ok',
+  },
+])
 </script>
 
 <template>
@@ -149,82 +172,54 @@ const {
       <Button size="sm" variant="outline" @click="router.push('/drives')">前往网盘账号</Button>
     </div>
 
-    <!-- STRM 运维三级子页收敛：6 → 3 主分区 + 组内轻量切换 -->
-    <div class="flex flex-wrap items-center justify-between gap-2.5">
-      <div class="mp-tabs">
-        <button
-          type="button"
-          class="mp-tab text-xs"
-          :class="activeStrmGroup === 'ops_group' ? 'mp-tab--active' : ''"
-          @click="selectStrmGroup('ops_group')"
-        >
-          <RefreshCw class="h-3.5 w-3.5" />
-          同步与巡检
-        </button>
-        <button
-          type="button"
-          class="mp-tab text-xs"
-          :class="activeStrmGroup === 'config_group' ? 'mp-tab--active' : ''"
-          @click="selectStrmGroup('config_group')"
-        >
-          <FileCode2 class="h-3.5 w-3.5" />
-          STRM 开关与配置
-          <span
-            v-if="!loading && !strmSummary.enabled"
-            class="ml-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:text-amber-300"
+    <!-- STRM 运维二级轻竖栏：同步与巡检 | STRM 开关与配置 -->
+    <SettingsSubRail
+      :items="strmRailItems"
+      :model-value="activeStrmGroup"
+      :top-divider="true"
+      aria-label="STRM 运维导航"
+      @update:model-value="selectStrmGroup($event as 'ops_group' | 'config_group')"
+    >
+      <div class="space-y-4">
+        <!-- 「同步与巡检」子视图切换（STRM 开关与配置已整合为单页，无需二级切换） -->
+        <div v-if="activeStrmGroup === 'ops_group'" class="inline-flex flex-wrap items-center gap-1 rounded-2xl bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="strmSubTab === 'sync' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectStrmSubTab('sync')"
           >
-            未开启
-          </span>
-          <span
-            v-else-if="prefixAudit?.mismatch"
-            class="ml-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:text-amber-300"
-            title="检测到播放地址前缀不一致"
+            <RefreshCw class="h-3 w-3" />
+            全量 / 增量同步
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="strmSubTab === 'preview' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectStrmSubTab('preview')"
           >
-            待迁移
-          </span>
-        </button>
-      </div>
-
-      <!-- 「同步与巡检」子视图切换（STRM 开关与配置已整合为单页，无需二级切换） -->
-      <div v-if="activeStrmGroup === 'ops_group'" class="inline-flex flex-wrap items-center gap-1 rounded-2xl bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="strmSubTab === 'sync' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="selectStrmSubTab('sync')"
-        >
-          <RefreshCw class="h-3 w-3" />
-          全量 / 增量同步
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="strmSubTab === 'preview' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="selectStrmSubTab('preview')"
-        >
-          <FolderOpen class="h-3 w-3" />
-          目录预览与缓存
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="strmSubTab === 'health' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="selectStrmSubTab('health')"
-        >
-          <ShieldAlert class="h-3 w-3" />
-          死链巡检与自愈
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="strmSubTab === 'reconcile' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="selectStrmSubTab('reconcile')"
-        >
-          <GitCompareArrows class="h-3 w-3" />
-          三方差集对账
-        </button>
-      </div>
-    </div>
+            <FolderOpen class="h-3 w-3" />
+            目录预览与缓存
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="strmSubTab === 'health' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectStrmSubTab('health')"
+          >
+            <ShieldAlert class="h-3 w-3" />
+            死链巡检与自愈
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="strmSubTab === 'reconcile' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="selectStrmSubTab('reconcile')"
+          >
+            <GitCompareArrows class="h-3 w-3" />
+            三方差集对账
+          </button>
+        </div>
 
     <!-- 子卡 0：STRM 生成目录预览与缓存刷新对照 -->
     <StrmDirectoryPreviewCard
@@ -742,6 +737,8 @@ const {
 
     <!-- 子卡 5：v2.9.0 三方差集对账（网盘缓存 ↔ STRM ↔ 外部媒体库） -->
     <ThreeWayReconcileCard v-if="strmSubTab === 'reconcile'" />
+      </div>
+    </SettingsSubRail>
   </div>
 
   <!-- ================= 播放日志（会话化） ================= -->

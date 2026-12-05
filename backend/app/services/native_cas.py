@@ -34,6 +34,11 @@ from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services import cas_rapid_upload, cloud189_upload, dl2_redirect
+from app.services.account_write_coordinator import (
+    AccountWriteBusyError,
+    acquire_account_write,
+    normalize_account_key,
+)
 from app.services.dl302_settings import (
     extract_dl302_cache_base_paths,
     extract_dl302_cas_base_paths,
@@ -141,6 +146,27 @@ def _iter_source_stream_chunks(
 _RUNTIME_LOCK = threading.Lock()
 _TASK_CONTROLS: dict[str, dict[str, threading.Event]] = {}
 _CAS_EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="native-cas")
+
+
+def _get_cas_exec_pool() -> ThreadPoolExecutor:
+    global _CAS_EXEC_POOL
+    with _RUNTIME_LOCK:
+        if _CAS_EXEC_POOL is None or getattr(_CAS_EXEC_POOL, "_shutdown", False):
+            _CAS_EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="native-cas")
+        return _CAS_EXEC_POOL
+
+
+def shutdown_native_cas_executor(*, wait: bool = False) -> None:
+    """服务退出时取消运行/暂停中的 CAS 任务并关闭后台线程池（幂等，关后提交自动懒重建）。"""
+    global _CAS_EXEC_POOL
+    with _RUNTIME_LOCK:
+        for ctrl in _TASK_CONTROLS.values():
+            ctrl["cancel"].set()
+            ctrl["pause"].clear()
+        pool = _CAS_EXEC_POOL
+        _CAS_EXEC_POOL = None  # type: ignore[assignment]
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=True)
 
 
 def is_native_cas_enabled() -> bool:
@@ -763,6 +789,9 @@ def _rel_media_path(file_path: str, base_paths: list[str]) -> str:
     return norm.lstrip("/")
 
 
+rel_media_path = _rel_media_path
+
+
 def build_cas_manifest(
     *,
     name: str,
@@ -949,6 +978,9 @@ def _collect_target_files(
     return out
 
 
+collect_target_files = _collect_target_files
+
+
 def _update_task_row(conn: sqlite3.Connection, task_id: str, **fields: Any) -> None:
     if not fields:
         return
@@ -979,6 +1011,8 @@ def _execute_cas_task_worker(
     base_paths: list[str],
     cas_root_dir: str,
     fast_compute: bool,
+    fast_compute_only: bool = False,
+    target_account_ids: list[int] | None = None,
 ) -> None:
     from app.db.session import SessionLocal
     from app.services.drive_accounts import resolve_drive_account_config
@@ -1027,6 +1061,8 @@ def _execute_cas_task_worker(
                         logger.debug("native cas resolve media_roots fallback to base_paths: %s", root_exc)
                     continue
                 if str(acc.drive_type) in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
+                    if target_account_ids and int(acc.id) not in target_account_ids:
+                        continue
                     other_targets.append((int(acc.id), str(acc.drive_type), str(acc.name), cfg))
 
         effective_rel_roots = media_roots or base_paths
@@ -1081,6 +1117,20 @@ def _execute_cas_task_worker(
                         source_url = lnk.url
                         source_headers = dict(lnk.upstream_headers)
                     return source_url, dict(source_headers)
+
+                if hashes is None and fast_compute_only:
+                    skipped_items += 1
+                    _update_item_row(
+                        conn,
+                        item_id,
+                        status="skipped",
+                        stage="skipped_no_cached_hash",
+                        stage_done=0,
+                        stage_total=file_size,
+                        error_msg="已开启纯零流量模式（fast_compute_only），未命中本地哈希缓存，已跳过流式下载",
+                    )
+                    _update_task_row(conn, task_id, skipped_items=skipped_items)
+                    continue
 
                 if hashes is None:
                     link = _resolve_link_for_item()
@@ -1139,16 +1189,22 @@ def _execute_cas_task_worker(
                             ad = AdapterFactory.create_adapter(t_dtype, config=t_cfg, account_name=t_name)
                             target_adapters[t_id] = ad
                         dst_dir = "/" + "/".join(p for p in [cas_root_dir.strip("/"), rel_dir.strip("/")] if p)
-                        r_res = cas_rapid_upload.attempt_rapid_upload(
-                            ad,
-                            t_dtype,
-                            parent_path=dst_dir,
-                            file_name=file_name,
-                            hashes=hashes,
-                            source_url=source_url,
-                            source_headers=source_headers,
-                            source_url_resolver=_lazy_resolve_source_url,
-                        )
+                        with acquire_account_write(
+                            normalize_account_key(t_name),
+                            paths=[dst_dir],
+                            owner="native_cas",
+                            wait_seconds=30.0,
+                        ):
+                            r_res = cas_rapid_upload.attempt_rapid_upload(
+                                ad,
+                                t_dtype,
+                                parent_path=dst_dir,
+                                file_name=file_name,
+                                hashes=hashes,
+                                source_url=source_url,
+                                source_headers=source_headers,
+                                source_url_resolver=_lazy_resolve_source_url,
+                            )
                         rapid_results.append(
                             {
                                 "account_id": int(t_id),
@@ -1175,6 +1231,21 @@ def _execute_cas_task_worker(
                                     "role": "rapid_replica",
                                 }
                             )
+                    except AccountWriteBusyError as busy_exc:
+                        logger.warning(
+                            "cas rapid target=%s(%s) write busy, skipped: %s",
+                            t_name,
+                            t_dtype,
+                            busy_exc,
+                        )
+                        rapid_results.append(
+                            {
+                                "account_id": int(t_id),
+                                "drive_type": t_dtype,
+                                "matched": False,
+                                "reason": f"AccountWriteBusyError: {busy_exc}"[:200],
+                            }
+                        )
                     except Exception as rapid_exc:
                         logger.debug("cas rapid target=%s(%s) skipped: %s", t_dtype, t_id, rapid_exc)
                         rapid_results.append(
@@ -1204,16 +1275,24 @@ def _execute_cas_task_worker(
                                 account_name=account_name,
                             )
                         remote_dir = "/" + "/".join(p for p in [cas_root_dir.strip("/"), rel_dir.strip("/")] if p)
-                        parent_fid = cas_rapid_upload._ensure_remote_dir(src_adapter, remote_dir)
-                        cloud189_upload.upload_stream(
-                            src_adapter,
-                            parent_folder_id=parent_fid,
-                            file_name=f"{file_name}.cas",
-                            file_size=len(manifest_bytes),
-                            stream=io.BytesIO(manifest_bytes),
-                            overwrite=True,
-                        )
+                        with acquire_account_write(
+                            normalize_account_key(account_name),
+                            paths=[remote_dir],
+                            owner="native_cas",
+                            wait_seconds=30.0,
+                        ):
+                            parent_fid = cas_rapid_upload._ensure_remote_dir(src_adapter, remote_dir)
+                            cloud189_upload.upload_stream(
+                                src_adapter,
+                                parent_folder_id=parent_fid,
+                                file_name=f"{file_name}.cas",
+                                file_size=len(manifest_bytes),
+                                stream=io.BytesIO(manifest_bytes),
+                                overwrite=True,
+                            )
                         remote_cas_uploaded = True
+                    except AccountWriteBusyError as up_busy:
+                        logger.warning("cas cloud189 upload .cas skipped (busy): %s", up_busy)
                     except Exception as up_exc:
                         logger.debug("cas cloud189 upload .cas skipped (local cas_store ready): %s", up_exc)
 
@@ -1319,6 +1398,8 @@ def submit_native_cas_task(
     base_paths: list[str],
     cas_root_dir: str,
     fast_compute: bool = False,
+    fast_compute_only: bool = False,
+    target_account_ids: list[int] | None = None,
     dir_paths: list[str] | None = None,
     file_paths: list[str] | None = None,
     run_async: bool = True,
@@ -1345,6 +1426,8 @@ def submit_native_cas_task(
         options_payload = json.dumps(
             {
                 "fast_compute": bool(fast_compute),
+                "fast_compute_only": bool(fast_compute_only),
+                "target_account_ids": [int(x) for x in (target_account_ids or []) if int(x) > 0],
                 "cas_root_dir": cas_root_dir,
                 "dir_paths": list(dir_paths or []),
                 "file_paths": list(file_paths or []),
@@ -1408,11 +1491,12 @@ def submit_native_cas_task(
     finally:
         conn.close()
 
+    normalized_targets = [int(x) for x in (target_account_ids or []) if int(x) > 0] or None
     if files:
         with _RUNTIME_LOCK:
             _TASK_CONTROLS[task_id] = {"pause": threading.Event(), "cancel": threading.Event()}
         if run_async:
-            _CAS_EXEC_POOL.submit(
+            _get_cas_exec_pool().submit(
                 _execute_cas_task_worker,
                 task_id,
                 account_id=account_id,
@@ -1420,7 +1504,9 @@ def submit_native_cas_task(
                 account_name=account_name,
                 base_paths=base_paths,
                 cas_root_dir=cas_root_dir,
-                fast_compute=bool(fast_compute),
+                fast_compute=bool(fast_compute or fast_compute_only),
+                fast_compute_only=bool(fast_compute_only),
+                target_account_ids=normalized_targets,
             )
         else:
             _execute_cas_task_worker(
@@ -1430,7 +1516,9 @@ def submit_native_cas_task(
                 account_name=account_name,
                 base_paths=base_paths,
                 cas_root_dir=cas_root_dir,
-                fast_compute=bool(fast_compute),
+                fast_compute=bool(fast_compute or fast_compute_only),
+                fast_compute_only=bool(fast_compute_only),
+                target_account_ids=normalized_targets,
             )
             return get_native_cas_task(task_id)
     return task_dict

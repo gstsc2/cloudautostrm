@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -16,6 +16,13 @@ DEFAULT_USER_AGENT = "cloudautostrm/2.8"
 
 _SHARED_SESSION = requests.Session()
 _SHARED_SESSION.headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
+_io_guard: Callable[..., Any] | None = None
+
+
+def register_io_guard(fn: Callable[..., Any] | None) -> None:
+    """注册写门内网络 I/O 监测钩子（由 services/write_gate 在加载期注册，避免 core 反向依赖 services）。"""
+    global _io_guard
+    _io_guard = fn
 
 
 def http_request(
@@ -29,9 +36,9 @@ def http_request(
     **kwargs: Any,
 ) -> requests.Response:
     """统一执行 HTTP 请求，保证永远带有显式 timeout，防止上游挂死工作线程。"""
-    from app.services.write_gate import warn_if_io_in_write_gate
-
-    warn_if_io_in_write_gate(url, method=str(method or "GET").upper())
+    guard = _io_guard
+    if guard is not None:
+        guard(url, method=str(method or "GET").upper())
     if validate_url:
         from app.core.net_safety import validate_outbound_url
 

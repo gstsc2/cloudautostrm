@@ -5,6 +5,73 @@
 
 ---
 
+## [v2.45.3] - 2026-12-05（后端结构加固 + 首号巨石 `telegram_bot/handlers.py` 拆薄 + 文件管理单面板与 WebDAV 弹窗体验修复，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线降至 **`52/54`**；架构边界门禁升级至 **5 项硬/棘轮规则，新增 `NO_CORE_IMPORT_SERVICE=0` 硬红线**）。
+>
+> 1. **补齐剩余 6 处云盘写入口接入 `account_write_coordinator`（并发防撞与 ABA 闭环）**：
+>    - [drive_trash.py](./backend/app/services/drive_trash.py)（删除/软删/还原/清空/过期清理，`wait_seconds=15.0`）、[library_delete.py](./backend/app/services/library_delete.py)（真实删除阶段，`wait_seconds=15.0`）、[renumber.py](./backend/app/services/monitor_organize/renumber.py)（仅 `dry_run=False`，`wait_seconds=60.0`）全部接入账号/目录级写协调锁，冲突直抛 `AccountWriteBusyError` 映射 HTTP `409 ACCOUNT_WRITE_BUSY`；
+>    - [library_migrate.py](./backend/app/services/library_migrate.py)、[sync_executor.py](./backend/app/extensions/runtime/sync_executor.py)、[sync_executor_dl302.py](./backend/app/extensions/runtime/sync_executor_dl302.py)（使用 `resolve_write_adapter` 返回的 `resolved_dst_name` 作为写锁 key）、[native_cas.py](./backend/app/services/native_cas.py) 均采用**分阶段短锁**——流式传输与算哈希阶段绝不持写锁、绝不同时持双账号锁、落盘推进 `mark_account_write_epoch`，CAS 单备源超时记告警跳过不中断其他备源。
+> 2. **补齐 `main.py` 优雅停机钩子与 5 个常驻线程池懒重建**：
+>    - [dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py) 暴露幂等 `stop_reverse_proxy()`；[native_cas.py](./backend/app/services/native_cas.py)（唤醒暂停态防挂死）、[tmdb_cache.py](./backend/app/services/tmdb_cache.py)、[media_discovery.py](./backend/app/services/media_discovery.py)、[custom_plugins.py](./backend/app/services/custom_plugins.py)、[telegram_capture.py](./backend/app/services/telegram_capture.py) 统一实现「锁内置 `None` → 锁外幂等 `shutdown` → 提交入口懒重建池」并全部挂入 [main.py](./backend/app/main.py) lifespan shutdown。
+> 3. **彻底清零 `core -> services` 6 处反向依赖并锁死门禁**：
+>    - `AccountWriteBusyError` 下沉至 [errors.py](./backend/app/core/errors.py)（原路径保留 re-export）；`exception_handlers.py` 与 `http.py` 改为 `register_*` 钩子注册由服务模块加载期自动绑定；`ConfigCorruptedError` / `read_config_raw` / `write_config_raw` 下沉至 [config_store.py](./backend/app/db/config_store.py)；
+>    - [check_architecture_bounds.py](./backend/scripts/check_architecture_bounds.py) 新增硬红线 **`NO_CORE_IMPORT_SERVICE`**（上限 `0`）。
+> 4. **收紧 3 处进程内内存字典容量上限**：
+>    - [dl2_redirect.py](./backend/app/services/dl2_redirect.py) `_ADAPTER_INIT_LOCKS` 上限 `512` 且随 `_AdapterTTLCache` 驱逐回收未锁定条目；
+>    - [webdav_accounts.py](./backend/app/services/webdav_accounts.py) `_AUTH_VERIFIED_CACHE`（上限 `1024`）与 `_AUTH_FAILURES`（独立 IP 上限 `4096` + 空队列自动回收）防公网扫爆内存。
+> 5. **纯拆薄全仓第 1 大文件 `services/telegram_bot/handlers.py`（4,036 行 → 447 行核心 + 6 Mixin + Helpers）**：
+>    - 拆分为 [handlers.py](./backend/app/services/telegram_bot/handlers.py)（447 行）、[handlers_helpers.py](./backend/app/services/telegram_bot/handlers_helpers.py)（41 个公开辅助函数，顺手消除原 L667 静默 `except` 使吞错基线降至 `52/54`）与 6 个领域 Mixin（`Task`/`Browser`/`Editor`/`Search`/`SyncAccount`/`Ai`），87 个原方法 0 遗漏 0 重名覆盖，统一经 `_open_session()` 保持单测 `SessionLocal` monkeypatch 兼容；新增 [test_v2452_backend_hardening.py](./backend/tests/test_v2452_backend_hardening.py)。
+> 6. **文件管理全宽单面板收敛与 WebDAV 弹窗/目录体验修复**：
+>    - [FileManagerPage.vue](./frontend/src/pages/FileManagerPage.vue)：移除左侧双栏 `SettingsSubRail` 释放全宽浏览空间，将「整理冗余区」收敛为工具栏按钮（带待清理角标）+ 侧滑抽屉，增加进入 `/冗余` 目录快捷提示条并兼容 `/organize/files?tab=redundant` 旧书签；
+>    - [Dl302WebDavPanel.vue](./frontend/src/components/business/settings/dl302/Dl302WebDavPanel.vue) + [webdav_service.py](./backend/app/services/webdav_service.py)：子账号弹窗包裹 `<Teleport to="body">` 升至 `z-[90]` 彻底解决顶栏遮挡；WebDAV 目录枚举与解析屏蔽根目录 `.` / `_` 前缀内部备份目录（如 `/_artifacts-backup-*`、`/_回收`）。
+
+---
+
+## [v2.45.2] - 2026-12-05（MySQL 8.0 迁移与一键迁库脚本热修复：`migrate-to-mysql.sh` 去除旧 Go `/app/dl302` 报错 + `20260904`/`20260905` 全量方言标识符引用与自引用 `DISTINCT` 物化，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线保持 **`53/54`**）。
+>
+> 1. **修复 SQLite → MySQL 一键迁移脚本（[migrate-to-mysql.sh](./migrate-to-mysql.sh)）**：
+>    - 移除 `v2.33.0` 删掉旧 Go `/app/dl302` 后遗留的 `[3/4] dl302 init-store` 强校验（此前执行 `/app/migrate-to-mysql.sh -y` 会必报 `[FATAL] 未找到 dl302 二进制`）；
+>    - 收敛为 `[1/2] alembic upgrade head` + `[2/2] migrate_sqlite_to_mysql.py`（主业务库 `app.db -> MySQL`），并明确提示纯 Python 自研 CAS 缓存 `data/dl302.db` 保持独立本地 WAL 无需迁入 MySQL，规范 Linux LF 换行。
+> 2. **加固 MySQL 8.0 历史外键清理迁移（[20260904_fk_orphan_cleanup.py](./backend/alembic/versions/20260904_fk_orphan_cleanup.py)、[20260905_audit_actor_orphan.py](./backend/alembic/versions/20260905_audit_actor_orphan.py)）**：
+>    - 全部 3 个阶段统一通过 `bind.dialect.identifier_preparer.quote(...)` 按数据库方言引用表名/列名（杜绝非 `ANSI_QUOTES` MySQL 1064 语法错）；
+>    - 自引用外键（`tbl == rtbl`）派生表升级为 `SELECT DISTINCT` 强制物化，规避 MySQL 8.0 默认 `derived_merge=on` 合并派生表仍触发 Error `1093`；新增 [test_v2452_mysql_migration_hardening.py](./backend/tests/test_v2452_mysql_migration_hardening.py)。
+
+---
+
+## [v2.45.1] - 2026-12-05（内置 `:8097` Emby/Jellyfin 302 反代 `PlaybackInfo` 外网改写 + `strm_path_map` + Lucky 真实 IP 识别 + 站内「外网播放三大方案」保姆级用户手册，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线保持 **`53/54`**）。
+>
+> 1. **内置 `:8097` Emby / Jellyfin 302 反代完整闭环（[dl2_reverse_proxy.py](./backend/app/services/dl2_reverse_proxy.py)、[dl302_settings.py](./backend/app/services/dl302_settings.py)、[Dl302ReverseProxyPanel.vue](./frontend/src/components/business/settings/dl302/Dl302ReverseProxyPanel.vue)）**：
+>    - **保持 `.strm` 内网 IP 一字不改即可外网 Emby 302 秒播**：新增外网 `GET/POST (/emby|/jellyfin)?/Items/{id}/PlaybackInfo` JSON 改写（目标级 `rewrite_playback_info`，默认开启），自动识别指向本服务 `/dl2/` 的 `.strm` 媒体源（兼容 Emby 已展开 URL 与 `.strm` 本地路径两种形态），强制设置 `SupportsDirectPlay=false`、`SupportsDirectStream=true`、`Protocol="File"`、`IsRemote=false`，脱敏响应中的内网 IP 与播放 Token 并确保 `DirectStreamUrl` 经由 `/Videos/{id}/stream` 触发 307 劫持直连网盘 CDN（本地非 `.strm` 媒体源不受影响）；
+>    - **容器路径前缀映射（`strm_path_map`）**：支持每行配置 `Emby路径 => 本容器路径`（最长前缀优先），未填时亦按 `StrmRootDir` 根文件夹名自动尝试回退匹配，并在 `/Videos/{id}/stream` 劫持阶段支持多版本 `MediaSourceId` 精准匹配；
+>    - **Lucky / Nginx / FRP 真实外网 IP 识别**：直连对端位于内网/回环时，从右向左解析 `X-Forwarded-For`（或 `X-Real-IP`）中首个真实外网 IP，准确区分「手机 5G 经 Lucky 访问（触发改写 + 307）」与「局域网设备访问（内网旁路）」；公网直连则拒绝采信伪造 XFF；
+>    - **反代面板升级**：顶部实时展示 `REVERSE_PROXY_302_ENABLED` 运行状态、监听端口与热重载按钮，表单新增 `外网改写 PlaybackInfo` 开关、`STRM 容器路径映射` 文本框与 Lucky 对接速查卡；新增专项回归测试 [test_v2451_reverse_proxy_playbackinfo.py](./backend/tests/test_v2451_reverse_proxy_playbackinfo.py)。
+> 2. **站内用户手册详细更新（[DocsPage.vue](./frontend/src/pages/DocsPage.vue)）**：
+>    - 新增 **「🌍 外网播放三大方案保姆级教程（`#external-playback`）」**：完整涵盖原理说明、三大方案对比表（① 内置只读 WebDAV `/dav/` 8 客户端连接与 Lucky/FRP 防流量倒灌模板；② 内置 `:8097` Emby 反代保持内网 `.strm` + `docker-compose.yaml` + Lucky 转发 4 步实操；③ 纯 `.strm` 公网前缀 + `Dl2UrlToken` + NAT 回流/本地 DNS）与常见问题排查表；
+>    - 同步补全 **「CAS 自动化增量任务（模式 A/B + 4 道防风控护栏）」** 与 **「Emby/Jellyfin 8097 反代参数说明」** 详细章节。
+
+---
+
+## [v2.45.0] - 2026-12-05（CAS 自动化增量任务 + 内置只读 WebDAV `/dav/` 外网免 Emby 反代直连 + 全站左侧轻竖栏 SubRail 收官，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 新增 6 路至 **`448`** 路由；静默吞错基线进一步降至 **`53/54`**）。
+>
+> 1. **A 方案 · CAS 自动化增量任务（[cas_automation.py](./backend/app/services/cas_automation.py)、[native_cas.py](./backend/app/services/native_cas.py)、[Dl302CasAutoCard.vue](./frontend/src/components/business/settings/dl302/Dl302CasAutoCard.vue)）**：
+>    - **双模式默认关闭**：支持「模式 A · 入库事件 60s 防抖增量」（追剧转存 / 监控整理 / 跨盘同步后自动聚合触发）与「模式 B · 夜间低峰定时补漏」（接入调度日历 `/scheduler`，默认 03:30 Asia/Shanghai），并支持限定自动秒传备源盘（如 189 / 139）；
+>    - **4 道防风控护栏**：① `fast_compute_only` 纯零流量模式（未命中本地哈希缓存直接跳过，不发起下载流）；② 单轮文件数与体积（GB）预算上限，超额自动顺延；③ 支持跨零点的低峰时间窗；④ 与 `account_write_coordinator` 写协调锁互斥避让；
+>    - 新增 `/api/dl302/cas/automation`（GET/PUT）与 `/api/dl302/cas/automation/run`（POST）接口。
+> 2. **B 方案 · 内置只读 WebDAV（`/dav/`）外网免 Emby 反代直连（[webdav_service.py](./backend/app/services/webdav_service.py)、[webdav_accounts.py](./backend/app/services/webdav_accounts.py)、[webdav.py](./backend/app/api/routes/webdav.py)、[Dl302WebDavPanel.vue](./frontend/src/components/business/settings/dl302/Dl302WebDavPanel.vue)、Nginx [default](./default)）**：
+>    - **仅媒体库融合视图**：直接映射 `StrmRootDir`，隐藏 `.strm` 后缀投影为真实视频文件名与 `lsdir_cache` 真实字节数，同目录本地 `.nfo` / 海报 / 背景图 / `.srt` / `.ass` 侧车直接本地磁盘秒出，扫库 `PROPFIND (Depth 0/1)` 与 `HEAD` **0 次网盘 API 请求**；
+>    - **严格只读 + 8 大客户端专项兼容**：全量兼容 `Infuse / VidHub / SenPlayer / Fileball / AfuseKt / Kodi / PotPlayer / RaiDrive`（`DAV: 1`、`MS-Author-Via: DAV`、UTF-8 单次编码 `<D:href>`、RFC 1123/ISO 8601 时间、带引号 ETag、精准 MIME、`HEAD 200` 绕过天翼 S3 坑、`GET 302 Found` 透传原始 UA 适配 115 UA 分桶），全部写方法统一 `405` 并拒绝 `Depth: infinity` 防 OOM；
+>    - **多套只读子账号 + FRP 带宽保护 + CAS 302 提权**：独立 bcrypt 哈希密码与管理员隔离、按媒体库子目录白名单授权、IP 级防爆破 `429`、账号级 `allow_proxy_fallback` 开关（关闭时拒绝非 302 盘流式回退保护云服务器 FRP 带宽，但若命中 `.cas` 真 302 备源自动提权为 `302 Found`）；内置 Lucky 反代与云服务器 FRP+Nginx 最小权限配置一键复制及一键客户端自检（新增 `/api/webdav/*` 管理接口）。
+> 3. **全站 `SettingsSubRail` 左侧轻竖栏收官**：合并前端会话对 `FileManagerPage`、`OperationLogsPage`、`SubscriptionsHubPage`、`TasksPage`、`MonitorOrganizePage`、`MediaTargetsPage`、`TelegramPage` 与 `Dl302StrmOpsPanel` 的全局左侧轻竖栏升级；新增专项单测 [test_v2450_cas_auto_and_webdav.py](./backend/tests/test_v2450_cas_auto_and_webdav.py)。
+
+---
+
 ## [v2.44.3] - 2026-12-05（补齐 SettingsSubRail 选中边框卡片、顶部分隔线与全高右侧分隔线，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
