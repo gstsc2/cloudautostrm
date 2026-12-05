@@ -18,6 +18,10 @@ import {
   X,
   AlertTriangle,
   Activity,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Rocket,
 } from 'lucide-vue-next'
 import DramaCalendar from '@/components/business/drama/DramaCalendar.vue'
 import DramaDashboard from '@/components/business/drama/DramaDashboard.vue'
@@ -336,6 +340,102 @@ function dismissNotifyBanner() {
     window.localStorage.setItem('notifyBannerDismissed', '1')
   } catch {
     // ignore storage errors
+  }
+}
+
+// ── Batch UX-2: 4 步开播引导卡（复用现有总览与 TMDB 状态，4 步全绿自动收起） ──
+const GUIDE_PLAYER_COPIED_KEY = 'cloudautostrm:home_guide_player_copied'
+const GUIDE_MANUAL_EXPANDED_KEY = 'cloudautostrm:home_guide_manual_expanded'
+const guidePlayerCopied = ref(
+  typeof window !== 'undefined' && window.localStorage.getItem(GUIDE_PLAYER_COPIED_KEY) === '1',
+)
+const guideManualExpanded = ref<boolean | null>(
+  typeof window !== 'undefined'
+    ? window.localStorage.getItem(GUIDE_MANUAL_EXPANDED_KEY) === '1'
+      ? true
+      : window.localStorage.getItem(GUIDE_MANUAL_EXPANDED_KEY) === '0'
+        ? false
+        : null
+    : null,
+)
+
+const quickStartSteps = computed(() => {
+  const ov = dash.systemOverview.value as any
+  const accItems = Array.isArray(ov?.accounts?.items) ? ov.accounts.items : []
+  const step1Done =
+    Number(ov?.accounts?.active || 0) > 0 || accItems.some((a: any) => Boolean(a?.enabled))
+  const step2Done = Boolean(hotTmdbConfigured.value)
+  const step3Done = Number(ov?.strm?.total_files || 0) > 0
+  const step4Done = Boolean(guidePlayerCopied.value || (step3Done && Number(ov?.storage?.media_targets || 0) > 0))
+  return [
+    {
+      num: 1,
+      title: '扫码绑第 1 个网盘',
+      desc: step1Done ? '已绑定可用网盘账号' : '支持 115 / 天翼 / 夸克 / UC / 阿里等一键扫码',
+      done: step1Done,
+      to: '/drives',
+      actionLabel: step1Done ? '管理网盘' : '去绑网盘',
+    },
+    {
+      num: 2,
+      title: '填 TMDB API Key',
+      desc: step2Done ? 'TMDB 识别与海报源已就绪' : '用于自动识别剧名、季集号与海报刮削',
+      done: step2Done,
+      to: '/settings?section=engines&sub=tmdb',
+      actionLabel: step2Done ? '查看配置' : '去填 Key',
+    },
+    {
+      num: 3,
+      title: '开启并生成 STRM',
+      desc: step3Done ? `已生成 ${Number(ov?.strm?.total_files || 0)} 个 .strm 文件` : '为媒体库生成 302 秒播 .strm 文件',
+      done: step3Done,
+      to: '/dl302',
+      actionLabel: step3Done ? 'STRM 运维' : '去开 STRM',
+    },
+    {
+      num: 4,
+      title: '复制地址给播放器',
+      desc: step4Done ? '已复制播放入口，可随时在 Emby / Infuse 使用' : 'Emby 挂 /strm，Infuse / VidHub 连 /dav/',
+      done: step4Done,
+      to: '/settings?section=dl302&sub=webdav',
+      actionLabel: 'WebDAV 设置',
+    },
+  ]
+})
+
+const quickStartDoneCount = computed(() => quickStartSteps.value.filter((s) => s.done).length)
+const quickStartAllDone = computed(() => quickStartDoneCount.value === quickStartSteps.value.length)
+const quickStartExpanded = computed(() => {
+  if (guideManualExpanded.value !== null) return guideManualExpanded.value
+  return !quickStartAllDone.value
+})
+
+function toggleQuickStartExpanded() {
+  const next = !quickStartExpanded.value
+  guideManualExpanded.value = next
+  try {
+    window.localStorage.setItem(GUIDE_MANUAL_EXPANDED_KEY, next ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
+async function copyQuickStartPlayerEndpoint(kind: 'dav' | 'strm') {
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  const text = kind === 'dav' ? `${origin}/dav/` : '/strm'
+  try {
+    await navigator.clipboard.writeText(text)
+    guidePlayerCopied.value = true
+    window.localStorage.setItem(GUIDE_PLAYER_COPIED_KEY, '1')
+    toast.success(kind === 'dav' ? `已复制 WebDAV 地址：${text}` : '已复制容器媒体库挂载路径：/strm')
+  } catch {
+    guidePlayerCopied.value = true
+    try {
+      window.localStorage.setItem(GUIDE_PLAYER_COPIED_KEY, '1')
+    } catch {
+      // ignore
+    }
+    toast.info(`请手动复制：${text}`)
   }
 }
 
@@ -770,6 +870,123 @@ const allWidgetIds = computed(() => layout.order)
           >
             <X class="h-3.5 w-3.5" />
           </button>
+        </div>
+      </div>
+
+      <!-- Batch UX-2: 可折叠 4 步开播引导卡（4 步全绿自动收起） -->
+      <div
+        v-if="dash.systemOverview.value"
+        class="rounded-2xl border border-[var(--apple-hairline)] bg-[var(--apple-surface)] shadow-[var(--apple-shadow-card)] overflow-hidden transition-all"
+      >
+        <button
+          type="button"
+          class="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--apple-recessed)]/50 cursor-pointer"
+          @click="toggleQuickStartExpanded"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl"
+              :class="quickStartAllDone
+                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                : 'bg-[var(--apple-gold-soft)] text-[var(--apple-gold)]'"
+            >
+              <Check v-if="quickStartAllDone" class="h-4 w-4" />
+              <Rocket v-else class="h-4 w-4" />
+            </span>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs sm:text-sm font-semibold text-[hsl(var(--foreground))]">
+                  {{ quickStartAllDone ? '4 步开播引导已全部就绪' : '新手 4 步开播引导' }}
+                </span>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                  :class="quickStartAllDone
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--apple-gold-soft)] text-[var(--apple-gold)]'"
+                >
+                  {{ quickStartDoneCount }} / 4 已完成
+                </span>
+              </div>
+              <p v-if="!quickStartExpanded" class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                点击展开查看开播清单与一键复制 /dav/ 或 /strm 地址
+              </p>
+            </div>
+          </div>
+          <span class="inline-flex items-center gap-1 text-[11.5px] font-medium text-[hsl(var(--muted-foreground))]">
+            {{ quickStartExpanded ? '收起' : '展开' }}
+            <ChevronDown v-if="quickStartExpanded" class="h-4 w-4" />
+            <ChevronRight v-else class="h-4 w-4" />
+          </span>
+        </button>
+
+        <div
+          v-if="quickStartExpanded"
+          class="grid gap-2.5 border-t border-[var(--apple-hairline)] p-3.5 sm:grid-cols-2 xl:grid-cols-4"
+        >
+          <div
+            v-for="step in quickStartSteps"
+            :key="step.num"
+            class="flex flex-col justify-between gap-2.5 rounded-xl border p-3 transition-colors"
+            :class="step.done
+              ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
+              : 'border-[var(--apple-hairline)] bg-[var(--apple-recessed)]/45'"
+          >
+            <div class="flex items-start gap-2.5">
+              <span
+                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold"
+                :class="step.done
+                  ? 'bg-emerald-500 text-white'
+                  : 'bg-[var(--apple-gold)] text-white dark:text-[#12100d]'"
+              >
+                <Check v-if="step.done" class="h-3 w-3" />
+                <span v-else>{{ step.num }}</span>
+              </span>
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ step.title }}</div>
+                <p class="mt-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ step.desc }}</p>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <template v-if="step.num === 4">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                  @click="copyQuickStartPlayerEndpoint('dav')"
+                >
+                  <Copy class="h-3 w-3" />
+                  复制 /dav/
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                  @click="copyQuickStartPlayerEndpoint('strm')"
+                >
+                  <Copy class="h-3 w-3" />
+                  复制 /strm
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="router.push(step.to)"
+                >
+                  {{ step.actionLabel }}
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer"
+                :class="step.done
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-[var(--apple-gold-ring)] bg-[var(--apple-gold-soft)] text-[var(--apple-gold)] hover:opacity-90'"
+                @click="router.push(step.to)"
+              >
+                {{ step.actionLabel }}
+                <ArrowRight class="h-3 w-3" />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

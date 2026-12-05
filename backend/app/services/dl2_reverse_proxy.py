@@ -435,24 +435,28 @@ def _build_proxy_asgi_app(
 
             dl_target: tuple[str, str] | None = None
             media_sources = item_obj.get("MediaSources") or []
+            matched_explicit_source = False
             if media_source_id and isinstance(media_sources, list):
                 for ms in media_sources:
                     if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == media_source_id:
+                        matched_explicit_source = True
                         dl_target = extract_dl_target_from_media_path(
                             str(ms.get("Path") or ""),
                             strm_path_map=strm_path_map,
                             fallback_strm_root=default_strm_root,
                         )
-                        if dl_target is not None:
-                            break
-            if dl_target is None:
+                        break
+                # P2-2 (M-19): 客户端明确指定 MediaSourceId 且该版本非 .strm 时直接透传 Emby，严禁劫持其他版本
+                if matched_explicit_source and dl_target is None:
+                    return None
+            if dl_target is None and not matched_explicit_source:
                 media_path = str(item_obj.get("Path") or "")
                 dl_target = extract_dl_target_from_media_path(
                     media_path,
                     strm_path_map=strm_path_map,
                     fallback_strm_root=default_strm_root,
                 )
-            if dl_target is None and isinstance(media_sources, list):
+            if dl_target is None and not matched_explicit_source and isinstance(media_sources, list):
                 for ms in media_sources:
                     if isinstance(ms, dict):
                         dl_target = extract_dl_target_from_media_path(
@@ -487,6 +491,7 @@ def _build_proxy_asgi_app(
                         user_agent=ua,
                         is_head=is_head,
                         quality=eff_quality,
+                        already_decoded=True,
                     )
                     return res, pb_opts
 
@@ -578,6 +583,8 @@ def _build_proxy_asgi_app(
                     if not chunk:
                         continue
                     if len(raw_buf) + len(chunk) > MAX_PLAYBACK_INFO_REWRITE_BYTES:
+                        # P2-2 (M-19): 溢出回退流式透传时必须保留触发 chunk，严禁丢失中间字节
+                        raw_buf.extend(chunk)
                         too_large = True
                         break
                     raw_buf.extend(chunk)
@@ -866,12 +873,24 @@ def reload_reverse_proxy() -> dict[str, Any]:
                 continue
             bind_host, port = parse_proxy_target_listen_addr(t)
             url = str(t.get("target_url") or "").strip()
-            scheme = urlsplit(url).scheme.lower()
+            parsed_u = urlsplit(url)
+            scheme = parsed_u.scheme.lower()
             if port < 1024 or port > 65535 or port in _RESERVED_PORTS or port in seen_ports:
                 skipped_reasons.append(f"非法或冲突端口({t.get('listen_addr') or raw_t.get('listen_port')})")
                 continue
             if scheme not in ("http", "https"):
                 skipped_reasons.append(f"非法目标地址({url or '空'})")
+                continue
+            from app.core.net_safety import validate_outbound_url
+
+            try:
+                validate_outbound_url(url, allow_private_networks=True, allow_loopback=False)
+            except ValueError as exc:
+                skipped_reasons.append(f"目标地址被安全策略拦截({exc})")
+                continue
+            t_host = (parsed_u.hostname or "").strip().lower().rstrip(".")
+            if t_host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"}:
+                skipped_reasons.append(f"禁止反代指向本机内部后端服务({url})")
                 continue
             seen_ports.add(port)
             valid_targets.append((bind_host, port, t))

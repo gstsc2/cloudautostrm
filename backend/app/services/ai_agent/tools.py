@@ -125,6 +125,10 @@ def execute_tool(
     try:
         return spec.handler(db, current, arguments or {})
     except Exception as exc:
+        try:
+            db.rollback()
+        except Exception as rb_exc:
+            logger.debug("AI Agent 工具失败回滚会话异常 tool=%s err=%s", tool_name, rb_exc)
         logger.warning("AI Agent 执行工具失败 tool=%s err=%s", tool_name, exc)
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

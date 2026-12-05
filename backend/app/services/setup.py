@@ -10,12 +10,15 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.user import User
 from app.services.auth import ensure_password_policy
+import logging
+logger = logging.getLogger(__name__)
 
 
 def is_initialized(db: Session) -> bool:
     try:
         return db.execute(select(User.id).limit(1)).first() is not None
-    except (OperationalError, ProgrammingError):
+    except (OperationalError, ProgrammingError) as _exc:
+        logger.debug("handled exception at services/setup.py:18: %s", _exc)
         return False
 
 

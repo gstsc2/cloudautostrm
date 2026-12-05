@@ -40,6 +40,7 @@ _SKIP_SMOKE_PREFIXES = (
     "/api/media/proxy",
     "/api/dl302/reconcile/export",
     "/api/backup/",
+    "/api/diagnostics/bundle",
 )
 
 
@@ -553,6 +554,11 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
     missing = int(summary.get("missing_strm_count") or 0)
     orphan = int(summary.get("orphan_strm_count") or 0)
     pending = int(summary.get("pending_media_refresh_count") or 0)
+    drive_missing = int(summary.get("drive_missing_count") or 0)
+    drive_extra = int(summary.get("drive_extra_count") or 0)
+    size_mismatch = int(summary.get("size_mismatch_count") or 0)
+    drive_scan_obj = report.get("drive_scan") if isinstance(report.get("drive_scan"), dict) else {}
+    skipped_accounts = list(drive_scan_obj.get("skipped_accounts") or [])
     evidence: dict[str, Any] = {
         "summary": summary,
         "drive_scan_source": drive_scan_source,
@@ -563,16 +569,32 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
     if report.get("drive_scan"):
         evidence["drive_scan"] = report["drive_scan"]
 
-    if missing > 0 or orphan > 0:
+    has_drive_diff = (
+        drive_missing > 0
+        or drive_extra > 0
+        or size_mismatch > 0
+        or len(skipped_accounts) > 0
+        or (bool(drive_scan_obj.get("enabled")) and int(drive_scan_obj.get("account_count") or 0) <= 0)
+    )
+    if missing > 0 or orphan > 0 or has_drive_diff:
+        diff_parts = [
+            f"缺失 STRM {missing} 个",
+            f"孤儿 STRM {orphan} 个",
+            f"待刷库 {pending} 个",
+        ]
+        if drive_missing or drive_extra or size_mismatch:
+            diff_parts.append(f"网盘缺 {drive_missing} / 多 {drive_extra} / 体积异 {size_mismatch}")
+        if skipped_accounts:
+            diff_parts.append(f"跳过账号 {len(skipped_accounts)} 个")
         return _make_result(
             group="data",
             name="data.three_way_reconcile",
             title="三方差集对账（缓存 ↔ STRM ↔ 媒体库）",
             status="warn",
             duration_ms=dur,
-            message=f"发现差异：缺失 STRM {missing} 个 / 孤儿 STRM {orphan} 个 / 待刷库 {pending} 个（drive_scan_source={drive_scan_source}）",
+            message=f"发现差异：{' / '.join(diff_parts)}（drive_scan_source={drive_scan_source}）",
             evidence=evidence,
-            recommendation="前往「302 代理 → 三方对账」一键补生成缺失 STRM 或清理孤儿文件",
+            recommendation="前往「302 代理 → 三方对账」一键补生成缺失 STRM、刷新目录缓存或核查跳过账号",
             priority=2,
         )
     return _make_result(

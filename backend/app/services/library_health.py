@@ -585,27 +585,52 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
     total_cache_rows = int(
         db.scalar(select(func.count(DriveAccountLsdirCache.id)).where(DriveAccountLsdirCache.is_dir.is_(False))) or 0
     )
-    stmt = select(DriveAccountLsdirCache).where(DriveAccountLsdirCache.is_dir.is_(False))
+    # P2-2 (M-25): 主键游标分页（5,000 行/批）+ 列投影，防 PB 级全表 ORM 对象加载 OOM
+    base_where = [DriveAccountLsdirCache.is_dir.is_(False)]
     if norm_root != "/":
-        stmt = stmt.where(
+        escaped_root = _escape_sql_like(norm_root)
+        base_where.append(
             (DriveAccountLsdirCache.full_path == norm_root)
-            | (DriveAccountLsdirCache.full_path.like(f"{norm_root}/%"))
+            | (DriveAccountLsdirCache.full_path.like(f"{escaped_root}/%", escape="\\"))
         )
-    rows = db.scalars(stmt.order_by(DriveAccountLsdirCache.full_path.asc())).all()
-    entries = [
-        {
-            "account_id": int(r.account_id),
-            "account_name": acc_names.get(int(r.account_id), f"account-{r.account_id}"),
-            "full_path": _norm_posix(str(r.full_path or "")),
-            "name": str(r.name or posixpath.basename(str(r.full_path or ""))),
-            "size": int(r.size) if r.size is not None else None,
-        }
-        for r in rows
-    ]
+    entries: list[dict[str, Any]] = []
+    last_id = 0
+    batch_size = 5000
+    while True:
+        batch = db.execute(
+            select(
+                DriveAccountLsdirCache.id,
+                DriveAccountLsdirCache.account_id,
+                DriveAccountLsdirCache.full_path,
+                DriveAccountLsdirCache.name,
+                DriveAccountLsdirCache.size,
+            )
+            .where(*base_where, DriveAccountLsdirCache.id > last_id)
+            .order_by(DriveAccountLsdirCache.id.asc())
+            .limit(batch_size)
+        ).all()
+        if not batch:
+            break
+        for row_id, acc_id_val, raw_fp, raw_name, raw_size in batch:
+            acc_int = int(acc_id_val)
+            fp_str = str(raw_fp or "")
+            entries.append(
+                {
+                    "account_id": acc_int,
+                    "account_name": acc_names.get(acc_int, f"account-{acc_int}"),
+                    "full_path": _norm_posix(fp_str),
+                    "name": str(raw_name or posixpath.basename(fp_str)),
+                    "size": int(raw_size) if raw_size is not None else None,
+                }
+            )
+        last_id = int(batch[-1][0])
+        if len(batch) < batch_size:
+            break
+    entries.sort(key=lambda item: item["full_path"])
     return {
         "root": norm_root,
         "strm_root_dir": strm_root_dir,
-        "root_matched_rows": len(rows),
+        "root_matched_rows": len(entries),
         "total_cache_rows": total_cache_rows,
         "entries": entries,
     }

@@ -13,6 +13,7 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import is_same_origin
 from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.monitor_organize.ai_provider import (
     DEFAULT_BASE_URL,
@@ -193,9 +194,17 @@ def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str |
         raw["use_shared_ai_config"] = bool(payload["use_shared_ai_config"])
     if "provider_preset" in payload and payload["provider_preset"] is not None:
         raw["provider_preset"] = str(payload["provider_preset"]).strip()[:64] or "custom"
+    old_base_url = str(raw.get("base_url") or "").strip()
+    old_api_key = str(raw.get("api_key") or "").strip()
     if "base_url" in payload and payload["base_url"] is not None:
         url_val = str(payload["base_url"]).strip()
-        raw["base_url"] = validate_base_url(url_val) if url_val else ""
+        new_base_url = validate_base_url(url_val) if url_val else ""
+        if new_base_url and old_base_url and old_api_key and not is_same_origin(new_base_url, old_base_url):
+            if not payload.get("clear_api_key"):
+                raw_in_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
+                if "api_key" not in payload or not raw_in_key or _is_masked_placeholder(raw_in_key):
+                    raise ValueError("更换 AI 接口地址时必须重新填写 API Key（安全策略禁止将已保存密钥发往其他主机）")
+        raw["base_url"] = new_base_url
     if "model" in payload and payload["model"] is not None:
         raw["model"] = str(payload["model"]).strip()[:128]
     if "model_override" in payload and payload["model_override"] is not None:
@@ -241,7 +250,11 @@ def test_agent_connection(db: Session, override: dict[str, Any] | None = None) -
         base_url = validate_base_url(raw_base) if raw_base else (cfg.base_url or cfg.effective_base_url)
         model = str(ov.get("model") or "").strip() or cfg.model or DEFAULT_MODEL
         raw_key = str(ov.get("api_key") or "").strip()
-        api_key = cfg.api_key if _is_masked_placeholder(raw_key) else raw_key
+        using_stored_key = not raw_key or _is_masked_placeholder(raw_key)
+        old_base = cfg.base_url or cfg.effective_base_url
+        if raw_base and using_stored_key and cfg.api_key and old_base and not is_same_origin(base_url, old_base):
+            raise ValueError("更换 AI 接口地址测试连接时必须重新填写 API Key（安全策略禁止将已保存密钥发往其他主机）")
+        api_key = cfg.api_key if using_stored_key else raw_key
 
     if not base_url:
         return {"ok": False, "message": "未配置 API 地址（base_url），请先在「设置 → AI 识别」或此处填写"}

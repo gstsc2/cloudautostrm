@@ -597,7 +597,8 @@ def _allocate_safe_crontab(base_cron: str | None, used_crons: set[str], idx: int
             continue
         try:
             CronTrigger.from_crontab(candidate, timezone=timezone_name)
-        except Exception:
+        except Exception as _exc:
+            logger.debug("handled exception at services/item_templates.py:600: %s", _exc)
             continue
         used_crons.add(candidate)
         return candidate

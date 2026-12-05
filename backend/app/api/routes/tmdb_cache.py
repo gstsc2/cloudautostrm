@@ -42,6 +42,8 @@ from app.services.tmdb_cache import (
 from app.services.tmdb_cache_scheduler import get_or_create_tmdb_cache_scheduler_setting, update_tmdb_cache_scheduler_setting
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
+import logging
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
@@ -95,12 +97,14 @@ def _load_weekdays(value: str | None) -> list[int]:
         for x in data:
             try:
                 n = int(x)
-            except Exception:
+            except Exception as _exc:
+                logger.debug("handled exception at api/routes/tmdb_cache.py:98: %s", _exc)
                 continue
             if 1 <= n <= 7:
                 out.append(n)
         return out[:7]
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at api/routes/tmdb_cache.py:103: %s", _exc)
         return []
 
 

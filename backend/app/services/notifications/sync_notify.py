@@ -11,6 +11,8 @@ from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.services.notifications.sender import send_runtime
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
+import logging
+logger = logging.getLogger(__name__)
 
 
 SYNC_NOTIFY_TITLE = DRAMA_NOTIFY_TITLE
@@ -79,7 +81,8 @@ def _load_execution_stats(execution: SyncExecution) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(raw)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/notifications/sync_notify.py:82: %s", _exc)
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -204,5 +207,6 @@ def send_sync_execution_notification(db: Session, task: SyncTask, execution: Syn
             content, should = _build_sync_success_summary(task, execution)
         if should and content:
             send_runtime(db, SYNC_NOTIFY_TITLE, content)
-    except Exception:
+    except Exception as _exc:
+        logger.warning("handled exception at services/notifications/sync_notify.py:207: %s", _exc)
         return

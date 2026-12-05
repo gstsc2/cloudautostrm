@@ -58,18 +58,39 @@ def run_strm_health_check(
         )
         return res
 
-    # 构建当前 lsdir 缓存中的所有文件名/路径集合（用于零风控快速校验）
-    cached_paths = {
-        str(p or "").strip().lower()
-        for p in db.scalars(
-            select(DriveAccountLsdirCache.full_path).where(DriveAccountLsdirCache.is_dir.is_(False))
+    # P2-2 (M-25): 5,000 行主键游标 + 列投影提取缓存文件名，防 PB 级全表 .all() OOM
+    cached_names: set[str] = set()
+    use_cache_check = False
+    last_id = 0
+    batch_size = 5000
+    while True:
+        batch = db.execute(
+            select(
+                DriveAccountLsdirCache.id,
+                DriveAccountLsdirCache.name,
+                DriveAccountLsdirCache.full_path,
+            )
+            .where(
+                DriveAccountLsdirCache.is_dir.is_(False),
+                DriveAccountLsdirCache.id > last_id,
+            )
+            .order_by(DriveAccountLsdirCache.id.asc())
+            .limit(batch_size)
         ).all()
-        if p
-    }
-    cached_names = {p.rsplit("/", 1)[-1] for p in cached_paths if "/" in p} | {p for p in cached_paths if "/" not in p}
-
-    # 如果缓存非空才启用缓存比对（避免纯外部 URL 或未建缓存环境误报）
-    use_cache_check = len(cached_paths) > 0
+        if not batch:
+            break
+        use_cache_check = True
+        for _rid, raw_name, raw_fp in batch:
+            n_val = str(raw_name or "").strip().lower()
+            if n_val:
+                cached_names.add(n_val)
+            else:
+                fp_val = str(raw_fp or "").strip().lower()
+                if fp_val:
+                    cached_names.add(fp_val.rsplit("/", 1)[-1] if "/" in fp_val else fp_val)
+        last_id = int(batch[-1][0])
+        if len(batch) < batch_size:
+            break
 
     strm_files = sorted(root.rglob("*.strm"))[: max(1, min(5000, int(limit)))]
     checked = 0

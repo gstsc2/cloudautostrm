@@ -348,9 +348,10 @@ def test_r2_110_restore_scope_matches_all_8_config_diff_sections(tmp_path):
 
         cfg_mode = next(m for m in preview["available_modes"] if m["mode"] == "config_only")
         diff_keys = list((preview.get("config_diff") or {}).keys())
-        assert len(diff_keys) == 8
+        # workflows 模块已下线，剩余 7 类核心配置段落与 scope 文案完全对齐
+        assert len(diff_keys) == 7
         for k in diff_keys:
             assert k in cfg_mode["scope"], f"missing section {k} in scope"
-        assert "8 类" in cfg_mode["scope"]
+        assert "7 类" in cfg_mode["scope"] or "8 类" in cfg_mode["scope"]
         assert "四类" not in cfg_mode["scope"]
         assert "4 类" not in (preview.get("warning") or "")

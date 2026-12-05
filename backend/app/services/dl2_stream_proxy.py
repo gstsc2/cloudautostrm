@@ -208,6 +208,19 @@ def _get_async_client() -> httpx.AsyncClient:
         return _async_client
 
 
+async def shutdown_stream_proxy_client() -> None:
+    """P1-3 (M-16): 优雅停机钩子——锁内置 None 后锁外异步关闭流式代理共享 AsyncClient。"""
+    global _async_client
+    with _async_client_lock:
+        client = _async_client
+        _async_client = None
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.debug("shutdown dl2_stream_proxy async client ignored: %s", exc)
+
+
 def is_head_or_tail_range(content_range: str | None, content_length: int) -> bool:
     """判断本次 206 响应是否落在片头 2 MiB 或片尾 1 MiB 窗口内（且块大小 <= 2 MiB）。"""
     if content_length <= 0 or content_length > MAX_SINGLE_CACHED_RANGE_BYTES:
@@ -545,23 +558,36 @@ async def _proxy_windowed_stream_response(
                         if refreshed_ok:
                             retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
                             retry_resp = await client.send(retry_req, stream=True)
-                            # v2.38.2 P1-3: 新流成功建立后再关闭旧流，绝不在建连异常时返回已关流触发 StreamClosed
+                            # v2.38.2 P1-3 + P2-2 (M-19): 新流建立后安全关闭旧流；关闭旧流异常绝不影响返回新流
                             old_resp = resp
                             resp = None
-                            await old_resp.aclose()
+                            try:
+                                await old_resp.aclose()
+                            except Exception as close_old_exc:
+                                logger.debug("dl2 windowed close old_resp skipped: %s", close_old_exc)
                             if retry_resp.status_code in (401, 403, 412):
                                 _report_auth_error_once(refresh_attempt_epoch)
                             out_retry = retry_resp
                             retry_resp = None
                             return out_retry
                     except Exception as retry_exc:
+                        if retry_resp is not None:
+                            try:
+                                await retry_resp.aclose()
+                            except Exception as close_retry_exc:
+                                logger.debug("dl2 windowed close retry_resp on error skipped: %s", close_retry_exc)
+                            retry_resp = None
                         logger.warning(
                             "dl2 windowed proxy retry upstream failed drive=%s path=%s err=%s",
                             drive_key,
                             clean_path[:120],
                             retry_exc,
                         )
+                        if resp is None:
+                            raise
                 _report_auth_error_once(refresh_attempt_epoch)
+            if resp is None:
+                raise RuntimeError("dl2 windowed proxy response unexpectedly closed")
             out_resp = resp
             resp = None
             return out_resp
@@ -724,13 +750,40 @@ async def _proxy_windowed_stream_response(
                     active_resp = None
                     break
 
+                if seg_resp.status_code == 206:
+                    seg_cr = _parse_content_range(seg_resp.headers.get("content-range"))
+                    if seg_cr is not None and seg_cr[0] != cursor:
+                        logger.warning(
+                            "dl2 windowed content-range start mismatch expected=%s got=%s drive=%s path=%s",
+                            cursor,
+                            seg_cr[0],
+                            drive_key,
+                            clean_path[:120],
+                        )
+                        await seg_resp.aclose()
+                        active_resp = None
+                        break
+
+                expected_seg_len = win_end - cursor + 1
+                remaining = expected_seg_len
                 seg_bytes = 0
                 try:
                     async for chunk in seg_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
-                        if chunk:
-                            seg_bytes += len(chunk)
-                            total_sent += len(chunk)
-                            yield chunk
+                        if not chunk:
+                            continue
+                        if len(chunk) > remaining:
+                            out_chunk = chunk[:remaining]
+                            seg_bytes += len(out_chunk)
+                            total_sent += len(out_chunk)
+                            remaining = 0
+                            yield out_chunk
+                            break
+                        seg_bytes += len(chunk)
+                        total_sent += len(chunk)
+                        remaining -= len(chunk)
+                        yield chunk
+                        if remaining <= 0:
+                            break
                 finally:
                     await seg_resp.aclose()
                     active_resp = None

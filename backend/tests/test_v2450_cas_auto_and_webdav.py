@@ -254,6 +254,17 @@ def _setup_webdav_fixture(db_session, tmp_path: Path):
             config_kv=f"StrmRootDir={strm_root};CASRootDir={tmp_path / 'cas_root'}"
         )
     )
+    db_session.add(
+        DriveAccount(
+            id=1,
+            name="189a",
+            drive_type="cloud189",
+            cookie="c=1",
+            enabled=True,
+            runtime_status="active",
+            config_json="{}",
+        )
+    )
     # 缓存真实大文件体积（>4 GB BigInt）
     db_session.add(
         DriveAccountLsdirCache(

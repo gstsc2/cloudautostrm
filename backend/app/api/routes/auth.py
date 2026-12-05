@@ -43,50 +43,66 @@ def _copy_set_cookie_headers(src: Response, dst: Response) -> None:
 
 _LOGIN_RATE_LOCK = threading.Lock()
 _LOGIN_FAILURES: dict[str, deque[float]] = {}
+_LOGIN_USER_FAILURES: dict[str, deque[float]] = {}
 _LOGIN_WINDOW_SECONDS = 300.0
 _LOGIN_MAX_FAILURES = 10
+_LOGIN_USER_MAX_FAILURES = 15
 
 
-def _check_login_rate_limit(key: str) -> None:
+def _check_bucket_limit_locked(store: dict[str, deque[float]], key: str, limit: int, now: float) -> None:
+    bucket = store.get(key)
+    if not bucket:
+        return
+    while bucket and now - bucket[0] > _LOGIN_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        raise ApiError(
+            code="AUTH_RATE_LIMITED",
+            message="登录失败次数过多，请 5 分钟后再试",
+            http_status=429,
+        )
+
+
+def _check_login_rate_limit(key: str, *, username_key: str | None = None) -> None:
     now = time.monotonic()
     with _LOGIN_RATE_LOCK:
-        bucket = _LOGIN_FAILURES.get(key)
-        if not bucket:
-            return
-        while bucket and now - bucket[0] > _LOGIN_WINDOW_SECONDS:
-            bucket.popleft()
-        if len(bucket) >= _LOGIN_MAX_FAILURES:
-            raise ApiError(
-                code="AUTH_RATE_LIMITED",
-                message="登录失败次数过多，请 5 分钟后再试",
-                http_status=429,
-            )
+        _check_bucket_limit_locked(_LOGIN_FAILURES, key, _LOGIN_MAX_FAILURES, now)
+        if username_key:
+            _check_bucket_limit_locked(_LOGIN_USER_FAILURES, username_key, _LOGIN_USER_MAX_FAILURES, now)
 
 
 _LOGIN_FAILURES_MAX_KEYS = 2048
 
 
-def _record_login_failure(key: str) -> None:
+def _record_bucket_failure_locked(store: dict[str, deque[float]], key: str, now: float) -> None:
+    if len(store) >= _LOGIN_FAILURES_MAX_KEYS and key not in store:
+        expired_keys = [
+            k for k, dq in list(store.items()) if not dq or (now - dq[-1] > _LOGIN_WINDOW_SECONDS)
+        ]
+        for k in expired_keys:
+            store.pop(k, None)
+        if len(store) >= _LOGIN_FAILURES_MAX_KEYS:
+            oldest_key = min(store.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
+            store.pop(oldest_key, None)
+    bucket = store.setdefault(key, deque())
+    while bucket and now - bucket[0] > _LOGIN_WINDOW_SECONDS:
+        bucket.popleft()
+    bucket.append(now)
+
+
+def _record_login_failure(key: str, *, username_key: str | None = None) -> None:
     now = time.monotonic()
     with _LOGIN_RATE_LOCK:
-        if len(_LOGIN_FAILURES) >= _LOGIN_FAILURES_MAX_KEYS and key not in _LOGIN_FAILURES:
-            expired_keys = [
-                k for k, dq in list(_LOGIN_FAILURES.items()) if not dq or (now - dq[-1] > _LOGIN_WINDOW_SECONDS)
-            ]
-            for k in expired_keys:
-                _LOGIN_FAILURES.pop(k, None)
-            if len(_LOGIN_FAILURES) >= _LOGIN_FAILURES_MAX_KEYS:
-                oldest_key = min(_LOGIN_FAILURES.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
-                _LOGIN_FAILURES.pop(oldest_key, None)
-        bucket = _LOGIN_FAILURES.setdefault(key, deque())
-        while bucket and now - bucket[0] > _LOGIN_WINDOW_SECONDS:
-            bucket.popleft()
-        bucket.append(now)
+        _record_bucket_failure_locked(_LOGIN_FAILURES, key, now)
+        if username_key:
+            _record_bucket_failure_locked(_LOGIN_USER_FAILURES, username_key, now)
 
 
-def _clear_login_failures(key: str) -> None:
+def _clear_login_failures(key: str, *, username_key: str | None = None) -> None:
     with _LOGIN_RATE_LOCK:
         _LOGIN_FAILURES.pop(key, None)
+        if username_key:
+            _LOGIN_USER_FAILURES.pop(username_key, None)
 
 
 @router.get("/login-background", response_model=LoginBackgroundPublicOut)
@@ -105,12 +121,13 @@ def login(
     db: Session = Depends(get_db),
 ):
     client_ip = get_client_ip(request) or "unknown"
-    rate_key = f"{(form_data.username or '').strip().lower()}@{client_ip}"
-    _check_login_rate_limit(rate_key)
+    norm_username = (form_data.username or "").strip().lower()
+    rate_key = f"{norm_username}@{client_ip}"
+    _check_login_rate_limit(rate_key, username_key=norm_username or None)
     try:
         user = authenticate_user(db, form_data.username, form_data.password)
     except ApiError:
-        _record_login_failure(rate_key)
+        _record_login_failure(rate_key, username_key=norm_username or None)
         try:
             def _write_fail_audit() -> None:
                 audit.write_audit_log(
@@ -129,7 +146,7 @@ def login(
             logger.warning("auth.login 失败审计写库受阻，保留原 401 响应: %s", audit_exc)
         raise
 
-    _clear_login_failures(rate_key)
+    _clear_login_failures(rate_key, username_key=norm_username or None)
     roles, permissions = load_user_roles_permissions(db, user.id)
     user_id = int(user.id)
     username = str(user.username)

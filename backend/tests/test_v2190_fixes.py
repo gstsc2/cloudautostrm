@@ -514,11 +514,14 @@ def test_stage_f_dl2_bypass_302_contract(db_session, monkeypatch):
     fake_189.resolve_download_by_path.side_effect = _resolve_by_path
 
     try:
+        dl2_tok = dl2_redirect.get_dl2_playback_options(db_session).get("dl2_url_token") or ""
+        tok_hdr = {"X-DL2-Token": dl2_tok} if dl2_tok else {}
         client = TestClient(app, raise_server_exceptions=False)
         with patch.object(AdapterFactory, "create_adapter", return_value=fake_189):
             # 1) R2-133: 189 miss（首候选失败自动遍历次候选命中）-> 307 + CDN Location + X-DL2-Cache: miss
             r1 = client.get(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",
+                headers=tok_hdr,
                 follow_redirects=False,
             )
             assert r1.status_code == 307
@@ -530,41 +533,43 @@ def test_stage_f_dl2_bypass_302_contract(db_session, monkeypatch):
             # 2) 189 second hit -> X-DL2-Cache: hit & HEAD -> 200 (v2.31.1 D-3: 避免跟随 307 触发 S3 GET-only 403)
             r2 = client.get(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",
+                headers=tok_hdr,
                 follow_redirects=False,
             )
             assert r2.status_code == 307
             assert r2.headers["x-dl2-cache"] == "hit"
             r_head = client.head(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",
+                headers=tok_hdr,
                 follow_redirects=False,
             )
             assert r_head.status_code == 200
             assert r_head.headers.get("accept-ranges") == "bytes"
 
             # 3) v2.31.0+: quark 已接入 /dl2/ 流式反代；未配置 quark 账号时返回 503 DL2_NO_ACCOUNT
-            rq = client.get("/dl2/quark/any/file.mkv", follow_redirects=False)
+            rq = client.get("/dl2/quark/any/file.mkv", headers=tok_hdr, follow_redirects=False)
             assert rq.status_code == 503
             rq_body = rq.json()
             assert rq_body["code"] == "DL2_NO_ACCOUNT"
 
             # 4) 未知网盘类型 -> 501 DL2_DRIVE_UNSUPPORTED
-            r_unknown = client.get("/dl2/unknown_drv/foo.mkv", follow_redirects=False)
+            r_unknown = client.get("/dl2/unknown_drv/foo.mkv", headers=tok_hdr, follow_redirects=False)
             assert r_unknown.status_code == 501
             assert r_unknown.json()["code"] == "DL2_DRIVE_UNSUPPORTED"
 
             # 5) 路径穿越 -> 400 DL2_INVALID_PATH
-            r_bad = client.get("/dl2/189/a/..%2Fb.mkv", follow_redirects=False)
+            r_bad = client.get("/dl2/189/a/..%2Fb.mkv", headers=tok_hdr, follow_redirects=False)
             assert r_bad.status_code == 400
             assert r_bad.json()["code"] == "DL2_INVALID_PATH"
 
             # 6) 缺失文件 -> 404 DL2_PATH_NOT_FOUND
-            r404 = client.get("/dl2/189/not-exists.mkv", follow_redirects=False)
+            r404 = client.get("/dl2/189/not-exists.mkv", headers=tok_hdr, follow_redirects=False)
             assert r404.status_code == 404
             assert r404.json()["code"] == "DL2_PATH_NOT_FOUND"
 
             # 7) R2-133: 上游非 404 异常透出异常类型名且剥离 URL
             fake_189.resolve_download_by_path.side_effect = ValueError("upstream fail https://secret.example/x?k=1")
-            r502 = client.get("/dl2/189/boom.mkv?nocache=1", follow_redirects=False)
+            r502 = client.get("/dl2/189/boom.mkv?nocache=1", headers=tok_hdr, follow_redirects=False)
             assert r502.status_code == 502
             body502 = r502.json()
             assert body502["code"] == "DL2_UPSTREAM_FAILED"
@@ -573,7 +578,7 @@ def test_stage_f_dl2_bypass_302_contract(db_session, monkeypatch):
 
             # 8) DL2_ENABLED=0 -> 503 DL2_DISABLED
             monkeypatch.setenv("DL2_ENABLED", "0")
-            r503 = client.get("/dl2/189/a.mkv", follow_redirects=False)
+            r503 = client.get("/dl2/189/a.mkv", headers=tok_hdr, follow_redirects=False)
             assert r503.status_code == 503
             assert r503.json()["code"] == "DL2_DISABLED"
             monkeypatch.delenv("DL2_ENABLED", raising=False)

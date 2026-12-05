@@ -59,7 +59,14 @@ def _tool_run_drama_task(db: Session, current: CurrentUser, args: dict[str, Any]
             "taskname": str(task.taskname),
             "execution_id": int(getattr(execution, "id", 0) or 0),
             "status": str(getattr(execution, "status", "") or ""),
-            "summary": str(getattr(execution, "summary", "") or ""),
+            "message": str(getattr(execution, "message", "") or ""),
+            "tree_summary": str(getattr(execution, "tree_summary", "") or ""),
+            "summary": str(
+                getattr(execution, "message", "")
+                or getattr(execution, "tree_summary", "")
+                or getattr(execution, "summary", "")
+                or ""
+            ),
         }
 
 def _tool_search_cloud_resources(db: Session, _current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:

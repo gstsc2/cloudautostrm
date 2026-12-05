@@ -12,6 +12,14 @@ type TocGroup = { id: string; label: string; emoji: string; children: TocSection
 
 const tocGroups: TocGroup[] = [
   {
+    id: 'quick-start-guide',
+    label: '3 分钟开播指南',
+    emoji: '🚀',
+    children: [
+      { id: 'quick-start', label: '4 步快速开播' },
+    ],
+  },
+  {
     id: 'regex-guide',
     label: '正则重命名',
     emoji: '✨',
@@ -131,6 +139,14 @@ const tocGroups: TocGroup[] = [
     emoji: '⏰',
     children: [
       { id: 'crontab', label: 'crontab 表达式' },
+    ],
+  },
+  {
+    id: 'troubleshooting-guide',
+    label: '常见排障速查',
+    emoji: '🛠️',
+    children: [
+      { id: 'troubleshooting', label: '5 大高频故障排查' },
     ],
   },
 ]
@@ -341,7 +357,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖夸克全场景转码 302、正则/TMDB/HDR 多版本重命名与全局自定义识别词、追剧多选转存与列表视图、监控与整理一体化、AI 助手拖拽定位与自定义插件（同步至 v2.39.10），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、正则/TMDB/HDR 多版本重命名与片名纠正、监控与整理一体化、AI 智能体助手与 5 大常见排障速查（同步至 v2.45.8），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -386,6 +402,47 @@ const cronExamples = [
 
       <!-- Content -->
       <div class="min-w-0 flex-1 space-y-6">
+        <!-- ================= 章节：3 分钟开播指南 ================= -->
+        <div id="quick-start-guide" class="flex scroll-mt-4 items-center gap-2 pt-1">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🚀 3 分钟开播指南</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="quick-start" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🎬 4 步完成首次开播（新手最短路径）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('quick-start')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="grid gap-3 sm:grid-cols-2 text-sm">
+            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
+              <div class="font-semibold text-[hsl(var(--foreground))]">① 扫码绑定第 1 个网盘</div>
+              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                前往 <router-link to="/drives" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘账号</router-link>，支持夸克 / UC / 115 / 天翼 / 阿里云盘直接扫码（免 F12 抓包），天翼 / 移动 / 光鸭支持短信验证码登录；选好「默认影视库根目录」即可。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
+              <div class="font-semibold text-[hsl(var(--foreground))]">② 填写 TMDB API Key</div>
+              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                前往 <router-link to="/settings?section=engines&sub=tmdb" class="font-medium text-[hsl(var(--primary))] hover:underline">设置 → 引擎设置</router-link> 填入免费申请的 TMDB API Key（国内网络若超时可顺手开启 HTTP 代理或镜像站），解锁精准识别、追剧日历与海报墙。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
+              <div class="font-semibold text-[hsl(var(--foreground))]">③ 开启并生成 STRM</div>
+              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                前往 <router-link to="/dl302" class="font-medium text-[hsl(var(--primary))] hover:underline">播放与 302</router-link>，确认 STRM 前缀与输出目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>），点击一次「同步 STRM」即可在本地生成零体积 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 索引。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
+              <div class="font-semibold text-[hsl(var(--foreground))]">④ 接入播放器直接看片</div>
+              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                Emby / Jellyfin / 飞牛影视直接挂载容器 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 目录；Infuse / VidHub / SenPlayer 等直连播放器可直接挂载 <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> WebDAV 享受 302 原画直连。
+              </p>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= 章节：正则重命名 ================= -->
         <div id="regex-guide" class="flex scroll-mt-4 items-center gap-2 pt-1">
           <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">✨ 正则重命名</h2>
@@ -1213,6 +1270,11 @@ ports:
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">STRM 生成、CAS 生成、302 播放路径解析。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
+                  <td class="px-3 py-2 font-medium">STRM 输出子目录<br /><span class="text-xs text-[hsl(var(--muted-foreground))]">strm_output_subdir</span></td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">可选的<strong>本地相对子目录</strong>（如 <code>video</code> 或 <code>123/video</code>）。当云盘只扫描 <code>/video</code>（不扫整盘根目录），又希望本地落盘到 <code>/strm/video/4K/...</code> 而非平铺到 <code>/strm/4K/...</code> 时填写；支持 <code>auto</code> / <code>flat</code> / <code>account</code> 全部布局，不影响网盘播放直链。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">STRM 落盘子目录隔离、NFO/海报本地路径对齐。</td>
+                </tr>
+                <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">302_path（旧参数）</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">历史遗留参数，<strong>已废弃</strong>。仅在缓存路径为空时作为回退。新配置请勿使用。</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅回退兼容。</td>
@@ -1261,7 +1323,7 @@ ports:
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">整理与刮削</strong>：查看监控源/整理任务、文件名识别测试、运行监控整理、库内重整预览/应用、综艺重编号、STRM NFO/海报刮削。</li>
               <li><strong class="text-[hsl(var(--foreground))]">STRM 与 302 播放</strong>：一键巡检 STRM/三方对账/Emby 漂移/<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 与 CAS 引擎状态、同步 STRM、刷网盘目录缓存、刷 Emby、跨盘搬运。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">任务与运维排障</strong>：查看/运行追剧任务与工作流、搜云盘资源、审批求片、浏览网盘文件、查询异常日志、触发 11 项系统自检。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">任务与运维排障</strong>：查看/运行追剧任务、监控整理与定时调度、搜云盘资源、审批求片、浏览网盘文件、查询异常日志、触发系统自检。</li>
             </ul>
           </div>
         </section>
@@ -1514,6 +1576,53 @@ ports:
               </a>
               （注意选择 5 位表达式模式）。
             </p>
+          </div>
+        </section>
+
+        <!-- ================= 章节：5 大常见排障速查 ================= -->
+        <div id="troubleshooting-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🛠️ 5 大常见排障速查</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="troubleshooting" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🩺 高频问题定位与一步解决
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('troubleshooting')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
+              <div class="font-semibold">1. 播放器提示 403 / 无法播放 / 卡顿缓冲</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                先去 <router-link to="/drives" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘账号</router-link> 测活，确认 Cookie/Token 未过期；夸克网盘建议在 <router-link to="/dl302" class="font-medium text-[hsl(var(--primary))] hover:underline">播放与 302</router-link> 开启「全场景转码 302」避免下载限速；外网访问 Emby 时若直链仍指内网 IP，可改用 WebDAV <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> 或开启「8097 播放器透明反代」。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
+              <div class="font-semibold">2. 影片识别失败、错认或海报墙空白</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                检查 <router-link to="/settings?section=engines&sub=tmdb" class="font-medium text-[hsl(var(--primary))] hover:underline">TMDB API Key</router-link> 是否有效且容器可连通 TMDB（不通时配置代理/镜像）；谐音片名或奇怪命名可在顶栏快捷捷径「片名试认」测试，并在 <router-link to="/settings?section=magic_regex&sub=identify_words" class="font-medium text-[hsl(var(--primary))] hover:underline">片名纠正</router-link> 添加直绑规则。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
+              <div class="font-semibold">3. 监控整理任务跑完了但网盘文件没动</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                新建任务默认是安全的「试运行（dry_run）」模式，只会生成计划表不会真实移动；确认预览无误后，编辑任务把模式切为「直接执行」。若单条标为「待确认」，说明置信度偏低或同名冲突被护栏拦截，点开运行记录人工确认即可。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
+              <div class="font-semibold">4. 首次部署初始化找不到 X-Setup-Token</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                若通过局域网/公网 IP 访问初始化页，容器启动时会在标准日志打印一次性安全令牌；在宿主机执行 <code class="rounded bg-[hsl(var(--muted))] px-1">docker logs cloudautostrm 2&gt;&amp;1 | grep -i setup_token</code> 即可提取，或在 <code class="rounded bg-[hsl(var(--muted))] px-1">setup</code> 页一键复制该命令。
+              </p>
+            </div>
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
+              <div class="font-semibold">5. 运维探针变红或新传文件在目录里看不到</div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                进入 <router-link to="/logs?tab=probes" class="font-medium text-[hsl(var(--primary))] hover:underline">运行日志 → 探针与诊断</router-link> 查看具体哪项探针报错（绝无静默吞错）；若刚在网盘手机端传了新文件，在目录选择器或文件管理器点一次「实时刷新」即可同步最新云端快照。
+              </p>
+            </div>
           </div>
         </section>
       </div>

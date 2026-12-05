@@ -278,7 +278,7 @@ def url_origin(raw: str | None) -> tuple[str, str, int] | None:
         logger.debug("url_origin parse failed: %s", exc)
         return None
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if scheme not in ("http", "https") or not host:
         return None
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -292,6 +292,7 @@ def is_same_origin(url_a: str | None, url_b: str | None) -> bool:
 
 
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _check_ip_allowed(
@@ -301,6 +302,8 @@ def _check_ip_allowed(
     allow_loopback: bool,
     allow_fake_ip: bool = False,
 ) -> None:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
     if allow_fake_ip and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NETWORK:
         return
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
@@ -309,6 +312,8 @@ def _check_ip_allowed(
         raise ValueError("禁止访问云元数据地址")
     if ip_obj.is_loopback and not allow_loopback:
         raise ValueError("禁止访问本机回环地址（127.0.0.1 / ::1）")
+    if not allow_private and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        raise ValueError(f"当前策略禁止访问运营商级 NAT 内网地址：{ip_obj}")
     if ip_obj.is_private and not ip_obj.is_loopback and not allow_private:
         raise ValueError("当前策略禁止访问内网私有地址")
 
@@ -318,7 +323,7 @@ def validate_outbound_url(
     *,
     allow_private_networks: bool | None = None,
     allow_loopback: bool | None = None,
-    resolve_dns: bool = False,
+    resolve_dns: bool | None = None,
 ) -> str:
     """校验服务端外发 HTTP(S) URL，阻断元数据/回环/高危管理端口（默认兼容 NAS 局域网私有网段）。"""
     text = str(raw or "").strip()
@@ -328,7 +333,7 @@ def validate_outbound_url(
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError("URL 必须以 http:// 或 https:// 开头")
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("URL 缺少有效主机名")
 
@@ -366,24 +371,116 @@ def validate_outbound_url(
     except ValueError:
         ip_obj = None
 
+    # P0-R4: 默认始终执行 DNS 解析以拦截解析到云元数据（169.254.169.254/100.100.100.200）与回环（127.0.0.1/::1）的恶意域名；
+    # 仅在 allow_priv=True 且调用方未显式要求 resolve_dns=True 且目标为无点号容器短主机名（如 emby/jellyfin）时容忍 DNS 解析失败。
+    eff_resolve_dns = True if resolve_dns is None else bool(resolve_dns)
+
     if ip_obj is not None:
         _check_ip_allowed(ip_obj, allow_private=allow_priv, allow_loopback=allow_lb)
-    elif resolve_dns:
+    elif eff_resolve_dns:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             for info in infos:
                 addr = info[4][0]
                 resolved_ip = ipaddress.ip_address(addr)
                 # v2.38.2 P2-1: 真实域名经 Clash/Mihomo 透明代理 Fake-IP (198.18.0.0/15) 解析时放行，
-                # 字面 IP 198.18.x.x 及全部 RFC1918/回环/元数据地址仍严格拦截
+                # 字面 IP 198.18.x.x 及全部 RFC1918/CGNAT/回环/元数据地址仍严格拦截
                 _check_ip_allowed(resolved_ip, allow_private=allow_priv, allow_loopback=allow_lb, allow_fake_ip=True)
         except ValueError:
             raise
         except OSError as exc:
-            # DNS 解析失败时交由后续 HTTP 请求返回可读错误，不阻断合法局域网主机名
-            logger.debug("validate_outbound_url dns lookup skipped host=%s: %s", host, exc)
+            is_short_container_host = ("." not in host) and (":" not in host)
+            if allow_priv and resolve_dns is None and is_short_container_host:
+                logger.warning("DNS 解析容器短主机名失败（内网模式放行交由下游处理）host=%s err=%s", host, exc)
+            else:
+                raise ValueError(f"无法解析目标主机域名：{host}") from exc
 
     return text
+
+
+def safe_read_bounded_response(
+    resp: Any,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+) -> bytes:
+    """安全有界读取 requests.Response 流，超过 max_bytes 直接中止防内存 OOM。"""
+    cap = max(1024, int(max_bytes))
+    content_len = str(resp.headers.get("content-length") or "").strip() if hasattr(resp, "headers") and resp.headers else ""
+    if content_len.isdigit() and int(content_len) > cap:
+        raise ValueError(f"响应体体积 {content_len} 字节超过安全上限 {cap} 字节")
+    if hasattr(resp, "iter_content"):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"响应体体积超过安全上限 {cap} 字节，已中止读取")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    else:
+        data = str(getattr(resp, "text", "") or "").encode("utf-8", errors="replace")
+    if len(data) > cap:
+        raise ValueError(f"响应体体积超过安全上限 {cap} 字节，已中止读取")
+    return data
+
+
+def safe_http_request_bounded(
+    session_or_requests: Any,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+    max_redirects: int = 3,
+    allow_private_networks: bool | None = None,
+    allow_loopback: bool | None = None,
+    resolve_dns: bool | None = None,
+    **kwargs: Any,
+) -> tuple[Any, bytes]:
+    """逐跳 SSRF 校验 + allow_redirects=False + stream=True 有界读取响应体。"""
+    from urllib.parse import urljoin
+
+    current_url = validate_outbound_url(
+        url,
+        allow_private_networks=allow_private_networks,
+        allow_loopback=allow_loopback,
+        resolve_dns=resolve_dns,
+    )
+    req_kwargs = dict(kwargs)
+    req_kwargs["allow_redirects"] = False
+    req_kwargs["stream"] = True
+    method_upper = method.upper()
+    method_fn = getattr(session_or_requests, method_upper.lower(), None)
+
+    for hop in range(max(0, int(max_redirects)) + 1):
+        if callable(method_fn):
+            resp = method_fn(current_url, **req_kwargs)
+        else:
+            resp = session_or_requests.request(method_upper, current_url, **req_kwargs)
+        if getattr(resp, "status_code", 200) in (301, 302, 303, 307, 308):
+            location = str((getattr(resp, "headers", None) or {}).get("location") or "").strip()
+            if hasattr(resp, "close"):
+                resp.close()
+            if not location or hop >= max_redirects:
+                raise ValueError("重定向次数过多或缺少 Location 响应头")
+            current_url = validate_outbound_url(
+                urljoin(current_url, location),
+                allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
+                resolve_dns=resolve_dns,
+            )
+            continue
+        try:
+            body = safe_read_bounded_response(resp, max_bytes=max_bytes)
+            return resp, body
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
+    raise ValueError("重定向次数过多")
 
 
 # ---------------------------------------------------------------- 3. 本地整理目录白名单校验
@@ -485,6 +582,82 @@ def validate_local_organize_path(raw_path: str | None, *, field_name: str = "dir
         allowed_display = ", ".join(str(r) for r in allowed_roots)
         raise ValueError(
             f"本地路径 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
+        )
+    return text
+
+
+def validate_strm_root_path(raw_path: str | None) -> str:
+    """P0-1: 校验 STRM 根目录路径，封堵通过设置 strm_root_dir 越权读取 app_data_dir/secrets.json 或系统目录。
+
+    规则：
+    1. 禁止 _FORBIDDEN_LOCAL_ROOTS 及其子目录，亦禁止把它们包进父目录（如 `/`、`/app`、`/app/backend`）；
+    2. 禁止与 `settings.resolved_app_data_dir` 重叠（相等、子目录或包含 app_data_dir 的祖先目录）；
+    3. 生产环境优先受 `MONITOR_LOCAL_ALLOWED_ROOTS` 白名单与默认 `/strm` 根约束；单测 `XXM_TESTING=1` 下放行 pytest 临时目录。
+    """
+    text = str(raw_path or "").strip()
+    if not text:
+        raise ValueError("STRM 生成目录不能为空")
+
+    is_testing = os.getenv("XXM_TESTING", "").strip().lower() in ("1", "true", "yes")
+    norm_posix = text.replace("\\", "/")
+    if norm_posix.rstrip("/") == "":
+        raise ValueError("安全限制：不允许将文件系统根目录 / 设为 STRM 生成目录")
+    if any(seg == ".." for seg in norm_posix.split("/")):
+        raise ValueError("安全限制：STRM 目录不允许包含 '..' 路径遍历段")
+
+    # 1. 静态拦截敏感目录及其父级（例如 /app 或 /app/backend）
+    norm_clean = norm_posix.rstrip("/")
+    for forbidden in _FORBIDDEN_LOCAL_ROOTS:
+        if (
+            norm_clean == forbidden
+            or norm_clean.startswith(forbidden + "/")
+            or forbidden.startswith(norm_clean + "/")
+        ):
+            raise ValueError(f"安全限制：STRM 目录不允许与受保护系统目录 {forbidden} 重叠")
+
+    try:
+        resolved = Path(text).resolve()
+    except OSError as exc:
+        raise ValueError(f"无效的 STRM 目录路径：{exc}") from exc
+
+    resolved_posix = resolved.as_posix().rstrip("/") or "/"
+    if resolved_posix == "/":
+        raise ValueError("安全限制：不允许将文件系统根目录 / 设为 STRM 生成目录")
+    for forbidden in _FORBIDDEN_LOCAL_ROOTS:
+        if (
+            resolved_posix == forbidden
+            or resolved_posix.startswith(forbidden + "/")
+            or forbidden.startswith(resolved_posix + "/")
+        ):
+            raise ValueError(f"安全限制：STRM 目录不允许与受保护系统目录 {forbidden} 重叠")
+
+    # 2. 强制拦截与 app_data_dir 的任何重叠（包含、相等或被包含，杜绝 secrets.json / app.db 暴露）
+    try:
+        app_data_resolved = Path(settings.resolved_app_data_dir).resolve()
+        if (
+            resolved == app_data_resolved
+            or resolved.is_relative_to(app_data_resolved)
+            or app_data_resolved.is_relative_to(resolved)
+        ):
+            raise ValueError("安全限制：STRM 目录不允许指向或包含应用数据目录（含密钥与数据库）")
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"安全限制：无法校验应用数据目录边界：{exc}") from exc
+
+    # 3. 常规允许根：默认 /strm 及其子目录 + MONITOR_LOCAL_ALLOWED_ROOTS（严禁字符串前缀捷径，仅认 resolve 后归属）
+    allowed_roots = get_allowed_local_roots()
+    strm_default_root = Path("/strm").resolve()
+    if is_path_within(resolved, strm_default_root):
+        return text
+    if allowed_roots and any(is_path_within(resolved, root) for root in allowed_roots):
+        return text
+    if is_testing and os.getenv("MONITOR_LOCAL_ALLOWED_ROOTS") is None:
+        return text
+    if allowed_roots:
+        allowed_display = ", ".join(["/strm", *(str(r) for r in allowed_roots)])
+        raise ValueError(
+            f"STRM 目录 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
         )
     return text
 

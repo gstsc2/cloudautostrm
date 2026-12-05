@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.deps.long_task import long_task
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import get_client_ip
-from app.core.errors import unauthorized
+from app.core.errors import bad_request, unauthorized
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.core.settings import settings
 from app.db.session import get_db
@@ -48,10 +48,12 @@ from app.services.dl302_cas import (
 from app.services.dl302_strm import (
     PreviewBusyError,
     audit_strm_prefixes_cached,
+    cancel_strm_prefix_audit_job,
     cleanup_dl302_strm_outputs,
     ensure_strm_prefix_url,
     get_active_strm_sync_job,
     get_dl302_strm_summary,
+    get_strm_prefix_audit_job,
     get_strm_sync_job,
     get_strm_sync_states,
     invalidate_strm_prefix_audit_cache,
@@ -61,6 +63,7 @@ from app.services.dl302_strm import (
     rebuild_dl302_strm,
     rewrite_strm_prefix,
     run_strm_sync,
+    submit_strm_prefix_audit_job,
     submit_strm_sync_job,
 )
 from app.services.dl302_settings import get_or_create_dl302_setting, list_supported_dl302_drivers, load_dl302_config, update_dl302_setting
@@ -301,6 +304,34 @@ def get_dl302_strm_prefix_audit(refresh: bool = Query(default=False)):
     return audit_strm_prefixes_cached(force=refresh)
 
 
+@router.post("/strm/prefix-audit/jobs", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl302_strm_prefix_audit_job():
+    """v2.45.7: 提交 PB 级后台全量不抽样 STRM 前缀审计作业（单飞防重入、0 DB 长连接、可随时取消）。"""
+    return submit_strm_prefix_audit_job()
+
+
+@router.get("/strm/prefix-audit/jobs/{job_id}", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_prefix_audit_job_detail(job_id: str):
+    """v2.45.7: 查询后台全量 STRM 前缀审计作业进度与结果。"""
+    from app.core.errors import not_found
+
+    snap = get_strm_prefix_audit_job(job_id)
+    if snap is None:
+        raise not_found("STRM_PREFIX_AUDIT_JOB_NOT_FOUND", f"未找到前缀审计作业：{job_id}")
+    return {"ok": True, **snap}
+
+
+@router.post("/strm/prefix-audit/jobs/{job_id}/cancel", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl302_strm_prefix_audit_job_cancel(job_id: str):
+    """v2.45.7: 取消运行中或排队中的后台全量 STRM 前缀审计作业。"""
+    from app.core.errors import not_found
+
+    snap = cancel_strm_prefix_audit_job(job_id)
+    if snap is None:
+        raise not_found("STRM_PREFIX_AUDIT_JOB_NOT_FOUND", f"未找到前缀审计作业：{job_id}")
+    return {"ok": True, **snap}
+
+
 @router.get("/strm/preview", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl302_strm_preview(
     request: Request,
@@ -331,10 +362,9 @@ def get_dl302_strm_preview(
 def get_dl302_strm_file_preview(
     request: Request,
     rel_path: str = Query(..., min_length=1, max_length=1024),
-    db: Session = Depends(get_db),
 ):
-    """只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。"""
-    return preview_strm_file(db, request=request, rel_path=rel_path)
+    """P2-2 (M-21): 只读查看单个 .strm / .nfo / -mediainfo.json 文件内容，按需短会话 + 单文件反推，不持长连接池。"""
+    return preview_strm_file(None, request=request, rel_path=rel_path)
 
 
 @router.post("/strm/rewrite-prefix", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -396,7 +426,10 @@ def post_dl302_strm_reconcile(
     """R2-52: 手动触发孤儿 .strm 对账，孤儿移入 .trash/ 而非直接删除。"""
     from app.services.dl302_strm import reconcile_orphan_strm_files
 
-    res = reconcile_orphan_strm_files(db, dry_run=dry_run, trigger="manual")
+    try:
+        res = reconcile_orphan_strm_files(db, dry_run=dry_run, trigger="manual")
+    except ValueError as exc:
+        raise bad_request("STRM_ROOT_OUT_OF_BOUNDS", str(exc)) from exc
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -1088,4 +1121,76 @@ def post_dl302_cas_automation_run(
         success=bool(res.get("ok", True)),
     )
     db.commit()
+    return res
+
+
+class StaticLibraryProbeConfigIn(BaseModel):
+    enabled: bool = False
+    interval_minutes: int = Field(default=360, ge=30, le=10080)
+    max_top_dirs_per_account: int = Field(default=30, ge=1, le=200)
+    account_ids: list[int] = Field(default_factory=list)
+    trigger_strm_sync: bool = True
+
+
+class StaticLibraryProbeRunIn(BaseModel):
+    account_ids: list[int] | None = None
+    dry_run: bool = False
+
+
+@router.get("/static-probe", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_static_probe(db: Session = Depends(get_db)) -> dict[str, object]:
+    """v2.45.7: 查询静态大库父目录 mtime 低频轻探针配置与运行状态。"""
+    from app.services.static_library_probe import get_static_library_probe_status
+
+    return get_static_library_probe_status(db)
+
+
+@router.put("/static-probe", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def put_dl302_static_probe(
+    request: Request,
+    payload: StaticLibraryProbeConfigIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """v2.45.7: 更新静态大库父目录 mtime 轻探针配置并热重载定时任务。"""
+    from app.services.static_library_probe import get_static_library_probe_status, save_static_library_probe_config
+
+    save_static_library_probe_config(db, payload.model_dump())
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.static_probe.update",
+        target_type="static_library_probe",
+        target_id="global",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return get_static_library_probe_status(db)
+
+
+@router.post("/static-probe/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_static_probe_run(
+    request: Request,
+    payload: StaticLibraryProbeRunIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+) -> dict[str, object]:
+    """v2.45.7: 手动触发一轮静态大库父目录 mtime 轻探针（网盘 I/O 期间不持 DB 长连接）。"""
+    from app.services.static_library_probe import run_static_library_mtime_probe, write_probe_run_audit
+
+    body = payload or StaticLibraryProbeRunIn()
+    res = run_static_library_mtime_probe(
+        None,
+        trigger="manual",
+        account_ids=body.account_ids,
+        dry_run=bool(body.dry_run),
+    )
+    write_probe_run_audit(
+        actor_user_id=current.user.id,
+        target_id=",".join(str(x) for x in (body.account_ids or [])) or "all",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok", True)),
+    )
     return res

@@ -14,11 +14,9 @@ from app.models.drive_account import DriveAccount
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.models.task import Task
-from app.models.workflow import Workflow
 from app.schemas.task import TaskCreateIn
 from app.services import drive_account_lsdir_scan, playback_collector, playback_records
 from app.services.media_post import strm as strm_service
-from app.services.workflows import engine as wf_engine
 
 
 class _FakeShareFolderAdapter:
@@ -212,87 +210,6 @@ def test_r2_16_targeted_static_path_rescan_and_cache_stale_guard(db_session, mon
     assert res["cache_scanned_dirs"] == 0
     assert res["reason"] == "cache_stale"
     assert any("扫描目录数为 0" in line for line in log_lines)
-
-
-def test_r2_17_and_r2_18_three_step_workflow_green_and_zero_scan_fails(db_session, monkeypatch):
-    """R2-17 + R2-18 验收 2 & 4：3 步工作流（整理 → 刷缓存 → 生成 STRM）全绿；刷缓存 0 目录必失败。"""
-    acc = DriveAccount(
-        name="quark-wf",
-        drive_type="quark",
-        cookie="__puus=ok",
-        config_json=json.dumps({"cookie": "__puus=ok", "static_lsdir_cache_path": "/媒体库/电影"}),
-        enabled=True,
-    )
-    db_session.add(acc)
-    db_session.flush()
-    src = MonitorSource(name="wf-src", source_type="account", account_name="quark-wf", dir_path="/in", enabled=True)
-    db_session.add(src)
-    db_session.flush()
-    org_task = MonitorOrganizeTask(name="wf-org", source_id=src.id, target_root="/媒体库/电影", action_type="move", mode="apply", enabled=True)
-    db_session.add(org_task)
-    db_session.commit()
-
-    from app.services.monitor_organize import runner as org_runner
-
-    monkeypatch.setattr(
-        org_runner,
-        "run_task",
-        lambda db, task, mode="apply", **kwargs: SimpleNamespace(
-            status="success",
-            items=[SimpleNamespace(status="applied", target_dir="沙丘2 (2024)")],
-        ),
-    )
-
-    scan_state = {"dirs": 2, "items": 5, "kwargs": {}}
-
-    def _fake_refresh(account_id, **kwargs):
-        scan_state["kwargs"] = kwargs
-        return SimpleNamespace(scanned_dirs=scan_state["dirs"], cached_items=scan_state["items"])
-
-    monkeypatch.setattr(drive_account_lsdir_scan, "refresh_drive_account_lsdir_paths", _fake_refresh)
-    monkeypatch.setattr(
-        strm_service,
-        "maybe_auto_generate_dl302_strm",
-        lambda db, source="monitor_organize": {
-            "ok": True,
-            "mode": "standalone",
-            "generated_files": 67,
-            "added_files": 1,
-            "updated_files": 0,
-            "message": "已生成 67 个 STRM（新增 1）",
-        },
-    )
-
-    wf = Workflow(
-        uid="wf-3step-ok",
-        name="整理刷缓存生成STRM",
-        enabled=True,
-        trigger_type="manual",
-        on_failure="stop",
-        steps_json=json.dumps(
-            [
-                {"module": "monitor_organize", "name": "整理", "enabled": True, "config": {"task_ids": [org_task.id], "mode": "apply"}},
-                {"module": "refresh_cache", "name": "刷缓存", "enabled": True, "config": {"account_ids": [acc.id]}},
-                {"module": "strm_generate", "name": "生成STRM", "enabled": True, "config": {}},
-            ]
-        ),
-    )
-    db_session.add(wf)
-    db_session.commit()
-
-    run_ok = wf_engine.run_workflow(db_session, wf, trigger_source="manual")
-    assert run_ok.status == "success", run_ok.summary
-    assert [st.status for st in run_ok.steps] == ["success", "success", "success"]
-    assert scan_state["kwargs"].get("allow_static_path_rescan") is True
-    assert scan_state["kwargs"].get("savepath") == "/媒体库/电影"
-
-    # 验收 4：scanned_dirs == 0 时，refresh_cache 绝不假成功
-    scan_state["dirs"] = 0
-    scan_state["items"] = 0
-    run_fail = wf_engine.run_workflow(db_session, wf, trigger_source="manual")
-    assert run_fail.status == "failed"
-    assert run_fail.steps[1].status == "failed"
-    assert "扫描目录数为 0" in (run_fail.steps[1].message or "")
 
 
 def test_l1_l2_l3_playback_logs_and_nginx_route_c(db_session):

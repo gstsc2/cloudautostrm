@@ -39,7 +39,8 @@ def _normalize_media_base_path(raw: object) -> str | None:
         return None
     try:
         normalized = str(PurePosixPath(text))
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/dl302_cas.py:42: %s", _exc)
         return None
     if not normalized.startswith("/"):
         normalized = "/" + normalized.lstrip("/")
@@ -172,10 +173,16 @@ def resolve_account(
     if drive_type not in {"115", "123pan", "aliyun", "cloud139", "cloud189", "quark", "uc", "guangya"}:
         raise bad_request("DL302_CAS_DRIVE_UNSUPPORTED", "当前账号类型不支持 CAS 生成")
     cap = inspect_dl302_account_capability(account)
-    if not bool(cap.get("supports_cas", True)):
+    if not bool(cap.get("supports_cas_source", cap.get("supports_cas", True))):
+        reason = str(cap.get("unsupported_reason") or "").strip()
+        if reason in {"tv_only_no_cookie", "cookie_missing"}:
+            raise bad_request(
+                "DRIVE_ACCOUNT_COOKIE_MISSING",
+                f"账号「{account.name}」缺少网页 Cookie（当前为 TV 扫码模式），不支持 302/CAS，请先重新扫码获取网页 Cookie 或手动粘贴浏览器 Cookie",
+            )
         raise bad_request(
-            "DRIVE_ACCOUNT_COOKIE_MISSING",
-            f"账号「{account.name}」缺少网页 Cookie（当前为 TV 扫码模式），不支持 302/CAS，请先重新扫码获取网页 Cookie 或手动粘贴浏览器 Cookie",
+            "DL302_CAS_DRIVE_UNSUPPORTED",
+            f"账号「{account.name}」（{drive_type}）当前不支持作为 CAS 源盘生成",
         )
     media_base_paths = _extract_account_media_base_paths(account)
     if require_media_base_path and not media_base_paths:
@@ -966,10 +973,8 @@ def delete_dl302_cas_task(task_id: str, db=None) -> dict[str, object]:
             f"CAS 任务当前状态为「{live_status}」，仅允许清理终态任务，请先取消",
         )
 
-    if settings.normalized_db_driver == "mysql" and db is not None:
-        deleted_tasks, deleted_items, _ids, status_map = _delete_tasks_in_mysql(db, task_id=clean_id)
-    else:
-        deleted_tasks, deleted_items, _ids, status_map = _delete_tasks_in_sqlite(task_id=clean_id)
+    # P2-2 (M-23): native_cas 始终将任务明细持久化于 data/dl302.db（SQLite），即便主库为 MySQL 也必须清理 dl302.db
+    deleted_tasks, deleted_items, _ids, status_map = _delete_tasks_in_sqlite(task_id=clean_id)
 
     return {
         "ok": True,
@@ -995,19 +1000,12 @@ def purge_dl302_cas_tasks(
         drive_type = str(getattr(account, "drive_type", "") or "").strip() or None
         account_name = str(getattr(account, "name", "") or "").strip() or None
 
-    if settings.normalized_db_driver == "mysql" and db is not None:
-        deleted_tasks, deleted_items, deleted_ids, _ = _delete_tasks_in_mysql(
-            db,
-            drive_type=drive_type,
-            account=account_name,
-            statuses=normalized_statuses,
-        )
-    else:
-        deleted_tasks, deleted_items, deleted_ids, _ = _delete_tasks_in_sqlite(
-            drive_type=drive_type,
-            account=account_name,
-            statuses=normalized_statuses,
-        )
+    # P2-2 (M-23): native_cas 始终落盘于 data/dl302.db，MySQL 主库下同样直接清理 dl302.db 避免查无此表报错
+    deleted_tasks, deleted_items, deleted_ids, _ = _delete_tasks_in_sqlite(
+        drive_type=drive_type,
+        account=account_name,
+        statuses=normalized_statuses,
+    )
 
     return {
         "ok": True,

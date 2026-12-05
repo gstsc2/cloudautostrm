@@ -106,6 +106,7 @@ def test_r2_147_guangya_throttles_consecutive_requests():
     fake_resp = MagicMock()
     fake_resp.status_code = 200
     fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {"code": 0, "data": {}}
 
     sleeps: list[float] = []
     fake_now = {"t": 100.0}
@@ -228,7 +229,7 @@ def test_r2_149_r2_151_adapter_capability_flags():
     assert Cloud115Adapter.supports_recycle is True
     assert Cloud189Adapter.delete_semantics == "permanent"
     assert Cloud189Adapter.supports_recycle is False
-    assert BaiduAdapter.delete_semantics == "unknown"
+    assert BaiduAdapter.delete_semantics == "recycle"
     assert BaiduAdapter.supports_recycle is False
 
 
@@ -434,7 +435,8 @@ def test_r2_152_alembic_single_head_and_reversible(tmp_path: Path):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["20260912_schema_align_bigint"]
+    assert len(script.get_heads()) == 1
+    assert script.get_heads() == ["20260914_strm_scrape_source_fid"]
 
     db_file = tmp_path / "alembic_v2250.db"
     env = os.environ.copy()

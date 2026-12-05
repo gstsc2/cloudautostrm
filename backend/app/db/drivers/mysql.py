@@ -20,14 +20,19 @@ class MySQLDriver(DatabaseDriver):
         return self.settings.database_url
 
     def connect_args(self) -> dict[str, Any]:
-        return {"connect_timeout": int(self.settings.db_connect_timeout_seconds or 10)}
+        return {
+            "connect_timeout": int(self.settings.db_connect_timeout_seconds or 10),
+            "read_timeout": int(getattr(self.settings, "db_read_timeout_seconds", 30) or 30),
+            "write_timeout": int(getattr(self.settings, "db_write_timeout_seconds", 30) or 30),
+        }
 
     def engine_kwargs(self, *, for_migrations: bool = False) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "future": True,
+            "isolation_level": "READ COMMITTED",
             "pool_pre_ping": True,
             "pool_use_lifo": True,
-            "pool_recycle": int(self.settings.db_pool_recycle_seconds or 3600),
+            "pool_recycle": int(self.settings.db_pool_recycle_seconds or 1800),
             "pool_size": int(self.settings.db_pool_size or 20),
             "max_overflow": int(self.settings.db_pool_max_overflow or 30),
             "pool_timeout": int(getattr(self.settings, "db_pool_timeout_seconds", 30) or 30),

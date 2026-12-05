@@ -72,7 +72,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
 ARG BUILD_SHA=local
 ARG BUILD_TAG=v2.39.0
 LABEL org.opencontainers.image.title="cloudautostrm" \
-      org.opencontainers.image.description="网盘自动转存、监控整理、工作流编排、NFO 刮削与 302/STRM 媒体库管理系统" \
+      org.opencontainers.image.description="网盘自动转存、监控整理、NFO 刮削与 302/STRM 媒体库管理系统" \
       org.opencontainers.image.revision="$BUILD_SHA" \
       org.opencontainers.image.version="$BUILD_TAG"
 ENV BUILD_SHA=$BUILD_SHA \

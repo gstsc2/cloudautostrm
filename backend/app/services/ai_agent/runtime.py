@@ -759,11 +759,13 @@ def _run_agent_loop(
     turn_has_images = bool(active_images)
     turn_model = _resolve_multimodal_model(db, cfg, has_images=turn_has_images)
 
+    # P1-3 (M-16): commit() 前提取纯标量 sess_id，禁止在 LLM HTTP 长调用前访问过期 ORM 属性触发重新开启事务
+    sess_id = int(sess.id)
     while steps_used < cfg.max_tool_steps:
         steps_used += 1
         messages = _build_openai_messages(
             db,
-            int(sess.id),
+            sess_id,
             _build_system_prompt(cfg, fallback_json_mode=fallback_mode, tools_schema=tools_schema),
             include_tool_roles=not fallback_mode,
             attach_images_for_msg_id=active_user_msg_id if turn_has_images else None,
@@ -775,7 +777,7 @@ def _run_agent_loop(
             cfg,
             messages=messages,
             tools_schema=[] if fallback_mode else tools_schema,
-            session_id=f"cloudautostrm-agent-{int(sess.id)}",
+            session_id=f"cloudautostrm-agent-{sess_id}",
             model_override=turn_model,
             has_images=turn_has_images,
         )
@@ -784,13 +786,15 @@ def _run_agent_loop(
 
         if not tool_calls:
             assistant_msg = AgentMessage(
-                session_id=int(sess.id),
+                session_id=sess_id,
                 role="assistant",
                 content=content or "已完成操作。",
                 meta_json=json.dumps(meta, ensure_ascii=False),
             )
             db.add(assistant_msg)
-            sess.updated_at = datetime.utcnow()
+            sess_row = db.get(AgentSession, sess_id)
+            if sess_row is not None:
+                sess_row.updated_at = datetime.utcnow()
             db.commit()
             db.refresh(assistant_msg)
             created_messages.append(assistant_msg)
@@ -1034,14 +1038,35 @@ def approve_action(
         )
 
     sess = _get_owned_session(db, current, int(ap.session_id))
+    sess_id = int(sess.id)
+    tool_name = str(ap.tool_name or "")
+    tool_call_id = str(ap.tool_call_id or "")
+    risk_level = str(ap.risk_level or "medium")
     args = _decode_approval_args_from_storage(ap.arguments_json)
-    ap.status = "approved"
-    ap.decided_by = int(current.user.id)
-    ap.decided_at = datetime.utcnow()
+
+    # P0-5 (B-10): 原子 CAS 抢占 pending 状态，彻底杜绝并发双击/多端同时批准导致工具双执行
+    from sqlalchemy import update as _sa_update
+
+    cas_res = db.execute(
+        _sa_update(AgentActionApproval)
+        .where(
+            AgentActionApproval.id == int(approval_id),
+            AgentActionApproval.user_id == int(current.user.id),
+            AgentActionApproval.status == "pending",
+        )
+        .values(
+            status="approved",
+            decided_by=int(current.user.id),
+            decided_at=datetime.utcnow(),
+        )
+    )
+    if int(cas_res.rowcount or 0) != 1:
+        db.rollback()
+        raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", "该操作已由其他请求处理，请勿重复提交")
     db.commit()
 
     t0 = time.monotonic()
-    result = execute_tool(db, current, str(ap.tool_name), args)
+    result = execute_tool(db, current, tool_name, args)
     cost_ms = int((time.monotonic() - t0) * 1000)
     ok_flag = bool(result.get("ok", True))
 
@@ -1049,33 +1074,34 @@ def approve_action(
     if ap is not None:
         ap.status = "executed" if ok_flag else "failed"
         ap.result_json = truncate_tool_output(result)
-        if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(args):
+        if tool_name in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(args):
             ap.arguments_json = json.dumps(_mask_approval_args(args), ensure_ascii=False)
 
     audit.write_audit_log(
         db,
         actor_user_id=int(current.user.id),
-        action=f"ai_agent.approve.{ap.tool_name if ap else 'tool'}",
+        action=f"ai_agent.approve.{tool_name or 'tool'}",
         target_type="ai_agent_approval",
         target_id=str(approval_id),
         ip=ip,
         user_agent=user_agent,
         success=ok_flag,
-        detail=f"session_id={sess.id} latency_ms={cost_ms}",
+        detail=f"session_id={sess_id} latency_ms={cost_ms}",
     )
 
     tmsg = AgentMessage(
-        session_id=int(sess.id),
+        session_id=sess_id,
         role="tool",
-        tool_name=str(ap.tool_name if ap else "tool"),
-        tool_call_id=str(ap.tool_call_id if ap else ""),
+        tool_name=tool_name or "tool",
+        tool_call_id=tool_call_id,
         content=truncate_tool_output(result),
         meta_json=json.dumps(
-            {"risk_level": str(ap.risk_level if ap else "medium"), "approved": True, "latency_ms": cost_ms, "ok": ok_flag},
+            {"risk_level": risk_level, "approved": True, "latency_ms": cost_ms, "ok": ok_flag},
             ensure_ascii=False,
         ),
     )
     db.add(tmsg)
+    sess = db.get(AgentSession, sess_id) or sess
     sess.updated_at = datetime.utcnow()
     db.commit()
 
@@ -1125,13 +1151,32 @@ def reject_action(
 
     sess = _get_owned_session(db, current, int(ap.session_id))
     clean_reason = str(reason or "").strip() or "用户拒绝执行该操作"
-    ap.status = "rejected"
-    ap.decided_by = int(current.user.id)
-    ap.decided_at = datetime.utcnow()
-    ap.result_json = json.dumps({"ok": False, "rejected": True, "reason": clean_reason}, ensure_ascii=False)
     raw_ap_args = _decode_approval_args_from_storage(ap.arguments_json)
-    if str(ap.tool_name or "") in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(raw_ap_args):
-        ap.arguments_json = json.dumps(_mask_approval_args(raw_ap_args), ensure_ascii=False)
+    tool_name = str(ap.tool_name or "")
+    update_vals: dict[str, Any] = {
+        "status": "rejected",
+        "decided_by": int(current.user.id),
+        "decided_at": datetime.utcnow(),
+        "result_json": json.dumps({"ok": False, "rejected": True, "reason": clean_reason}, ensure_ascii=False),
+    }
+    if tool_name in _SENSITIVE_APPROVAL_TOOLS or _has_sensitive_arg(raw_ap_args):
+        update_vals["arguments_json"] = json.dumps(_mask_approval_args(raw_ap_args), ensure_ascii=False)
+
+    from sqlalchemy import update as _sa_update
+
+    cas_res = db.execute(
+        _sa_update(AgentActionApproval)
+        .where(
+            AgentActionApproval.id == int(approval_id),
+            AgentActionApproval.user_id == int(current.user.id),
+            AgentActionApproval.status == "pending",
+        )
+        .values(**update_vals)
+    )
+    if int(cas_res.rowcount or 0) != 1:
+        db.rollback()
+        raise bad_request("AI_AGENT_APPROVAL_ALREADY_DECIDED", "该操作已由其他请求处理，请勿重复提交")
+    db.flush()
 
     audit.write_audit_log(
         db,

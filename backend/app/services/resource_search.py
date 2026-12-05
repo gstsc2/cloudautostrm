@@ -245,26 +245,59 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
         else:
             cfg["drive_scopes"] = []
 
+    from app.core.net_safety import is_same_origin, validate_outbound_url
+
     non_secret_changed = False
+    origin_changed = False
     for f in provider.config_fields:
         if f in provider.secret_fields:
             continue
         if f in payload:
             old_val = str(cfg.get(f) or "").strip()
             cleaned = str(payload[f] or "").strip()
-            if f == "server" and cleaned and key in ("juying", "re0"):
-                from app.core.net_safety import validate_outbound_url
-
-                try:
-                    cleaned = validate_outbound_url(cleaned, resolve_dns=True).rstrip("/")
-                except ValueError as exc:
-                    raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
+            if f in ("server", "rss_url") and cleaned:
+                if key == "magnet_rss":
+                    feed_urls = [
+                        u.strip()
+                        for u in cleaned.replace(",", "\n").replace(";", "\n").splitlines()
+                        if u.strip()
+                    ]
+                    if not feed_urls:
+                        raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} RSS 地址不能为空")
+                    for fu in feed_urls:
+                        try:
+                            validate_outbound_url(fu.replace("{q}", "1080p"))
+                        except ValueError as exc:
+                            raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
+                else:
+                    try:
+                        cleaned = validate_outbound_url(
+                            cleaned,
+                            resolve_dns=True if key in ("juying", "re0") else None,
+                        ).rstrip("/")
+                    except ValueError as exc:
+                        raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
+                if old_val and key != "magnet_rss" and not is_same_origin(cleaned, old_val):
+                    origin_changed = True
             if cleaned:
                 cfg[f] = cleaned
             else:
                 cfg.pop(f, None)
             if old_val != cleaned:
                 non_secret_changed = True
+
+    if origin_changed:
+        for sf in provider.secret_fields:
+            existing_secret = str(cfg.get(sf) or "").strip()
+            if not existing_secret:
+                continue
+            incoming_raw = payload.get(sf) if sf in payload else None
+            incoming_str = "" if incoming_raw is None else str(incoming_raw).strip()
+            if sf not in payload or not incoming_str or _is_secret_mask(incoming_str):
+                raise bad_request(
+                    "RESOURCE_SEARCH_SOURCE_INVALID",
+                    f"更换 {key} 站点地址时必须重新填写认证凭据（安全策略禁止将已保存密钥发往其他主机）",
+                )
 
     had_token = bool(str(cfg.get("token") or "").strip())
     token_newly_set = False
@@ -705,8 +738,9 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置服务地址"
                     items.append(entry)
                     continue
-                validate_outbound_url(server)
-                resp = requests.get(f"{server}/api/health", timeout=5)
+                from app.core.net_safety import safe_http_request_bounded
+
+                resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/api/health", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
@@ -717,8 +751,9 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置服务地址"
                     items.append(entry)
                     continue
-                validate_outbound_url(server)
-                resp = requests.get(f"{server}/", timeout=5)
+                from app.core.net_safety import safe_http_request_bounded
+
+                resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
@@ -798,11 +833,12 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置 Torznab 服务地址"
                     items.append(entry)
                     continue
-                validate_outbound_url(server)
+                from app.core.net_safety import safe_http_request_bounded
+
                 params = {"t": "caps"}
                 if str(cfg.get("token") or "").strip():
                     params["apikey"] = str(cfg.get("token") or "").strip()
-                resp = requests.get(server, params=params, timeout=6)
+                resp, _ = safe_http_request_bounded(requests, "GET", server, max_bytes=10 * 1024 * 1024, max_redirects=0, params=params, timeout=6)
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
@@ -810,7 +846,7 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
             elif provider.key == "magnet_rss":
                 raw_feeds = str(cfg.get("server") or "").strip()
                 first_url = next(
-                    (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().startswith(("http://", "https://"))),
+                    (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().lower().startswith(("http://", "https://"))),
                     "",
                 )
                 if not first_url:
@@ -818,27 +854,38 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["error"] = "未配置磁力 RSS 地址"
                     items.append(entry)
                     continue
+                from app.core.net_safety import safe_http_request_bounded
+
                 test_url = first_url.replace("{q}", "1080p")
-                validate_outbound_url(test_url)
-                resp = requests.get(test_url, timeout=6)
+                resp, _ = safe_http_request_bounded(requests, "GET", test_url, max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=6)
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
                 entry["message"] = "连接正常"
             else:
                 # R2-41 / R2-61 / R2-62: 内置聚合兼容裸数组及常见包装列表，校验真实 JSON 结构，不把响应体泄露进 UI
+                from app.core.net_safety import safe_http_request_bounded
+
                 server = str(cfg.get("server") or "").strip().rstrip("/") or _b64.b64decode("aHR0cHM6Ly9wYW5zZWFyY2guMTIzY2YudG9w").decode()
-                validate_outbound_url(server)
-                resp = requests.get(f"{server}/task_suggestions", params={"q": "沙丘", "d": "0"}, timeout=5)
+                resp, raw_body = safe_http_request_bounded(
+                    requests,
+                    "GET",
+                    f"{server}/task_suggestions",
+                    max_bytes=10 * 1024 * 1024,
+                    max_redirects=0,
+                    params={"q": "沙丘", "d": "0"},
+                    timeout=5,
+                )
                 resp.raise_for_status()
+                body_text = raw_body.decode("utf-8", errors="replace")
                 try:
-                    body = resp.json()
+                    body = json.loads(body_text) if body_text else resp.json()
                 except Exception as exc:
                     err_msg, err_cls, _dbg = _sanitize_provider_error(
                         provider.display_name,
                         f"{provider.display_name}响应格式异常（非 JSON）",
                         key=provider.key,
-                        raw_snippet=(resp.text or "")[:300] or str(exc),
+                        raw_snippet=body_text[:300] or str(exc),
                         error_class="InvalidJsonResponse",
                     )
                     entry["ok"] = False
@@ -851,7 +898,7 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                             provider.display_name,
                             f"{provider.display_name}响应格式异常",
                             key=provider.key,
-                            raw_snippet=(resp.text or "")[:300] or type(body).__name__,
+                            raw_snippet=body_text[:300] or type(body).__name__,
                             error_class="InvalidResponseSchema",
                         )
                         entry["ok"] = False

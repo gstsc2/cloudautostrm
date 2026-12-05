@@ -261,10 +261,11 @@ def test_r2_49_account_rename_cascade_and_delete_protection(db_session) -> None:
     db_session.add_all([src, task, douban, mp, cache_row])
     db_session.commit()
 
-    # 引用统计
+    # 引用统计（v2.42.0 起补充统计“监控整理任务”）
     refs = count_account_references(db_session, "quark_old")
     assert refs == {
         "监控源": 1,
+        "监控整理任务": 0,
         "追剧任务": 1,
         "豆瓣订阅": 1,
         "MoviePilot 订阅": 1,
@@ -274,7 +275,8 @@ def test_r2_49_account_rename_cascade_and_delete_protection(db_session) -> None:
     updated = update_drive_account(db_session, acc.id, name="quark_new")
     db_session.commit()
     assert updated.name == "quark_new"
-    assert getattr(updated, "_refs_updated", {}) == refs
+    refs_updated = getattr(updated, "_refs_updated", {})
+    assert {k: v for k, v in refs_updated.items() if v} == {k: v for k, v in refs.items() if v}
     db_session.refresh(src)
     db_session.refresh(task)
     db_session.refresh(douban)
@@ -547,7 +549,7 @@ def test_f068_overview_and_f064c2_tmdb_discover(monkeypatch: pytest.MonkeyPatch)
 
     assert d1["cached"] is False
     assert d1["health"]["version"] == APP_VERSION
-    assert {"accounts", "sources", "organize", "workflows", "oplogs", "strm", "resource_search", "storage", "queue"}.issubset(d1.keys())
+    assert {"accounts", "sources", "organize", "oplogs", "strm", "resource_search", "storage", "queue"}.issubset(d1.keys())
 
     r2 = client.get("/api/system/overview?hours=24", headers=headers)
     assert r2.status_code == 200

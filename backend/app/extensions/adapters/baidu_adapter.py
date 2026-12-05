@@ -10,6 +10,7 @@ import time
 import random
 import logging
 import hashlib
+import threading
 from typing import Dict, List, Tuple, Optional, Any
 from urllib.parse import urlparse, unquote
 from base64 import standard_b64encode
@@ -88,12 +89,14 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
     DRIVE_TYPE = "baidu"
     DRIVE_NAME = "百度网盘"
+    delete_semantics = "recycle"
     CONFIG_FORMAT = "raw"
     default_config = {
         "cookie": "",
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -131,6 +134,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": False,
             "placeholder": "/媒体库",
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
         },
     ]
 
@@ -172,11 +184,11 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         self._bdstoken: str = ""
         self._user_id: Optional[int] = None
         self._share_info: Dict[str, Dict] = {}  # 缓存分享信息
-        self._share_session: Optional[requests.Session] = None  # 分享操作专用独立 session
+        self._share_local = threading.local()  # 线程隔离分享专用独立 session
 
-        # 解析 cookie 并创建 session
-        if cookie:
-            self._parse_cookies(cookie)
+        # P1-4 (M-27): 使用 super().__init__ 解析补齐后的 self.cookie，避免仅传 config 时未初始化 session
+        if self.cookie:
+            self._parse_cookies(self.cookie)
             self._init_session()
 
     def _parse_cookies(self, cookie: str):
@@ -196,11 +208,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         self._session.cookies.update(self._cookies_dict)
 
     def _get_share_session(self) -> requests.Session:
-        if self._share_session is None:
+        s = getattr(self._share_local, "session", None)
+        if s is None:
             s = requests.Session()
             s.cookies.update(self._cookies_dict)
-            self._share_session = s
-        return self._share_session
+            self._share_local.session = s
+        return s
+
+    def _reset_share_session(self) -> None:
+        self._share_local.session = None
 
     def _get_error_message(self, errno: int) -> str:
         """获取错误码对应的提示信息"""
@@ -357,7 +373,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
         try:
             resp = requests.post(
-                "http://tieba.baidu.com/c/s/login",
+                "https://tieba.baidu.com/c/s/login",
                 headers=headers,
                 data=data,
                 timeout=15,
@@ -604,9 +620,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             return fid
         if not fid.isdigit():
             logger.warning(f"[Baidu] fid={fid} 格式无法识别")
-            return "/"
+            raise ValueError(f"百度网盘非法 fid={fid!r}（非路径且非数字 fs_id）")
         if not self._session:
-            return "/"
+            raise FileNotFoundError(f"百度网盘适配器未初始化 _session，无法解析 fid={fid}")
 
         # BFS: 从根目录逐级遍历
         dirs_to_search = ["/"]
@@ -635,7 +651,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             dirs_to_search = next_dirs
 
         logger.warning(f"[Baidu] 遍历目录树后仍未找到 fid={fid} 对应的路径")
-        return "/"
+        raise FileNotFoundError(f"百度网盘未找到 fid={fid} 对应的路径")
 
     # ==================== 分享链接操作 ====================
     def _shared_init_url(self, shared_url: str) -> str:
@@ -1118,16 +1134,23 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             file_list = []
             seen_paths: set[str] = set()
 
+            truncated_by_page_cap = False
             for page in range(1, max_pages + 1):
                 info = self._api_list(remote_path, page=page, num=page_size)
+                if not isinstance(info, dict):
+                    return {
+                        "code": 1,
+                        "message": f"百度网盘列出目录第 {page} 页返回异常",
+                        "data": {"list": []},
+                    }
                 if info.get("errno"):
-                    if page == 1:
-                        return {
-                            "code": info.get("errno"),
-                            "message": self._get_error_message(info.get("errno")),
-                            "data": {"list": []},
-                        }
-                    break
+                    # P1-4 (B-13): 任意页遇错误一律 Fail-Closed 返回非 0 错误码，严禁第 2+ 页静默截断伪装 code=0
+                    errno = info.get("errno")
+                    return {
+                        "code": errno,
+                        "message": f"第 {page} 页列出目录失败: {self._get_error_message(errno)}",
+                        "data": {"list": []},
+                    }
                 batch = info.get("list") or []
                 if not batch:
                     break
@@ -1157,6 +1180,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                         break
                 if (target_limit and len(file_list) >= target_limit) or len(batch) < page_size or added_in_page == 0:
                     break
+                if page == max_pages:
+                    truncated_by_page_cap = True
+
+            if truncated_by_page_cap:
+                return {
+                    "code": 1,
+                    "message": f"百度网盘目录分页达到上限({max_pages}页)，存在截断风险，拒绝返回不完整列表",
+                    "data": {"list": []},
+                }
 
             return {
                 "code": 0,
@@ -1219,7 +1251,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             )
             if result.get("errno") == 2:
                 logger.warning("[Baidu][share/transfer] errno=2，重建分享会话后重试 dest=%s", remote_dir)
-                self._share_session = None
+                self._reset_share_session()
                 self._api_access_shared(share_url, passcode)
                 shared_data = self._api_shared_paths(share_url)
                 retry_uk = shared_data.get("share_uk") or shared_data.get("uk")
@@ -1332,7 +1364,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 return {"code": 1, "message": "未找到文件路径，请先刷新目录"}
 
             parent_path = "/".join(old_path.rstrip("/").split("/")[:-1]) or "/"
-            new_path = f"{parent_path}/{file_name}"
+            new_path = f"/{file_name}" if parent_path == "/" else f"{parent_path.rstrip('/')}/{file_name}"
 
             param = [{"from": old_path, "to": new_path}]
             info = self._api_file_operate("move", param)
@@ -1341,7 +1373,11 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 errno = info.get("errno")
                 return {"code": errno, "message": self._get_error_message(errno)}
 
-            return {"code": 0, "message": "success"}
+            return {
+                "code": 0,
+                "message": "success",
+                "data": {"fid": new_path, "file_name": file_name},
+            }
 
         except Exception as e:
             logger.error(f"[Baidu] 重命名失败: {e}")

@@ -125,7 +125,8 @@ def _get_fid(item: dict[str, Any]) -> str:
 def _get_size(item: dict[str, Any]) -> int:
     try:
         return max(0, int(item.get("size") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/task_transfer_plan.py:128: %s", _exc)
         return 0
 
 

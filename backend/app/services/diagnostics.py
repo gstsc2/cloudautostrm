@@ -28,10 +28,10 @@ import threading
 from typing import Any
 import zipfile
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 
-from app.core.crypto import UndecryptableSentinel, is_encrypted
+from app.core.crypto import UndecryptableSentinel, decrypt_secret, is_encrypted, verify_encrypted_secret
 from app.core.errors import conflict
 from app.core.net_safety import is_secret_key, mask_secrets
 from app.core.settings import settings
@@ -303,7 +303,14 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
         "log_sources": sources,
         "active_writes": snapshot_active_writes(),
         "cache_freshness": snapshot_coordinator_stats(),
+        "static_library_probe": _snapshot_static_probe_safe(),
     }
+
+
+def _snapshot_static_probe_safe() -> dict[str, Any]:
+    from app.services.static_library_probe import snapshot_static_library_probe_runtime
+
+    return snapshot_static_library_probe_runtime()
 
 
 def set_diagnostic_mode(db: Session, *, enabled: bool) -> dict[str, Any]:
@@ -389,6 +396,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
         "logs_dir": str(resolve_logs_dir()),
         "active_writes": snapshot_active_writes(),
         "cache_freshness": snapshot_coordinator_stats(),
+        "static_library_probe": _snapshot_static_probe_safe(),
     }
 
 
@@ -487,20 +495,37 @@ def _collect_recent_failures(db: Session) -> dict[str, Any]:
 
 
 def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
-    cfg_rows = db.execute(select(SystemConfig).order_by(SystemConfig.config_key.asc())).scalars().all()
+    # P2-2 (M-25): 原始 SQL 列直读 system_configs，绕过 ORM EncryptedText 钩子提前置空，真实识别坏密文
+    cfg_rows = db.execute(
+        text("SELECT config_key, config_json FROM system_configs ORDER BY config_key ASC")
+    ).all()
     configs: dict[str, Any] = {}
-    for row in cfg_rows:
-        key = str(row.config_key or "")
+    for raw_key, raw_obj in cfg_rows:
+        key = str(raw_key or "")
         if _is_sensitive_key(key):
             configs[key] = "***REDACTED***"
             continue
-        raw_obj = row.config_json
         if isinstance(raw_obj, UndecryptableSentinel):
             configs[key] = "***UNDECRYPTABLE***"
             continue
         raw_val = str(raw_obj or "")
-        if is_encrypted(raw_val.strip()):
-            configs[key] = "***ENCRYPTED***"
+        stripped_val = raw_val.strip()
+        if is_encrypted(stripped_val):
+            cipher_state = verify_encrypted_secret(stripped_val)
+            if cipher_state == "corrupted":
+                configs[key] = "***UNDECRYPTABLE***"
+                continue
+            try:
+                decrypted_val = decrypt_secret(stripped_val)
+            except Exception as exc:
+                logger.warning("诊断配置解密失败 key=%s err=%s", key, exc)
+                configs[key] = "***UNDECRYPTABLE***"
+                continue
+            try:
+                parsed = json.loads(decrypted_val)
+                configs[key] = _sanitize_obj(parsed, key)
+            except (ValueError, TypeError):
+                configs[key] = "***ENCRYPTED***"
             continue
         try:
             parsed = json.loads(raw_val)

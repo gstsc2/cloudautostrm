@@ -88,7 +88,11 @@ const {
 
     <div class="xl:col-span-7">
     <!-- 多目标反代列表 -->
-    <SettingCard title="反代目标" description="配置 Emby / Jellyfin 等反代目标，保持内网 .strm 不变也能实现外网 302 直连" :icon="Server">
+    <SettingCard
+      title="8097 播放器透明反代"
+      description="不改内网 .strm 地址，让外网 Emby / Jellyfin 客户端自动劫持并 302 直连网盘 CDN，节省家庭上传与云服务器中转带宽"
+      :icon="Server"
+    >
       <template #actions>
         <a
           href="/docs#proxy-settings"

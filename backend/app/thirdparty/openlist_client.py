@@ -294,7 +294,8 @@ class OpenListClient:
             if isinstance(raw, (bytes, bytearray)):
                 return raw.strip() == b"pong"
             return str(raw).strip() == "pong"
-        except Exception:
+        except Exception as _exc:
+            logger.debug("handled exception at thirdparty/openlist_client.py:297: %s", _exc)
             return False
 
     def auth_login(self, username: str, password: str) -> dict[str, Any]:

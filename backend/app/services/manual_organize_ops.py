@@ -1028,12 +1028,14 @@ def rollback_organize_batch(
 
     adapter = None
     resolved_acc_id: int | None = int(account_id) if account_id else None
+    resolved_acc_name = account_name
     if storage_kind == "cloud":
         acc = _resolve_drive_account(db, resolved_acc_id, account_name)
         if acc is None:
             raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "回滚失败：未找到原批次对应的云盘账号")
         resolved_acc_id = int(acc.id)
-        adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
+        resolved_acc_name = str(acc.name or "")
+        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
 
     restored = 0
     failed = 0
@@ -1041,85 +1043,103 @@ def rollback_organize_batch(
     touched_paths: list[str] = []
     rollback_dir_cache: dict[str, str] = {}
 
-    for mv in reversed(moves):
-        if not isinstance(mv, dict):
-            continue
-        origin_path = _norm_path(mv.get("origin_path") or "")
-        target_path = _norm_path(mv.get("target_path") or "")
-        origin_name = str(mv.get("origin_name") or (origin_path.rsplit("/", 1)[-1] if origin_path else "")).strip()
-        target_name = str(mv.get("target_name") or (target_path.rsplit("/", 1)[-1] if target_path else "")).strip()
-        eff_action = str(mv.get("eff_action") or "move").strip().lower()
-        if not origin_path or not target_path:
-            continue
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
-        if storage_kind == "local":
-            try:
-                validate_local_organize_path(origin_path, field_name="origin_path")
-                validate_local_organize_path(target_path, field_name="target_path")
-                src_now = Path(target_path)
-                dst_orig = Path(origin_path)
-                if eff_action in ("hardlink", "symlink", "copy"):
-                    if src_now.is_symlink() or src_now.is_file():
-                        if dst_orig.exists():
-                            src_now.unlink()
-                            restored += 1
-                            touched_paths.append(target_path)
+    rollback_lock_paths = [
+        p
+        for mv in moves
+        if isinstance(mv, dict)
+        for p in (_norm_path(mv.get("origin_path") or ""), _norm_path(mv.get("target_path") or ""))
+        if p
+    ] or ["/"]
+    rollback_write_key = normalize_account_key(resolved_acc_name, is_local=(storage_kind == "local"))
+
+    with acquire_account_write(
+        rollback_write_key,
+        paths=rollback_lock_paths,
+        owner=f"manual_organize_rollback:{batch_id}",
+        wait_seconds=60.0,
+    ):
+        try:
+            for mv in reversed(moves):
+                if not isinstance(mv, dict):
+                    continue
+                origin_path = _norm_path(mv.get("origin_path") or "")
+                target_path = _norm_path(mv.get("target_path") or "")
+                origin_name = str(mv.get("origin_name") or (origin_path.rsplit("/", 1)[-1] if origin_path else "")).strip()
+                target_name = str(mv.get("target_name") or (target_path.rsplit("/", 1)[-1] if target_path else "")).strip()
+                eff_action = str(mv.get("eff_action") or "move").strip().lower()
+                if not origin_path or not target_path:
+                    continue
+
+                if storage_kind == "local":
+                    try:
+                        validate_local_organize_path(origin_path, field_name="origin_path")
+                        validate_local_organize_path(target_path, field_name="target_path")
+                        src_now = Path(target_path)
+                        dst_orig = Path(origin_path)
+                        if eff_action in ("hardlink", "symlink", "copy"):
+                            if src_now.is_symlink() or src_now.is_file():
+                                if dst_orig.exists():
+                                    src_now.unlink()
+                                    restored += 1
+                                    touched_paths.append(target_path)
+                                else:
+                                    raise FileNotFoundError(f"原文件已不存在，为防数据丢失拒绝删除副本：{dst_orig}")
+                            else:
+                                raise FileNotFoundError(f"目标副本不存在：{src_now}")
                         else:
-                            raise FileNotFoundError(f"原文件已不存在，为防数据丢失拒绝删除副本：{dst_orig}")
-                    else:
-                        raise FileNotFoundError(f"目标副本不存在：{src_now}")
+                            if not src_now.exists():
+                                raise FileNotFoundError(f"当前位置文件不存在：{src_now}")
+                            if dst_orig.exists() and str(dst_orig) != str(src_now):
+                                raise FileExistsError(f"原位置已存在同名文件：{dst_orig}")
+                            dst_orig.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(src_now), str(dst_orig))
+                            restored += 1
+                            touched_paths.extend([target_path, origin_path])
+                    except Exception as exc:
+                        failed += 1
+                        errors.append(f"本地回滚失败 {target_path} -> {origin_path}: {exc}")
                 else:
-                    if not src_now.exists():
-                        raise FileNotFoundError(f"当前位置文件不存在：{src_now}")
-                    if dst_orig.exists() and str(dst_orig) != str(src_now):
-                        raise FileExistsError(f"原位置已存在同名文件：{dst_orig}")
-                    dst_orig.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(src_now), str(dst_orig))
-                    restored += 1
-                    touched_paths.extend([target_path, origin_path])
-            except Exception as exc:
-                failed += 1
-                errors.append(f"本地回滚失败 {target_path} -> {origin_path}: {exc}")
-        else:
-            try:
-                fid = str(mv.get("fid") or "").strip() or applier.resolve_fid_with_fallback(adapter, target_path)
-                if not fid:
-                    raise ValueError(f"云盘未找到待回滚文件：{target_path}")
-                origin_dir = origin_path.rsplit("/", 1)[0] or "/"
-                target_dir = target_path.rsplit("/", 1)[0] or "/"
-                if target_dir != origin_dir:
-                    if getattr(adapter, "supports_move", True) is False:
-                        raise ValueError("该网盘不支持移动，无法回滚目录迁移")
-                    orig_dir_fid = applier.ensure_dir_path(adapter, origin_dir, rollback_dir_cache)
-                    if not orig_dir_fid:
-                        raise ValueError(f"云盘还原目录失败：{origin_dir}")
-                    mresp = adapter.move_files([fid], orig_dir_fid)
-                    if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
-                        raise ValueError(f"云盘回滚移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
-                if origin_name and target_name != origin_name:
-                    rresp = adapter.rename(fid, origin_name)
-                    if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
-                        raise ValueError(f"云盘回滚重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
-                restored += 1
-                touched_paths.extend([target_path, origin_path])
-            except Exception as exc:
-                failed += 1
-                errors.append(f"云盘回滚失败 {target_path} -> {origin_path}: {exc}")
+                    try:
+                        fid = str(mv.get("fid") or "").strip() or applier.resolve_fid_with_fallback(adapter, target_path)
+                        if not fid:
+                            raise ValueError(f"云盘未找到待回滚文件：{target_path}")
+                        origin_dir = origin_path.rsplit("/", 1)[0] or "/"
+                        target_dir = target_path.rsplit("/", 1)[0] or "/"
+                        if target_dir != origin_dir:
+                            if getattr(adapter, "supports_move", True) is False:
+                                raise ValueError("该网盘不支持移动，无法回滚目录迁移")
+                            orig_dir_fid = applier.ensure_dir_path(adapter, origin_dir, rollback_dir_cache)
+                            if not orig_dir_fid:
+                                raise ValueError(f"云盘还原目录失败：{origin_dir}")
+                            mresp = adapter.move_files([fid], orig_dir_fid)
+                            if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
+                                raise ValueError(f"云盘回滚移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
+                        if origin_name and target_name != origin_name:
+                            rresp = adapter.rename(fid, origin_name)
+                            if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
+                                raise ValueError(f"云盘回滚重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
+                        restored += 1
+                        touched_paths.extend([target_path, origin_path])
+                    except Exception as exc:
+                        failed += 1
+                        errors.append(f"云盘回滚失败 {target_path} -> {origin_path}: {exc}")
+        finally:
+            if storage_kind == "cloud" and resolved_acc_id and touched_paths:
+                organize_records.invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_paths)
+                acc_obj = db.get(DriveAccount, int(resolved_acc_id))
+                if acc_obj is not None:
+                    from app.services.cache_freshness_coordinator import notify_mutation
 
-    if storage_kind == "cloud" and resolved_acc_id and touched_paths:
-        organize_records.invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_paths)
-        acc_obj = db.get(DriveAccount, int(resolved_acc_id))
-        if acc_obj is not None:
-            from app.services.cache_freshness_coordinator import notify_mutation
-
-            parent_dirs = [os.path.dirname(p) or "/" for p in touched_paths if p]
-            notify_mutation(
-                acc_obj,
-                parent_dirs or ["/"],
-                write_through_done=False,
-                invalidate_adapter_cache=True,
-                source="manual_organize:rollback",
-            )
+                    parent_dirs = [os.path.dirname(p) or "/" for p in touched_paths if p]
+                    notify_mutation(
+                        acc_obj,
+                        parent_dirs or ["/"],
+                        write_through_done=False,
+                        invalidate_adapter_cache=True,
+                        source="manual_organize:rollback",
+                    )
 
     operation_logs.write_operation_log(
         db,

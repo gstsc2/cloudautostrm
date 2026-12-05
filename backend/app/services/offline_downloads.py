@@ -289,9 +289,26 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
         task.account_name = account.name
 
     state = get_offline_state(task)
+    save_dir = task.savepath or "/离线下载"
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+    from app.services.cache_freshness_coordinator import notify_mutation
+
     try:
         adapter = _build_offline_adapter(account)
-        res = adapter.submit_offline([task.shareurl], save_dir=task.savepath or "/离线下载")
+        with acquire_account_write(
+            normalize_account_key(account.name),
+            paths=[save_dir],
+            owner=f"offline_submit:{task.id}",
+            wait_seconds=60.0,
+        ):
+            res = adapter.submit_offline([task.shareurl], save_dir=save_dir)
+        notify_mutation(
+            account,
+            [save_dir],
+            write_through_done=False,
+            invalidate_adapter_cache=False,
+            source=f"offline_download:submit:{task.id}",
+        )
         info_hash = str(res.get("task_id") or _extract_info_hash(task.shareurl) or "").strip()
         state.update(
             {

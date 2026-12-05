@@ -19,10 +19,8 @@ from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
 from app.extensions.adapters.cloud189_adapter import Cloud189Adapter
 from app.main import app
 from app.models.subscriptions import DoubanSubscription, DoubanSubscriptionItem
-from app.models.workflow import Workflow
 from app.services import playback_records
 from app.services import subscriptions as sub_service
-from app.services.workflows import engine as wf_engine
 from app.utils.qrcode_svg import encode_qrcode_matrix, render_qrcode_data_uri, render_qrcode_svg
 
 
@@ -290,88 +288,6 @@ def test_douban_user_wish_rss_and_doulist_sync(db_session):
     list_items = db_session.query(DoubanSubscriptionItem).filter_by(subscription_id=sub_list.id).all()
     assert list_items[0].douban_id == "26647087"
     assert list_items[0].title == "三体"
-
-
-# ---------------------------------------------------------------- 5. #7 工作流多层防呆规则
-
-
-def test_workflow_multi_layer_cycle_and_config_guards(db_session):
-    # 规则 1：追剧钩子包含追剧任务
-    with pytest.raises(ApiError) as e1:
-        wf_engine.validate_workflow_spec(
-            trigger_type="drama_hook",
-            crontab=None,
-            timezone_name="Asia/Shanghai",
-            on_failure="stop",
-            steps=[{"module": "drama_tasks", "enabled": True, "config": {}}],
-        )
-    assert e1.value.code == "WORKFLOW_HOOK_CYCLE"
-
-    # 规则 2：连续重复步骤拦截
-    with pytest.raises(ApiError) as e2:
-        wf_engine.validate_workflow_spec(
-            trigger_type="manual",
-            crontab=None,
-            timezone_name="Asia/Shanghai",
-            on_failure="stop",
-            steps=[
-                {"module": "media_refresh", "enabled": True, "config": {}},
-                {"module": "media_refresh", "enabled": True, "config": {}},
-            ],
-        )
-    assert e2.value.code == "WORKFLOW_DUPLICATE_CONSECUTIVE_STEP"
-
-    # 规则 3：含网盘步骤的高频 Cron (<5分钟) 拦截
-    with pytest.raises(ApiError) as e3:
-        wf_engine.validate_workflow_spec(
-            trigger_type="cron",
-            crontab="* * * * *",
-            timezone_name="Asia/Shanghai",
-            on_failure="stop",
-            steps=[{"module": "drama_tasks", "enabled": True, "config": {}}],
-        )
-    assert e3.value.code == "WORKFLOW_CRON_TOO_FREQUENT"
-
-    # 规则 4：参数类型校验拦截
-    with pytest.raises(ApiError) as e4:
-        wf_engine.validate_workflow_spec(
-            trigger_type="manual",
-            crontab=None,
-            timezone_name="Asia/Shanghai",
-            on_failure="stop",
-            steps=[{"module": "monitor_organize", "enabled": True, "config": {"mode": "invalid_mode"}}],
-        )
-    assert e4.value.code == "WORKFLOW_STEP_CONFIG_INVALID"
-
-    # 规则 5：通知回调自身 Webhook 拦截
-    with pytest.raises(ApiError) as e5:
-        wf_engine.validate_workflow_spec(
-            trigger_type="webhook",
-            crontab=None,
-            timezone_name="Asia/Shanghai",
-            on_failure="stop",
-            steps=[{"module": "notify", "enabled": True, "config": {"title": "http://x/api/workflows/webhook/abc"}}],
-        )
-    assert e5.value.code == "WORKFLOW_WEBHOOK_SELF_CYCLE"
-
-    # 规则 6：运行时循环重入熔断
-    wf = Workflow(
-        uid="wf_reentrant_test",
-        name="重入测试",
-        trigger_type="manual",
-        on_failure="stop",
-        steps_json="[]",
-    )
-    db_session.add(wf)
-    db_session.commit()
-    chain = wf_engine._current_chain()
-    chain.append(int(wf.id))
-    try:
-        with pytest.raises(ApiError) as e6:
-            wf_engine.run_workflow(db_session, wf)
-        assert e6.value.code == "WORKFLOW_REENTRANT_CYCLE"
-    finally:
-        chain.clear()
 
 
 # ---------------------------------------------------------------- 6. D-32 / D-34 扫码轮询短超时、wait=0 缓存与 UC TV 400 修复

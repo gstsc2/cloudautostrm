@@ -5,6 +5,7 @@ import logging.config
 import os
 import sys
 from typing import Any
+logger = logging.getLogger(__name__)
 
 
 _configured = False
@@ -66,8 +67,8 @@ def setup_logging(*, force: bool = False) -> None:
         try:
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(line_buffering=True)
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("handled exception at core/logging.py:69: %s", _exc)
 
     _configured = True
 

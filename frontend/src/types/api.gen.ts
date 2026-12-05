@@ -1467,6 +1467,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/static-probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Static Probe
+         * @description v2.45.7: 查询静态大库父目录 mtime 低频轻探针配置与运行状态。
+         */
+        get: operations["get_dl302_static_probe_api_dl302_static_probe_get"];
+        /**
+         * Put Dl302 Static Probe
+         * @description v2.45.7: 更新静态大库父目录 mtime 轻探针配置并热重载定时任务。
+         */
+        put: operations["put_dl302_static_probe_api_dl302_static_probe_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/static-probe/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Static Probe Run
+         * @description v2.45.7: 手动触发一轮静态大库父目录 mtime 轻探针（网盘 I/O 期间不持 DB 长连接）。
+         */
+        post: operations["post_dl302_static_probe_run_api_dl302_static_probe_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/backfill-nfo": {
         parameters: {
             query?: never;
@@ -1558,6 +1602,66 @@ export interface paths {
         get: operations["get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/prefix-audit/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Prefix Audit Job
+         * @description v2.45.7: 提交 PB 级后台全量不抽样 STRM 前缀审计作业（单飞防重入、0 DB 长连接、可随时取消）。
+         */
+        post: operations["post_dl302_strm_prefix_audit_job_api_dl302_strm_prefix_audit_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/prefix-audit/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Prefix Audit Job Detail
+         * @description v2.45.7: 查询后台全量 STRM 前缀审计作业进度与结果。
+         */
+        get: operations["get_dl302_strm_prefix_audit_job_detail_api_dl302_strm_prefix_audit_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/prefix-audit/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Prefix Audit Job Cancel
+         * @description v2.45.7: 取消运行中或排队中的后台全量 STRM 前缀审计作业。
+         */
+        post: operations["post_dl302_strm_prefix_audit_job_cancel_api_dl302_strm_prefix_audit_jobs__job_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -15404,6 +15508,41 @@ export interface components {
             /** Account Id */
             account_id?: number | null;
         };
+        /** StaticLibraryProbeConfigIn */
+        StaticLibraryProbeConfigIn: {
+            /** Account Ids */
+            account_ids?: number[];
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Interval Minutes
+             * @default 360
+             */
+            interval_minutes: number;
+            /**
+             * Max Top Dirs Per Account
+             * @default 30
+             */
+            max_top_dirs_per_account: number;
+            /**
+             * Trigger Strm Sync
+             * @default true
+             */
+            trigger_strm_sync: boolean;
+        };
+        /** StaticLibraryProbeRunIn */
+        StaticLibraryProbeRunIn: {
+            /** Account Ids */
+            account_ids?: number[] | null;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+        };
         /** StopCompletedDramaTasksOut */
         StopCompletedDramaTasksOut: {
             /**
@@ -20187,6 +20326,98 @@ export interface operations {
             };
         };
     };
+    get_dl302_static_probe_api_dl302_static_probe_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_dl302_static_probe_api_dl302_static_probe_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StaticLibraryProbeConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_static_probe_run_api_dl302_static_probe_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["StaticLibraryProbeRunIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_dl302_strm_backfill_nfo_api_dl302_strm_backfill_nfo_post: {
         parameters: {
             query?: never;
@@ -20324,6 +20555,88 @@ export interface operations {
             };
             header?: never;
             path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_prefix_audit_job_api_dl302_strm_prefix_audit_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_dl302_strm_prefix_audit_job_detail_api_dl302_strm_prefix_audit_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_prefix_audit_job_cancel_api_dl302_strm_prefix_audit_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;

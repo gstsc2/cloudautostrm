@@ -354,12 +354,34 @@ def run_ad_filter_for_account(
     dry_run: bool = True,
     trigger: str = "manual",
 ) -> dict[str, Any]:
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+    from app.services.cache_freshness_coordinator import notify_mutation
     from app.services.offline_downloads import build_offline_adapter, resolve_offline_account
 
     account = resolve_offline_account(db, account_name)
     adapter = build_offline_adapter(account)
     rules = get_ad_filter_config(db)
-    res = filter_offline_directory(adapter, save_dir, rules=rules, dry_run=dry_run)
+    if dry_run:
+        res = filter_offline_directory(adapter, save_dir, rules=rules, dry_run=True)
+    else:
+        res: dict[str, Any] = {}
+        with acquire_account_write(
+            normalize_account_key(account.name),
+            paths=[save_dir],
+            owner=f"offline_ad_filter:{account.id}",
+            wait_seconds=60.0,
+        ):
+            try:
+                res = filter_offline_directory(adapter, save_dir, rules=rules, dry_run=False)
+            finally:
+                if int(res.get("deleted_count") or 0) > 0 or int(res.get("deleted_dirs") or 0) > 0:
+                    notify_mutation(
+                        account,
+                        [str(res.get("save_dir") or save_dir or "/")],
+                        write_through_done=False,
+                        invalidate_adapter_cache=True,
+                        source="offline_ad_filter",
+                    )
     res["account_name"] = account.name
     if not dry_run:
         try:

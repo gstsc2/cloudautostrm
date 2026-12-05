@@ -305,26 +305,8 @@ def test_r2_11_to_15_and_webhook_status(db_session):
         assert r_runs_404.status_code == 404
         assert r_runs_404.json()["code"] == "MONITOR_TASK_NOT_FOUND"
 
-        # BUG-R2-13: 空步骤工作流创建返回 422
-        r_wf_empty = client.post(
-            "/api/workflows",
-            json={"name": "空工作流", "trigger_type": "manual", "steps": []},
-        )
-        assert r_wf_empty.status_code == 422
-
-        # Webhook 区分无 token (401) vs 错 token (403)
-        wf = client.post(
-            "/api/workflows",
-            json={
-                "name": "webhook-test",
-                "trigger_type": "webhook",
-                "steps": [{"module": "notify", "enabled": True, "config": {}}],
-            },
-        ).json()
-        r_no_tok = client.post(f"/api/workflows/webhook/{wf['uid']}")
-        assert r_no_tok.status_code == 401
-        r_bad_tok = client.post(f"/api/workflows/webhook/{wf['uid']}", headers={"X-Workflow-Token": "wrong"})
-        assert r_bad_tok.status_code == 403
+        # workflows 模块已下线，确认旧路径返回 404
+        assert client.post("/api/workflows", json={"name": "空工作流", "trigger_type": "manual", "steps": []}).status_code == 404
 
         # BUG-R2-14 & 自审补强: 分页/top_n 上下界越界返回 422；不存在的 task-execution files 返回 404
         assert client.get("/api/audit-logs?page=-1&page_size=-5").status_code == 422

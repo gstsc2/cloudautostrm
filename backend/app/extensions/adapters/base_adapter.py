@@ -141,13 +141,15 @@ class BaseCloudDriveAdapter(ABC):
         retry_on: tuple[int, ...] = (429, 500, 502, 503, 504),
         backoff: tuple[float, ...] = (0.6, 1.4),
         jitter: tuple[float, float] | None = None,
-        throttle: bool = False,
+        throttle: bool = True,
         should_retry_response: Optional[Callable[[Any], bool]] = None,
         raise_on_retry_exhausted: bool = True,
         **kw,
     ) -> Any:
-        """R2-148 / Batch A2: 统一可重试 HTTP 请求入口（支持节流、抖动指数退避、业务码重试，不吞异常，日志不写查询串/凭据）。"""
+        """R2-148 / Batch A2 / P1-4 (M-30): 统一可重试 HTTP 请求入口（默认节流与 30s 超时、抖动指数退避、业务码重试）。"""
         import requests
+
+        kw.setdefault("timeout", 30)
 
         max_attempts = max(1, int(attempts))
         retry_codes = set(int(c) for c in retry_on)
@@ -251,6 +253,7 @@ class BaseCloudDriveAdapter(ABC):
         "lsdir_cache_path",
         "static_lsdir_cache_path",
         "strm_scan_path",
+        "strm_output_subdir",
         "302_path",
         "302Path",
         "cas_root_dir",

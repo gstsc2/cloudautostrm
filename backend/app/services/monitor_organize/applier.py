@@ -94,6 +94,63 @@ def norm_join(base: str, *parts: str) -> str:
     return "/" + joined.lstrip("/")
 
 
+def _derive_renamed_fid(old_fid: str, new_name: str, resp_data: Any) -> str:
+    """P0-R1: 推导 rename 后的新 fid（优先采用适配器返回的 data.fid；路径型 fid 缺失返回时自动推导新路径）。"""
+    if isinstance(resp_data, dict):
+        returned = resp_data.get("fid")
+        if returned:
+            return str(returned)
+    raw = str(old_fid or "").strip()
+    if not raw:
+        return raw
+    norm_raw = raw.replace("\\", "/")
+    if norm_raw.startswith("/") or _RE_WIN_DRIVE.match(norm_raw):
+        parent = posixpath.dirname(norm_raw.rstrip("/"))
+        if _RE_WIN_DRIVE.match(norm_raw) and (not parent or parent == norm_raw[:2]):
+            parent = f"{norm_raw[:2]}/"
+        elif not parent:
+            parent = "/"
+        return norm_join(parent, new_name)
+    return raw
+
+
+def _norm_compare_fid(val: str) -> str:
+    text = str(val or "").strip().replace("\\", "/")
+    if text != "/" and not (_RE_WIN_DRIVE.match(text) and len(text) <= 3):
+        text = text.rstrip("/")
+    return text
+
+
+def _filter_safe_backup_fids(
+    staged_backups: list[tuple[str, str]],
+    *,
+    dest_path: str,
+    move_fid: str,
+    source_fid: str,
+) -> list[str]:
+    """P0-R1 硬断言：清理 replace 占位旧文件前，严禁删除与最终落盘路径或源/新 fid 相同的目标。"""
+    protected = {
+        _norm_compare_fid(dest_path),
+        _norm_compare_fid(move_fid),
+        _norm_compare_fid(source_fid),
+    }
+    protected.discard("")
+    safe: list[str] = []
+    for bf, _orig_name in staged_backups:
+        if not bf:
+            continue
+        if _norm_compare_fid(bf) in protected or bf == dest_path or bf == move_fid or bf == source_fid:
+            logger.error(
+                "replace 安全硬断言命中：拒绝删除与目标或源文件冲突的 fid=%s dest=%s move_fid=%s",
+                bf,
+                dest_path,
+                move_fid,
+            )
+            continue
+        safe.append(bf)
+    return safe
+
+
 def path_to_fid(adapter: Any, path: str) -> str | None:
     """把网盘路径换成 fid（get_fids 原语）。"""
     try:
@@ -608,6 +665,7 @@ def execute_item(
 
     entries = _list_entries(adapter, dir_fid)
     existing = {_entry_name(e) for e in entries if not _entry_is_dir(e) and _entry_name(e)}
+    staged_replace_backups: list[tuple[str, str]] = []
     if final_name in existing:
         if conflict_policy == "redundant" and redundant_root:
             check_keys = [str(k).strip().lower() for k in (dedupe_by or ["target_name", "size"])]
@@ -647,44 +705,103 @@ def execute_item(
             final_name = pick_coexist_name(final_name, existing)
             dest_path = norm_join(target_dir, final_name)
         elif conflict_policy == "replace":
-            old_fids = [
+            matching_fids = [
                 str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id"))
                 for entry in entries
                 if not _entry_is_dir(entry)
                 and _entry_name(entry) == final_name
                 and (entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id"))
             ]
-            if not _delete_fids(adapter, old_fids):
-                return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
+            # P0-4 (B-09): 严禁把源文件自身当作冲突旧目标删除（in_place 或同目录同名场景）
+            old_fids = [cf for cf in matching_fids if cf != str(fid)]
+            if not old_fids:
+                if str(fid) in matching_fids:
+                    return ApplyOutcome(
+                        status="applied",
+                        dest_path=dest_path,
+                        dest_fid=dir_fid,
+                        message=f"源文件已在目标位置且同名，无需重复替换：{dest_path}",
+                    )
+            else:
+                # 优先将旧目标重命名为临时占位名，待新文件确认落盘后再删除，彻底杜绝先删后移双失丢片
+                import uuid as _uuid
 
-    # 先改名再移动：网盘 fid 不变，但本地适配器里 fid 就是路径（改完名会变），所以优先用返回的新 fid
+                can_stage_rename = callable(getattr(adapter, "rename", None))
+                if can_stage_rename:
+                    stage_ok = True
+                    for old_fid in old_fids:
+                        bak_name = f".replace_bak_{_uuid.uuid4().hex[:8]}_{final_name}"
+                        try:
+                            st_resp = _call_with_retry(adapter.rename, old_fid, bak_name, retries=retries)
+                            st_code = st_resp.get("code") if isinstance(st_resp, dict) else None
+                            if st_code not in (None, 0):
+                                stage_ok = False
+                                break
+                            st_data = st_resp.get("data") if isinstance(st_resp, dict) else None
+                            new_old_fid = _derive_renamed_fid(old_fid, bak_name, st_data)
+                            staged_replace_backups.append((new_old_fid, final_name))
+                        except Exception as st_exc:
+                            logger.warning("replace 临时占位改名失败 old_fid=%s err=%s", old_fid, st_exc)
+                            stage_ok = False
+                            break
+                    if not stage_ok:
+                        # 恢复已改名的旧目标占位文件
+                        for bak_fid, orig_old_name in staged_replace_backups:
+                            try:
+                                _call_with_retry(adapter.rename, bak_fid, orig_old_name, retries=1)
+                            except Exception as rb_old_exc:
+                                logger.warning("replace 占位恢复失败 fid=%s err=%s", bak_fid, rb_old_exc)
+                        staged_replace_backups.clear()
+                        if not _delete_fids(adapter, old_fids):
+                            return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
+                else:
+                    if not _delete_fids(adapter, old_fids):
+                        return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
+
+    def _restore_staged_replace_backups() -> None:
+        for bak_fid, orig_old_name in staged_replace_backups:
+            try:
+                _call_with_retry(adapter.rename, bak_fid, orig_old_name, retries=1)
+            except Exception as rb_old_exc:
+                logger.warning("replace 失败后恢复旧目标失败 fid=%s name=%s err=%s", bak_fid, orig_old_name, rb_old_exc)
+
+    # 先改名再移动：网盘 fid 不变，但本地/百度等路径型适配器改完名路径会变，优先用返回的新 fid 并在缺失时自动推导
     move_fid = str(fid)
     renamed_done = False
     if final_name != origin_name:
         try:
             response = _call_with_retry(adapter.rename, fid, final_name, retries=retries)
         except Exception as exc:
+            _restore_staged_replace_backups()
             return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败（已重试 {retries} 次）：{exc}")
         rcode = response.get("code") if isinstance(response, dict) else None
         if rcode not in (None, 0):
+            _restore_staged_replace_backups()
             rmsg = (response or {}).get("message") if isinstance(response, dict) else ""
             return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败：code={rcode} {rmsg}")
         data = response.get("data") if isinstance(response, dict) else None
-        renamed_fid = (data or {}).get("fid") if isinstance(data, dict) else None
-        if renamed_fid:
-            move_fid = str(renamed_fid)
+        move_fid = _derive_renamed_fid(str(fid), final_name, data)
         renamed_done = True
 
     if in_place:
+        if staged_replace_backups:
+            safe_bak_fids = _filter_safe_backup_fids(
+                staged_replace_backups,
+                dest_path=dest_path,
+                move_fid=move_fid,
+                source_fid=str(fid),
+            )
+            if safe_bak_fids and not _delete_fids(adapter, safe_bak_fids):
+                logger.warning("replace 原地落盘后清理旧占位文件未完全成功 dest=%s", dest_path)
         return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已原地改名为 {final_name}")
 
     def _rollback_rename_best_effort() -> None:
-        if not renamed_done:
-            return
-        try:
-            _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
-        except Exception as rb_exc:
-            logger.warning("移动失败后回滚原名失败 fid=%s origin=%s err=%s", move_fid, origin_name, rb_exc)
+        if renamed_done:
+            try:
+                _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
+            except Exception as rb_exc:
+                logger.warning("移动失败后回滚原名失败 fid=%s origin=%s err=%s", move_fid, origin_name, rb_exc)
+        _restore_staged_replace_backups()
 
     try:
         response = _call_with_retry(adapter.move_files, [move_fid], dir_fid, retries=retries)
@@ -716,6 +833,16 @@ def execute_item(
     if not verified:
         _rollback_rename_best_effort()
         return ApplyOutcome(status="failed", dest_path=dest_path, error=verify_err)
+
+    if staged_replace_backups:
+        safe_bak_fids = _filter_safe_backup_fids(
+            staged_replace_backups,
+            dest_path=dest_path,
+            move_fid=move_fid,
+            source_fid=str(fid),
+        )
+        if safe_bak_fids and not _delete_fids(adapter, safe_bak_fids):
+            logger.warning("replace 确认落盘后清理旧目标占位文件失败 dest=%s", dest_path)
 
     return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已移动到 {dest_path}")
 

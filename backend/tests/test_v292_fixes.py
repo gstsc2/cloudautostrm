@@ -29,15 +29,26 @@ def test_r2_61_net_provider_bare_list_health_and_transparent_filter(db_session, 
     assert rsp.extract_net_search_items({"code": 500, "msg": "error"}) is None
 
     # 2. 探活 + 实际搜索闭环
+    import json as _json
+
+    raw_bytes = _json.dumps(raw_items, ensure_ascii=False).encode("utf-8")
+
     class _FakeResp:
         status_code = 200
-        text = "[]"
+        text = raw_bytes.decode("utf-8")
+        headers: dict[str, str] = {}
 
         def raise_for_status(self) -> None:
             return None
 
         def json(self):
             return raw_items
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield raw_bytes
+
+        def close(self) -> None:
+            return None
 
     rows = resource_search.ensure_default_sources(db_session)
     for k, r in rows.items():
@@ -48,7 +59,9 @@ def test_r2_61_net_provider_bare_list_health_and_transparent_filter(db_session, 
     resource_search.reset_search_circuit_breakers()
 
     monkeypatch.setattr(rsp.requests, "get", lambda *a, **k: _FakeResp())
+    monkeypatch.setattr(rsp.requests, "request", lambda *a, **k: _FakeResp())
     monkeypatch.setattr(resource_search.requests, "get", lambda *a, **k: _FakeResp())
+    monkeypatch.setattr(resource_search.requests, "request", lambda *a, **k: _FakeResp())
     monkeypatch.setattr("app.core.net_safety.validate_outbound_url", lambda url, **k: url)
 
     health = resource_search.probe_resource_search_health(db_session)
@@ -71,7 +84,8 @@ def test_r2_62_search_errors_never_leak_urls_json_or_pwd(db_session, monkeypatch
 
     class _LeakResp:
         status_code = 200
-        text = '[{"taskname":"末世行者","shareurl":"https://pan.baidu.com/s/1xxx?pwd=Qiye"}]'
+        text = '{"unexpected": true, "url": "https://pan.baidu.com/s/1xxx?pwd=Qiye"}'
+        headers: dict[str, str] = {}
 
         def raise_for_status(self) -> None:
             return None
@@ -79,22 +93,33 @@ def test_r2_62_search_errors_never_leak_urls_json_or_pwd(db_session, monkeypatch
         def json(self):
             return {"unexpected": True, "url": "https://pan.baidu.com/s/1xxx?pwd=Qiye"}
 
+        def iter_content(self, chunk_size: int = 65536):
+            yield self.text.encode("utf-8")
+
+        def close(self) -> None:
+            return None
+
     rows = resource_search.ensure_default_sources(db_session)
     for k, r in rows.items():
         r.enabled = k in ("net", "pansou")
-    rows["pansou"].config_json = '{"server": "http://127.0.0.1:59999"}'
+    rows["pansou"].config_json = '{"server": "http://192.168.1.50:59999"}'
     db_session.add(DriveAccount(name="夸克主力", drive_type="quark", cookie="k=v", enabled=True, runtime_status="active"))
     db_session.commit()
     resource_search.clear_suggestions_cache()
     resource_search.reset_search_circuit_breakers()
 
     def _fake_get(url, *args, **kwargs):
-        if "127.0.0.1:59999" in str(url):
-            raise requests.ConnectionError("HTTPConnectionPool(host='127.0.0.1', port=59999): Max retries exceeded with url: /api/search?pwd=Secret")
+        if "192.168.1.50:59999" in str(url):
+            raise requests.ConnectionError("HTTPConnectionPool(host='192.168.1.50', port=59999): Max retries exceeded with url: /api/search?pwd=Secret")
         return _LeakResp()
 
+    def _fake_request(method, url, *args, **kwargs):
+        return _fake_get(url, *args, **kwargs)
+
     monkeypatch.setattr(rsp.requests, "get", _fake_get)
+    monkeypatch.setattr(rsp.requests, "request", _fake_request)
     monkeypatch.setattr(resource_search.requests, "get", _fake_get)
+    monkeypatch.setattr(resource_search.requests, "request", _fake_request)
     monkeypatch.setattr("app.core.net_safety.validate_outbound_url", lambda url, **k: url)
 
     _items, _updated, msg = resource_search.fetch_task_suggestions(db_session, "末世行者", 0, refresh=True)

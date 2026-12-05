@@ -50,7 +50,8 @@ def _mtime_text(path: str) -> str:
     """更新时间统一成 `YYYY-mm-dd HH:MM:SS`（与网盘返回的 updated_at 同形）。"""
     try:
         return datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-    except OSError:
+    except OSError as _exc:
+        logger.debug("handled exception at services/monitor_organize/local_adapter.py:53: %s", _exc)
         return ""
 
 

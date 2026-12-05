@@ -106,7 +106,10 @@ def health_probes(
         rp_listeners = rp_status.get("listeners") or []
         rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
         rp_err = str(rp_status.get("last_error") or "").strip()
-        rp_ok = (not rp_enabled) or (not rp_err)
+        rp_ok = (not rp_enabled) or (
+            (not rp_err)
+            and (len(rp_listeners) == 0 or rp_listening_cnt == len(rp_listeners))
+        )
         if rp_enabled:
             rp_note = (
                 f"可选反代异常（监听 {rp_listening_cnt}/{len(rp_listeners)} 端口：{rp_err[:80]}）"
@@ -141,7 +144,7 @@ def health_probes(
         {
             "key": "drive_accounts",
             "label": "网盘账号",
-            "ok": active_cnt > 0 if accounts else True,
+            "ok": (active_cnt == len(accounts)) if accounts else True,
             "latency_ms": 0,
             "message": f"在线 {active_cnt} / 启用 {len(accounts)}" if accounts else "尚未添加启用账号",
         }
@@ -151,28 +154,38 @@ def health_probes(
     tmdb_row = db.scalars(select(TMDBSetting).order_by(TMDBSetting.id.asc())).first()
     tmdb_runtime = tmdb_settings_service.get_tmdb_runtime_config(tmdb_row) if tmdb_row is not None else {}
     tmdb_api_key = str(tmdb_runtime.get("api_key") or "").strip()
+    raw_tmdb_cfg = None
+    if not tmdb_api_key and tmdb_row is not None:
+        try:
+            raw_tmdb_cfg = db.execute(
+                text("SELECT config_json FROM tmdb_settings WHERE id = :id"),
+                {"id": int(tmdb_row.id)},
+            ).scalar_one_or_none()
+        except Exception as exc:
+            logger.debug("inspect raw tmdb config_json failed: %s", exc)
+    # 5. 先一次性读完所有数据库配置（AI / 外部媒体库目标 / TMDB / 出站代理）后立即归还连接池，再发起外网 TMDB 探活（P1-3 M-16）
+    ai_cfg = ai_provider.load_ai_config(db)
+    targets = list(db.scalars(select(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))).all())
+    ok_targets = sum(1 for t in targets if t.last_test_ok is True)
+    total_targets = len(targets)
+
+    if tmdb_api_key:
+        try:
+            load_outbound_proxy_config(db)
+        except Exception as exc:
+            logger.debug("reload outbound proxy config before tmdb probe skipped: %s", exc)
+
+    # 释放数据库连接，严禁持 DB 连接跨越外部网络 HTTP 探活
+    db.close()
+
     if not tmdb_api_key:
         tmdb_ok = False
         tmdb_latency_ms = 0
-        raw_tmdb_cfg = None
-        if tmdb_row is not None:
-            try:
-                raw_tmdb_cfg = db.execute(
-                    text("SELECT config_json FROM tmdb_settings WHERE id = :id"),
-                    {"id": int(tmdb_row.id)},
-                ).scalar_one_or_none()
-            except Exception as exc:
-                logger.debug("inspect raw tmdb config_json failed: %s", exc)
         if verify_encrypted_secret(raw_tmdb_cfg) == "corrupted":
             tmdb_message = "TMDB 密文与当前主密钥不匹配，请在设置页重新保存 API Key"
         else:
             tmdb_message = "未配置 TMDB API Key"
     else:
-        # 刷新进程内出站代理缓存，确保探活复用最新 tmdb 出站代理配置
-        try:
-            load_outbound_proxy_config(db)
-        except Exception as exc:
-            logger.debug("reload outbound proxy config before tmdb probe skipped: %s", exc)
         key_fp = hashlib.sha256(tmdb_api_key.encode("utf-8")).hexdigest()[:16]
         now_mono = time.monotonic()
         cached_probe: tuple[float, bool, int, str] | None = None
@@ -205,8 +218,6 @@ def health_probes(
         }
     )
 
-    # 5. AI 兜底识别配置
-    ai_cfg = ai_provider.load_ai_config(db)
     probes.append(
         {
             "key": "ai_provider",
@@ -217,16 +228,13 @@ def health_probes(
         }
     )
 
-    # 6. 外部媒体库目标（Emby / Plex / 飞牛）
-    targets = list(db.scalars(select(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))).all())
-    ok_targets = sum(1 for t in targets if t.last_test_ok is True)
     probes.append(
         {
             "key": "media_targets",
             "label": "外部媒体库目标",
-            "ok": (ok_targets == len(targets)) if targets else True,
+            "ok": (ok_targets == total_targets) if total_targets else True,
             "latency_ms": 0,
-            "message": f"最近测试通过 {ok_targets}/{len(targets)}" if targets else "未配置外部媒体库",
+            "message": f"最近测试通过 {ok_targets}/{total_targets}" if total_targets else "未配置外部媒体库",
         }
     )
 
@@ -380,6 +388,8 @@ def check_github_version(
     release_api = f"https://api.github.com/repos/{repo}/releases/latest"
     tags_api = f"https://api.github.com/repos/{repo}/tags"
     proxies = build_proxies("", target_url=release_api, db=db)
+    # P1-3 (M-16): 读取代理配置后立即归还连接池，禁止持 DB 连接跨 GitHub 外网 HTTP 请求
+    db.close()
 
     latest_version: str | None = None
     release_url: str = f"{github_url}/releases"

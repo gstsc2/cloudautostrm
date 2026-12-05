@@ -34,8 +34,16 @@ def test_all_10_drives_fernet_encrypted_by_default(monkeypatch):
 
 
 def test_dl_compat_route_and_auto_drive_resolution(db_session):
+    from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
     dl2_redirect.dl2_link_cache.clear()
     dl2_redirect.dl2_adapter_cache.clear()
+    dl2_redirect.invalidate_dl2_routing_policy_cache()
+
+    cfg = load_dl302_config(get_or_create_dl302_setting(db_session))
+    db_session.commit()
+    dl2_token = str(cfg.get("dl2_url_token") or "")
+    q_params = {"token": dl2_token} if dl2_token else {}
 
     acc = DriveAccount(
         name="天翼主号",
@@ -73,19 +81,28 @@ def test_dl_compat_route_and_auto_drive_resolution(db_session):
             patch.object(dl2_redirect, "_resolve_189_final_cdn_url", return_value=(cdn_url, 1.0, 200)),
         ):
             # 1) 旧 /dl/189/... 路由直达 Python 引擎
-            r1 = client.get("/dl/189/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E5%BD%B1/%E6%B5%8B%E8%AF%95.mkv", follow_redirects=False)
+            r1 = client.get(
+                "/dl/189/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E5%BD%B1/%E6%B5%8B%E8%AF%95.mkv",
+                params=q_params,
+                follow_redirects=False,
+            )
             assert r1.status_code == 307
             assert r1.headers["location"] == cdn_url
             assert r1.headers["x-dl2-drive"] == "189"
 
             # 2) 旧 /dl/auto/... 智能匹配到 189 并返回 307 / HEAD 200
-            r2 = client.head("/dl/auto/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E5%BD%B1/%E6%B5%8B%E8%AF%95.mkv", follow_redirects=False)
+            r2 = client.head(
+                "/dl/auto/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E5%BD%B1/%E6%B5%8B%E8%AF%95.mkv",
+                params=q_params,
+                follow_redirects=False,
+            )
             assert r2.status_code == 200
             assert r2.headers["content-length"] == "104857600"
     finally:
         app.dependency_overrides.pop(get_db, None)
         dl2_redirect.dl2_link_cache.clear()
         dl2_redirect.dl2_adapter_cache.clear()
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
 
 
 def test_optional_python_reverse_proxy_default_off_and_helpers(tmp_path, monkeypatch):

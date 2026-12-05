@@ -244,6 +244,28 @@ def run_cas_automation_for_account(
             "reason": "no_media_base_paths",
         }
 
+    # P2-2 (M-23): 活跃任务去重——同账号已有 queued/running/paused CAS 任务时拒绝并发重提
+    try:
+        recent_tasks = native_cas.list_native_cas_tasks(
+            drive_type=str(account.drive_type or ""),
+            account=str(account.name or ""),
+            limit=5,
+        )
+        active_task = next(
+            (t for t in recent_tasks if str(t.get("status") or "").lower() in {"queued", "running", "paused"}),
+            None,
+        )
+        if active_task is not None:
+            return {
+                "account_id": int(account_id),
+                "account_name": str(account.name or ""),
+                "submitted": False,
+                "reason": "task_already_active",
+                "task_id": str(active_task.get("task_id") or ""),
+            }
+    except Exception as dedup_exc:
+        logger.debug("CAS 自动化活跃任务去重检查跳过 account_id=%s err=%s", account_id, dedup_exc)
+
     # 护栏 4：检查重叠写锁，避免与正在进行的追剧/监控整理撞车
     scope_paths = [p for p in (dir_paths or []) if p] or base_paths
     account_key = normalize_account_key(str(account.name or ""))
@@ -409,12 +431,20 @@ def run_cas_auto_reconcile(
         }
 
 
-def _flush_account_event(account_id: int) -> None:
+_TIMER_TOKENS: dict[int, int] = {}
+_BUSY_RETRY_COUNTS: dict[int, int] = {}
+_MAX_BUSY_RETRIES = 3
+
+
+def _flush_account_event(account_id: int, expected_token: int | None = None) -> None:
     from app.db.session import SessionLocal
 
+    aid = int(account_id)
     with _STATE_LOCK:
-        _TIMERS.pop(int(account_id), None)
-        entry = _PENDING_EVENTS.pop(int(account_id), None)
+        if expected_token is not None and _TIMER_TOKENS.get(aid) != expected_token:
+            return
+        _TIMERS.pop(aid, None)
+        entry = _PENDING_EVENTS.pop(aid, None)
         if _SHUTTING_DOWN or not entry:
             return
     dir_paths = sorted(entry.get("dir_paths") or set())
@@ -426,11 +456,11 @@ def _flush_account_event(account_id: int) -> None:
             if not cfg.get("enabled") or not cfg.get("event_trigger_enabled"):
                 return
             configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
-            if configured_ids and int(account_id) not in configured_ids:
+            if configured_ids and aid not in configured_ids:
                 return
             res = run_cas_automation_for_account(
                 db,
-                account_id=int(account_id),
+                account_id=aid,
                 dir_paths=dir_paths or None,
                 file_paths=file_paths or None,
                 trigger=f"event:{','.join(sources[:3]) or 'write'}",
@@ -438,17 +468,50 @@ def _flush_account_event(account_id: int) -> None:
                 force_ignore_quiet=False,
                 run_async=True,
             )
+            requeue_delay = 0
             with _STATE_LOCK:
                 _RUNTIME_STATE["last_run_at"] = _now_utc_iso()
                 _RUNTIME_STATE["last_trigger"] = "event"
                 if res.get("submitted"):
+                    _BUSY_RETRY_COUNTS.pop(aid, None)
                     _RUNTIME_STATE["last_summary"] = (
-                        f"入库事件自动触发 CAS（账号 #{account_id}）：提交 {res.get('selected_files', 0)} 个文件"
+                        f"入库事件自动触发 CAS（账号 #{aid}）：提交 {res.get('selected_files', 0)} 个文件"
                     )
                     _RUNTIME_STATE["last_submitted_tasks"] = [str(res.get("task_id") or "")]
                     _RUNTIME_STATE["last_deferred_files"] = int(res.get("deferred") or 0)
-                elif res.get("reason") == "write_lock_busy":
+                elif res.get("reason") in {"write_lock_busy", "task_already_active"}:
                     _RUNTIME_STATE["last_skipped_busy"] = int(_RUNTIME_STATE.get("last_skipped_busy") or 0) + 1
+                    retry_cnt = int(_BUSY_RETRY_COUNTS.get(aid, 0)) + 1
+                    if retry_cnt <= _MAX_BUSY_RETRIES and not _SHUTTING_DOWN:
+                        _BUSY_RETRY_COUNTS[aid] = retry_cnt
+                        requeue_delay = min(300, 30 * (2 ** (retry_cnt - 1)))
+                        pending = _PENDING_EVENTS.setdefault(
+                            aid,
+                            {"dir_paths": set(), "file_paths": set(), "sources": set(), "enqueued_at": _now_utc_iso()},
+                        )
+                        pending["dir_paths"].update(dir_paths)
+                        pending["file_paths"].update(file_paths)
+                        pending["sources"].update(sources or ["busy_retry"])
+                        old_t = _TIMERS.pop(aid, None)
+                        if old_t is not None:
+                            old_t.cancel()
+                        new_tok = int(_TIMER_TOKENS.get(aid, 0)) + 1
+                        _TIMER_TOKENS[aid] = new_tok
+                        t = threading.Timer(float(requeue_delay), _flush_account_event, args=[aid, new_tok])
+                        t.daemon = True
+                        _TIMERS[aid] = t
+                        t.start()
+                    else:
+                        _BUSY_RETRY_COUNTS.pop(aid, None)
+                else:
+                    _BUSY_RETRY_COUNTS.pop(aid, None)
+            if requeue_delay > 0:
+                logger.info(
+                    "CAS 自动化遇忙已重入队 account_id=%s reason=%s delay=%ss",
+                    aid,
+                    res.get("reason"),
+                    requeue_delay,
+                )
     except Exception as exc:
         logger.warning("CAS 入库防抖增量触发异常 account_id=%s err=%s", account_id, exc)
 
@@ -498,7 +561,9 @@ def enqueue_cas_auto_paths(
         old_timer = _TIMERS.pop(aid, None)
         if old_timer is not None:
             old_timer.cancel()
-        timer = threading.Timer(float(delay), _flush_account_event, args=[aid])
+        tok = int(_TIMER_TOKENS.get(aid, 0)) + 1
+        _TIMER_TOKENS[aid] = tok
+        timer = threading.Timer(float(delay), _flush_account_event, args=[aid, tok])
         timer.daemon = True
         _TIMERS[aid] = timer
         timer.start()

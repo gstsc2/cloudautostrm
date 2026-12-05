@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 import uuid
+import weakref
 from typing import Any, Callable, Iterable
 from urllib.parse import quote_plus, unquote
 
@@ -33,7 +34,7 @@ CLOUD_HOST = "https://cloud.189.cn"
 DEFAULT_SLICE_SIZE = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_PART_RETRIES = 3
 _RSA_KEY_CACHE_LOCK = threading.Lock()
-_RSA_KEY_CACHE: dict[int, tuple[str, str, float]] = {}
+_RSA_KEY_CACHE: weakref.WeakKeyDictionary[Any, tuple[str, str, float]] = weakref.WeakKeyDictionary()
 
 
 class Cloud189UploadError(RuntimeError):
@@ -188,11 +189,13 @@ def _get_session_key(adapter: Any, session: requests.Session) -> str:
 
 
 def _get_rsa_key(adapter: Any, session: requests.Session, *, force_refresh: bool = False) -> tuple[str, str]:
-    cache_key = id(session)
     now = time.time()
     if not force_refresh:
         with _RSA_KEY_CACHE_LOCK:
-            hit = _RSA_KEY_CACHE.get(cache_key)
+            try:
+                hit = _RSA_KEY_CACHE.get(session)
+            except TypeError:
+                hit = None
             if hit and hit[2] > now + 60:
                 return hit[0], hit[1]
     url = f"{CLOUD_HOST}/api/security/generateRsaKey.action"
@@ -207,7 +210,10 @@ def _get_rsa_key(adapter: Any, session: requests.Session, *, force_refresh: bool
     expire_raw = float(data.get("expire") or 0)
     expire_ts = expire_raw / 1000.0 if expire_raw > 1e12 else (expire_raw if expire_raw > now else now + 1800.0)
     with _RSA_KEY_CACHE_LOCK:
-        _RSA_KEY_CACHE[cache_key] = (pub_key, pk_id, expire_ts)
+        try:
+            _RSA_KEY_CACHE[session] = (pub_key, pk_id, expire_ts)
+        except TypeError as exc:
+            logger.debug("cloud189_upload rsa weakref cache skipped: %s", exc)
     return pub_key, pk_id
 
 
@@ -460,6 +466,12 @@ def upload_stream(
                 raise Cloud189UploadError(f"getMultiUploadUrls 缺少分片 {part_num} 的上传地址")
 
             req_url = str(part_entry["requestURL"]).strip()
+            from app.core.net_safety import validate_outbound_url
+
+            try:
+                validate_outbound_url(req_url, allow_private_networks=False, allow_loopback=False)
+            except ValueError as url_exc:
+                raise Cloud189UploadError(f"天翼分片上传地址不安全（已拦截）：{url_exc}") from url_exc
             req_headers = parse_upload_headers(part_entry.get("requestHeader"))
             _put_part_with_retry(
                 uploader,
@@ -481,6 +493,12 @@ def upload_stream(
 
     if cancel_event is not None and cancel_event.is_set():
         raise Cloud189UploadCancelled("上传已取消")
+
+    # P1-4 (M-29): 提交前强制校验已上传总字节数与预期一致，防止源流提前中断提交残缺文件
+    if expected_size and expected_size > 0 and uploaded_bytes != expected_size:
+        raise Cloud189UploadError(
+            f"天翼分片上传字节数不匹配：已传 {uploaded_bytes} != 预期 {expected_size}，已中止提交"
+        )
 
     # 3. commitMultiUploadFile（分片列表为大写 hex，提交的 fileMd5/sliceMd5 为小写 hex，对齐 OpenList）
     file_md5_hex = file_md5.hexdigest()

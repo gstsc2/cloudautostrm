@@ -300,7 +300,6 @@ def test_ai_agent_read_only_tools_smoke(db_session, tmp_path, monkeypatch):
         ("check_strm_and_emby_health", {}),
         ("list_migrate_jobs", {"limit": 5}),
         ("list_drama_tasks", {}),
-        ("list_workflows", {}),
         ("manage_subreq_requests", {"action": "list"}),
         ("get_system_overview", {}),
         ("browse_drive_files", {}),

@@ -287,18 +287,30 @@ def is_stop_requested(run_id: int, *, db: Session | None = None) -> bool:
         event = _STOP_EVENTS.get(rid)
         if event is not None and event.is_set():
             return True
-    if db is not None:
-        try:
-            row = db.scalars(
-                select(MonitorOrganizeTaskLock).where(
-                    MonitorOrganizeTaskLock.run_id == rid,
-                    MonitorOrganizeTaskLock.stop_requested.is_(True),
-                )
-            ).first()
-            if row is not None:
-                return True
-        except Exception as exc:
-            logger.debug("check stop_requested in db failed: %s", exc)
+    # P1-1 (B-02): 使用独立短会话查询停止标记，避免复用了外层长事务快照导致跨进程停止失效
+    try:
+        if db is not None:
+            with Session(bind=db.get_bind()) as rdb:
+                row = rdb.scalars(
+                    select(MonitorOrganizeTaskLock).where(
+                        MonitorOrganizeTaskLock.run_id == rid,
+                        MonitorOrganizeTaskLock.stop_requested.is_(True),
+                    )
+                ).first()
+                if row is not None:
+                    return True
+        else:
+            with SessionLocal() as rdb:
+                row = rdb.scalars(
+                    select(MonitorOrganizeTaskLock).where(
+                        MonitorOrganizeTaskLock.run_id == rid,
+                        MonitorOrganizeTaskLock.stop_requested.is_(True),
+                    )
+                ).first()
+                if row is not None:
+                    return True
+    except Exception as exc:
+        logger.debug("check stop_requested in db failed: %s", exc)
     return False
 
 
@@ -1510,6 +1522,24 @@ def _record_item_apply_outcome(
     return failed_this
 
 
+def _resolve_source_drive_account_meta(db: Session, source: Any, *, is_local: bool) -> tuple[int, str, str]:
+    """P1-3 (B-04): 通过 MonitorSource.account_name 查真实 DriveAccount.id 与 drive_type，根治 account_id=0 / drive_type='' 空转。"""
+    if is_local:
+        return 0, "local", "local"
+    acc_name = str(getattr(source, "account_name", "") or "").strip()
+    acc_id = int(getattr(source, "account_id", 0) or 0)
+    drive_type = str(getattr(source, "drive_type", "") or "").strip().lower()
+    if acc_name and (acc_id <= 0 or not drive_type):
+        try:
+            row = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
+            if row is not None:
+                acc_id = int(row.id)
+                drive_type = str(getattr(row, "drive_type", "") or "").strip().lower()
+        except Exception as exc:
+            logger.debug("resolve monitor source drive account meta failed name=%s err=%s", acc_name, exc)
+    return acc_id, acc_name, drive_type
+
+
 def execute_plan(
     db: Session,
     ctx: OrganizeRunContext,
@@ -1537,14 +1567,20 @@ def execute_plan(
         else None
     )
 
-    drive_type = str(getattr(ctx.source, "drive_type", "") or "").strip().lower()
-    pace_range = {
-        "115": (0.35, 0.60),
-        "quark": (0.20, 0.35),
-        "uc": (0.20, 0.35),
-        "cloud189": (0.12, 0.25),
-        "aliyun": (0.12, 0.25),
-    }.get(drive_type, (0.12, 0.25))
+    _acc_id_meta, _acc_name_meta, drive_type = _resolve_source_drive_account_meta(
+        db, ctx.source, is_local=bool(ctx.is_local)
+    )
+    pace_range = (
+        None
+        if ctx.is_local
+        else {
+            "115": (0.35, 0.60),
+            "quark": (0.20, 0.35),
+            "uc": (0.20, 0.35),
+            "cloud189": (0.12, 0.25),
+            "aliyun": (0.12, 0.25),
+        }.get(drive_type, (0.12, 0.25))
+    )
 
     planned_total = sum(1 for it in items if it.status == "planned")
     consecutive_failures = 0
@@ -1573,7 +1609,7 @@ def execute_plan(
             if consecutive_failures >= circuit_limit:
                 log.append(f"连续失败达 {circuit_limit} 次，触发监控整理风控熔断，已自动中止剩余项以保护网盘账号")
                 break
-            if ops_done > 0 and drive_type != "local" and os.getenv("XXM_TESTING") != "1":
+            if ops_done > 0 and pace_range is not None and drive_type != "local" and os.getenv("XXM_TESTING") != "1":
                 pace_s = random.uniform(*pace_range)
                 if stop_event is not None:
                     if stop_event.wait(pace_s):
@@ -1856,9 +1892,9 @@ def run_task(
                         if not ctx.is_local and int(stats.get("applied") or 0) > 0:
                             from app.services.cache_freshness_coordinator import notify_mutation
 
-                            acc_id_val = int(getattr(ctx.source, "account_id", 0) or 0)
-                            acc_name_val = str(getattr(ctx.source, "account_name", "") or "").strip()
-                            acc_drive_val = str(getattr(ctx.source, "drive_type", "") or "").strip()
+                            acc_id_val, acc_name_val, acc_drive_val = _resolve_source_drive_account_meta(
+                                db, ctx.source, is_local=False
+                            )
                             if acc_id_val > 0 or acc_name_val:
                                 notify_mutation(
                                     {"id": acc_id_val, "name": acc_name_val, "drive_type": acc_drive_val},
@@ -1995,14 +2031,36 @@ def _run_in_thread(run_id: int, task_id: int) -> None:
         db.close()
 
 
-_ORGANIZE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="monitor-organize")
+_ORGANIZE_EXECUTOR_LOCK = threading.Lock()
+_ORGANIZE_EXECUTOR: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=2, thread_name_prefix="monitor-organize")
+
+
+def _get_organize_executor() -> ThreadPoolExecutor:
+    global _ORGANIZE_EXECUTOR
+    with _ORGANIZE_EXECUTOR_LOCK:
+        if _ORGANIZE_EXECUTOR is None:
+            _ORGANIZE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="monitor-organize")
+        return _ORGANIZE_EXECUTOR
+
+
+def shutdown_organize_executor(wait: bool = False) -> None:
+    """P1-3 (M-16): 优雅停机钩子——锁内置 None 后锁外关闭监控整理线程池。"""
+    global _ORGANIZE_EXECUTOR
+    with _ORGANIZE_EXECUTOR_LOCK:
+        ex = _ORGANIZE_EXECUTOR
+        _ORGANIZE_EXECUTOR = None
+    if ex is not None:
+        try:
+            ex.shutdown(wait=wait, cancel_futures=True)
+        except Exception as exc:
+            logger.debug("shutdown monitor_organize executor ignored: %s", exc)
 
 
 def start_run_async(run_id: int, task_id: int) -> None:
     """使用有界线程池执行整理（max_workers=2，防止多任务并发叠加压爆同一网盘账号）。"""
     acquire_task_lock(task_id, run_id)
     try:
-        _ORGANIZE_EXECUTOR.submit(_run_in_thread, run_id, task_id)
+        _get_organize_executor().submit(_run_in_thread, run_id, task_id)
     except Exception:
         release_task_lock(task_id, run_id)
         raise

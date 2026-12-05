@@ -30,8 +30,8 @@ from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.operation_log import OperationLog
 from app.models.push_subscription import PushSubscription
 from app.models.task import Task
+from app.models.sync_task import SyncTask
 from app.models.tmdb_media_cache import TMDBMediaCache
-from app.models.workflow import Workflow
 from app.services import playback_records, webpush
 from app.services.notifications import sender
 from app.services.selfcheck import get_selfcheck_job, render_selfcheck_markdown, start_selfcheck_job
@@ -295,19 +295,18 @@ def test_t6_scheduler_calendar_and_conflict_detection(db_session):
     cal1 = r1.json()
     assert cal1["total_jobs"] >= 10
 
-    # 添加 3 个每分钟触发的工作流必然产生冲突桶
-    for i in range(3):
-        db_session.add(
-            Workflow(
-                uid=f"wf-conflict-{i}",
-                name=f"高频冲突工作流-{i}",
-                enabled=True,
-                trigger_type="cron",
-                crontab="* * * * *",
-                timezone="Asia/Shanghai",
-                steps_json="[]",
-            )
-        )
+    # 将 3 个 DB 调度器配置设为每分钟触发，必然在 2 小时内产生 3 任务并发冲突桶
+    from app.services.drive_account_probe_scheduler import get_or_create_drive_account_probe_scheduler_setting
+    from app.services.task_scheduler import get_or_create_task_scheduler_setting
+    from app.services.tmdb_cache_scheduler import get_or_create_tmdb_cache_scheduler_setting
+
+    for cfg in (
+        get_or_create_task_scheduler_setting(db_session),
+        get_or_create_drive_account_probe_scheduler_setting(db_session),
+        get_or_create_tmdb_cache_scheduler_setting(db_session),
+    ):
+        cfg.enabled = True
+        cfg.crontab = "* * * * *"
     db_session.commit()
 
     r2 = client.get("/api/system/scheduler-calendar", params={"hours": 2})
@@ -385,7 +384,7 @@ def test_t8_credentials_health_and_safe_rotation(db_session, tmp_path, monkeypat
     )
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
     old_jwt_secret = settings.jwt_secret_key
-    monkeypatch.setattr("app.services.credentials_health._secrets_file_path", lambda: sec_file)
+    monkeypatch.setattr("app.services.credentials_health.secrets_file_path", lambda: sec_file)
 
     client = _make_client(db_session)
     r_health = client.get("/api/credentials/health")

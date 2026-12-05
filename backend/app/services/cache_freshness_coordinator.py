@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -42,6 +44,9 @@ DIR_PICKER_TTL_SECONDS = 45.0
 DEFAULT_COOLDOWN_SECONDS = 15.0
 SELF_HEAL_MIN_INTERVAL_SECONDS = 3.0
 DEFAULT_DEBOUNCE_SECONDS = 6.0
+MAX_PATH_TRACKING_ENTRIES = 4096
+MAX_DIRTY_DRAIN_RETRIES = 3
+_BG_REFRESH_MAX_WORKERS = 4
 
 
 def _norm_path(raw: str | None) -> str:
@@ -97,12 +102,14 @@ class FreshnessDecision:
 
 _LOCK = threading.Lock()
 _INFLIGHT: dict[tuple[int, str], tuple[threading.Event, dict[str, Any]]] = {}
-_LAST_REFRESH_AT: dict[tuple[int, str], float] = {}
-_LAST_HEAL_AT: dict[tuple[int, str], float] = {}
-_PARENT_MTIME_TOKENS: dict[tuple[int, str], str] = {}
+_LAST_REFRESH_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
+_LAST_HEAL_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
+_PARENT_MTIME_TOKENS: OrderedDict[tuple[int, str], str] = OrderedDict()
 _DIRTY_DIRS: dict[int, set[str]] = {}
+_DIRTY_RETRY_COUNTS: dict[tuple[int, str], int] = {}
 _DIRTY_ACCOUNT_META: dict[int, tuple[str, str]] = {}
 _DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
+_BG_EXECUTOR: ThreadPoolExecutor | None = None
 
 _STATS: dict[str, int] = {
     "coalesced_count": 0,
@@ -110,9 +117,48 @@ _STATS: dict[str, int] = {
     "cooldown_skips": 0,
     "dirty_flushes": 0,
     "adapter_cache_invalidations": 0,
+    "single_flight_timeouts": 0,
+    "dirty_drain_retries": 0,
 }
 
 _DIRTY_DRAIN_HANDLER: Callable[[int, list[str], str], Any] | None = None
+
+
+def _lru_set(store: OrderedDict[Any, Any], key: Any, value: Any, *, max_size: int = MAX_PATH_TRACKING_ENTRIES) -> None:
+    """在持锁状态下写入有界 LRU 字典，防止 PB 级多路径场景内存无界增长。"""
+    if key in store:
+        store.move_to_end(key)
+    store[key] = value
+    while len(store) > max_size:
+        store.popitem(last=False)
+
+
+def _get_bg_executor() -> ThreadPoolExecutor:
+    global _BG_EXECUTOR
+    with _LOCK:
+        if _BG_EXECUTOR is None:
+            _BG_EXECUTOR = ThreadPoolExecutor(max_workers=_BG_REFRESH_MAX_WORKERS, thread_name_prefix="cache-bg")
+        return _BG_EXECUTOR
+
+
+def shutdown_coordinator() -> None:
+    """P1-3 (M-16): 优雅停机钩子——取消全部防抖定时器并关闭后台单飞刷新线程池。"""
+    global _BG_EXECUTOR
+    with _LOCK:
+        timers = list(_DEBOUNCE_TIMERS.values())
+        _DEBOUNCE_TIMERS.clear()
+        executor = _BG_EXECUTOR
+        _BG_EXECUTOR = None
+    for timer in timers:
+        try:
+            timer.cancel()
+        except Exception as exc:
+            logger.debug("cancel debounce timer on shutdown ignored: %s", exc)
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            logger.debug("shutdown cache_freshness bg executor ignored: %s", exc)
 
 
 def register_dirty_drain_handler(handler: Callable[[int, list[str], str], Any] | None) -> None:
@@ -136,14 +182,49 @@ def reset_coordinator_state() -> None:
         _LAST_HEAL_AT.clear()
         _PARENT_MTIME_TOKENS.clear()
         _DIRTY_DIRS.clear()
+        _DIRTY_RETRY_COUNTS.clear()
         _DIRTY_ACCOUNT_META.clear()
         for key in _STATS:
             _STATS[key] = 0
 
 
+def _requeue_failed_dirty_paths(account_id: int, failed_paths: list[str], source: str) -> None:
+    """P1-3 (M-13): 脏目录补刷失败时限次退避重入队，避免短暂限流直接丢刷。"""
+    if not failed_paths or account_id <= 0:
+        return
+    to_retry: list[str] = []
+    max_attempt = 1
+    with _LOCK:
+        for p in failed_paths:
+            np = _norm_path(p)
+            cnt = int(_DIRTY_RETRY_COUNTS.get((account_id, np), 0)) + 1
+            if cnt <= MAX_DIRTY_DRAIN_RETRIES:
+                _DIRTY_RETRY_COUNTS[(account_id, np)] = cnt
+                to_retry.append(np)
+                if cnt > max_attempt:
+                    max_attempt = cnt
+            else:
+                _DIRTY_RETRY_COUNTS.pop((account_id, np), None)
+                logger.warning("cache_freshness dirty drain reached max retries account_id=%s path=%s", account_id, np)
+        if not to_retry:
+            return
+        bucket = _DIRTY_DIRS.setdefault(account_id, set())
+        bucket.update(to_retry)
+        _DIRTY_DIRS[account_id] = set(coalesce_dirty_paths(bucket))
+        _STATS["dirty_drain_retries"] += len(to_retry)
+        existing_t = _DEBOUNCE_TIMERS.get(account_id)
+        if existing_t is None or not existing_t.is_alive():
+            delay = min(60.0, DEFAULT_DEBOUNCE_SECONDS * (2 ** (max_attempt - 1)))
+            timer = threading.Timer(delay, flush_dirty_dirs_now, kwargs={"account_id": account_id, "source": source})
+            timer.daemon = True
+            _DEBOUNCE_TIMERS[account_id] = timer
+            timer.start()
+
+
 def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None:
     from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 
+    failed_paths: list[str] = []
     for p in paths:
         try:
             refresh_drive_account_lsdir_paths(
@@ -158,8 +239,13 @@ def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None
                 max_wait_seconds=15.0,
                 trigger_strm=False,
             )
+            with _LOCK:
+                _DIRTY_RETRY_COUNTS.pop((int(account_id), _norm_path(p)), None)
         except Exception as exc:
-            logger.debug("cache_freshness dirty drain skipped account_id=%s path=%s err=%s", account_id, p, exc)
+            logger.warning("cache_freshness dirty drain failed account_id=%s path=%s err=%s", account_id, p, exc)
+            failed_paths.append(p)
+    if failed_paths:
+        _requeue_failed_dirty_paths(int(account_id), failed_paths, source)
 
 
 def _invalidate_process_adapter_cache(*, drive_type: str, account_name: str) -> int:
@@ -199,9 +285,10 @@ def _run_single_flight(
     *,
     bypass_cooldown: bool = False,
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
-) -> tuple[Any, bool, bool]:
+    wait_timeout_seconds: float = 30.0,
+) -> tuple[Any, bool, bool, bool]:
     """Single-Flight 并发合并：同账号同目录并发 N 路合并为 1 次上游刷新。
-    返回 (result, was_coalesced, skipped_by_cooldown)。
+    返回 (result, was_coalesced, skipped_by_cooldown, timed_out)。
     """
     key = (int(account_id), norm_path)
     now_mono = time.monotonic()
@@ -219,28 +306,37 @@ def _run_single_flight(
                 last_t = _LAST_REFRESH_AT.get(key, 0.0)
                 if last_t > 0.0 and (now_mono - last_t) < cooldown_seconds:
                     _STATS["cooldown_skips"] += 1
-                    return None, False, True
+                    return None, False, True, False
             ev = threading.Event()
             box = {}
             _INFLIGHT[key] = (ev, box)
             is_leader = True
 
     if not is_leader and ev is not None and box is not None:
-        ev.wait(timeout=30.0)
-        if "error" in box:
-            raise box["error"]
-        return box.get("result"), True, False
+        finished = ev.wait(timeout=max(0.05, float(wait_timeout_seconds)))
+        if not finished:
+            with _LOCK:
+                _STATS["single_flight_timeouts"] += 1
+            return None, False, False, True
+        with _LOCK:
+            err = box.get("error")
+            has_err = "error" in box
+            val = box.get("result")
+        if has_err and err is not None:
+            raise err
+        return val, True, False, False
 
     try:
         res = fn()
         with _LOCK:
-            _LAST_REFRESH_AT[key] = time.monotonic()
+            _lru_set(_LAST_REFRESH_AT, key, time.monotonic())
             if box is not None:
                 box["result"] = res
-        return res, False, False
+        return res, False, False, False
     except Exception as exc:
-        if box is not None:
-            box["error"] = exc
+        with _LOCK:
+            if box is not None:
+                box["error"] = exc
         raise
     finally:
         if is_leader:
@@ -299,13 +395,15 @@ def ensure_fresh(
         )
         if not need_sync:
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
-        res, coalesced, skipped = _run_single_flight(
+        res, coalesced, skipped, timed_out = _run_single_flight(
             acc_id,
             norm,
             refresh_fn,
             bypass_cooldown=bool(force or cache_empty),
             cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
         )
+        if timed_out:
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
         return FreshnessDecision(
@@ -320,13 +418,15 @@ def ensure_fresh(
 
     # 3. 写前核验（pre_write）：单飞预热最新单层
     if eff_intent == "pre_write":
-        res, coalesced, skipped = _run_single_flight(
+        res, coalesced, skipped, timed_out = _run_single_flight(
             acc_id,
             norm,
             refresh_fn,
             bypass_cooldown=bool(force),
             cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
         )
+        if timed_out:
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
         return FreshnessDecision(
@@ -341,13 +441,15 @@ def ensure_fresh(
 
     # 4. 默认文件浏览（browse）：空缓存或 force 同步拉；超软 TTL 且无活跃写锁时后台单飞静默刷新
     if force or cache_empty:
-        res, coalesced, skipped = _run_single_flight(
+        res, coalesced, skipped, timed_out = _run_single_flight(
             acc_id,
             norm,
             refresh_fn,
             bypass_cooldown=bool(force or cache_empty),
             cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
         )
+        if timed_out:
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
         return FreshnessDecision(
@@ -376,7 +478,7 @@ def ensure_fresh(
             except Exception as exc:
                 logger.debug("cache_freshness bg refresh skipped account_id=%s path=%s err=%s", acc_id, norm, exc)
 
-        threading.Thread(target=_bg_worker, name=f"cache-bg-{acc_id}", daemon=True).start()
+        _get_bg_executor().submit(_bg_worker)
         return FreshnessDecision(action="bg_refresh_queued", path=norm, intent=eff_intent, write_epoch=epoch)
 
     return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -388,17 +490,21 @@ def flush_dirty_dirs_now(
     path_filter: str | None = None,
     source: str = "coordinator.dirty_flush",
 ) -> list[str]:
-    """立即消化指定账号的脏目录集合（按父子关系向上合并后执行定向补刷）。"""
+    """立即消化指定账号的脏目录集合（按父子关系向上合并后执行定向补刷）。
+
+    P1-3 (B-04): 仅在全量消费或消费后 raw_dirty 变空时取消定时器；
+    若 path_filter 未命中任何脏目录或仅部分消费，保留/重建原防抖定时器，防止剩余脏目录永久丢失补刷。
+    """
     acc_id = int(account_id)
     with _LOCK:
-        timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
-        if timer is not None:
-            try:
-                timer.cancel()
-            except Exception as exc:
-                logger.debug("cancel debounce timer on flush ignored account_id=%s err=%s", acc_id, exc)
         raw_dirty = _DIRTY_DIRS.get(acc_id)
         if not raw_dirty:
+            timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception as exc:
+                    logger.debug("cancel debounce timer on empty flush ignored account_id=%s err=%s", acc_id, exc)
             return []
         if path_filter:
             nf = _norm_path(path_filter)
@@ -408,10 +514,34 @@ def flush_dirty_dirs_now(
             raw_dirty.difference_update(matched)
             if not raw_dirty:
                 _DIRTY_DIRS.pop(acc_id, None)
+                timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                    except Exception as exc:
+                        logger.debug("cancel debounce timer on drained flush ignored account_id=%s err=%s", acc_id, exc)
+            else:
+                # 仍有未消费脏目录：确保防抖定时器存在且活跃
+                existing_timer = _DEBOUNCE_TIMERS.get(acc_id)
+                if existing_timer is None or not existing_timer.is_alive():
+                    new_timer = threading.Timer(
+                        DEFAULT_DEBOUNCE_SECONDS,
+                        flush_dirty_dirs_now,
+                        kwargs={"account_id": acc_id, "source": source},
+                    )
+                    new_timer.daemon = True
+                    _DEBOUNCE_TIMERS[acc_id] = new_timer
+                    new_timer.start()
             to_drain = coalesce_dirty_paths(matched)
         else:
             to_drain = coalesce_dirty_paths(raw_dirty)
             _DIRTY_DIRS.pop(acc_id, None)
+            timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception as exc:
+                    logger.debug("cancel debounce timer on full flush ignored account_id=%s err=%s", acc_id, exc)
         acc_meta = _DIRTY_ACCOUNT_META.get(acc_id)
         handler = _DIRTY_DRAIN_HANDLER or _default_dirty_drain
         _STATS["dirty_flushes"] += 1
@@ -542,7 +672,7 @@ def report_cache_miss_and_heal(
                 "account_id": acc_id,
                 "path": norm,
             }
-        _LAST_HEAL_AT[key] = now_mono
+        _lru_set(_LAST_HEAL_AT, key, now_mono)
         _STATS["self_heal_hits"] += 1
 
     if acc_name or drive_type:
@@ -559,13 +689,22 @@ def report_cache_miss_and_heal(
             "result": None,
         }
 
-    res, coalesced, _ = _run_single_flight(
+    res, coalesced, _skipped, timed_out = _run_single_flight(
         acc_id,
         norm,
         refresh_fn,
         bypass_cooldown=True,
         cooldown_seconds=0.0,
     )
+    if timed_out:
+        return {
+            "healed": False,
+            "reason": "single_flight_timeout",
+            "coalesced": False,
+            "account_id": acc_id,
+            "path": norm,
+            "result": None,
+        }
     return {
         "healed": True,
         "coalesced": coalesced,
@@ -585,7 +724,7 @@ def probe_parent_mtime_changed(account: Any, parent_path: str, current_mtime_tok
     key = (acc_id, norm)
     with _LOCK:
         prev = _PARENT_MTIME_TOKENS.get(key)
-        _PARENT_MTIME_TOKENS[key] = token
+        _lru_set(_PARENT_MTIME_TOKENS, key, token)
         if prev is None:
             return False
         return prev != token

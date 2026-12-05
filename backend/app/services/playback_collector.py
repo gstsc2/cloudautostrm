@@ -70,7 +70,8 @@ def _to_ms(value: Any) -> int:
     for p in parts:
         try:
             total += float(p)
-        except ValueError:
+        except ValueError as _exc:
+            logger.debug("handled exception at services/playback_collector.py:73: %s", _exc)
             continue
     return max(0, int(round(total * 1000.0)))
 
@@ -107,7 +108,8 @@ def parse_dl302_log_entry(raw: str | dict[str, Any]) -> dict[str, Any] | None:
                 parsed = json.loads(text)
                 if isinstance(parsed, dict):
                     obj = parsed
-            except Exception:
+            except Exception as _exc:
+                logger.debug("handled exception at services/playback_collector.py:110: %s", _exc)
                 return None
         else:
             # 简单兼容 common/combined nginx 行：`<ip> - - [...] "GET /dl/... HTTP/1.1" 302 ...`

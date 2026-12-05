@@ -6,6 +6,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models.tmdb_setting import TMDBSetting
+import logging
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_TMDB_SETTING_ID = 1
@@ -28,7 +30,8 @@ def _load_json(payload: str | None) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(payload)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/tmdb_settings.py:31: %s", _exc)
         return {}
     return data if isinstance(data, dict) else {}
 

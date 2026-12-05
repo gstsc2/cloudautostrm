@@ -7,7 +7,14 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
-from app.core.net_safety import mask_dict_secrets, merge_preserved_secrets, validate_outbound_url
+from app.core.net_safety import (
+    is_masked_secret_placeholder,
+    is_same_origin,
+    is_secret_key,
+    mask_dict_secrets,
+    merge_preserved_secrets,
+    validate_outbound_url,
+)
 from app.models.notification_setting import NotificationSetting
 
 logger = logging.getLogger(__name__)
@@ -34,6 +41,15 @@ _NOTIFICATION_URL_KEYS: frozenset[str] = frozenset(
         "PUSH_PLUS_CALLBACKURL",
     }
 )
+
+# P0-R5: 带内置默认上游域名的通知覆盖键（即便旧值为空，只要该渠道已保存密钥，改指外部域名仍视作跨源变更）
+_NOTIFICATION_DEFAULT_ORIGINS: dict[str, str] = {
+    "TG_API_HOST": "https://api.telegram.org",
+    "QYWX_ORIGIN": "https://qyapi.weixin.qq.com",
+    "DEER_URL": "https://api2.pushdeer.com",
+    "PUSHME_URL": "https://push.i-i.me",
+    "NTFY_URL": "https://ntfy.sh",
+}
 
 
 def mask_notification_config(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -97,12 +113,51 @@ def update_notification_setting(
         existing = load_notification_config(item)
         incoming = dict(config)
         incoming.pop("CONSOLE", None)
+        for key in _NOTIFICATION_URL_KEYS:
+            if key not in incoming:
+                continue
+            new_val = str(incoming.get(key) or "").strip()
+            old_val = str(existing.get(key) or "").strip()
+            default_origin = _NOTIFICATION_DEFAULT_ORIGINS.get(key, "")
+            # 对带默认域名的覆盖键（如 TG_API_HOST/QYWX_ORIGIN），兼容未显式写 scheme 的裸域名写法
+            norm_new = new_val
+            if norm_new and default_origin and not norm_new.lower().startswith(("http://", "https://")) and " " not in norm_new:
+                norm_new = f"https://{norm_new}"
+            norm_old = old_val or default_origin
+            if norm_old and default_origin and not norm_old.lower().startswith(("http://", "https://")) and " " not in norm_old:
+                norm_old = f"https://{norm_old}"
+            if (
+                norm_new
+                and norm_old
+                and norm_new.lower().startswith(("http://", "https://"))
+                and norm_old.lower().startswith(("http://", "https://"))
+                and not is_same_origin(norm_new, norm_old)
+            ):
+                prefix = key.split("_", 1)[0].upper() + "_"
+                for sk, sv in existing.items():
+                    sk_u = str(sk).upper()
+                    if sk_u == key or not sk_u.startswith(prefix):
+                        continue
+                    if not (is_secret_key(sk_u, explicit_secret_keys=("QYWX_AM", "WEBHOOK_HEADERS")) and str(sv or "").strip()):
+                        continue
+                    in_v = incoming.get(sk)
+                    in_s = "" if in_v is None else str(in_v).strip()
+                    if sk not in incoming or not in_s or is_masked_secret_placeholder(in_s) or "****" in in_s:
+                        raise bad_request(
+                            "NOTIFY_URL_INVALID",
+                            f"更换 {key} 地址时必须重新填写对应渠道密钥（安全策略禁止将已保存密钥发往其他主机）",
+                        )
         merged = merge_preserved_secrets(incoming, existing)
         for key in _NOTIFICATION_URL_KEYS:
             val = str(merged.get(key) or "").strip()
-            if val and val.lower().startswith(("http://", "https://")):
+            if not val:
+                continue
+            check_val = val
+            if key in _NOTIFICATION_DEFAULT_ORIGINS and not check_val.lower().startswith(("http://", "https://")) and " " not in check_val:
+                check_val = f"https://{check_val}"
+            if check_val.lower().startswith(("http://", "https://")):
                 try:
-                    validate_outbound_url(val, resolve_dns=True)
+                    validate_outbound_url(check_val, resolve_dns=True)
                 except ValueError as exc:
                     raise bad_request("NOTIFY_URL_INVALID", f"{key} 地址不合法：{exc}") from exc
         item.config_json = json.dumps(merged, ensure_ascii=False)

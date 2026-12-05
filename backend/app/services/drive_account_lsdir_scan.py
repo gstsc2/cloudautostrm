@@ -173,6 +173,15 @@ def request_account_scan_pause(account_id: int) -> None:
     _get_account_pause_event(account_id).set()
 
 
+def pause_all_running_scans() -> list[int]:
+    """P1-3 (M-16): 停机钩子——向所有运行中的扫盘账号发出协作暂停信号以安全落盘断点。"""
+    with _running_accounts_lock:
+        active_ids = list(_running_accounts)
+    for aid in active_ids:
+        request_account_scan_pause(aid)
+    return active_ids
+
+
 def clear_account_scan_pause(account_id: int) -> None:
     """开始新一轮扫盘前复位账号暂停信号。"""
     _get_account_pause_event(account_id).clear()
@@ -427,8 +436,14 @@ def scan_is_complete(
             status = str(st.get("status") or "").strip().lower()
             if status in ("running", "failed", "paused"):
                 return False
-            if isinstance(st.get("checkpoint"), dict) and (st["checkpoint"].get("pending_queue") or []):
-                return False
+            cp = st.get("checkpoint")
+            if isinstance(cp, dict):
+                if (
+                    (cp.get("pending_queue") or [])
+                    or int(cp.get("queue_total") or 0) > 0
+                    or bool(cp.get("queue_shards"))
+                ):
+                    return False
     return True
 
 
@@ -478,20 +493,22 @@ def _build_lsdir_signature(account_id: int, drive_type: str, base_path: str | No
 
 
 def _build_runtime_lsdir_scope(*, account_id: int, drive_type: str, runtime_config: dict[str, Any]) -> dict[str, Any]:
-    raw_cache_paths = runtime_config.get("lsdir_cache_path")
-    if raw_cache_paths is None or raw_cache_paths == "" or raw_cache_paths == []:
-        raw_cache_paths = runtime_config.get("302_path")
-    cache_base_paths = normalize_account_posix_paths(raw_cache_paths)
-    cache_base_path = cache_base_paths[0] if cache_base_paths else None
-    static_cache_base_path = _normalize_optional_scan_path(runtime_config.get("static_lsdir_cache_path"))
-    static_within_cache = bool(
-        cache_base_paths
-        and static_cache_base_path
-        and any(
-            is_same_or_child_path(parent_path=base, child_path=static_cache_base_path)
-            for base in cache_base_paths
-        )
+    # P1-4 (M-30): 统一复用 dl302_settings.extract_dl302_lsdir_scan_scope，兑现 v2.45.5 4 盘路径推导（含 default_library_root/default_save_path）
+    from types import SimpleNamespace
+    import json as _json
+    from app.services.dl302_settings import extract_dl302_lsdir_scan_scope
+
+    pseudo_acc = SimpleNamespace(
+        id=int(account_id),
+        drive_type=str(drive_type or ""),
+        config_json=_json.dumps(runtime_config or {}, ensure_ascii=False),
+        cookie="",
     )
+    derived = extract_dl302_lsdir_scan_scope(pseudo_acc)  # type: ignore[arg-type]
+    cache_base_paths = list(derived.get("cache_base_paths") or [])
+    cache_base_path = str(derived.get("cache_base_path") or "") or None
+    static_cache_base_path = str(derived.get("static_cache_base_path") or "") or None
+    static_within_cache = bool(derived.get("static_within_cache", False))
     return {
         "cache_base_path": cache_base_path,
         "cache_base_paths": cache_base_paths,
@@ -1736,7 +1753,7 @@ def _refresh_account_paths(
     current_rps = _resolve_initial_scan_rps(drive_type, request_interval_sec=request_interval_sec)
     stats = ScanStats(final_rps=round(current_rps, 3))
     queue: deque[tuple[str, TargetPathSpec]] = deque()
-    visited_paths: set[tuple[str, bool]] = set()
+    visited_paths: dict[tuple[str, bool], None] = {}
     static_targets: list[TargetPathSpec] = []
     lsdir_targets: list[TargetPathSpec] = []
     static_signature = lsdir_scope.get("static_signature")
@@ -1785,7 +1802,7 @@ def _refresh_account_paths(
                         queue.extend(restored_q)
                         for item in cp.get("visited_keys") or []:
                             if isinstance(item, (list, tuple)) and len(item) == 2:
-                                visited_paths.add((str(item[0]), bool(item[1])))
+                                visited_paths[(str(item[0]), bool(item[1]))] = None
                         resumed_lsdir_base = normalized_spec.full_path
                         stats.resumed_from_checkpoint = True
                         stats.visited_total = int(cp.get("visited_total") or len(visited_paths))
@@ -1821,7 +1838,7 @@ def _refresh_account_paths(
                     queue.extend(restored_q)
                     for item in cp.get("visited_keys") or []:
                         if isinstance(item, (list, tuple)) and len(item) == 2:
-                            visited_paths.add((str(item[0]), bool(item[1])))
+                            visited_paths[(str(item[0]), bool(item[1]))] = None
                     resumed_lsdir_base = normalized_spec.full_path
                     stats.resumed_from_checkpoint = True
                     stats.visited_total = int(cp.get("visited_total") or len(visited_paths))
@@ -1955,7 +1972,7 @@ def _refresh_account_paths(
         visited_key = (str(parent_fid), bool(spec.is_static))
         if visited_key in visited_paths:
             continue
-        visited_paths.add(visited_key)
+        visited_paths[visited_key] = None
         parent_path = spec.full_path
 
         dir_exc: Exception | None = None
@@ -1967,12 +1984,12 @@ def _refresh_account_paths(
 
         for attempt in range(max_attempts):
             if _is_pause_requested(account_id, cancel_event):
-                visited_paths.discard(visited_key)
+                visited_paths.pop(visited_key, None)
                 queue.appendleft((parent_fid, spec))
                 return _handle_manual_pause()
             try:
                 if not _wait_for_account_rate_limit(int(account_id), current_rps, cancel_event=cancel_event):
-                    visited_paths.discard(visited_key)
+                    visited_paths.pop(visited_key, None)
                     queue.appendleft((parent_fid, spec))
                     return _handle_manual_pause()
                 epoch_before = get_write_epoch(acc_write_key, parent_path) if acc_write_key else 0
@@ -2047,16 +2064,63 @@ def _refresh_account_paths(
             except Exception as exc:
                 dir_exc = exc
                 if _is_fatal_auth_error(exc):
-                    if stats.scanned_dirs > 0 and not auth_reinit_tried and callable(getattr(adapter, "init", None)):
+                    # P1-3 (M-14) + P1-R5: 首目录遇过期 Token 同样在账号刷新锁内续签；
+                    # 捕获 latest_cfg 并尊重 __lock_timeout__，以最新 DB 凭据重建并替换本地 adapter
+                    if not auth_reinit_tried and callable(getattr(adapter, "init", None)):
                         auth_reinit_tried = True
                         try:
-                            if adapter.init():
-                                logger.info(
-                                    "lsdir scan re-initialized adapter after mid-scan auth error account_id=%s path=%s",
-                                    account_id,
-                                    parent_path,
+                            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+                            eff_dt = str(drive_type or "")
+                            eff_name = eff_account_name or str(account_name or "")
+                            with token_refresh_lock_context(
+                                eff_dt,
+                                eff_name,
+                                wait_seconds=10.0,
+                            ) as latest_cfg:
+                                lock_timed_out = isinstance(latest_cfg, dict) and bool(latest_cfg.get("__lock_timeout__"))
+                                clean_cfg = (
+                                    {k: v for k, v in latest_cfg.items() if k != "__lock_timeout__"}
+                                    if isinstance(latest_cfg, dict)
+                                    else None
                                 )
-                                continue
+                                AdapterFactory.clear_cache(
+                                    drive_type=eff_dt or None,
+                                    account_name=eff_name or None,
+                                )
+                                rebuilt = None
+                                if clean_cfg:
+                                    rebuilt_cookie = AdapterRegistry.serialize_config(eff_dt, clean_cfg)
+                                    rebuilt = AdapterFactory.create_adapter(
+                                        eff_dt,
+                                        rebuilt_cookie,
+                                        config=clean_cfg,
+                                        account_name=eff_name,
+                                    )
+                                if lock_timed_out:
+                                    if rebuilt is not None:
+                                        adapter = rebuilt
+                                        logger.info(
+                                            "lsdir scan token lock timed out, swapped adapter from DB config without init account_id=%s path=%s",
+                                            account_id,
+                                            parent_path,
+                                        )
+                                        continue
+                                    logger.warning(
+                                        "lsdir scan token lock timed out with no refreshed config account_id=%s path=%s",
+                                        account_id,
+                                        parent_path,
+                                    )
+                                else:
+                                    if rebuilt is not None:
+                                        adapter = rebuilt
+                                    if callable(getattr(adapter, "init", None)) and adapter.init():
+                                        logger.info(
+                                            "lsdir scan re-initialized adapter after auth error account_id=%s path=%s",
+                                            account_id,
+                                            parent_path,
+                                        )
+                                        continue
                         except Exception as reinit_exc:
                             logger.warning(
                                 "lsdir scan adapter re-init failed account_id=%s path=%s err=%s",
@@ -2085,7 +2149,7 @@ def _refresh_account_paths(
                     sleep_end = time.monotonic() + delay
                     while time.monotonic() < sleep_end:
                         if _is_pause_requested(account_id, cancel_event):
-                            visited_paths.discard(visited_key)
+                            visited_paths.pop(visited_key, None)
                             queue.appendleft((parent_fid, spec))
                             return _handle_manual_pause()
                         time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
@@ -2104,7 +2168,7 @@ def _refresh_account_paths(
                     requeued = db_requeue_counts.get(visited_key, 0)
                     if requeued < _MAX_LOCAL_DB_REQUEUE_PER_DIR:
                         db_requeue_counts[visited_key] = requeued + 1
-                        visited_paths.discard(visited_key)
+                        visited_paths.pop(visited_key, None)
                         queue.append((parent_fid, spec))
                         logger.warning(
                             "lsdir scan local db failure, requeue dir account_id=%s path=%s requeue=%s/%s err=%s",
@@ -2140,7 +2204,7 @@ def _refresh_account_paths(
             )
             if must_abort:
                 # 将未完成的当前目录塞回队头并落盘最终断点（含分片），下次恢复直接从此处续扫
-                visited_paths.discard(visited_key)
+                visited_paths.pop(visited_key, None)
                 queue.appendleft((parent_fid, spec))
                 if checkpoint_base_path:
                     saved_state = save_lsdir_scan_checkpoint(
@@ -2222,15 +2286,19 @@ def _refresh_account_paths(
     stats.final_rps = round(current_rps, 3)
     stats.pending_dirs = 0
     if aba_dirty_dirs:
+        # P1-3 (M-11): 避免把全路径误传为 relative_dir_paths 拼出双前缀死路径；统一以 savepath="/" + 去前导 "/" 相对路径补刷
+        clean_aba = [_normalize_parent_path(p) for p in aba_dirty_dirs[:32] if str(p or "").strip()]
+        has_root = "/" in clean_aba
+        rel_aba = [p.lstrip("/") for p in clean_aba if p != "/"]
         with _running_accounts_lock:
             q = _pending_targeted_scans.setdefault(int(account_id), [])
             if len(q) < 16:
                 q.append(
                     {
                         "source": "aba_dirty_rescan",
-                        "savepath": aba_dirty_dirs[0],
-                        "relative_dir_paths": list(aba_dirty_dirs[:32]),
-                        "recursive_savepath": True,
+                        "savepath": "/",
+                        "relative_dir_paths": rel_aba if rel_aba else None,
+                        "recursive_savepath": has_root,
                         "allow_static_path_rescan": False,
                         "include_static_base": False,
                     }
@@ -2364,19 +2432,44 @@ def _trigger_dl302_strm_after_scan(*, db, source: str, prune_orphans: bool = Tru
         logger.exception("dl302 strm auto generation failed source=%s", source)
 
 
-_BATCH_LSDIR_REFRESH_JOBS_LOCK = threading.Lock()
-_BATCH_LSDIR_REFRESH_JOBS: dict[str, dict[str, Any]] = {}
-_MAX_BATCH_LSDIR_REFRESH_JOBS = 64
+_BATCH_LSDIR_REFRESH_NAMESPACE = "lsdir_batch_refresh"
 
 
 def get_batch_lsdir_cache_refresh_job(job_id: str) -> dict[str, Any]:
-    """查询后台批量目录缓存刷新作业进度。"""
+    """查询后台批量目录缓存刷新作业进度（统一托管于 BackgroundJobManager）。"""
+    from app.services.background_jobs import background_job_manager
+
     key = str(job_id or "").strip()
-    with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
-        job = _BATCH_LSDIR_REFRESH_JOBS.get(key)
-        if job is None:
-            return {"found": False, "job_id": key}
-        return dict(job)
+    snap = background_job_manager.get(_BATCH_LSDIR_REFRESH_NAMESPACE, key)
+    if snap is None:
+        return {"found": False, "job_id": key}
+    extra = snap.get("extra") if isinstance(snap.get("extra"), dict) else {}
+    return {
+        "found": True,
+        "job_id": str(snap.get("job_id") or key),
+        "status": str(snap.get("status") or "running"),
+        "finished": bool(snap.get("finished", False)),
+        "total_accounts": int(extra.get("total_accounts", snap.get("total") or 0)),
+        "completed_accounts": int(extra.get("completed_accounts", snap.get("done") or 0)),
+        "refreshed": list(extra.get("refreshed") or []),
+        "error": snap.get("error"),
+        "message": snap.get("message") or "",
+    }
+
+
+def _summarize_batch_refresh_status(out_results: list[dict[str, Any]]) -> tuple[str, str | None]:
+    """P1-3 (M-14): 按实际 errors 推导状态（全错标 failed、部分错标 partial、全绿才 completed），杜绝伪绿。"""
+    if not out_results:
+        return "completed", None
+    total_paths = sum(max(1, len(r.get("paths") or [])) for r in out_results)
+    all_errors: list[str] = []
+    for r in out_results:
+        all_errors.extend([str(e) for e in (r.get("errors") or []) if str(e).strip()])
+    if not all_errors:
+        return "completed", None
+    if len(all_errors) >= total_paths and all(int(r.get("scanned_dirs") or 0) == 0 for r in out_results):
+        return "failed", "；".join(all_errors[:3])
+    return "partial", "；".join(all_errors[:3])
 
 
 def execute_batch_lsdir_cache_refresh_plan(
@@ -2384,65 +2477,91 @@ def execute_batch_lsdir_cache_refresh_plan(
     *,
     rescan_static: bool = False,
     job_id: str | None = None,
+    job_ctx: Any = None,
 ) -> list[dict[str, Any]]:
-    """执行多账号批量路径定向刷新计划；传入 job_id 时实时更新作业进度。"""
+    """执行多账号批量路径定向刷新计划；接入 JobContext 时实时更新作业进度并准确标定 partial/failed。"""
+    _ = job_id
     out_results: list[dict[str, Any]] = []
-    try:
-        for acc_id, acc_name, scan_paths in plan:
-            scanned_dirs = 0
-            cached_items = 0
-            errors: list[str] = []
-            for p_item in scan_paths:
-                try:
-                    st = refresh_drive_account_lsdir_paths(
-                        int(acc_id),
-                        savepath=p_item,
-                        relative_dir_paths=None,
-                        source="api.drive_accounts.lsdir_cache_refresh.paths",
-                        recursive_savepath=True,
-                        allow_static_path_rescan=bool(rescan_static),
-                        include_static_base=False,
-                        wait_if_busy=True,
-                        max_wait_seconds=30.0,
-                        trigger_strm=False,
-                    )
-                    scanned_dirs += int(getattr(st, "scanned_dirs", 0) or 0)
-                    cached_items += int(getattr(st, "cached_items", 0) or 0)
-                except Exception as exc:
-                    errors.append(f"{p_item}: {exc}")
-            out_results.append(
-                {
-                    "account_id": int(acc_id),
-                    "account_name": acc_name,
-                    "paths": list(scan_paths),
-                    "scanned_dirs": scanned_dirs,
-                    "cached_items": cached_items,
-                    "errors": errors,
-                }
+    for acc_id, acc_name, scan_paths in plan:
+        if job_ctx is not None and getattr(job_ctx, "cancelled", False):
+            break
+        scanned_dirs = 0
+        cached_items = 0
+        errors: list[str] = []
+        for p_item in scan_paths:
+            if job_ctx is not None and getattr(job_ctx, "cancelled", False):
+                break
+            try:
+                st = refresh_drive_account_lsdir_paths(
+                    int(acc_id),
+                    savepath=p_item,
+                    relative_dir_paths=None,
+                    source="api.drive_accounts.lsdir_cache_refresh.paths",
+                    recursive_savepath=True,
+                    allow_static_path_rescan=bool(rescan_static),
+                    include_static_base=False,
+                    wait_if_busy=True,
+                    max_wait_seconds=30.0,
+                    trigger_strm=False,
+                )
+                scanned_dirs += int(getattr(st, "scanned_dirs", 0) or 0)
+                cached_items += int(getattr(st, "cached_items", 0) or 0)
+                if int(getattr(st, "failed_dirs", 0) or 0) > 0:
+                    errors.append(f"{p_item}: failed_dirs={st.failed_dirs}")
+            except Exception as exc:
+                errors.append(f"{p_item}: {exc}")
+        out_results.append(
+            {
+                "account_id": int(acc_id),
+                "account_name": acc_name,
+                "paths": list(scan_paths),
+                "scanned_dirs": scanned_dirs,
+                "cached_items": cached_items,
+                "errors": errors,
+            }
+        )
+        if job_ctx is not None:
+            job_ctx.update(
+                stage="refreshing",
+                done=len(out_results),
+                total=len(plan),
+                message=f"已刷新 {len(out_results)}/{len(plan)} 个账号",
+                extra={
+                    "total_accounts": len(plan),
+                    "completed_accounts": len(out_results),
+                    "refreshed": list(out_results),
+                },
             )
-            if job_id is not None:
-                with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
-                    job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
-                    if job is not None:
-                        job["completed_accounts"] = len(out_results)
-                        job["refreshed"] = list(out_results)
-        if job_id is not None:
-            with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
-                job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
-                if job is not None:
-                    job["status"] = "completed"
-                    job["finished"] = True
-        return out_results
-    except Exception as exc:
-        logger.exception("batch lsdir cache refresh job failed job_id=%s", job_id)
-        if job_id is not None:
-            with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
-                job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
-                if job is not None:
-                    job["status"] = "failed"
-                    job["finished"] = True
-                    job["error"] = str(exc)
-        raise
+    if job_ctx is not None:
+        if bool(getattr(job_ctx, "cancelled", False)):
+            job_ctx.finish(
+                status="cancelled",
+                stage="cancelled",
+                done=len(out_results),
+                total=len(plan),
+                message=f"批量刷新已取消（已完成 {len(out_results)}/{len(plan)} 个账号）",
+                extra={
+                    "total_accounts": len(plan),
+                    "completed_accounts": len(out_results),
+                    "refreshed": list(out_results),
+                },
+            )
+        else:
+            final_status, err_summary = _summarize_batch_refresh_status(out_results)
+            job_ctx.finish(
+                status=final_status,
+                stage="done" if final_status != "failed" else "failed",
+                done=len(out_results),
+                total=len(plan),
+                message=err_summary or f"批量刷新完成（{len(out_results)} 个账号）",
+                error=err_summary,
+                extra={
+                    "total_accounts": len(plan),
+                    "completed_accounts": len(out_results),
+                    "refreshed": list(out_results),
+                },
+            )
+    return out_results
 
 
 def submit_batch_lsdir_cache_refresh_job(
@@ -2450,36 +2569,46 @@ def submit_batch_lsdir_cache_refresh_job(
     *,
     rescan_static: bool = False,
 ) -> dict[str, Any]:
-    """提交后台异步批量刷新作业并立即返回 job_id（防 PB 级大库 HTTP 超时与 500）。"""
-    import uuid
+    """P1-3 (M-14): 通过 BackgroundJobManager 提交后台异步批量刷新作业（含 dedup_key 去重、终态淘汰与优雅停机）。"""
+    import hashlib
+    import json as _json
+    from app.services.background_jobs import background_job_manager
 
-    job_id = uuid.uuid4().hex[:12]
-    job_state: dict[str, Any] = {
-        "found": True,
-        "job_id": job_id,
-        "status": "running",
-        "finished": False,
-        "total_accounts": len(plan),
-        "completed_accounts": 0,
-        "refreshed": [],
-    }
-    with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
-        if len(_BATCH_LSDIR_REFRESH_JOBS) >= _MAX_BATCH_LSDIR_REFRESH_JOBS:
-            oldest = next(iter(_BATCH_LSDIR_REFRESH_JOBS))
-            _BATCH_LSDIR_REFRESH_JOBS.pop(oldest, None)
-        _BATCH_LSDIR_REFRESH_JOBS[job_id] = job_state
-    threading.Thread(
-        target=execute_batch_lsdir_cache_refresh_plan,
-        args=(list(plan),),
-        kwargs={"rescan_static": bool(rescan_static), "job_id": job_id},
-        name=f"lsdir-batch-refresh-{job_id}",
-        daemon=True,
-    ).start()
+    sig_payload = [
+        (int(aid), sorted(str(p) for p in paths))
+        for aid, _name, paths in sorted(plan, key=lambda x: int(x[0]))
+    ]
+    dedup_raw = _json.dumps({"plan": sig_payload, "rescan_static": bool(rescan_static)}, ensure_ascii=False, sort_keys=True)
+    dedup_key = "lsdir_batch:" + hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()[:16]
+
+    def _runner(ctx: Any) -> list[dict[str, Any]]:
+        return execute_batch_lsdir_cache_refresh_plan(
+            list(plan),
+            rescan_static=bool(rescan_static),
+            job_id=ctx.job_id,
+            job_ctx=ctx,
+        )
+
+    snap = background_job_manager.submit(
+        _BATCH_LSDIR_REFRESH_NAMESPACE,
+        _runner,
+        name=f"批量目录缓存刷新（{len(plan)} 个账号）",
+        dedup_key=dedup_key,
+        on_duplicate="return_existing",
+        max_concurrency=2,
+        initial_payload={
+            "total_accounts": len(plan),
+            "completed_accounts": 0,
+            "refreshed": [],
+        },
+        stoppable=True,
+    )
     return {
         "ok": True,
         "queued": True,
         "async": True,
-        "job_id": job_id,
+        "job_id": str(snap.get("job_id") or ""),
+        "status": str(snap.get("status") or "queued"),
         "total_accounts": len(plan),
         "refreshed": [],
     }

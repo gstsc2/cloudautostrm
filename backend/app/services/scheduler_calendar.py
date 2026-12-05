@@ -122,6 +122,8 @@ _JOB_FRIENDLY_NAMES.update(
         "drama_tasks": ("追剧任务定时批处理", "scheduler"),
         "drive_account_probe": ("网盘账号健康探测", "drive_probe"),
         "tmdb_cache_refresh": ("TMDB 元数据缓存刷新", "tmdb_cache"),
+        "cas_auto_reconcile": ("CAS 自动化夜间低峰增量补漏", "cas"),
+        "static_library_mtime_probe": ("静态大库父目录 mtime 轻探针", "lsdir_scan"),
     }
 )
 

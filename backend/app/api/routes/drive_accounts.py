@@ -741,6 +741,8 @@ def post_batch_lsdir_cache_refresh(
     db.commit()
     if async_mode:
         return submit_batch_lsdir_cache_refresh_job(plan, rescan_static=rescan_static)
+    # P1-3 (M-14): 同步模式在耗时网盘扫描前先归还 DB 连接，避免长时间占用连接池
+    db.close()
     results = execute_batch_lsdir_cache_refresh_plan(plan, rescan_static=rescan_static)
     return {"ok": True, "async": False, "refreshed": results, "total_accounts": len(results)}
 
@@ -829,6 +831,9 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
 @router.patch('/{account_id}', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def patch_account(request: Request, account_id: int, payload: DriveAccountUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     before_account = get_drive_account(db, account_id)
+    # P1-4 (M-26): 改名前先快照标量 old_name / old_drive_type，避免共享同一 ORM 实例导致改名后清旧缓存失效
+    old_account_name = str(before_account.name or "")
+    old_drive_type = str(before_account.drive_type or "")
     before_signature = _drive_account_cache_signature(before_account)
     old_base_path = before_signature.get("base_path") if before_signature else None
     old_base_paths = before_signature.get("base_paths") if before_signature else None
@@ -871,9 +876,9 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
-    if str(before_account.name or "") != str(account.name or ""):
+    if old_account_name and old_account_name != str(account.name or ""):
         try:
-            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(before_account.name or ""))
+            AdapterFactory.clear_cache(drive_type=old_drive_type or str(account.drive_type or ""), account_name=old_account_name)
         except Exception as exc:
             logger.debug("清理旧名适配器缓存失败 account_id=%s err=%s", account.id, exc)
     after_signature = _drive_account_cache_signature(account)
@@ -927,6 +932,13 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
         )
         db.commit()
         db.refresh(account)
+        try:
+            from app.services.dl2_redirect import dl2_adapter_cache
+
+            dl2_adapter_cache.pop(int(account.id))
+            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        except Exception as exc:
+            logger.debug("启用账号清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
         _reload_dl302_if_needed(account.drive_type, enabled=True, account=account)
         return _out(account, db=db)
 
@@ -944,6 +956,13 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
     )
     db.commit()
     db.refresh(account)
+    try:
+        from app.services.dl2_redirect import dl2_adapter_cache
+
+        dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+    except Exception as exc:
+        logger.debug("停用账号清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=True, account=account)
     return _out(account, db=db)
 
@@ -1268,6 +1287,13 @@ def post_account_auth_qrcode_poll(
         )
         db.commit()
         db.refresh(account)
+        try:
+            from app.services.dl2_redirect import dl2_adapter_cache
+
+            dl2_adapter_cache.pop(int(account.id))
+            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        except Exception as exc:
+            logger.debug("扫码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
         _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
         _request_lsdir_cache_rebuild(
             int(account.id),
@@ -1367,6 +1393,13 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_captcha', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
+    try:
+        from app.services.dl2_redirect import dl2_adapter_cache
+
+        dl2_adapter_cache.pop(int(account.id))
+        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+    except Exception as exc:
+        logger.debug("验证码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type)
     _request_lsdir_cache_rebuild(
         int(account.id),

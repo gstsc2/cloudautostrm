@@ -26,11 +26,17 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_strm_root_dir(db: Session) -> Path:
-    """统一读取有效 STRM 根目录（修正历史误用 output_dir 的兼容兜底）。"""
+    """统一读取有效 STRM 根目录（经 validate_strm_root_path 二次安全防线校验）。"""
+    from app.core.net_safety import validate_strm_root_path
+
     try:
         cfg = load_effective_strm_config(db)
-        raw = str(cfg.get("strm_root_dir") or cfg.get("output_dir") or "/strm").strip()
-        return Path(raw or "/strm")
+        raw = str(cfg.get("strm_root_dir") or cfg.get("output_dir") or "/strm").strip() or "/strm"
+        validate_strm_root_path(raw)
+        return Path(raw)
+    except ValueError as exc:
+        logger.warning("resolve_strm_root_dir 拦截非法目录并回退 /strm: %s", exc)
+        return Path("/strm")
     except Exception as exc:
         logger.debug("resolve_strm_root_dir fallback /strm: %s", exc)
         return Path("/strm")

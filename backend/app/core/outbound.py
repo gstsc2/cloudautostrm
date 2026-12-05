@@ -209,7 +209,8 @@ def is_no_proxy_target(target_url: str | None, no_proxy_entries: list[str] | Non
             try:
                 if ip_obj in ipaddress.ip_network(rule, strict=False):
                     return True
-            except ValueError:
+            except ValueError as _exc:
+                logger.debug("handled exception at core/outbound.py:212: %s", _exc)
                 continue
             continue
         if host == rule:

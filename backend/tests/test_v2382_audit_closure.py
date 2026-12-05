@@ -19,7 +19,6 @@ from app.models.monitor_source import MonitorSource
 from app.services import backup_restore, dl2_redirect, dl302_settings, proxy_image_cache, webpush
 from app.services.notifications import legacy_notify
 from app.services.notifications import settings as notify_settings
-from app.services.workflows import engine as wf_engine
 
 
 @pytest.fixture()
@@ -175,38 +174,6 @@ def test_p2_3_outbound_proxy_masks_embedded_credentials():
     assert "***@" in masked["url"]
     assert masked["has_password"] is True
     assert "s3cr3tPass" not in net_safety.mask_secrets("ProxyError socks5://alice:s3cr3tPass@10.0.0.1:7890 failed")
-
-
-def test_p3_1_workflow_conflicts_multi_step_and_plan_mode(db_session):
-    src_poll = MonitorSource(name="源A", source_type="account", account_name="a", dir_path="/a", poll_seconds=300, enabled=True)
-    src_idle = MonitorSource(name="源B", source_type="account", account_name="a", dir_path="/b", poll_seconds=0, enabled=True)
-    src_poll2 = MonitorSource(name="源C", source_type="account", account_name="a", dir_path="/c", poll_seconds=600, enabled=True)
-    db_session.add_all([src_poll, src_idle, src_poll2])
-    db_session.flush()
-
-    t1 = MonitorOrganizeTask(name="任务A", source_id=src_poll.id, target_root="/out", mode="apply", post_actions_json='["strm"]', enabled=True)
-    t2 = MonitorOrganizeTask(name="任务B", source_id=src_idle.id, target_root="/out", mode="apply", post_actions_json='["strm"]', enabled=True)
-    t3 = MonitorOrganizeTask(name="任务C", source_id=src_poll2.id, target_root="/out", mode="apply", post_actions_json='["strm"]', enabled=True)
-    db_session.add_all([t1, t2, t3])
-    db_session.commit()
-
-    # 1) 多步骤 cron：第 1 步含 [t1, t2]（仅 t1 在 affected_tasks），第 2 步含 [t3] 不被漏报；且 plan 模式不误报 post_actions_duplicate
-    conflicts = wf_engine.detect_workflow_conflicts(
-        db_session,
-        enabled=True,
-        trigger_type="cron",
-        crontab="0 */2 * * *",
-        steps=[
-            {"module": "monitor_organize", "enabled": True, "config": {"task_ids": [t1.id, t2.id], "mode": "plan"}},
-            {"module": "monitor_organize", "enabled": True, "config": {"task_ids": [t3.id], "mode": "plan"}},
-            {"module": "strm_generate", "enabled": True, "config": {}},
-        ],
-    )
-    poll_conflicts = [c for c in conflicts if c["code"] == "monitor_poll_overlap"]
-    assert len(poll_conflicts) == 2
-    assert poll_conflicts[0]["affected_tasks"] == ["任务A"]
-    assert poll_conflicts[1]["affected_tasks"] == ["任务C"]
-    assert not any(c["code"] == "post_actions_duplicate" for c in conflicts)
 
 
 def test_p3_4_proxy_image_rejects_svg():

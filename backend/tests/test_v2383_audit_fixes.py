@@ -749,10 +749,10 @@ def test_drive_account_logs_and_agent_tools(db_session, monkeypatch):
         assert "super_secret_cookie_value_999" not in (row.summary or "")
         assert "super_secret_cookie_value_999" not in (row.detail_json or "")
 
-    # 2) 内置 Agent 工具 query_drive_account_logs & manage_drive_account 已注册且可运行
+    # 2) 内置 Agent 工具 query_drive_account_logs & manage_drive_account 已注册且可运行（workflows 2 工具移除后共 30 项）
     assert "query_drive_account_logs" in TOOL_MAP
     assert "manage_drive_account" in TOOL_MAP
-    assert len(TOOL_MAP) == 32
+    assert len(TOOL_MAP) == 30
 
     user = User(username="agent_drv_tester", email="agent_drv@test.local", hashed_password="x", is_active=True)
     db_session.add(user)
@@ -1090,7 +1090,7 @@ def test_reverse_proxy_listen_addr_parse_real_bind_and_conflict(db_session, monk
                     "id": "emby_test",
                     "name": "Emby反代",
                     "type": "emby",
-                    "target_url": "http://127.0.0.1:8096",
+                    "target_url": "http://192.168.1.50:8096",
                     "listen_addr": f"127.0.0.1:{free_port}",
                     "path_offset": 0,
                     "enabled": True,
@@ -1133,7 +1133,7 @@ def test_reverse_proxy_listen_addr_parse_real_bind_and_conflict(db_session, monk
                             "id": "emby_busy",
                             "name": "冲突端口",
                             "type": "emby",
-                            "target_url": "http://127.0.0.1:8096",
+                            "target_url": "http://192.168.1.50:8096",
                             "listen_addr": f"127.0.0.1:{busy_port}",
                             "path_offset": 0,
                             "enabled": True,

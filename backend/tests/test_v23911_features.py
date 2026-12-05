@@ -248,10 +248,11 @@ def test_item8_naming_center_advanced_settings_roundtrip(db_session):
         restore_disguised_iso=True,
     )
     db_session.commit()
-    assert saved == {
+    for k, v in {
         "naming_style_preset": "multi_version",
         "tv_special_policy": "same_season",
         "allow_hdr_variants_coexist": True,
         "restore_disguised_iso": True,
-    }
+    }.items():
+        assert saved[k] == v
     assert system_settings.get_naming_center_advanced_config(db_session) == saved

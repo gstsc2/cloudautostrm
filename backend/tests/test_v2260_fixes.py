@@ -110,9 +110,16 @@ def test_webhook_deletes_when_strm_still_present(monkeypatch, db_session, tmp_pa
     strm = work / "夜曲.S01E01.strm"
     strm.write_text("http://x/dl/quark/a.mkv", encoding="utf-8")
 
-    _patch_cfg(monkeypatch, {**emby_webhook._defaults(), "enabled": True, "token": "secret", "dry_run": False})
+    _patch_cfg(
+        monkeypatch,
+        {**emby_webhook._defaults(), "enabled": True, "mode": "delete_drive", "token": "secret", "dry_run": False},
+    )
     monkeypatch.setattr(emby_webhook, "load_effective_strm_config", lambda db, **kw: {"strm_root_dir": str(tmp_path)})
-    monkeypatch.setattr(emby_webhook, "_resolve_drive_path", lambda db, parts: ("/媒体库/电视剧/未分类/夜曲 (2026)", "夸克"))
+    monkeypatch.setattr(
+        emby_webhook,
+        "_resolve_drive_path_checked",
+        lambda db, parts: ("/媒体库/电视剧/未分类/夜曲 (2026)", "夸克", ""),
+    )
     emby_webhook._LAST_SEEN.clear()
     captured: dict = {}
 
@@ -315,7 +322,7 @@ def test_work_cleanup_removes_whole_dir(tmp_path):
     season = _make_strm_tree(tmp_path, "后会友期.S01E01.上.mp4", "后会友期.S01E02.上.mp4")
     dirs = library_delete._find_strm_dirs(tmp_path, "/媒体库/电视剧/综艺/后会友期 (2026)")
     assert dirs == [season]
-    stats = library_delete._cleanup_sidecars(dirs)
+    stats = library_delete._cleanup_sidecars(dirs, strm_root=tmp_path)
     assert stats["removed_files"] == 4  # 两个 .nfo + 两个 mediainfo（.strm 留给 prune）
 
 
@@ -330,10 +337,10 @@ def test_work_cleanup_also_clears_work_level_artifacts(tmp_path):
     dirs = library_delete._find_strm_dirs(tmp_path, "/媒体库/电视剧/综艺/后会友期 (2026)")
     assert dirs == [season]
     (season / "后会友期.S01E01.上.strm").unlink()  # 模拟 rebuild + prune 已把 .strm 清掉
-    stats = library_delete._cleanup_sidecars(dirs)
-    extra = library_delete._cleanup_work_level(dirs)
-    assert stats["removed_files"] == 2          # .nfo + -mediainfo.json
-    assert extra["removed_files"] == 3          # poster + fanart + tvshow.nfo
+    stats = library_delete._cleanup_sidecars(dirs, strm_root=tmp_path)
+    extra = library_delete._cleanup_work_level(dirs, strm_root=tmp_path)
+    # _cleanup_sidecars 在清完空季目录时已联动调用 _cleanup_work_level，合计清 5 个产物且目录已删
+    assert stats["removed_files"] + extra["removed_files"] == 5
     assert not work.exists()
 
 

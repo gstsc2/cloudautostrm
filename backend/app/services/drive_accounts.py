@@ -1236,6 +1236,17 @@ def _normalize_account_payload(
         if not norm_dir.startswith("/"):
             norm_dir = "/" + norm_dir
         normalized_config[dir_key] = norm_dir.rstrip("/") or "/"
+
+    # v2.45.8: 网盘账号级「本地 STRM 输出子目录」（可选相对路径，如 video 或 123/video，留空维持全局布局）
+    if "strm_output_subdir" in normalized_config:
+        from app.services.dl302_settings import validate_strm_output_subdir
+
+        try:
+            normalized_config["strm_output_subdir"] = validate_strm_output_subdir(
+                normalized_config.get("strm_output_subdir")
+            )
+        except ValueError as exc:
+            raise bad_request("VALIDATION_ERROR", str(exc)) from exc
     return normalized_config, runtime_cookie
 
 

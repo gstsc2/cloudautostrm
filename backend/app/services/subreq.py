@@ -32,7 +32,8 @@ def mask_channel_config_json(raw: str | None) -> str | None:
         return None
     try:
         data = json.loads(raw)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/subreq.py:35: %s", _exc)
         return None
     if not isinstance(data, dict):
         return None

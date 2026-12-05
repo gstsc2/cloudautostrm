@@ -14,6 +14,8 @@ from app.schemas.openlist_settings import OpenListConfigOut, OpenListConfigUpdat
 from app.services import audit
 from app.services.openlist_client_factory import get_openlist_client
 from app.services.openlist_settings import get_or_create_openlist_setting, load_openlist_config, update_openlist_setting
+import logging
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
@@ -84,7 +86,8 @@ def _pick_size(payload: dict) -> int | None:
         return None
     try:
         return int(value)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at api/routes/openlist_settings.py:87: %s", _exc)
         return None
 
 

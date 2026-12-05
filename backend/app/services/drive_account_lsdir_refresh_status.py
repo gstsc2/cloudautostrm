@@ -65,7 +65,8 @@ def _load_persisted(account_id: int) -> dict[str, Any] | None:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as _exc:
+        logger.debug("handled exception at services/drive_account_lsdir_refresh_status.py:68: %s", _exc)
         return None
     if not isinstance(payload, dict):
         return None
@@ -362,5 +363,5 @@ def clear_status(account_id: int) -> None:
     if os.path.exists(path):
         try:
             os.remove(path)
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("handled exception at services/drive_account_lsdir_refresh_status.py:365: %s", _exc)

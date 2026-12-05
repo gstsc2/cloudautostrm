@@ -43,6 +43,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -108,6 +109,15 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             "secret": False,
             "placeholder": "/影视,/动漫",
         },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
+        },
     ]
     BASE_URL = "https://drive-pc.quark.cn"
     BASE_URL_APP = "https://drive-m.quark.cn"
@@ -123,7 +133,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     ).strip()
     WEB_QR_TTL = int(os.getenv("QUARK_WEB_QR_TTL", "300") or "300")
     TV_API_BASE_URL = "https://open-api-drive.quark.cn"
-    TV_CODE_API_BASE_URL = "http://api.extscreen.com/quarkdrive"
+    TV_CODE_API_BASE_URL = "https://api.extscreen.com/quarkdrive"
     TV_CLIENT_ID = "d3194e61504e493eb6222857bccfed94"
     TV_SIGN_KEY = "kw2dvtd7p4t3pjl2d9ed9yc8yej8kw2d"
     TV_APP_VER = "1.8.2.2"
@@ -816,7 +826,9 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             logger.debug("[quark-tv] 刷新 TV 令牌后落库跳过: %s", persist_exc)
 
     def _refresh_tv_token_once(self, *, expected_old_access_token: str | None = None) -> None:
-        """v2.20 Q6 / v2.38.3 P1-6: 并发安全地使用 refresh_token 刷新一次 TV access_token 并落库。"""
+        """v2.20 Q6 / P1-4 (M-27): 跨进程锁 + 实例锁双检安全刷新 TV access_token 并落库。"""
+        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
         lock = getattr(self, "_tv_refresh_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -826,23 +838,34 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             if expected_old_access_token is not None and cur_at and cur_at != expected_old_access_token:
                 # 已被其他并发线程抢先刷新成功，直接复用新 token 避免重复换票失效
                 return
-            if not self.refresh_token:
-                self.last_init_error = "TV 令牌已失效，请重新扫码"
-                raise RuntimeError(self.last_init_error)
-            device_id = self.device_id or self._ensure_tv_device_id(self.config)
-            try:
-                token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True)
-            except Exception as exc:
-                self.last_init_error = "TV 令牌已失效，请重新扫码"
-                raise RuntimeError(self.last_init_error) from exc
-            new_at = str((token_data or {}).get("access_token") or "").strip()
-            new_rt = str((token_data or {}).get("refresh_token") or "").strip()
-            if new_at:
-                self.access_token = new_at
-            if new_rt:
-                self.refresh_token = new_rt
-            self.device_id = device_id
-            self._persist_tv_runtime_config()
+            with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
+                if isinstance(latest_cfg, dict):
+                    db_at = str(latest_cfg.get("access_token") or "").strip()
+                    db_rt = str(latest_cfg.get("refresh_token") or "").strip()
+                    if expected_old_access_token is not None and db_at and db_at != expected_old_access_token:
+                        self.access_token = db_at
+                        if db_rt:
+                            self.refresh_token = db_rt
+                        return
+                    if latest_cfg.get("__lock_timeout__"):
+                        raise RuntimeError("TV 令牌刷新锁竞争超时，请稍后重试")
+                if not self.refresh_token:
+                    self.last_init_error = "TV 令牌已失效，请重新扫码"
+                    raise RuntimeError(self.last_init_error)
+                device_id = self.device_id or self._ensure_tv_device_id(self.config)
+                try:
+                    token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True)
+                except Exception as exc:
+                    self.last_init_error = "TV 令牌已失效，请重新扫码"
+                    raise RuntimeError(self.last_init_error) from exc
+                new_at = str((token_data or {}).get("access_token") or "").strip()
+                new_rt = str((token_data or {}).get("refresh_token") or "").strip()
+                if new_at:
+                    self.access_token = new_at
+                if new_rt:
+                    self.refresh_token = new_rt
+                self.device_id = device_id
+                self._persist_tv_runtime_config()
 
     def _send_request(self, method: str, url: str, *, long_op: bool = False, **kwargs):
         """发送 HTTP 请求（含 Q1 指数退避重试 / Q2 错误码翻译 / Q4 超时配置 / Q6 TV 401 自动续期）。"""
@@ -920,14 +943,17 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             return bool(code_int in self.RETRYABLE_BUSINESS_CODES)
 
         while True:
+            # P1-R2: 在构造请求头/参数与发起网络请求前快照本次发出的 access_token，
+            # 防止并发 401 返回后读到其他线程刚写回的新 token 击穿双检导致重复消耗 refresh_token
+            sent_access_token = str(self.access_token or "").strip()
             cur_headers = dict(base_headers)
             cur_kwargs = dict(req_kwargs)
             if "params" in cur_kwargs and isinstance(cur_kwargs["params"], dict):
                 cur_kwargs["params"] = dict(cur_kwargs["params"])
-                if self.access_token and "access_token" in cur_kwargs["params"]:
-                    cur_kwargs["params"]["access_token"] = self.access_token
-            if self.access_token and "Authorization" in cur_headers:
-                cur_headers["Authorization"] = f"Bearer {self.access_token}"
+                if sent_access_token and "access_token" in cur_kwargs["params"]:
+                    cur_kwargs["params"]["access_token"] = sent_access_token
+            if sent_access_token and "Authorization" in cur_headers:
+                cur_headers["Authorization"] = f"Bearer {sent_access_token}"
 
             logger.info("[quark] %s %s timeout=%s", method.upper(), req_path, timeout_str)
             try:
@@ -964,11 +990,16 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             except Exception as parse_exc:
                 logger.debug("[quark] 响应非 JSON path=%s status=%s err=%s", req_path, getattr(response, "status_code", None), parse_exc)
 
-            # Q6: TV 401 令牌自动续期并重放一次（不循环）
-            if self._is_tv_auth_expired_response(response, parsed_json) and self._has_tv_credentials():
+            is_tv_request = bool(
+                ("Authorization" in cur_headers)
+                or (isinstance(cur_kwargs.get("params"), dict) and "access_token" in cur_kwargs["params"])
+                or (not str(self.cookie or "").strip())
+            )
+            # Q6 / P1-4 (M-27): 仅对 TV 凭据请求触发 401 自动续期并传入 expected_old_access_token，防止双凭据账号 Web 401 误刷 TV 令牌
+            if is_tv_request and self._is_tv_auth_expired_response(response, parsed_json) and self._has_tv_credentials():
                 if not tv_refreshed:
                     logger.warning("[quark] 命中 401/TV 令牌过期，尝试 refresh_token 自动续期并重放一次 path=%s", req_path)
-                    self._refresh_tv_token_once()
+                    self._refresh_tv_token_once(expected_old_access_token=sent_access_token)
                     tv_refreshed = True
                     continue
                 self.last_init_error = "TV 令牌已失效，请重新扫码"

@@ -37,6 +37,7 @@ class UCAdapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -102,6 +103,15 @@ class UCAdapter(BaseCloudDriveAdapter):
             "secret": False,
             "placeholder": "/影视,/动漫",
         },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
+        },
     ]
     
     # UC 网盘 API 域名
@@ -122,7 +132,7 @@ class UCAdapter(BaseCloudDriveAdapter):
     ).strip()
     WEB_QR_TTL = int(os.getenv("UC_WEB_QR_TTL", "300") or "300")
     TV_API_BASE_URL = "https://open-api-drive.uc.cn"
-    TV_CODE_API_BASE_URL = "http://api.extscreen.com/ucdrive"
+    TV_CODE_API_BASE_URL = "https://api.extscreen.com/ucdrive"
     TV_CLIENT_ID = "5acf882d27b74502b7040b0c65519aa7"
     TV_SIGN_KEY = "l3srvtd7p42l0d0x1u8d7yc8ye9kki4d"
     TV_APP_VER = "1.7.2.2"
@@ -704,23 +714,58 @@ class UCAdapter(BaseCloudDriveAdapter):
             logger.warning(f"[UC] JSON解析失败: {e}")
             return {"code": 1, "status": 500, "message": "响应解析失败"}
 
-    def init(self) -> Any:
-        """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时验证 TV 令牌）。"""
-        self.last_init_error = None
-        if not str(self.cookie or "").strip() and self._has_tv_credentials():
-            if not self.refresh_token:
-                self.last_init_error = "缺少网页 Cookie 或有效 TV refresh_token，请重新扫码或填写 Cookie"
-                raise RuntimeError(self.last_init_error)
-            device_id = self.device_id or self._ensure_tv_device_id(self.config)
+    def _persist_tv_runtime_config(self) -> None:
+        try:
+            from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
+
+            persist_adapter_runtime_config(
+                self.DRIVE_TYPE,
+                getattr(self, "account_name", None),
+                self.export_runtime_config(),
+            )
+        except Exception as persist_exc:
+            logger.debug("[uc-tv] 刷新 TV 令牌后落库跳过: %s", persist_exc)
+
+    def _refresh_tv_token_once(self) -> None:
+        """P1-4 (M-27): 接入跨进程刷新锁与 DB 持久化，防止多进程并发刷新 UC TV refresh_token 互顶作废。"""
+        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+        if not self.refresh_token:
+            self.last_init_error = "缺少网页 Cookie 或有效 TV refresh_token，请重新扫码或填写 Cookie"
+            raise RuntimeError(self.last_init_error)
+        device_id = self.device_id or self._ensure_tv_device_id(self.config)
+        old_rt = str(self.refresh_token or "").strip()
+        with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
+            if isinstance(latest_cfg, dict):
+                latest_rt = str(latest_cfg.get("refresh_token") or "").strip()
+                latest_at = str(latest_cfg.get("access_token") or "").strip()
+                if latest_rt and latest_rt != old_rt:
+                    self.refresh_token = latest_rt
+                    if latest_at:
+                        self.access_token = latest_at
+                    self.device_id = str(latest_cfg.get("device_id") or device_id)
+                    return
+                if latest_cfg.get("__lock_timeout__"):
+                    raise RuntimeError("UC TV 令牌刷新锁等待超时，请稍后重试")
             try:
                 token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True)
             except Exception as exc:
                 self.last_init_error = f"UC TV 令牌已失效或换取失败，请重新扫码或粘贴网页 Cookie：{exc}"
                 raise RuntimeError(self.last_init_error) from exc
-            new_rt = str(token_data.get("refresh_token") or "").strip()
+            new_at = str((token_data or {}).get("access_token") or "").strip()
+            new_rt = str((token_data or {}).get("refresh_token") or "").strip()
+            if new_at:
+                self.access_token = new_at
             if new_rt:
                 self.refresh_token = new_rt
             self.device_id = device_id
+            self._persist_tv_runtime_config()
+
+    def init(self) -> Any:
+        """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时验证 TV 令牌）。"""
+        self.last_init_error = None
+        if not str(self.cookie or "").strip() and self._has_tv_credentials():
+            self._refresh_tv_token_once()
             self.is_active = True
             self.nickname = f"{self.DRIVE_NAME}(TV)"
             return {"nickname": self.nickname, "tv_only": True}
@@ -1104,13 +1149,14 @@ class UCAdapter(BaseCloudDriveAdapter):
                             result["data"]["save_as"] = save_as
                     if retry_index > 0:
                         logger.info("")
-                    break
+                    logger.debug(f"[UC] 任务结果: {result}")
+                    return result
 
                 # 任务失败
                 if task_status == -1:
                     msg = result.get("data", {}).get("message", "任务执行失败")
                     logger.error(f"[UC] 任务失败: {msg}")
-                    return result
+                    return {"status": 500, "code": 1, "message": str(msg or "任务执行失败"), "data": result.get("data") or {}}
 
                 # 任务进行中
                 if retry_index == 0:
@@ -1123,8 +1169,9 @@ class UCAdapter(BaseCloudDriveAdapter):
             except Exception as e:
                 logger.error(f"[UC] 查询任务失败: {e}")
                 return {"status": 500, "code": 1, "message": f"查询任务失败: {e}"}
-        logger.debug(f"[UC] 任务结果: {result}")
-        return result
+        # P1-4 (M-28): 轮询超时一律返回非 0 错码，严禁把进行中的 status=0/1 响应当作成功返回
+        logger.warning("[UC] 查询任务超时 task_id=%s max_retries=%s", task_id, max_retries)
+        return {"status": 504, "code": 1, "message": f"UC 异步任务轮询超时（task_id={task_id}）", "data": {}}
 
     def mkdir(self, dir_path: str) -> Dict:
         """创建目录"""

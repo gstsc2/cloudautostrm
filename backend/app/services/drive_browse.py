@@ -10,6 +10,8 @@ from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.schemas.task_browse import DriveBrowseIn, DriveBrowseItemOut, DriveBrowseOut, DriveBrowsePathOut
+import logging
+logger = logging.getLogger(__name__)
 
 
 def _pick_default_account_name(db: Session, drive_type: str) -> str | None:
@@ -129,7 +131,8 @@ def _pick_size(payload: dict) -> int | None:
         return None
     try:
         return int(payload.get("size"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/drive_browse.py:132: %s", _exc)
         return None
 
 
@@ -139,7 +142,8 @@ def _pick_children_count(payload: dict) -> int | None:
             continue
         try:
             return int(payload.get(key))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _exc:
+            logger.debug("handled exception at services/drive_browse.py:142: %s", _exc)
             continue
     return None
 

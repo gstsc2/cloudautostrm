@@ -1,7 +1,7 @@
 """v2.31.1: 自定义插件（custom_py）持久化目录管理、AST 安全校验、热加载与模板生成。
 
 安全护栏：
-1. 仅超级管理员可上传/删除（需 PLUGIN_WRITE 且具备 admin 角色或 role:write 权限）；
+1. 仅超级管理员可上传/删除（需 PLUGIN_WRITE 且具备 admin 角色）；
 2. 环境变量 ALLOW_CUSTOM_PLUGIN_UPLOAD=0 可一键全局禁用上传；
 3. AST 静态校验：限制 <= 256 KB、合法模块名、UTF-8 编码、无语法错误、必含合规插件类与至少一个生命周期钩子；
 4. 禁止与内置插件 module_name 或 plugin_key 同名冲突，禁止删除内置插件；
@@ -28,7 +28,6 @@ from typing import Any, Callable, Literal
 
 from app.core.deps import CurrentUser
 from app.core.errors import bad_request, forbidden
-from app.core.permissions import ROLE_WRITE
 
 logger = logging.getLogger(__name__)
 
@@ -421,9 +420,7 @@ def ensure_custom_plugin_upload_allowed(current: CurrentUser) -> None:
             "管理员已通过 ALLOW_CUSTOM_PLUGIN_UPLOAD=0 禁用自定义插件上传",
         )
     role_names = {str(r or "").strip().lower() for r in (current.roles or [])}
-    is_admin = bool(role_names & {"admin", "superadmin", "super_admin", "administrator"}) or (
-        ROLE_WRITE in (current.permissions or set())
-    )
+    is_admin = bool(role_names & {"admin", "superadmin", "super_admin", "administrator"})
     if not is_admin:
         raise forbidden(
             "PLUGIN_UPLOAD_ADMIN_ONLY",
@@ -565,8 +562,12 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
         elif isinstance(node, ast.Attribute):
             if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _FORBIDDEN_DUNDER_ATTRS:
                 violations.append(f"第 {node.lineno} 行：禁止访问双下划线内部属性 `{node.attr}`")
+            elif node.attr in {"os", "sys", "shutil", "subprocess", "modules", "builtins", "importlib", "popen", "system"}:
+                violations.append(f"第 {node.lineno} 行：禁止通过模块间接属性访问高危模块/成员 `{node.attr}`")
+            elif node.attr in {"format", "format_map"}:
+                violations.append(f"第 {node.lineno} 行：禁止调用 `{node.attr}()` 格式化属性遍历，请改用 f-string")
         elif isinstance(node, ast.Name):
-            if node.id in _FORBIDDEN_NAMES:
+            if node.id in _FORBIDDEN_NAMES or node.id == "Formatter":
                 violations.append(f"第 {node.lineno} 行：禁止引用危险内建或反射标识符 `{node.id}`")
         elif isinstance(node, ast.While):
             if _is_infinite_while_test(node.test):

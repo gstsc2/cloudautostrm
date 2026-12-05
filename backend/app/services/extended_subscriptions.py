@@ -496,20 +496,29 @@ def sync_rss_subscription(db: Session, sub_id: int, *, trigger: str = "manual", 
             xml_text = xml_override
             not_modified = False
         else:
-            validate_outbound_url(row.feed_url)
+            from app.core.net_safety import safe_http_request_bounded
+
             headers = {"User-Agent": "cloudautostrm/2.7"}
             if row.etag:
                 headers["If-None-Match"] = row.etag
             if row.last_modified:
                 headers["If-Modified-Since"] = row.last_modified
-            resp = requests.get(row.feed_url, headers=headers, timeout=15, allow_redirects=False)
+            resp, body_bytes = safe_http_request_bounded(
+                requests,
+                "GET",
+                row.feed_url,
+                headers=headers,
+                timeout=15,
+                max_bytes=10 * 1024 * 1024,
+                max_redirects=0,
+            )
             if resp.status_code == 304:
                 not_modified = True
                 xml_text = ""
             else:
                 resp.raise_for_status()
                 not_modified = False
-                xml_text = resp.text
+                xml_text = body_bytes.decode(resp.encoding or "utf-8", errors="replace")
                 if resp.headers.get("ETag"):
                     row.etag = resp.headers["ETag"][:255]
                 if resp.headers.get("Last-Modified"):

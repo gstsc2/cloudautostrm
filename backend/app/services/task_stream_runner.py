@@ -295,38 +295,43 @@ def stream_run_all_drama_tasks(
                 emit_stage(f"执行 {idx}/{total}：{tname}")
                 log.section(f"[{idx}/{total}] {tname}")
                 try:
+                    # P1-3 (M-16): 短会话读出脱管 Task 并立即归还连接池，严禁持连接跨越整轮网盘转存任务
+                    task_row = None
                     with _open_short_session(session_factory=session_factory) as tdb:
                         task_row = tdb.get(Task, tid)
-                        if task_row is None:
-                            skipped_cnt += 1
-                            log.line("任务已不存在，跳过")
-                            continue
-                        exe = TaskExecutor(db=None).run_task(
-                            task_row,
-                            log=log,
-                            persist_execution=True,
-                            repair_banned_after=True,
-                            audit_enabled=True,
-                            audit_actor=audit.user_actor(actor_user_id, actor_username),
-                            audit_source=audit.SOURCE_MANUAL,
-                            audit_ip=client_ip,
-                        )
-                        st = str(getattr(exe, "status", "") or "failed")
-                        if st == "success":
-                            ok_cnt += 1
-                            try:
+                        if task_row is not None:
+                            tdb.expunge(task_row)
+                    if task_row is None:
+                        skipped_cnt += 1
+                        log.line("任务已不存在，跳过")
+                        continue
+                    exe = TaskExecutor(db=None).run_task(
+                        task_row,
+                        log=log,
+                        persist_execution=True,
+                        repair_banned_after=True,
+                        audit_enabled=True,
+                        audit_actor=audit.user_actor(actor_user_id, actor_username),
+                        audit_source=audit.SOURCE_MANUAL,
+                        audit_ip=client_ip,
+                    )
+                    st = str(getattr(exe, "status", "") or "failed")
+                    if st == "success":
+                        ok_cnt += 1
+                        try:
+                            with _open_short_session(session_factory=session_factory) as ddb:
                                 del_ok, del_reason = maybe_auto_delete_completed_drama_task(
-                                    tdb, int(tid), execution=exe, trigger="run_all_stream"
+                                    ddb, int(tid), execution=exe, trigger="run_all_stream"
                                 )
                                 if del_ok:
-                                    tdb.commit()
+                                    ddb.commit()
                                     log.line(f"订阅已完成（{del_reason}），已按开关自动删除该追剧任务（保留网盘文件与 STRM）")
-                            except Exception as del_exc:
-                                logger.warning("流式批量运行后检查完结自动删除失败 task_id=%s err=%s", tid, del_exc)
-                        elif st == "skipped":
-                            skipped_cnt += 1
-                        else:
-                            fail_cnt += 1
+                        except Exception as del_exc:
+                            logger.warning("流式批量运行后检查完结自动删除失败 task_id=%s err=%s", tid, del_exc)
+                    elif st == "skipped":
+                        skipped_cnt += 1
+                    else:
+                        fail_cnt += 1
                 except Exception as exc:
                     fail_cnt += 1
                     log.line(f"任务执行异常：{exc}")

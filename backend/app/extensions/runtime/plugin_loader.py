@@ -47,7 +47,8 @@ class PluginLoader:
             return []
         try:
             payload = json.loads(priority_path.read_text(encoding='utf-8'))
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as _exc:
+            logger.debug("handled exception at extensions/runtime/plugin_loader.py:50: %s", _exc)
             return []
         return [str(item) for item in payload if isinstance(item, str)]
 

@@ -63,7 +63,8 @@ def _collect_tmdb_names(db: Session, task: Task) -> list[str]:
             tmdb_id=int(tmdb_id),
             force_refresh=False,
         )
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/drama_share_repair.py:66: %s", _exc)
         return []
     if not configured or not isinstance(detail, dict):
         return []
@@ -592,8 +593,8 @@ def repair_banned_drama_tasks(
     content = "🔧自动修复封禁分享链接：\n\n" + "\n\n".join(lines)
     try:
         send_runtime(db, DRAMA_NOTIFY_TITLE, content)
-    except Exception:
-        pass
+    except Exception as _exc:
+        logger.warning("handled exception at services/drama_share_repair.py:595: %s", _exc)
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)
     return {"checked": len(targets), "repaired": len(repaired), "items": repaired}
 

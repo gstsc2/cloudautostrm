@@ -740,8 +740,8 @@ def scrape_items(
             summary=res_out["message"],
             detail=res_out,
         )
-    except Exception:
-        pass
+    except Exception as _exc:
+        logger.warning("handled exception at services/strm_scrape/scraper.py:743: %s", _exc)
     return res_out
 
 

@@ -51,8 +51,9 @@ server {
     location = /api/auth/login {
         limit_req zone=login_limit burst=10 nodelay;
         limit_req_status 429;
-        proxy_pass http://127.0.0.1:8000;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
 
         proxy_hide_header Server;
         proxy_hide_header X-Powered-By;
@@ -73,10 +74,22 @@ server {
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
     }
 
+    # P2-3 (M-33): 封锁仅限容器内回环调用的内部接口，防止经 Nginx 外网暴露
+    location ^~ /api/dl302/internal/ {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    location ^~ /api/notifications/internal/ {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
     # 后端（API / 8000，含 /api/openapi.json）
     location ^~ /api/ {
-        proxy_pass http://127.0.0.1:8000;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
 
         proxy_hide_header Server;
         proxy_hide_header X-Powered-By;

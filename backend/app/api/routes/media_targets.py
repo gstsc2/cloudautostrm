@@ -21,7 +21,15 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.errors import bad_request, not_found
-from app.core.net_safety import validate_outbound_url, get_client_ip
+from app.core.net_safety import (
+    get_client_ip,
+    is_masked_secret_placeholder,
+    is_same_origin,
+    is_secret_key,
+    mask_dict_secrets,
+    merge_preserved_secrets,
+    validate_outbound_url,
+)
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.models.media_post import ExternalMediaTarget, MediaRefreshLog
@@ -64,12 +72,14 @@ def _decode_extra(raw: str | None) -> dict | None:
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at api/routes/media_targets.py:67: %s", _exc)
         return None
 
 
 def _to_out(target: ExternalMediaTarget) -> MediaTargetOut:
-    """出参：敏感字段（token/password/secret/api_key）统一脱敏。"""
+    """出参：敏感字段（token/password/secret/api_key 及 extra_config 敏感键）统一脱敏。"""
+    extra = _decode_extra(getattr(target, "extra_config_json", None))
     return MediaTargetOut(
         id=target.id,
         name=target.name,
@@ -80,7 +90,7 @@ def _to_out(target: ExternalMediaTarget) -> MediaTargetOut:
         password=mask_token(getattr(target, "password", None)),
         secret=mask_token(getattr(target, "secret", None)),
         api_key=mask_token(getattr(target, "api_key", None)),
-        extra_config=_decode_extra(getattr(target, "extra_config_json", None)),
+        extra_config=mask_dict_secrets(extra) if isinstance(extra, dict) else None,
         library_id_or_path=target.library_id_or_path,
         path_prefix=target.path_prefix,
         enabled=bool(target.enabled),
@@ -174,6 +184,51 @@ def create_target(
     return _to_out(target)
 
 
+def _assert_no_cross_origin_nested_secrets(
+    prev_obj: Any,
+    in_obj: Any,
+    *,
+    has_in_container: bool,
+) -> None:
+    """P0-R5: 递归检查嵌套 extra_config 字典中的所有敏感键，禁止跨源改 URL 时省略或凭占位符继承旧密钥。"""
+    if isinstance(prev_obj, dict):
+        for ek, ev in prev_obj.items():
+            if isinstance(ev, (dict, list)):
+                child_has = has_in_container and isinstance(in_obj, dict) and (ek in in_obj)
+                _assert_no_cross_origin_nested_secrets(
+                    ev,
+                    in_obj.get(ek) if child_has else None,
+                    has_in_container=child_has,
+                )
+                continue
+            if not (is_secret_key(str(ek)) and str(ev or "").strip()):
+                continue
+            iv = in_obj.get(ek) if (has_in_container and isinstance(in_obj, dict)) else None
+            iv_text = "" if iv is None else str(iv).strip()
+            if (
+                not has_in_container
+                or not isinstance(in_obj, dict)
+                or ek not in in_obj
+                or not iv_text
+                or iv_text == MASKED_TOKEN
+                or is_masked_secret_placeholder(iv_text)
+                or "****" in iv_text
+            ):
+                raise bad_request(
+                    "MEDIA_TARGET_URL_INVALID",
+                    "更换媒体库地址时必须重新填写扩展配置中的认证凭据（安全策略禁止将已保存密钥发往其他主机）",
+                )
+    elif isinstance(prev_obj, list):
+        for idx, item in enumerate(prev_obj):
+            if isinstance(item, (dict, list)):
+                child_has = has_in_container and isinstance(in_obj, list) and idx < len(in_obj)
+                _assert_no_cross_origin_nested_secrets(
+                    item,
+                    in_obj[idx] if child_has else None,
+                    has_in_container=child_has,
+                )
+
+
 @router.patch("/{target_id:int}", response_model=MediaTargetOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def update_target(
     target_id: int,
@@ -199,6 +254,25 @@ def update_target(
             validate_outbound_url(cleaned_url)
         except ValueError as exc:
             raise bad_request("MEDIA_TARGET_URL_INVALID", str(exc)) from exc
+        if target.url and not is_same_origin(cleaned_url, target.url):
+            for sf in ("token", "password", "secret", "api_key"):
+                existing_secret = getattr(target, sf, None)
+                if not (isinstance(existing_secret, str) and existing_secret.strip()):
+                    continue
+                in_val = data.get(sf) if sf in data else None
+                in_text = "" if in_val is None else str(in_val).strip()
+                if sf not in data or not in_text or in_text == MASKED_TOKEN or is_masked_secret_placeholder(in_text):
+                    raise bad_request(
+                        "MEDIA_TARGET_URL_INVALID",
+                        "更换媒体库地址时必须重新填写认证凭据（安全策略禁止将已保存密钥发往其他主机）",
+                    )
+            prev_extra = _decode_extra(getattr(target, "extra_config_json", None)) or {}
+            in_extra = data.get("extra_config") if isinstance(data.get("extra_config"), dict) else None
+            _assert_no_cross_origin_nested_secrets(
+                prev_extra,
+                in_extra,
+                has_in_container=("extra_config" in data and isinstance(in_extra, dict)),
+            )
         target.url = cleaned_url
     if "library_id_or_path" in data:
         target.library_id_or_path = _clean_optional(data["library_id_or_path"])
@@ -210,7 +284,12 @@ def update_target(
         target.username = _clean_optional(data["username"])
     if "extra_config" in data:
         extra = data["extra_config"]
-        target.extra_config_json = json.dumps(extra, ensure_ascii=False) if isinstance(extra, dict) and extra else None
+        if isinstance(extra, dict) and extra:
+            prev_extra = _decode_extra(getattr(target, "extra_config_json", None)) or {}
+            merged_extra = merge_preserved_secrets(extra, prev_extra)
+            target.extra_config_json = json.dumps(merged_extra, ensure_ascii=False)
+        else:
+            target.extra_config_json = None
     for secret_field in ("token", "password", "secret", "api_key"):
         if secret_field in data:
             val = data[secret_field]

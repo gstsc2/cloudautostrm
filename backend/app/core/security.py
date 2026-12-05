@@ -8,6 +8,8 @@ import bcrypt
 from jose import JWTError, jwt
 
 from app.core.settings import settings
+import logging
+logger = logging.getLogger(__name__)
 
 
 def hash_password(plain: str) -> str:
@@ -18,7 +20,8 @@ def hash_password(plain: str) -> str:
 def verify_password(plain: str, hashed: str) -> bool:
     try:
         return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
-    except ValueError:
+    except ValueError as _exc:
+        logger.debug("handled exception at core/security.py:21: %s", _exc)
         return False
 
 

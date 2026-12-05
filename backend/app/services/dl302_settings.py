@@ -57,6 +57,7 @@ DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun
 DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY = "lsdir_cache_path"
 DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY = "static_lsdir_cache_path"
 DL302_ACCOUNT_STRM_SCAN_PATH_KEY = "strm_scan_path"
+DL302_ACCOUNT_STRM_OUTPUT_SUBDIR_KEY = "strm_output_subdir"
 DL302_ACCOUNT_LEGACY_MEDIA_PATH_KEY = "302_path"
 DL302_ACCOUNT_DEFAULT_TRANSFER_DIR_KEY = "default_transfer_dir"
 DL302_ACCOUNT_DEFAULT_LIBRARY_ROOT_KEY = "default_library_root"
@@ -343,9 +344,18 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             raise bad_request("DL302_PROXY_TARGET_TYPE_INVALID", f"反代目标类型不合法: {target_type}")
         target_url = str(item.get("target_url") or item.get("url") or "").strip()
         if target_url:
+            from app.core.net_safety import validate_outbound_url
+
             parsed = urlparse(target_url)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise bad_request("DL302_PROXY_TARGET_URL_INVALID", f"反代目标地址不合法: {target_url}")
+            try:
+                validate_outbound_url(target_url, allow_private_networks=True, allow_loopback=False)
+            except ValueError as exc:
+                raise bad_request("DL302_PROXY_TARGET_URL_INVALID", f"反代目标地址不合法: {exc}") from exc
+            t_host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if t_host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"}:
+                raise bad_request("DL302_PROXY_TARGET_URL_INVALID", f"安全限制：反代目标禁止指向本机内部后端服务 ({target_url})")
         listen_addr = _normalize_proxy_listen_addr(item.get("listen_addr"), item.get("listen_port"))
         if not listen_addr:
             raise bad_request("DL302_PROXY_TARGET_LISTEN_ADDR_EMPTY", "反代目标监听地址不能为空")
@@ -682,6 +692,58 @@ def extract_dl302_strm_scan_base_path(account: DriveAccount) -> str | None:
     return paths[0]
 
 
+_STRM_OUTPUT_SUBDIR_INVALID_CHARS_RE = re.compile(r'[\x00-\x1f<>:"|?*]')
+_STRM_OUTPUT_SUBDIR_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def validate_strm_output_subdir(raw: object) -> str:
+    """校验并规范化账号级本地 STRM 输出相对子目录（如 `video` 或 `123/video`，留空返回空串）。
+
+    安全边界：
+    - 仅允许相对子路径（自动去除首尾 `/` 与 `\\`）；
+    - 严禁 `..` / `.` 路径穿越段、Windows 盘符与非法文件名字符。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    norm = text.replace("\\", "/")
+    if _STRM_OUTPUT_SUBDIR_WIN_DRIVE_RE.match(norm):
+        raise ValueError("STRM 输出子目录仅支持相对子目录（如 video 或 123/video），禁止填写盘符路径")
+    if _STRM_OUTPUT_SUBDIR_INVALID_CHARS_RE.search(norm):
+        raise ValueError("STRM 输出子目录包含非法字符（不允许 <>:\"|?* 或控制字符）")
+    raw_parts = [p for p in norm.strip("/").split("/") if p != ""]
+    if not raw_parts:
+        return ""
+    cleaned: list[str] = []
+    for seg in raw_parts:
+        s = seg.strip()
+        if not s or s in {".", ".."}:
+            raise ValueError("STRM 输出子目录不允许包含 . 或 .. 路径段")
+        cleaned.append(s)
+    result = "/".join(cleaned)
+    if len(result) > 160:
+        raise ValueError("STRM 输出子目录长度不能超过 160 个字符")
+    return result
+
+
+def extract_dl302_strm_output_subdir(account: DriveAccount) -> str:
+    """从网盘账号 config_json 安全提取本地 STRM 输出相对子目录（留空或无效时返回空串）。"""
+    data = _load_drive_account_config(account)
+    raw = data.get(DL302_ACCOUNT_STRM_OUTPUT_SUBDIR_KEY)
+    if not raw:
+        return ""
+    try:
+        return validate_strm_output_subdir(raw)
+    except ValueError as exc:
+        logger.debug(
+            "ignore invalid strm_output_subdir account_id=%s raw=%r err=%s",
+            getattr(account, "id", None),
+            raw,
+            exc,
+        )
+        return ""
+
+
 def extract_dl302_sync_base_path(account: DriveAccount) -> str | None:
     return extract_dl302_cache_base_path(account)
 
@@ -699,14 +761,23 @@ def extract_dl302_media_base_path(account: DriveAccount) -> str | None:
 
 
 def validate_strm_root_dir(value: object) -> str:
+    from app.core.net_safety import validate_strm_root_path
+
     text = normalize_strm_root_dir(value)
     if not text or not text.startswith("/"):
         raise bad_request("DL302_STRM_ROOT_DIR_INVALID", "STRM 生成目录必须是绝对路径")
+    if any(seg == ".." for seg in text.replace("\\", "/").split("/")):
+        raise bad_request("DL302_STRM_ROOT_DIR_INVALID", "STRM 生成目录不允许包含 '..' 路径遍历段")
     try:
         path = str(PurePosixPath(text))
     except Exception as exc:  # pragma: no cover - PurePosixPath is deterministic
         raise bad_request("DL302_STRM_ROOT_DIR_INVALID", "STRM 生成目录格式无效") from exc
-    return path.rstrip("/") or "/"
+    normalized = path.rstrip("/") or "/"
+    try:
+        validate_strm_root_path(normalized)
+    except ValueError as exc:
+        raise bad_request("DL302_STRM_ROOT_DIR_INVALID", str(exc)) from exc
+    return normalized
 
 
 def validate_strm_prefix_url(value: object) -> str | None:
@@ -957,14 +1028,21 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
 
         invalidate_dl2_routing_policy_cache()
     except Exception as exc:
-        import logging
+        logger.debug("invalidate dl2 routing policy cache skipped: %s", exc)
+    try:
+        from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
 
-        logging.getLogger(__name__).debug("invalidate dl2 routing policy cache skipped: %s", exc)
+        invalidate_strm_prefix_audit_cache()
+    except Exception as exc:
+        logger.debug("invalidate strm prefix audit cache skipped: %s", exc)
     return item
 
 
+_CAS_RAPID_TARGET_DRIVES = frozenset({"cloud189", "115", "cloud139", "123pan", "quark", "uc", "aliyun"})
+
+
 def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]:
-    """BUG-036: 识别账号凭据模式与 302/CAS/STRM 能力，区分夸克/UC 的 TV 扫码与网页 Cookie。"""
+    """BUG-036 / P2-2 (M-22): 统一识别 302 / CAS 源盘（supports_cas_source）与 CAS 秒传备源（supports_cas_target）能力。"""
     drive_type = str(getattr(account, "drive_type", "") or "").strip().lower()
     cfg = AdapterRegistry.parse_config_json(
         drive_type,
@@ -979,12 +1057,16 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
                 "credential_mode": "cookie",
                 "supports_302": True,
                 "supports_cas": True,
+                "supports_cas_source": True,
+                "supports_cas_target": True,
                 "unsupported_reason": None,
             }
         return {
             "credential_mode": "tv_only" if has_tv else "missing",
             "supports_302": False,
             "supports_cas": False,
+            "supports_cas_source": False,
+            "supports_cas_target": False,
             "unsupported_reason": "tv_only_no_cookie" if has_tv else "cookie_missing",
             "capability_note": (
                 "扫盘/STRM 生成需网页 Cookie，TV 令牌用于加速真 302 与外网转码播放；请补充网页 Cookie 或扫码绑定。"
@@ -993,10 +1075,13 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
             ),
         }
     if drive_type in {"123pan", "aliyun"}:
+        # P2-2 (M-22): 纯 Python native_cas 全面支持 123pan/aliyun 作为 CAS 源盘与秒传目标备源
         return {
             "credential_mode": "token",
             "supports_302": True,
-            "supports_cas": False,
+            "supports_cas": True,
+            "supports_cas_source": True,
+            "supports_cas_target": True,
             "unsupported_reason": None,
         }
     supported = drive_type in DL302_SUPPORTED_DRIVE_TYPES
@@ -1004,6 +1089,8 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
         "credential_mode": "cookie",
         "supports_302": supported,
         "supports_cas": supported,
+        "supports_cas_source": supported,
+        "supports_cas_target": bool(supported and drive_type in _CAS_RAPID_TARGET_DRIVES),
         "unsupported_reason": None if supported else "unsupported_drive",
     }
 
@@ -1067,6 +1154,8 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
                 "credential_mode": str(capability.get("credential_mode") or "cookie"),
                 "supports_302": bool(capability.get("supports_302", True)),
                 "supports_cas": bool(capability.get("supports_cas", True)),
+                "supports_cas_source": bool(capability.get("supports_cas_source", capability.get("supports_cas", True))),
+                "supports_cas_target": bool(capability.get("supports_cas_target", False)),
                 "unsupported_reason": capability.get("unsupported_reason"),
                 "cas_task": get_dl302_cas_task_summary(int(account_data.get("id") or 0), db),
             }

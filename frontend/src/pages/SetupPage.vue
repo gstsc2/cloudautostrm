@@ -3,7 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   AlertCircle, UserPlus, HardDrive, PartyPopper,
-  ChevronRight, Check, SkipForward, Eye, EyeOff, Sun, Moon,
+  ChevronRight, Check, SkipForward, Eye, EyeOff, Sun, Moon, Copy,
 } from 'lucide-vue-next'
 
 import { initAdmin } from '@/api/setup'
@@ -30,6 +30,20 @@ const adminConfirmPassword = ref('')
 const setupToken = ref('')
 const showPassword = ref(false)
 const showConfirmPassword = ref(false)
+const setupLogCmdCopied = ref(false)
+const SETUP_TOKEN_LOG_CMD = 'docker logs cloudautostrm 2>&1 | grep -i setup_token'
+
+async function copySetupLogCmd() {
+  try {
+    await navigator.clipboard.writeText(SETUP_TOKEN_LOG_CMD)
+    setupLogCmdCopied.value = true
+    window.setTimeout(() => {
+      setupLogCmdCopied.value = false
+    }, 2200)
+  } catch {
+    error.value = `请手动执行命令查看令牌：${SETUP_TOKEN_LOG_CMD}`
+  }
+}
 
 // Step 2 state — drive types & their config fields come from the backend,
 // so the wizard always matches the real "add account" form (Cookie / TV
@@ -375,7 +389,19 @@ onMounted(async () => {
             </div>
 
             <div v-if="setupStore.setupTokenRequired" class="space-y-1.5">
-              <label class="field-label mb-0">初始化令牌（X-Setup-Token）</label>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label class="field-label mb-0">初始化令牌（X-Setup-Token）</label>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.55)] px-2.5 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))] transition-colors hover:border-[hsl(var(--cinema-gold)/0.55)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                  :title="SETUP_TOKEN_LOG_CMD"
+                  @click="copySetupLogCmd"
+                >
+                  <Check v-if="setupLogCmdCopied" class="h-3 w-3 text-emerald-500" />
+                  <Copy v-else class="h-3 w-3" />
+                  {{ setupLogCmdCopied ? '已复制查日志命令' : '一键复制查日志命令' }}
+                </button>
+              </div>
               <Input
                 v-model="setupToken"
                 placeholder="请从容器日志或 data/.setup_token 中复制初始化令牌"
@@ -383,7 +409,9 @@ onMounted(async () => {
                 @keyup.enter="handleStep1Next"
               />
               <p class="text-xs text-[hsl(var(--muted-foreground))]">
-                为防止局域网抢注，远程初始化需提供 SETUP_TOKEN 或容器首次启动生成的一次性令牌。
+                为防止局域网抢注，远程初始化需提供 SETUP_TOKEN 或容器首次启动生成的一次性令牌；在宿主机终端运行
+                <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">{{ SETUP_TOKEN_LOG_CMD }}</code>
+                即可查看。
               </p>
             </div>
 

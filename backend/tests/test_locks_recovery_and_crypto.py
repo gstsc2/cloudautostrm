@@ -21,9 +21,7 @@ from app.models.notification_setting import NotificationSetting
 from app.models.openlist_setting import OpenListSetting
 from app.models.subreq import SubreqChannelState
 from app.models.tmdb_setting import TMDBSetting
-from app.models.workflow import Workflow, WorkflowRun, WorkflowRunStep
 from app.services.monitor_organize import runner as org_runner
-from app.services.workflows import engine as wf_engine
 
 
 def _seed_monitor_task(db_session):
@@ -119,24 +117,14 @@ def test_startup_recovery_reclaims_running_monitor_and_workflow_runs(db_session)
         )
     )
 
-    wf = Workflow(uid="wf_orphan_1", name="重启测试流", trigger_type="manual", on_failure="stop", steps_json="[]")
-    db_session.add(wf)
-    db_session.flush()
-    wf_run = WorkflowRun(run_uid="run_orphan_1", workflow_id=wf.id, trigger_source="manual", status="running")
-    db_session.add(wf_run)
-    db_session.flush()
-    wf_step = WorkflowRunStep(run_id=wf_run.id, seq=1, module="media_refresh", step_name="刷库", status="running")
-    db_session.add(wf_step)
     db_session.commit()
 
     recovered_org = org_runner.recover_running_monitor_organize_runs_on_startup(db_session)
     released_locks = org_runner.release_all_monitor_organize_locks_on_startup(db_session)
-    recovered_wf = wf_engine.recover_running_workflow_runs_on_startup(db_session)
     db_session.commit()
 
     assert recovered_org == 1
     assert released_locks == 1
-    assert recovered_wf == 1
 
     db_session.refresh(orphan_run)
     assert orphan_run.status == "stopped"
@@ -144,13 +132,6 @@ def test_startup_recovery_reclaims_running_monitor_and_workflow_runs(db_session)
     assert "restarted" in (orphan_run.message or "")
     assert "服务重启" in (orphan_run.log_text or "")
     assert db_session.get(MonitorOrganizeTaskLock, task.id) is None
-
-    db_session.refresh(wf_run)
-    db_session.refresh(wf_step)
-    assert wf_run.status == "stopped"
-    assert wf_run.finished_at is not None
-    assert wf_step.status == "stopped"
-    assert wf_step.finished_at is not None
 
 
 # ---------------------------------------------------------------- 3. 业务凭据 Fernet 透明落库加密
@@ -176,16 +157,15 @@ def test_credential_encryption_at_rest_and_legacy_plaintext_compat(db_session):
     )
     hd = HDHiveAccount(name="hd1", app_secret="hd-sec", access_token="hd-at", refresh_token="hd-rt")
     ch = SubreqChannelState(channel="telegram", config_json='{"bot_token":"tg-secret-999"}')
-    wf = Workflow(uid="wf_sec_1", name="密钥测试", trigger_type="webhook", webhook_token="wh-tok-abcdef", steps_json="[]")
     tmdb = TMDBSetting(id=1, config_json='{"api_key":"tmdb-key-xyz"}')
     notif = NotificationSetting(id=1, config_json='{"bark_url":"https://api.day.app/secret"}')
     ol = OpenListSetting(id=1, url="http://127.0.0.1:5244", token="openlist-tok-555")
     # 非 dl302 网盘（aliyun）：默认落密文
     acc_ali = DriveAccount(cookie="ali-refresh-token-secret", drive_type="aliyun", name="阿里测试", config_json='{"refresh_token":"ali-rt"}')
-    # dl302 共享网盘（quark）：默认保持 dl302 二进制可读；开启 DRIVE_CREDENTIALS_ENCRYPT_ALL=1 时加密
+    # dl302 共享网盘（quark）：默认开启 Fernet 落库加密
     acc_quark = DriveAccount(cookie="quark-cookie-raw", drive_type="quark", name="夸克测试", config_json='{"cookie":"quark-cookie-raw"}')
 
-    db_session.add_all([target, hd, ch, wf, tmdb, notif, ol, acc_ali, acc_quark])
+    db_session.add_all([target, hd, ch, tmdb, notif, ol, acc_ali, acc_quark])
     db_session.commit()
 
     # 直接查底层 SQL 验证落盘内容确实为 enc:v1: 密文
@@ -204,7 +184,6 @@ def test_credential_encryption_at_rest_and_legacy_plaintext_compat(db_session):
         assert str(col).startswith(ENC_PREFIX)
 
     raw_ch = db_session.execute(text("SELECT config_json FROM subreq_channel_states WHERE id = :id"), {"id": ch.id}).scalar_one()
-    raw_wf = db_session.execute(text("SELECT webhook_token FROM workflows WHERE id = :id"), {"id": wf.id}).scalar_one()
     raw_tmdb = db_session.execute(text("SELECT config_json FROM tmdb_settings WHERE id = 1")).scalar_one()
     raw_notif = db_session.execute(text("SELECT config_json FROM notification_settings WHERE id = 1")).scalar_one()
     raw_ol = db_session.execute(text("SELECT token FROM openlist_settings WHERE id = 1")).scalar_one()
@@ -212,7 +191,6 @@ def test_credential_encryption_at_rest_and_legacy_plaintext_compat(db_session):
     raw_quark = db_session.execute(text("SELECT cookie FROM drive_accounts WHERE id = :id"), {"id": acc_quark.id}).scalar_one()
 
     assert str(raw_ch).startswith(ENC_PREFIX)
-    assert str(raw_wf).startswith(ENC_PREFIX)
     assert str(raw_tmdb).startswith(ENC_PREFIX)
     assert str(raw_notif).startswith(ENC_PREFIX)
     assert str(raw_ol).startswith(ENC_PREFIX)
@@ -225,7 +203,6 @@ def test_credential_encryption_at_rest_and_legacy_plaintext_compat(db_session):
     assert db_session.get(ExternalMediaTarget, target.id).password == "fnv-pwd-456"
     assert db_session.get(HDHiveAccount, hd.id).access_token == "hd-at"
     assert db_session.get(SubreqChannelState, ch.id).config_json == '{"bot_token":"tg-secret-999"}'
-    assert db_session.get(Workflow, wf.id).webhook_token == "wh-tok-abcdef"
     assert db_session.get(TMDBSetting, 1).config_json == '{"api_key":"tmdb-key-xyz"}'
     assert db_session.get(NotificationSetting, 1).config_json == '{"bark_url":"https://api.day.app/secret"}'
     assert db_session.get(OpenListSetting, 1).token == "openlist-tok-555"

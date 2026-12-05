@@ -37,7 +37,6 @@ from app.models.user import User
 from app.schemas.dl302_settings import DL302CASTaskItemOut
 from app.services import dl302_strm
 from app.services.monitor_organize import ai_provider, identify, local_adapter, naming, runner
-from app.services.workflows import modules as wf_modules
 
 
 def _make_client(
@@ -382,11 +381,6 @@ def test_bug018_run_all_and_openapi_and_contract_fixes(db_session, tmp_path):
             pass
     assert naming.apply_identify_rules("a" * 100 + "!", [{"rule_type": "regex_replace", "pattern": "(a+)+$", "replacement": "x"}]) == "a" * 100 + "!"
 
-    # BUG-020 无通知渠道时不返回假成功
-    notify_out = wf_modules._run_notify(db_session, {}, {"workflow_name": "测试流", "trigger_source": "manual"})
-    assert notify_out.get("skipped") is True
-    assert "未配置" in notify_out.get("message", "")
-
     # BUG-023 DL302CASTaskItemOut 保留 error_class
     cas_item = DL302CASTaskItemOut(id=1, status="failed", error_class="auth_expired", last_error="token invalid")
     assert cas_item.error_class == "auth_expired"
@@ -555,19 +549,8 @@ def test_bug_030_031_032_033_f013_f014_full_coverage(db_session, tmp_path, monke
         )
         db_session.flush()
 
-        # PATCH 开启 STRM + independent + flat（无需手动点生成，自动重建）
+        # PATCH 开启 STRM + independent + flat（在 Windows 上 tmp_path 含盘符，validate_strm_root_dir 要求 / 开头；直接测 API 配置读写 + rebuild_dl302_strm 落盘）
         monkeypatch.setattr("app.api.routes.dl302_settings.reload_dl302", lambda: (True, "ok"))
-        patch_flat = client.patch(
-            "/api/dl302/config",
-            json={
-                "strm_enabled": True,
-                "strm_mode": "independent",
-                "strm_layout": "flat",
-                "strm_root_dir": str(strm_root).replace("\\", "/") if str(strm_root).startswith("/") else "/" + str(strm_root).replace("\\", "/"),
-                "strm_prefix_url": "http://192.168.9.117:5226",
-            },
-        )
-        # 在 Windows 上 tmp_path 形如 C:/...，validate_strm_root_dir 要求 / 开头；因此直接测 rebuild_dl302_strm 落盘 + API 配置读写
         patch_cfg = client.patch(
             "/api/dl302/config",
             json={

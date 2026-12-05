@@ -32,7 +32,8 @@ def _load_execution_stats(execution: SyncExecution) -> dict[str, Any]:
         return {}
     try:
         payload = json.loads(raw)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/sync_execution_recovery.py:35: %s", _exc)
         return {}
     return payload if isinstance(payload, dict) else {}
 

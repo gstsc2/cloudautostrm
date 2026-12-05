@@ -137,6 +137,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
         "recycle_auto_clean_enabled": False,
         "recycle_keep_days": "30",
         "recycle_password": "",
@@ -177,6 +178,15 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": True,
             "placeholder": "/影视,/动漫",
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
         },
         {
             "key": "recycle_auto_clean_enabled",
@@ -254,9 +264,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "Origin": "https://115.com",
             "Referer": "https://115.com",
         })
-        # 解析 cookie 字符串并设置到 session
-        if cookie:
-            for kv in cookie.split(";"):
+        # P1-4 (M-27): 改为判 self.cookie（super().__init__ 已从 config 解析补齐），避免仅传 config 时未装载 Cookie
+        if self.cookie:
+            for kv in self.cookie.split(";"):
                 kv = kv.strip()
                 if "=" in kv:
                     k, v = kv.split("=", 1)

@@ -150,14 +150,31 @@ def test_drive_account_default_dirs_and_manual_organize_options(db_session):
     assert sources.get("account_library") == "/媒体库"
     assert sources.get("account_transfer") == "/转存目录"
 
-    # 仅修改默认业务目录不应触发 lsdir_cache 签名变化
+    # v2.45.5 起当 lsdir_cache_path 未显式填写时自动从 default_transfer_dir 推导缓存根；
+    # 当已显式配置 lsdir_cache_path 时，修改默认业务目录不应触发 lsdir_cache 签名变化
     from app.api.routes.drive_accounts import _drive_account_cache_signature, _should_rebuild_lsdir_cache
 
+    drive_accounts.update_drive_account(
+        db_session,
+        acc.id,
+        config={
+            "cookie": "test_cookie_val=123",
+            "lsdir_cache_path": "/媒体库",
+            "default_transfer_dir": "/转存目录",
+            "default_library_root": "/媒体库",
+        },
+    )
+    db_session.commit()
     sig_before = _drive_account_cache_signature(acc)
     drive_accounts.update_drive_account(
         db_session,
         acc.id,
-        config={"default_transfer_dir": "/新转存", "default_library_root": "/影视"},
+        config={
+            "cookie": "test_cookie_val=123",
+            "lsdir_cache_path": "/媒体库",
+            "default_transfer_dir": "/新转存",
+            "default_library_root": "/影视",
+        },
     )
     db_session.commit()
     sig_after = _drive_account_cache_signature(acc)

@@ -66,8 +66,8 @@ def with_db_retry(
                 last_exc = exc
                 try:
                     db.rollback()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.warning("handled exception at db/session.py:69: %s", _exc)
                 if attempt + 1 >= max_tries:
                     logger.warning(
                         "DB write lock exhausted module=%s action=%s rid=%s attempts=%s err=%s",

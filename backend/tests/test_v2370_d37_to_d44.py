@@ -2188,7 +2188,7 @@ def test_v23713_sync_mediainfo_from_emby_and_probe_missing(db_session, tmp_path,
     monkeypatch.setattr(mediainfo_sync, "validate_outbound_url", lambda u: None)
     monkeypatch.setattr(
         mediainfo_sync,
-        "_emby_libraries",
+        "emby_libraries",
         lambda url, token, timeout: [
             {"id": "lib1", "name": "电影与剧集", "locations": ["/media/strm/cloudautostrm"]},
         ],
@@ -2447,12 +2447,17 @@ def test_v23713_tg_ai_menu_and_wecom_agent_crypto_callback(db_session, monkeypat
     assert out_dup["action"] == "duplicate"
     assert len(sent_replies) == 1
 
-    # 审批文本格式化检查（Telegram 提示按钮 vs 企微提示回复指令）
-    tg_txt = im_agent_bridge.format_im_agent_reply(
+    # 审批文本格式化检查（P0 安全策略：高危操作强制去 Web 管理台手动批准，中危才允许 IM 按钮批准）
+    tg_high = im_agent_bridge.format_im_agent_reply(
         {"reply": "准备执行", "pending_approvals": [{"id": 9, "title": "删除", "risk_level": "high", "summary": ""}]},
         channel="telegram",
     )
-    assert "批准执行" in tg_txt
+    assert "Web 管理台手动批准" in tg_high
+    tg_med = im_agent_bridge.format_im_agent_reply(
+        {"reply": "准备执行", "pending_approvals": [{"id": 10, "title": "刷新缓存", "risk_level": "medium", "summary": ""}]},
+        channel="telegram",
+    )
+    assert "批准执行" in tg_med
 
 
 def test_v23713_telegram_user_monitor_save_preserves_session_string(db_session):
@@ -2760,7 +2765,7 @@ def test_d52_mediainfo_field_merge_dry_run_and_probe_decouple(db_session, tmp_pa
     db_session.commit()
 
     monkeypatch.setattr(mediainfo_sync, "validate_outbound_url", lambda _u: None)
-    monkeypatch.setattr(mediainfo_sync, "_emby_libraries", lambda *_a: [{"id": "lib1", "name": "电影", "locations": ["/media"]}])
+    monkeypatch.setattr(mediainfo_sync, "emby_libraries", lambda *_a: [{"id": "lib1", "name": "电影", "locations": ["/media"]}])
     # Emby 缓存中 s1 尚未探测出码率（仅含时长），需 probe_missing 触发 PlaybackInfo 才能拿到 bit_rate
     monkeypatch.setattr(
         mediainfo_sync,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, markRaw, type Component } from 'vue'
+import { computed, defineAsyncComponent, ref, watch, markRaw, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
@@ -16,14 +16,32 @@ import {
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
-import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
-import TransferAndRenameSection from '@/components/business/settings/system/TransferAndRenameSection.vue'
-import Dl302PolicySettingsSection from '@/components/business/settings/system/Dl302PolicySettingsSection.vue'
-import MediaLibrarySettingsSection from '@/components/business/settings/system/MediaLibrarySettingsSection.vue'
-import NotifyAndChannelsSection from '@/components/business/settings/system/NotifyAndChannelsSection.vue'
-import SearchAndAiEnginesSection from '@/components/business/settings/system/SearchAndAiEnginesSection.vue'
-import PluginsSection from '@/components/business/settings/PluginsSection.vue'
-import SystemMaintenanceSection from '@/components/business/settings/system/SystemMaintenanceSection.vue'
+
+// Batch UX-1: 8 大设置子区块按需懒加载，显著削减设置页首屏 JS chunk 体积
+const CategoryRulesSection = defineAsyncComponent(
+  () => import('@/components/business/monitor/CategoryRulesSection.vue'),
+)
+const TransferAndRenameSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/TransferAndRenameSection.vue'),
+)
+const Dl302PolicySettingsSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/Dl302PolicySettingsSection.vue'),
+)
+const MediaLibrarySettingsSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/MediaLibrarySettingsSection.vue'),
+)
+const NotifyAndChannelsSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/NotifyAndChannelsSection.vue'),
+)
+const SearchAndAiEnginesSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/SearchAndAiEnginesSection.vue'),
+)
+const PluginsSection = defineAsyncComponent(
+  () => import('@/components/business/settings/PluginsSection.vue'),
+)
+const SystemMaintenanceSection = defineAsyncComponent(
+  () => import('@/components/business/settings/system/SystemMaintenanceSection.vue'),
+)
 
 type SettingsTab = {
   key: string

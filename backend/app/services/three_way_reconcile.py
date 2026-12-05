@@ -209,19 +209,35 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
         runtime_config = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
         runtime_cookie = AdapterRegistry.serialize_config(acc.drive_type, runtime_config)
 
-        # 读取该账号在这些 base_paths 下的全部非目录缓存记录
+        # P2-2 (M-25): 5,000 行主键游标 + 列投影读取该账号非目录缓存记录，防 PB 级全表 .all() OOM
         db_files: dict[str, int | None] = {}
-        rows = db.scalars(
-            select(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == acc_id,
-                DriveAccountLsdirCache.is_dir.is_(False),
-            )
-        ).all()
         norm_bases = [_normalize_parent_path(bp) for bp in base_paths]
-        for r in rows:
-            fp = _normalize_parent_path(str(r.full_path or ""))
-            if any(bp == "/" or fp == bp or fp.startswith(f"{bp}/") for bp in norm_bases):
-                db_files[fp] = int(r.size) if r.size is not None else None
+        last_id = 0
+        batch_size = 5000
+        while True:
+            batch = db.execute(
+                select(
+                    DriveAccountLsdirCache.id,
+                    DriveAccountLsdirCache.full_path,
+                    DriveAccountLsdirCache.size,
+                )
+                .where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.is_dir.is_(False),
+                    DriveAccountLsdirCache.id > last_id,
+                )
+                .order_by(DriveAccountLsdirCache.id.asc())
+                .limit(batch_size)
+            ).all()
+            if not batch:
+                break
+            for _rid, raw_fp, raw_sz in batch:
+                fp = _normalize_parent_path(str(raw_fp or ""))
+                if any(bp == "/" or fp == bp or fp.startswith(f"{bp}/") for bp in norm_bases):
+                    db_files[fp] = int(raw_sz) if raw_sz is not None else None
+            last_id = int(batch[-1][0])
+            if len(batch) < batch_size:
+                break
 
         eligible_specs.append(
             {
@@ -325,8 +341,8 @@ def run_three_way_drive_scan_sync(
         eligible_specs, skipped_accounts = _collect_scan_inputs(db)
         try:
             db.commit()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.warning("handled exception at services/three_way_reconcile.py:328: %s", _exc)
     else:
         with SessionLocal() as rdb:
             eligible_specs, skipped_accounts = _collect_scan_inputs(rdb)
@@ -506,12 +522,26 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
             timeout_seconds=1800.0,
         ) as hb:
             report = run_three_way_drive_scan_sync(None, limit=limit, job_id=job_id, hb=hb)
+        ds = report.get("drive_scan") if isinstance(report, dict) else {}
+        ds_acc_cnt = int((ds or {}).get("account_count") or 0)
+        ds_skipped = list((ds or {}).get("skipped_accounts") or [])
+        ds_warnings = list(report.get("warnings") or []) if isinstance(report, dict) else []
+        # P2-2 (M-25): 零扫描绝不可标 completed 伪绿；部分跳过标 partial
+        if ds_acc_cnt <= 0:
+            job_status = "failed"
+            job_error = "；".join(ds_warnings) or "网盘实时扫描未覆盖任何账号"
+        elif ds_skipped:
+            job_status = "partial"
+            job_error = "；".join(ds_warnings) or f"跳过 {len(ds_skipped)} 个账号"
+        else:
+            job_status = "completed"
+            job_error = None
         _update_job(
             job_id,
-            status="completed",
+            status=job_status,
             finished_at=datetime.now(timezone.utc).isoformat(),
             report=report,
-            error=None,
+            error=job_error,
         )
     except Exception as exc:
         logger.warning("F-070 后台三方对账任务失败 job_id=%s err=%s", job_id, exc, exc_info=True)
@@ -530,8 +560,8 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
                     error_message=str(exc),
                 )
                 edb.commit()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.warning("handled exception at services/three_way_reconcile.py:533: %s", _exc)
         _update_job(
             job_id,
             status="failed",

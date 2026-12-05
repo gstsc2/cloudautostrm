@@ -585,7 +585,7 @@ def test_v2362_resource_search_token_masking_and_juying_provider(db_session, mon
     resource_search.update_source(
         db_session,
         "cloudsaver",
-        {"enabled": True, "server": "http://127.0.0.1:8008", "username": "demo", "password": "pw1", "token": raw_jwt},
+        {"enabled": True, "server": "http://192.168.1.50:8008", "username": "demo", "password": "pw1", "token": raw_jwt},
     )
     resource_search.update_source(
         db_session,
@@ -1019,7 +1019,7 @@ def test_source_drive_scopes_short_circuit_before_http(db_session, monkeypatch):
         resource_search.update_source(db_session, k, {"enabled": False})
     resource_search.update_source(db_session, "juying", {"enabled": True, "token": "jy_scope_key"})
     resource_search.update_source(db_session, "re0", {"enabled": True, "token": "re0_scope_key"})
-    resource_search.update_source(db_session, "torznab", {"enabled": True, "server": "http://127.0.0.1:9696/1/api", "token": "tz_key"})
+    resource_search.update_source(db_session, "torznab", {"enabled": True, "server": "http://192.168.1.50:9696/1/api", "token": "tz_key"})
     db_session.commit()
 
     # 仅启用夸克账号（无 115 / 无离线账号）
@@ -1180,7 +1180,7 @@ def test_lsdir_scan_four_protections_and_strm_no_prune(db_session, tmp_path, mon
 
     # 隔离状态文件目录到 tmp_path，避免污染本地 cache
     monkeypatch.setattr(state_mod, "_resolve_drive_account_lsdir_state_base_dir", lambda: str(tmp_path / "cache"))
-    monkeypatch.setattr(scan_mod, "_wait_for_account_rate_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(scan_mod, "_wait_for_account_rate_limit", lambda *a, **kw: True)
     # 屏蔽真实 DB 写入（聚焦测试状态机、退避、跳过与断点续扫）
     monkeypatch.setattr(
         scan_mod,

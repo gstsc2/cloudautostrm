@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight, ChevronUp, Copy, Folder, FolderOpen, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, X, Zap } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ChevronDown, ChevronRight, ChevronUp, Copy, Folder, FolderOpen, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, RotateCcw, Search, Sparkles, Trash2, TriangleAlert, X, Zap } from 'lucide-vue-next'
 import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
 import type { StorageEntryItem, StorageSourceItem } from '@/types/organizeHub'
 
@@ -60,6 +61,7 @@ import MonitorModal from './MonitorModal.vue'
 import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
 
 const auth = useAuthStore()
+const router = useRouter()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const { toast } = useToast()
@@ -82,6 +84,272 @@ function applyMpAutoFormatTemplates() {
   taskDialog.form.movie_rename_template = '{title_dot}.{year}.{media_tags}{ext}'
   taskDialog.form.tv_rename_template = '{title}.S{season}E{episode}.{media_tags}{ext}'
   toast.success('已套用 MoviePilot 风格自动画质/多版本模板（自动区分 HDR / SDR / 杜比 / 帧率 / 分辨率）')
+}
+
+function resetNamingTemplatesToRecommended() {
+  taskDialog.form.movie_dir_template = ''
+  taskDialog.form.tv_dir_template = ''
+  taskDialog.form.season_folder_template = ''
+  taskDialog.form.movie_rename_template = ''
+  taskDialog.form.tv_rename_template = ''
+  toast.success('已恢复推荐默认命名模板（继承全站「识别与命名中心」配置）')
+}
+
+type TaskScenarioPresetId = 'drama_ingest' | 'offline_archive' | 'rename_inplace'
+
+const TASK_SCENARIO_PRESETS: Array<{
+  id: TaskScenarioPresetId
+  title: string
+  badge: string
+  desc: string
+}> = [
+  {
+    id: 'drama_ingest',
+    title: '追剧自动入库',
+    badge: '最常用',
+    desc: '监控网盘转存目录 → 自动识别移动入库 → 联动生成 STRM + NFO + 刷新媒体库',
+  },
+  {
+    id: 'offline_archive',
+    title: '离线下载自动归档',
+    badge: '防半成品',
+    desc: '过滤 .part/.td 临时文件，停稳 2 轮扫描后再归档入库，自动清掉空目录',
+  },
+  {
+    id: 'rename_inplace',
+    title: '原地重命名不挪目录',
+    badge: '轻量安全',
+    desc: '保持现有文件夹层级不动，仅按 TMDB 规范视频文件名，不新建也不删目录',
+  },
+]
+
+const activeScenarioPreset = ref<TaskScenarioPresetId | ''>('')
+
+function applyScenarioPreset(presetId: TaskScenarioPresetId) {
+  activeScenarioPreset.value = presetId
+  if (presetId === 'drama_ingest') {
+    taskDialog.sourceMode = 'inline'
+    taskDialog.sourceForm.source_type = 'account'
+    taskDialog.sourceForm.recursive = true
+    taskDialog.sourceForm.poll_seconds = 600
+    taskDialog.sourceForm.settle_scans = 0
+    if (!taskDialog.sourceForm.account_name && availableDriveAccounts.value[0]?.name) {
+      taskDialog.sourceForm.account_name = availableDriveAccounts.value[0].name
+    }
+    const defaults = getAccountDefaultDirs(taskDialog.sourceForm.account_name)
+    if (!taskDialog.sourceForm.dir_path && defaults.transferDir) {
+      taskDialog.sourceForm.dir_path = defaults.transferDir
+    }
+    if (!taskDialog.form.target_root && defaults.libraryRoot) {
+      taskDialog.form.target_root = defaults.libraryRoot
+    }
+    taskDialog.form.action_type = 'move'
+    taskDialog.form.dir_layout = 'auto'
+    taskDialog.form.conflict_policy = 'redundant'
+    taskDialog.form.use_tmdb = true
+    taskDialog.form.ai_enabled = true
+    taskDialog.form.clean_empty_dirs = true
+    taskDialog.form.no_new_dirs = false
+    taskDialog.form.post_actions = ['strm', 'nfo', 'refresh']
+    if (!taskDialog.form.name.trim()) taskDialog.form.name = '追剧自动入库'
+    toast.success('已套用「追剧自动入库」推荐参数，请确认源目录与目标库后保存')
+    return
+  }
+  if (presetId === 'offline_archive') {
+    taskDialog.sourceMode = 'inline'
+    selectInlineSourceType('offline')
+    taskDialog.sourceForm.recursive = true
+    if (!taskDialog.sourceForm.account_name && availableDriveAccounts.value[0]?.name) {
+      taskDialog.sourceForm.account_name = availableDriveAccounts.value[0].name
+    }
+    if (!taskDialog.sourceForm.dir_path.trim()) {
+      taskDialog.sourceForm.dir_path = '/离线下载'
+    }
+    const defaults = getAccountDefaultDirs(taskDialog.sourceForm.account_name)
+    if (!taskDialog.form.target_root && defaults.libraryRoot) {
+      taskDialog.form.target_root = defaults.libraryRoot
+    }
+    taskDialog.form.action_type = 'move'
+    taskDialog.form.dir_layout = 'auto'
+    taskDialog.form.conflict_policy = 'redundant'
+    taskDialog.form.use_tmdb = true
+    taskDialog.form.ai_enabled = true
+    taskDialog.form.clean_empty_dirs = true
+    taskDialog.form.no_new_dirs = false
+    taskDialog.form.post_actions = ['strm', 'refresh']
+    if (!taskDialog.form.name.trim()) taskDialog.form.name = '离线下载自动归档'
+    toast.success('已套用「离线下载自动归档」参数（已开启临时文件排除与 2 轮停稳等待）')
+    return
+  }
+  taskDialog.form.action_type = 'rename'
+  taskDialog.form.use_tmdb = true
+  taskDialog.form.ai_enabled = true
+  taskDialog.form.clean_empty_dirs = false
+  taskDialog.form.no_new_dirs = false
+  taskDialog.form.post_actions = ['strm', 'refresh']
+  if (!taskDialog.form.name.trim()) taskDialog.form.name = '原地重命名整理'
+  toast.success('已套用「原地重命名不挪目录」参数，不会改动原有文件夹结构')
+}
+
+function renderSampleTemplate(rawTpl: string, fallbackTpl: string, vars: Record<string, string>): string {
+  const tpl = String(rawTpl || '').trim()
+  if (tpl.startsWith('$')) {
+    if (tpl === '$AUTO_MEDIA_TAGS') {
+      return vars.season
+        ? `${vars.title}.S${vars.season}E${vars.episode}.${vars.media_tags}${vars.ext}`
+        : `${vars.title_dot}.${vars.year}.${vars.media_tags}${vars.ext}`
+    }
+    return vars.season
+      ? `${vars.title}.S${vars.season}E${vars.episode}${vars.ext}（规则 ${tpl}）`
+      : `${vars.title}.${vars.year}${vars.ext}（规则 ${tpl}）`
+  }
+  const effective = tpl || fallbackTpl
+  return effective
+    .replace(/\{title_dot\}/g, vars.title_dot || vars.title)
+    .replace(/\{title\}/g, vars.title)
+    .replace(/\{year\}/g, vars.year)
+    .replace(/\{season:02d\}/g, vars.season || '01')
+    .replace(/\{season\}/g, vars.season || '01')
+    .replace(/\{episode:02d\}/g, vars.episode || '01')
+    .replace(/\{episode\}/g, vars.episode || '01')
+    .replace(/\{media_tags\}/g, vars.media_tags || '2160p.HDR')
+    .replace(/\{ext\}/g, vars.ext || '.mkv')
+}
+
+const sampleTreePreview = computed(() => {
+  const rawRoot = String(taskDialog.form.target_root || taskDialog.sourceForm.dir_path || '/媒体库').trim().replace(/\/+$/, '') || '/媒体库'
+  const layout = taskDialog.form.dir_layout
+  const movieDir = renderSampleTemplate(taskDialog.form.movie_dir_template, '{title} ({year})', {
+    title: '沙丘2',
+    title_dot: '沙丘2',
+    year: '2024',
+  })
+  const tvDir = renderSampleTemplate(taskDialog.form.tv_dir_template, '{title} ({year})', {
+    title: '三体',
+    title_dot: '三体',
+    year: '2023',
+  })
+  const seasonDir = renderSampleTemplate(taskDialog.form.season_folder_template, 'Season {season:02d}', {
+    title: '三体',
+    title_dot: '三体',
+    year: '2023',
+    season: '01',
+  })
+  const movieFile = renderSampleTemplate(taskDialog.form.movie_rename_template, '{title}.{year}{ext}', {
+    title: '沙丘2',
+    title_dot: '沙丘2',
+    year: '2024',
+    media_tags: '2160p.HDR.DV',
+    ext: '.mkv',
+  })
+  const tvFile = renderSampleTemplate(taskDialog.form.tv_rename_template, '{title}.S{season}E{episode}{ext}', {
+    title: '三体',
+    title_dot: '三体',
+    year: '2023',
+    season: '01',
+    episode: '01',
+    media_tags: '1080p.WEB-DL',
+    ext: '.mkv',
+  })
+  if (isRename.value) {
+    const srcDir = String(taskDialog.sourceForm.dir_path || '/待整理').trim().replace(/\/+$/, '') || '/待整理'
+    return {
+      movie: `${srcDir}/.../${movieFile}`,
+      tv: `${srcDir}/.../${tvFile}`,
+    }
+  }
+  if (layout === 'flat') {
+    return {
+      movie: `${rawRoot}/${movieDir}/${movieFile}`,
+      tv: `${rawRoot}/${tvDir}/${seasonDir}/${tvFile}`,
+    }
+  }
+  if (layout === 'source') {
+    return {
+      movie: `${rawRoot}/<沿用源目录>/${movieFile}`,
+      tv: `${rawRoot}/<沿用源目录>/${tvFile}`,
+    }
+  }
+  if (layout === 'keep_category') {
+    return {
+      movie: `${rawRoot}/<源分类>/${movieDir}/${movieFile}`,
+      tv: `${rawRoot}/<源分类>/${tvDir}/${seasonDir}/${tvFile}`,
+    }
+  }
+  return {
+    movie: `${rawRoot}/电影/外语电影/${movieDir}/${movieFile}`,
+    tv: `${rawRoot}/剧集/国产剧/${tvDir}/${seasonDir}/${tvFile}`,
+  }
+})
+
+// 表单脏态防误关与可操作排障提示
+const taskDialogSnapshot = ref('')
+const taskDirtyConfirmOpen = ref(false)
+const taskDialogError = ref<{ message: string; fixLabel?: string; fixPath?: string } | null>(null)
+
+function serializeTaskDialog(): string {
+  return JSON.stringify({
+    sourceMode: taskDialog.sourceMode,
+    sourceForm: taskDialog.sourceForm,
+    form: taskDialog.form,
+  })
+}
+
+const isTaskDialogDirty = computed(() => {
+  if (!taskDialog.visible || !taskDialogSnapshot.value) return false
+  return serializeTaskDialog() !== taskDialogSnapshot.value
+})
+
+function resolveQuickFixForError(msg: string): { fixLabel?: string; fixPath?: string } {
+  const s = String(msg || '')
+  if (/TMDB|tmdb|API\s*Key|api_key/i.test(s)) {
+    return { fixLabel: '去配置 TMDB Key', fixPath: '/settings?section=engines&sub=tmdb' }
+  }
+  if (/AI|大模型|OpenAI|LLM/i.test(s)) {
+    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=ai' }
+  }
+  if (/Cookie|cookie|登录|过期|失效|Token|token|鉴权|未找到账号|未授权|401|账号/i.test(s)) {
+    return { fixLabel: '去网盘账号修复', fixPath: '/drives' }
+  }
+  return {}
+}
+
+function jumpToQuickFix(path?: string) {
+  if (!path) return
+  taskDirtyConfirmOpen.value = false
+  taskDirPicker.open = false
+  taskDialog.visible = false
+  void router.push(path)
+}
+
+function requestCloseTaskDialog() {
+  if (taskDialog.submitting) return
+  if (isTaskDialogDirty.value) {
+    taskDirtyConfirmOpen.value = true
+    return
+  }
+  taskDialog.visible = false
+}
+
+function confirmDiscardTaskDialog() {
+  taskDirtyConfirmOpen.value = false
+  taskDialog.visible = false
+}
+
+function handleTaskModalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (taskDirtyConfirmOpen.value) {
+    taskDirtyConfirmOpen.value = false
+    return
+  }
+  if (taskDirPicker.open) {
+    taskDirPicker.open = false
+    return
+  }
+  if (taskDialog.visible) {
+    e.preventDefault()
+    requestCloseTaskDialog()
+  }
 }
 
 function applyMagicRuleToTemplate(target: 'movie' | 'tv', event: Event) {
@@ -463,7 +731,11 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.words_replace = row?.words_replace || ''
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
   showOrganizeNamingOverride.value = hasOrganizeNamingOverride.value
+  activeScenarioPreset.value = ''
+  taskDialogError.value = null
+  taskDirtyConfirmOpen.value = false
   taskDialog.visible = true
+  taskDialogSnapshot.value = serializeTaskDialog()
 }
 
 async function submitTask() {
@@ -496,6 +768,7 @@ async function submitTask() {
   }
 
   taskDialog.submitting = true
+  taskDialogError.value = null
   try {
     if (taskDialog.sourceMode === 'inline') {
       const sourcePayload: MonitorSourcePayload = {
@@ -579,7 +852,9 @@ async function submitTask() {
       // 回滚刚新建但任务创建失败的监控源，避免留下孤立源
       await deleteMonitorSource(createdInlineSourceId).catch(() => {})
     }
-    toast.error(extractErrorMessage(error, '保存监控与整理任务失败'))
+    const errMsg = extractErrorMessage(error, '保存监控与整理任务失败')
+    taskDialogError.value = { message: errMsg, ...resolveQuickFixForError(errMsg) }
+    toast.error(errMsg)
   } finally {
     taskDialog.submitting = false
   }
@@ -737,13 +1012,18 @@ async function loadTaskDirPickerPath(path: string, refresh = false) {
     taskDirPicker.items = (res.items || []).filter((it) => it.is_dir)
     taskDirPicker.fromCache = Boolean(res.from_cache)
   } catch (e: unknown) {
+    const errAny = e as any
+    const httpStatus = Number(errAny?.response?.status || 0)
+    const errCode = String(errAny?.response?.data?.code || '')
+    const isNotFound = httpStatus === 404 || /NOT_FOUND|DIR_NOT_FOUND|PATH_NOT_FOUND/i.test(errCode)
     const fallbackRoot = taskDirPicker.rootPath || '/'
-    if (path && path !== fallbackRoot) {
+    if (isNotFound && path && path !== fallbackRoot) {
       try {
         const rootRes = await browseStorageDir({
           source_key: taskDirPicker.sourceKey,
           path: fallbackRoot,
           refresh: false,
+          intent: 'dir_picker',
         })
         taskDirPicker.currentPath = rootRes.path || fallbackRoot
         taskDirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
@@ -884,7 +1164,12 @@ async function loadEpisodeMode() {
 }
 
 onMounted(async () => {
+  window.addEventListener('keydown', handleTaskModalKeydown)
   await Promise.all([loadSources(), loadTasks(), loadEpisodeMode()])
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleTaskModalKeydown)
 })
 
 function openCreateWithPreset(preset: {
@@ -907,6 +1192,7 @@ function openCreateWithPreset(preset: {
   if (!taskDialog.form.name && preset.name) {
     taskDialog.form.name = preset.name
   }
+  taskDialogSnapshot.value = serializeTaskDialog()
 }
 
 defineExpose({
@@ -1150,9 +1436,86 @@ defineExpose({
       :open="taskDialog.visible"
       :title="taskDialog.isEdit ? '编辑监控与整理任务' : '新建监控与整理任务'"
       width="max-w-4xl"
-      @close="taskDialog.visible = false"
+      @close="requestCloseTaskDialog"
     >
       <div class="space-y-4">
+        <!-- 新建场景一键预设卡（3 张常见场景预设） -->
+        <div v-if="!taskDialog.isEdit" class="space-y-2">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-[hsl(var(--foreground))]">
+              <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+              一键场景预设（点击自动填好推荐参数）
+            </span>
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">套用后仍可自由微调每一项</span>
+          </div>
+          <div class="grid gap-2 sm:grid-cols-3">
+            <button
+              v-for="preset in TASK_SCENARIO_PRESETS"
+              :key="preset.id"
+              type="button"
+              class="flex flex-col items-start rounded-xl border p-2.5 text-left transition cursor-pointer"
+              :class="
+                activeScenarioPreset === preset.id
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] shadow-2xs'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] hover:border-[hsl(var(--primary)/0.45)] hover:bg-[hsl(var(--muted)/0.38)]'
+              "
+              @click="applyScenarioPreset(preset.id)"
+            >
+              <div class="flex w-full items-center justify-between gap-1.5">
+                <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ preset.title }}</span>
+                <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
+                  {{ preset.badge }}
+                </span>
+              </div>
+              <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ preset.desc }}</p>
+            </button>
+          </div>
+        </div>
+
+        <!-- 保存错误 / 缺配置一键修复提示 -->
+        <div
+          v-if="taskDialogError"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span class="min-w-0 flex-1">{{ taskDialogError.message }}</span>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              v-if="taskDialogError.fixPath"
+              type="button"
+              size="sm"
+              variant="outline"
+              class="h-7 rounded-lg border-rose-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 text-[11px] text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
+              @click="jumpToQuickFix(taskDialogError.fixPath)"
+            >
+              {{ taskDialogError.fixLabel }} →
+            </Button>
+            <button
+              type="button"
+              class="rounded-md p-1 opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="关闭错误提示"
+              @click="taskDialogError = null"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="taskDialog.sourceMode === 'inline' && !isLocalSourceForm && availableDriveAccounts.length === 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <span>当前还没有可用的已启用网盘账号，请先绑定网盘或切换为「本地目录」。</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            class="h-7 shrink-0 rounded-lg border-amber-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 text-[11px]"
+            @click="jumpToQuickFix('/drives')"
+          >
+            去绑定网盘 →
+          </Button>
+        </div>
+
         <div class="grid gap-4 sm:grid-cols-3">
           <label class="block sm:col-span-2">
             <span class="field-label">任务名称</span>
@@ -1597,9 +1960,15 @@ defineExpose({
                 <p class="text-xs font-semibold text-[hsl(var(--muted-foreground))]">
                   单任务模板覆写（留空 = 继承全站默认）
                 </p>
-                <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
-                  ✨ 套用 MP 多版本格式
-                </Button>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="resetNamingTemplatesToRecommended">
+                    <RotateCcw class="mr-1 h-3 w-3" />
+                    恢复推荐默认
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
+                    ✨ 套用 MP 多版本格式
+                  </Button>
+                </div>
               </div>
               <div class="grid gap-4 sm:grid-cols-3">
                 <label class="block">
@@ -1659,6 +2028,23 @@ defineExpose({
                   />
                 </div>
               </div>
+              <!-- 纯前端实时样例目录树预览条 -->
+              <div class="mt-3 rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.3)] px-3 py-2.5 text-[11px] space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-semibold text-[hsl(var(--foreground))]">实时样例目录树预览</span>
+                  <span class="text-[10.5px] text-[hsl(var(--muted-foreground))]">纯前端即时渲染，所见即所得</span>
+                </div>
+                <div class="space-y-1 font-mono text-[11px] leading-relaxed">
+                  <div class="flex items-start gap-1.5 min-w-0">
+                    <span class="shrink-0 rounded bg-sky-500/12 px-1.5 py-0.5 font-sans text-[10px] font-medium text-sky-700 dark:text-sky-300">电影</span>
+                    <span class="break-all text-[hsl(var(--foreground))]">{{ sampleTreePreview.movie }}</span>
+                  </div>
+                  <div class="flex items-start gap-1.5 min-w-0">
+                    <span class="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 font-sans text-[10px] font-medium text-emerald-700 dark:text-emerald-300">剧集</span>
+                    <span class="break-all text-[hsl(var(--foreground))]">{{ sampleTreePreview.tv }}</span>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <label class="block">
@@ -1682,13 +2068,35 @@ defineExpose({
         </div>
       </div>
       <template #footer>
-        <Button variant="outline" size="sm" @click="taskDialog.visible = false">取消</Button>
+        <Button variant="outline" size="sm" @click="requestCloseTaskDialog">取消</Button>
         <Button size="sm" :disabled="!canWrite || taskDialog.submitting" @click="submitTask">
           <Loader2 v-if="taskDialog.submitting" class="mr-1 h-4 w-4 animate-spin" />
           保存
         </Button>
       </template>
     </MonitorModal>
+
+    <!-- 表单脏态防误关确认弹窗 -->
+    <Teleport to="body">
+      <div
+        v-if="taskDirtyConfirmOpen"
+        role="alertdialog"
+        aria-modal="true"
+        class="fixed inset-0 z-[105] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+        @click.self="taskDirtyConfirmOpen = false"
+      >
+        <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
+          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">放弃未保存的改动？</h4>
+          <p class="mt-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            当前监控与整理任务配置已有修改，直接关闭将丢失本次编辑内容。
+          </p>
+          <div class="mt-4 flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" @click="taskDirtyConfirmOpen = false">继续编辑</Button>
+            <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="confirmDiscardTaskDialog">放弃并关闭</Button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- 内嵌立即扫描结果预览弹窗 -->
     <MonitorModal
@@ -1849,9 +2257,19 @@ defineExpose({
             <div class="flex-1 overflow-y-auto p-3">
               <div
                 v-if="taskDirPicker.error"
-                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                class="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
               >
-                {{ taskDirPicker.error }}
+                <span class="min-w-0 flex-1">{{ taskDirPicker.error }}</span>
+                <Button
+                  v-if="resolveQuickFixForError(taskDirPicker.error).fixPath"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 shrink-0 rounded-md border-amber-500/40 bg-[hsl(var(--background)/0.85)] px-2 text-[11px]"
+                  @click="jumpToQuickFix(resolveQuickFixForError(taskDirPicker.error).fixPath)"
+                >
+                  {{ resolveQuickFixForError(taskDirPicker.error).fixLabel }} →
+                </Button>
               </div>
               <div v-if="taskDirPicker.loading" class="flex items-center justify-center gap-2 py-10 text-xs text-[hsl(var(--muted-foreground))]">
                 <Loader2 class="h-4 w-4 animate-spin" />

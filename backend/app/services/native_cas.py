@@ -1099,15 +1099,19 @@ def _execute_cas_task_worker(
                 source_url = ""
                 source_headers: dict[str, str] = {}
 
-                # 通过自研 /dl2/ 解析直链（供流式哈希计算及 115/阿里云秒传按需惰性取源直链复用）
+                # 通过自研 /dl2/ 解析直链（P2-2 M-23：透传精确 account_id，杜绝多账号串号污染哈希缓存）
                 def _resolve_link_for_item() -> dl2_redirect.DirectLink:
                     with SessionLocal() as db:
                         try:
-                            return dl2_redirect.resolve_direct_link(db, drive_key, rel_path)
+                            return dl2_redirect.resolve_direct_link(
+                                db, drive_key, rel_path, account_id=account_id, already_decoded=True
+                            )
                         except dl2_redirect.Dl2PathNotFoundError:
                             alt = file_path.lstrip("/")
                             if alt and alt != rel_path:
-                                return dl2_redirect.resolve_direct_link(db, drive_key, alt)
+                                return dl2_redirect.resolve_direct_link(
+                                    db, drive_key, alt, account_id=account_id, already_decoded=True
+                                )
                             raise
 
                 def _lazy_resolve_source_url() -> tuple[str, dict[str, str]]:
@@ -1127,7 +1131,7 @@ def _execute_cas_task_worker(
                         stage="skipped_no_cached_hash",
                         stage_done=0,
                         stage_total=file_size,
-                        error_msg="已开启纯零流量模式（fast_compute_only），未命中本地哈希缓存，已跳过流式下载",
+                        last_error="已开启纯零流量模式（fast_compute_only），未命中本地哈希缓存，已跳过流式下载",
                     )
                     _update_task_row(conn, task_id, skipped_items=skipped_items)
                     continue
@@ -1263,7 +1267,8 @@ def _execute_cas_task_worker(
                 manifest = build_cas_manifest(name=file_name, rel_path=rel_path, hashes=hashes, sources=sources)
                 manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
                 local_cas = _safe_local_cas_path(cas_root_dir, rel_path)
-                local_cas.write_bytes(manifest_bytes)
+                # P2-2 (M-23): 复用原子写盘 helper，避免并发读取半截 .cas 清单
+                _atomic_write_json_file(local_cas, manifest)
 
                 # 若源账号为天翼云盘，顺手把 ~500B .cas 写入网盘 cas_root_dir，与 STRM 扫描完全对齐
                 if drive_type == "cloud189" and cas_root_dir:
@@ -1583,6 +1588,14 @@ def resume_native_cas_task(task_id: str) -> dict[str, object]:
         ctrl = _TASK_CONTROLS.get(task_id)
         if ctrl is not None:
             ctrl["pause"].clear()
+    if ctrl is None and str(task.get("status") or "").lower() == "paused":
+        # P2-2 (M-23): 进程重启后内存中已无存活 worker，禁止将任务伪改为 running 形成僵尸任务
+        from app.core.errors import bad_request
+
+        raise bad_request(
+            "DL302_CAS_TASK_NOT_RESUMABLE",
+            "进程已重启，原暂停的 CAS 任务无活跃工作线程可恢复，请重新提交（已算哈希缓存会自动秒复用）",
+        )
     if str(task.get("status") or "").lower() == "paused":
         conn = _connect_db()
         try:

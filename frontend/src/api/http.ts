@@ -99,6 +99,19 @@ export function createHttpClient(): AxiosInstance {
       ) {
         originalConfig._retry = true
 
+        // P2-3 (M-32): 比对发出的 Authorization 与最新 auth.accessToken；若并发请求已完成轮换则直接带新 token 复放，避免重复 refresh 被踢登出
+        const sentAuth = String(
+          (originalConfig.headers as any)?.Authorization ||
+            (originalConfig.headers as any)?.authorization ||
+            '',
+        ).trim()
+        const latestAuth = auth.accessToken ? `Bearer ${auth.accessToken}` : ''
+        if (latestAuth && sentAuth && sentAuth !== latestAuth) {
+          originalConfig.headers = originalConfig.headers || {}
+          ;(originalConfig.headers as any).Authorization = latestAuth
+          return instance.request(originalConfig)
+        }
+
         try {
           refreshPromise =
             refreshPromise ||

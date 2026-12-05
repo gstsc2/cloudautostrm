@@ -1181,6 +1181,9 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
         hooks["lsdir"] = {"ok": False, "error": str(exc)[:200]}
     if bool(detail.get("switch_strm")):
         try:
+            # P1-1 (B-02): 外部独立会话刷完 lsdir 缓存后刷新事务快照，避免 MySQL 读旧缓存
+            db.rollback()
+            db.expire_all()
             strm = rebuild_dl302_strm(db, trigger="library_migrate")
             hooks["strm"] = {"ok": bool(strm.get("ok", True)), "added": strm.get("added_files"), "total": strm.get("total_files")}
         except Exception as exc:

@@ -39,6 +39,7 @@ def set_config_saver(saver: Optional[Callable[[dict[str, Any] | str, Optional[st
 class Cloud139Adapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "cloud139"
     DRIVE_NAME = "移动云盘"
+    delete_semantics = "recycle"
     CONFIG_FORMAT = "kv"
     default_config = {
         "authorization": "",
@@ -48,6 +49,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
         "debug": False,
     }
     config_fields = [
@@ -113,6 +115,15 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": False,
             "placeholder": "/影视,/动漫",
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
         },
         {
             "key": "debug",
@@ -275,7 +286,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
     @staticmethod
     def _format_datetime_cst() -> str:
-        cst = datetime.fromtimestamp(time.time() + 8 * 3600)
+        # P1-4 (M-28): 使用显式 UTC+8 时区获取东八区时间，修复在 CST 容器下叠加 +8h 变成 UTC+16 的签名错位
+        cst = datetime.now(timezone(timedelta(hours=8)))
         return cst.strftime("%Y-%m-%d %H:%M:%S")
 
     def _get_new_sign_hash(self, body: dict[str, Any] | None, datetime_cst: str, random_str: str) -> str:
@@ -3210,13 +3222,19 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                         file_type = item.get("category")
                     if file_type is None:
                         file_type = item.get("type")
-                    if file_type is None:
-                        file_type = item.get("isFolder")
-                    normalized_type = str(file_type or "").strip().lower()
-                    if normalized_type.isdigit():
-                        is_dir = int(normalized_type) == 0
+                    if file_type is not None and not isinstance(file_type, bool) and str(file_type).strip() != "":
+                        # P1-R3: 严禁使用 str(file_type or "")，否则整数 fileType=0（目录）会被短路成空串误判为文件
+                        normalized_type = str(file_type).strip().lower()
+                        if normalized_type.isdigit():
+                            is_dir = int(normalized_type) == 0
+                        else:
+                            is_dir = normalized_type in {"folder", "dir", "directory", "d"}
+                    elif "isFolder" in item and item.get("isFolder") is not None:
+                        # P1-4 (M-28): isFolder 布尔/0-1 语义为 1/True=目录、0/False=文件，不可混入 fileType==0 逻辑反转
+                        raw_isf = item.get("isFolder")
+                        is_dir = raw_isf if isinstance(raw_isf, bool) else str(raw_isf).strip().lower() in {"1", "true", "yes"}
                     else:
-                        is_dir = normalized_type in {"folder", "dir", "directory", "d"}
+                        is_dir = False
                     size = item.get("size")
                     try:
                         size = int(size) if size is not None else 0
@@ -3472,15 +3490,30 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             return {"code": 0, "message": "ok", "data": {"status": 2, "save_as": {"save_as_top_fids": []}}}
         try:
             payload = self._personal_kd_post("/hcy/task/get", {"taskId": str(task_id)}, "/")
-        except Exception:
-            payload = {}
-        status = str((payload or {}).get("status") or (payload or {}).get("taskStatus") or "2")
-        if status in ("success", "2"):
+        except Exception as exc:
+            # P1-4 (M-28): 查询任务异常严禁吞错伪装成 status=2/code=0 假成功
+            logger.warning("[cloud139] query_task failed task_id=%s err=%s", task_id, exc)
+            return {
+                "code": 1,
+                "message": f"查询移动云盘任务失败: {exc}",
+                "data": {"status": 3, "save_as": {"save_as_top_fids": []}},
+            }
+        raw_status = (payload or {}).get("status") if isinstance(payload, dict) else None
+        if raw_status is None and isinstance(payload, dict):
+            raw_status = payload.get("taskStatus")
+        status = str(raw_status if raw_status is not None else "").strip().lower()
+        if status in ("success", "2", "done", "completed"):
             normalized_status: int | str = 2
-        elif status in ("failed", "3"):
+        elif status in ("failed", "error", "3", "-1"):
             normalized_status = 3
+        elif status:
+            normalized_status = status
         else:
-            normalized_status = status or 1
+            return {
+                "code": 1,
+                "message": "移动云盘任务查询响应缺少状态字段",
+                "data": {"status": 3, "save_as": {"save_as_top_fids": []}},
+            }
         return {
             "code": 0 if normalized_status != 3 else 1,
             "message": "ok" if normalized_status != 3 else str((payload or {}).get("message") or "任务失败"),

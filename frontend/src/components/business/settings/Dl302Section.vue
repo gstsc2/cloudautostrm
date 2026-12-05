@@ -42,11 +42,11 @@ const {
 } = ctx
 
 const POLICY_SUB_DESCRIPTIONS: Record<string, string> = {
-  routes: '8 大网盘直链路由与负载均衡',
+  routes: '8 大网盘直链路由、负载均衡与片头首段 LRU 缓存',
   quark: '夸克全场景转码与防限速策略',
   webdav: '只读媒体库 /dav/ 与多子账号 302 直连',
-  cas: 'CAS 秒传索引、自动化与对账维护',
-  proxy: '8097 播放器透明反代引擎',
+  cas: '跨盘零流量秒传备源，主盘限速或失效时自动切盘播放',
+  proxy: '不改内网 .strm，让外网 Emby/Jellyfin 经 8097 自动 302 直连网盘',
 }
 
 const policyRailItems = computed<SettingsSubRailItem[]>(() =>

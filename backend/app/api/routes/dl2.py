@@ -20,7 +20,7 @@ from app.core.deps import require_permissions
 from app.core.errors import ApiError
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import engine as db_engine, get_db, session_scope
 from app.services import dl2_reverse_proxy
 from app.services.dl2_redirect import (
     DL2_DRIVE_SPECS,
@@ -59,6 +59,30 @@ class Dl2ResolveIn(BaseModel):
     nocache: bool = False
 
 
+def _noop_db() -> Session | None:
+    """P1-2 (B-03): 高频播放路由不通过 Depends(get_db) 预占连接池，按需使用短 session_scope 并立即归还。"""
+    return None
+
+
+def _run_with_request_db(request: Request, explicit_db: Session | None, fn: Any) -> Any:
+    """兼容单测显式传 db 或 app.dependency_overrides[get_db]，生产走短 session_scope 用完即关。"""
+    if explicit_db is not None:
+        return fn(explicit_db)
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_fn = overrides.get(get_db)
+    if callable(override_fn):
+        res = override_fn()
+        if hasattr(res, "__next__"):
+            try:
+                test_db = next(res)
+                return fn(test_db)
+            finally:
+                next(res, None)
+        return fn(res)
+    with session_scope(auto_commit=False) as sdb:
+        return fn(sdb)
+
+
 def _safe_header_value(raw: str) -> str:
     text = str(raw or "").strip()
     if not text:
@@ -81,7 +105,7 @@ async def dl2_redirect_endpoint(
     q: str | None = Query(default=None),
     mode: str | None = Query(default=None),
     token: str | None = Query(default=None),
-    db: Session = Depends(get_db),
+    db: Session | None = Depends(_noop_db),
 ):
     _ = v
     started = time.monotonic()
@@ -90,7 +114,19 @@ async def dl2_redirect_endpoint(
     try:
         if not is_dl2_enabled():
             raise Dl2DisabledError()
-        playback_opts = get_dl2_playback_options(db)
+
+        overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+        use_override_db = (db is not None) or (get_db in overrides)
+
+        if use_override_db:
+            playback_opts = _run_with_request_db(request, db, get_dl2_playback_options)
+        else:
+            def _load_playback_opts() -> dict[str, Any]:
+                with session_scope(auto_commit=False) as sdb:
+                    return get_dl2_playback_options(sdb)
+
+            playback_opts = await asyncio.to_thread(_load_playback_opts)
+
         if str(playback_opts.get("token_state") or "") == "unknown":
             raise ApiError(
                 code="DL2_CONFIG_UNAVAILABLE",
@@ -116,30 +152,36 @@ async def dl2_redirect_endpoint(
 
         cache_ttl = get_dl2_cache_ttl()
         ua = str(request.headers.get("user-agent") or "")
-        clean_path = normalize_dl2_path(path)
-        overrides = getattr(request.app, "dependency_overrides", None) or {}
-        if get_db in overrides:
-            link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
-                db,
-                drive_key,
-                clean_path,
-                user_agent=ua,
-                nocache=(int(nocache or 0) == 1),
-                is_head=is_head,
-                quality=eff_quality,
-            )
-        else:
-            db_bind = db.get_bind()
-
-            def _resolve_in_thread():
-                return resolve_for_redirect_in_fresh_session(
-                    db_bind,
+        # P2-2 (M-18): FastAPI 路由已解码 {path:path} 一次，此处 decode=False 且下游 already_decoded=True 防双重/三重 unquote
+        clean_path = normalize_dl2_path(path, decode=False)
+        refresh_bind: Any = db_engine
+        if use_override_db:
+            def _resolve_with_override(sdb: Session):
+                nonlocal refresh_bind
+                refresh_bind = sdb.get_bind()
+                return resolve_for_redirect(
+                    sdb,
                     drive_key,
                     clean_path,
                     user_agent=ua,
                     nocache=(int(nocache or 0) == 1),
                     is_head=is_head,
                     quality=eff_quality,
+                    already_decoded=True,
+                )
+
+            link, cache_state, resolve_ms, hop_ms = _run_with_request_db(request, db, _resolve_with_override)
+        else:
+            def _resolve_in_thread():
+                return resolve_for_redirect_in_fresh_session(
+                    db_engine,
+                    drive_key,
+                    clean_path,
+                    user_agent=ua,
+                    nocache=(int(nocache or 0) == 1),
+                    is_head=is_head,
+                    quality=eff_quality,
+                    already_decoded=True,
                 )
 
             link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
@@ -231,8 +273,6 @@ async def dl2_redirect_endpoint(
                     )
                     dl2_link_cache.evict_account_path(aid, clean_path)
 
-            refresh_bind = db.get_bind()
-
             def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
                 old_id = int(active_account["id"] or 0)
                 if old_id > 0:
@@ -245,6 +285,7 @@ async def dl2_redirect_endpoint(
                     nocache=True,
                     is_head=False,
                     quality=eff_quality,
+                    already_decoded=True,
                 )
                 active_account["id"] = int(refreshed.account_id or 0)
                 active_account["name"] = str(refreshed.account_name or "")
@@ -338,10 +379,11 @@ def post_dl2_reverse_proxy_reload() -> dict[str, Any]:
 
 
 @stats_router.post("/resolve", dependencies=[Depends(require_permissions(TASK_READ))])
-def post_dl2_resolve(
+async def post_dl2_resolve(
     payload: Dl2ResolveIn,
+    request: Request,
     include_account: int = Query(default=0, ge=0, le=1),
-    db: Session = Depends(get_db),
+    db: Session | None = Depends(_noop_db),
 ) -> dict[str, Any]:
     """v2.31.1: 标准直链解析 API（默认不暴露账号名，附带 expires_in / expires_at，绝不透出上游 Cookie）。"""
     drive_key = str(payload.drive or "").strip().lower()
@@ -349,17 +391,43 @@ def post_dl2_resolve(
         if not is_dl2_enabled():
             raise Dl2DisabledError()
         clean_path = normalize_dl2_path(payload.path)
-        link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
-            db,
-            drive_key,
-            clean_path,
-            user_agent=str(payload.user_agent or ""),
-            nocache=bool(payload.nocache),
-            is_head=False,
-        )
+        overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+        use_override_db = (db is not None) or (get_db in overrides)
+        if use_override_db:
+            def _resolve_and_opts(sdb: Session):
+                res = resolve_for_redirect(
+                    sdb,
+                    drive_key,
+                    clean_path,
+                    user_agent=str(payload.user_agent or ""),
+                    nocache=bool(payload.nocache),
+                    is_head=False,
+                    already_decoded=True,
+                )
+                opts = get_dl2_playback_options(sdb)
+                return res, opts
+
+            (link, cache_state, resolve_ms, hop_ms), playback_opts = _run_with_request_db(
+                request, db, _resolve_and_opts
+            )
+        else:
+            def _resolve_short():
+                res = resolve_for_redirect_in_fresh_session(
+                    db_engine,
+                    drive_key,
+                    clean_path,
+                    user_agent=str(payload.user_agent or ""),
+                    nocache=bool(payload.nocache),
+                    is_head=False,
+                    already_decoded=True,
+                )
+                with session_scope(auto_commit=False) as sdb:
+                    opts = get_dl2_playback_options(sdb)
+                return res, opts
+
+            (link, cache_state, resolve_ms, hop_ms), playback_opts = await asyncio.to_thread(_resolve_short)
         encoded_path = "/".join(quote(seg, safe="-._~") for seg in clean_path.split("/"))
         proxy_url = f"/dl2/{drive_key}/{encoded_path}"
-        playback_opts = get_dl2_playback_options(db)
         url_token = str(playback_opts.get("dl2_url_token") or "").strip()
         if url_token:
             proxy_url = f"{proxy_url}?token={quote(url_token, safe='')}"

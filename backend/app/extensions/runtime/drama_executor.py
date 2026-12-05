@@ -112,7 +112,16 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
     runweek_mode = str(extra.get("runweek_mode") or "manual").strip().lower()
     runweek = extra.get("runweek") or []
     enddate = _parse_enddate(task_data.get("enddate"))
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    # P2-2 (M-24): 追剧截止日期与星期判断统一采用东八区 Asia/Shanghai，避免 UTC 凌晨跨日误判
+    try:
+        from zoneinfo import ZoneInfo
+
+        sh_tz = ZoneInfo("Asia/Shanghai")
+    except Exception:
+        from datetime import timedelta
+
+        sh_tz = timezone(timedelta(hours=8))
+    now = datetime.now(sh_tz)
     _emit(f"执行时间: {now.strftime('%Y-%m-%d %H:%M:%S')}")
     if enddate and now.date() > enddate:
         _emit(f"跳过: 已超过截止日期 {enddate.isoformat()}")
@@ -887,6 +896,7 @@ class DramaTaskExecutor:
         subdir_pattern: re.Pattern[str] | None = None,
         dir_label: str | None = None,
         dir_node_id: str | None = None,
+        bypass_library_dedup: bool = False,
     ) -> None:
         if depth > 3:
             return
@@ -946,6 +956,7 @@ class DramaTaskExecutor:
                     subdir_pattern=subdir_pattern,
                     dir_label=f"📁{name}",
                     dir_node_id=child_node_id,
+                    bypass_library_dedup=bypass_library_dedup,
                 )
                 continue
             # 子目录内文件仍按 pattern 过滤（仅过滤，不重命名）
@@ -961,13 +972,14 @@ class DramaTaskExecutor:
             if not _has_file_extension(name):
                 self._line(f"跳过: 无扩展名文件 {name}")
                 continue
-            if self._is_history_transferred(origin_name=name, target_name=name):
-                self._line(f"跳过: 历史已转存 origin={name} target={name}")
-                continue
-            skip_ep, skip_ep_reason = self._check_library_episode_dedup(name, file_size=raw.get("size"))
-            if skip_ep:
-                self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
-                continue
+            if not bypass_library_dedup:
+                if self._is_history_transferred(origin_name=name, target_name=name):
+                    self._line(f"跳过: 历史已转存 origin={name} target={name}")
+                    continue
+                skip_ep, skip_ep_reason = self._check_library_episode_dedup(name, file_size=raw.get("size"))
+                if skip_ep:
+                    self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
+                    continue
             if self.partial_reason == "quota_exhausted":
                 label = str(name or "").strip()
                 if label and label not in self.missing_episodes:
@@ -1544,6 +1556,14 @@ class DramaTaskExecutor:
                 if not compiled_subdir.search(name):
                     continue
                 if mode == "delete_then_resave":
+                    # P2-2 (M-24): delete_then_resave 先验证分享子目录可读且非空后再删旧目录，
+                    # 并设置 bypass_library_dedup=True 防止旧缓存/历史记录拦截重存导致整季清零
+                    probe_share_items = self._fetch_share_items(
+                        pwd_id=str(pwd_id), stoken=str(stoken), pdir_fid=fid
+                    )
+                    if not probe_share_items:
+                        self._line(f"跳过重存: 分享子目录 {name} 为空或读取失败，已保留本地旧目录")
+                        continue
                     existing_dest_fid = dest_dir_map.get(name)
                     if existing_dest_fid:
                         self.adapter.delete([existing_dest_fid])
@@ -1563,6 +1583,7 @@ class DramaTaskExecutor:
                         subdir_pattern=compiled_subdir,
                         dir_label=f"📁{name}（重存）",
                         dir_node_id=f"dir-resave-{fid}",
+                        bypass_library_dedup=True,
                     )
                     continue
                 existing_dest_fid = dest_dir_map.get(name)

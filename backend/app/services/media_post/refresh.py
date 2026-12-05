@@ -96,7 +96,8 @@ def _parse_extra_config(target: ExternalMediaTarget) -> dict[str, Any]:
     try:
         parsed = json.loads(str(raw))
         return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/media_post/refresh.py:99: %s", _exc)
         return {}
 
 
@@ -301,15 +302,19 @@ def list_remote_libraries(target: ExternalMediaTarget) -> dict[str, Any]:
 
 
 def _emby_notify_paths(url: str, token: str, paths: Sequence[str], prefix: Any) -> tuple[bool, list[str]]:
+    from app.core.net_safety import validate_outbound_url
+
     mapped = [_apply_prefix(p, prefix) for p in paths if _norm_path(p)]
     if not mapped:
         return False, []
     try:
+        validate_outbound_url(url)
         resp = requests.post(
             f"{url.rstrip('/')}/emby/Library/Media/Updated",
             headers={"X-Emby-Token": token, "Content-Type": "application/json"},
             json={"Updates": [{"Path": p, "UpdateType": "Created"} for p in mapped]},
             timeout=15,
+            allow_redirects=False,
         )
         return resp.status_code in (200, 204), mapped
     except Exception as exc:
@@ -338,10 +343,14 @@ def _refresh_emby(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
     if not item_ids:
         if isinstance(plugin, Emby) and url and token:
             try:
+                from app.core.net_safety import validate_outbound_url
+
+                validate_outbound_url(url)
                 resp = requests.post(
                     f"{url.rstrip('/')}/emby/Library/Refresh",
                     headers={"X-Emby-Token": token},
                     timeout=15,
+                    allow_redirects=False,
                 )
                 ok_full = resp.status_code in (200, 204)
                 return {
@@ -433,8 +442,8 @@ def _refresh_fnv(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str] 
         if scanned_any and getattr(plugin, "remove_useless_wait", -1) >= 0:
             try:
                 plugin._remove_useless()
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.warning("handled exception at services/media_post/refresh.py:436: %s", _exc)
         return {
             "ok": scanned_any,
             "message": "刷新成功" if scanned_any else "刷新失败（飞牛影视 v2 接口返回异常）",

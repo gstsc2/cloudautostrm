@@ -218,15 +218,15 @@ def test_p3_reverse_proxy_rejects_oversized_body(monkeypatch):
 
 
 def test_p2_dl2_endpoint_offloads_resolve_via_to_thread_without_shadowing(monkeypatch):
-    """红队 P2 #3: 验证生产分支（无 get_db override）走 asyncio.to_thread + SessionLocal 闭包无 NameError。"""
+    """红队 P2 #3 + P1-2 (B-03): 验证生产分支（无 get_db override）走 asyncio.to_thread + 短 session_scope + fresh_session 无 NameError。"""
     from contextlib import contextmanager
     from app.api.routes import dl2 as dl2_route
     from app.services.dl2_redirect import DirectLink
 
-    called = {"in_thread": False}
+    called = {"in_thread": False, "fresh_resolve": False}
 
     @contextmanager
-    def _fake_session_local():
+    def _fake_session_scope(*, auto_commit=False):
         called["in_thread"] = True
         yield MagicMock()
 
@@ -238,13 +238,15 @@ def test_p2_dl2_endpoint_offloads_resolve_via_to_thread_without_shadowing(monkey
         mode="redirect",
         size=1024,
     )
-    monkeypatch.setattr(dl2_route, "SessionLocal", _fake_session_local)
+    monkeypatch.setattr(dl2_route, "session_scope", _fake_session_scope)
+    monkeypatch.setattr(dl2_route, "get_dl2_playback_options", lambda _db: {"token_state": "empty", "dl2_url_token": ""})
     monkeypatch.setattr(dl2_route, "is_dl2_enabled", lambda: True)
-    monkeypatch.setattr(
-        dl2_route,
-        "resolve_for_redirect",
-        lambda db, drive_key, clean_path, **kw: (fake_link, "hit", 1.0, 0.0),
-    )
+
+    def _fake_fresh_resolve(bind, drive_key, clean_path, **kw):
+        called["fresh_resolve"] = True
+        return (fake_link, "hit", 1.0, 0.0)
+
+    monkeypatch.setattr(dl2_route, "resolve_for_redirect_in_fresh_session", _fake_fresh_resolve)
     monkeypatch.setattr(dl2_route, "schedule_next_episode_prewarm", lambda **kw: None)
 
     fake_req = SimpleNamespace(
@@ -263,5 +265,6 @@ def test_p2_dl2_endpoint_offloads_resolve_via_to_thread_without_shadowing(monkey
         )
     )
     assert called["in_thread"] is True
+    assert called["fresh_resolve"] is True
     assert resp.status_code == 307
     assert resp.headers["location"] == "https://cdn.example/video.mkv"

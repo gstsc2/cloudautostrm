@@ -32,9 +32,10 @@ def test_plan_dir_is_idempotent():
 
 
 def test_plan_dir_skips_non_episode_files():
-    files = [_f("a", "花絮.mp4"), _f("b", "剧.S01E01.mkv"), _f("c", "剧.S01E02.mkv")]
+    files = [_f("a", "sample_clip.mp4"), _f("n", "readme.txt"), _f("b", "剧.S01E01.mkv"), _f("c", "剧.S01E02.mkv")]
     plan = {row["fid"]: row for row in _plan_dir(files)}
-    assert "a" not in plan  # 没有 SxxExx 的文件不参与
+    assert "a" not in plan  # 既无 SxxExx 又无综艺信号的普通文件不参与
+    assert "n" not in plan
     assert plan["b"]["new"] == "剧.S01E01.mkv"
     assert plan["c"]["new"] == "剧.S01E02.mkv"
 

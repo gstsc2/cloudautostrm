@@ -10,6 +10,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.models.tmdb_search_cache import TMDBSearchCache
+import logging
+logger = logging.getLogger(__name__)
 
 DEFAULT_SEARCH_TTL_HOURS = 24
 
@@ -57,7 +59,8 @@ def get_cached_search(
             return None
     try:
         parsed = json.loads(row.results_json or "[]")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/tmdb_search_cache.py:60: %s", _exc)
         return None
     if not isinstance(parsed, list):
         return None

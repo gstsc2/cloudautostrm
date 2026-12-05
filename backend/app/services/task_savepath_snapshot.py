@@ -13,6 +13,8 @@ from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
 from app.services.tmdb_cache import get_tmdb_detail_cached
+import logging
+logger = logging.getLogger(__name__)
 
 
 _VIDEO_EXTS = {
@@ -110,7 +112,8 @@ def _pick_size(payload: dict) -> int | None:
         return None
     try:
         return int(payload.get("size"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/task_savepath_snapshot.py:113: %s", _exc)
         return None
 
 
@@ -219,7 +222,8 @@ def resolve_saved_latest_progress(
             continue
         try:
             key = (int(season), int(episode))
-        except Exception:
+        except Exception as _exc:
+            logger.debug("handled exception at services/task_savepath_snapshot.py:222: %s", _exc)
             continue
         if key[0] <= 0 or key[1] <= 0:
             continue

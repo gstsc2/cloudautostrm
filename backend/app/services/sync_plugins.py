@@ -7,7 +7,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import bad_request, not_found
-from app.core.net_safety import merge_preserved_secrets, validate_local_organize_path, validate_outbound_url
+from app.core.net_safety import (
+    is_masked_secret_placeholder,
+    is_same_origin,
+    is_secret_key,
+    merge_preserved_secrets,
+    validate_local_organize_path,
+    validate_outbound_url,
+)
 from app.extensions.runtime.sync_plugin_loader import SyncPluginLoader, sync_sync_plugin_definitions
 from app.models.sync_plugin_definition import SyncPluginDefinition
 from app.services.custom_plugins import (
@@ -78,17 +85,53 @@ def update_sync_plugin(
             existing = json.loads(plugin.config.config_json) if plugin.config.config_json else {}
         except Exception:
             existing = {}
-        merged = merge_preserved_secrets(config, existing if isinstance(existing, dict) else {})
+        existing_dict = existing if isinstance(existing, dict) else {}
+        url_keys = ("url", "endpoint", "base_url", "host", "host_port", "webhook_url", "callback_url", "api_url", "server_url")
+
+        def _norm_url(kl_name: str, raw_val: str) -> str:
+            if not raw_val:
+                return ""
+            if raw_val.lower().startswith(("http://", "https://")):
+                return raw_val
+            if kl_name == "host_port":
+                return f"http://{raw_val}"
+            return ""
+
+        origin_changed = False
+        for key, val in config.items():
+            kl = str(key).lower()
+            if kl not in url_keys:
+                continue
+            new_u = _norm_url(kl, str(val or "").strip())
+            old_u = _norm_url(kl, str(existing_dict.get(key) or "").strip())
+            if new_u and old_u and not is_same_origin(new_u, old_u):
+                origin_changed = True
+                break
+        if origin_changed:
+            for sk, sv in existing_dict.items():
+                if not is_secret_key(str(sk)) or not str(sv or "").strip():
+                    continue
+                in_val = config.get(sk)
+                in_str = "" if in_val is None else str(in_val).strip()
+                if sk not in config or not in_str or is_masked_secret_placeholder(in_str) or "****" in in_str:
+                    raise bad_request(
+                        "SYNC_PLUGIN_CONFIG_URL_INVALID",
+                        "更换同步插件目标地址时必须重新填写认证凭据（安全策略禁止将已保存密钥发往其他主机）",
+                    )
+
+        merged = merge_preserved_secrets(config, existing_dict)
         for key, val in merged.items():
             kl = str(key).lower()
             sval = str(val or "").strip()
             if not sval:
                 continue
-            if kl in ("url", "endpoint", "base_url", "host", "webhook_url", "callback_url", "api_url", "server_url") and (sval.startswith("http://") or sval.startswith("https://")):
-                try:
-                    validate_outbound_url(sval)
-                except ValueError as exc:
-                    raise bad_request("SYNC_PLUGIN_CONFIG_URL_INVALID", f"同步插件参数 {key} 不合法：{exc}") from exc
+            if kl in url_keys:
+                norm_u = _norm_url(kl, sval)
+                if norm_u:
+                    try:
+                        validate_outbound_url(norm_u)
+                    except ValueError as exc:
+                        raise bad_request("SYNC_PLUGIN_CONFIG_URL_INVALID", f"同步插件参数 {key} 不合法：{exc}") from exc
             if kl in ("strm_save_dir", "save_dir", "output_dir") and sval.startswith("/"):
                 try:
                     validate_local_organize_path(sval, field_name=key)

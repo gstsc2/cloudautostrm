@@ -23,7 +23,7 @@ from typing import Any
 import requests
 from sqlalchemy.orm import Session
 
-from app.core.net_safety import validate_outbound_url
+from app.core.net_safety import is_same_origin, validate_outbound_url
 from app.core.settings import settings
 from app.services.system_config_store import read_config_raw, write_config_raw
 
@@ -507,8 +507,16 @@ def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | No
         raw["enabled"] = bool(payload["enabled"])
     if "provider_preset" in payload and payload["provider_preset"] is not None:
         raw["provider_preset"] = str(payload["provider_preset"]).strip() or DEFAULT_PROVIDER_PRESET
+    old_base_url = str(raw.get("base_url") or "").strip()
+    old_api_key = str(raw.get("api_key") or "").strip()
     if "base_url" in payload and payload["base_url"] is not None:
-        raw["base_url"] = validate_base_url(str(payload["base_url"]))
+        new_base_url = validate_base_url(str(payload["base_url"]))
+        if new_base_url and old_base_url and old_api_key and not is_same_origin(new_base_url, old_base_url):
+            if not payload.get("clear_api_key"):
+                raw_in_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
+                if "api_key" not in payload or not raw_in_key or _is_masked_placeholder(raw_in_key):
+                    raise ValueError("更换 AI 接口地址时必须重新填写 API Key（安全策略禁止将已保存密钥发往其他主机）")
+        raw["base_url"] = new_base_url
     if "model" in payload and payload["model"] is not None:
         new_model = str(payload["model"]).strip() or DEFAULT_MODEL
         if new_model != str(raw.get("model") or "").strip():

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
+import { computed, watch, reactive, ref, onMounted, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, ChevronRight, ChevronDown, Loader2, Sparkles } from 'lucide-vue-next'
@@ -111,9 +111,17 @@ async function loadDirPickerPath(path: string, refresh = false) {
     dirPicker.items = (res.items || []).filter((it) => it.is_dir)
     dirPicker.fromCache = Boolean(res.from_cache)
   } catch (e: any) {
-    if (path && path !== '/') {
+    const httpStatus = Number(e?.response?.status || 0)
+    const errCode = String(e?.response?.data?.code || '')
+    const isNotFound = httpStatus === 404 || /NOT_FOUND|DIR_NOT_FOUND|PATH_NOT_FOUND/i.test(errCode)
+    if (isNotFound && path && path !== '/') {
       try {
-        const rootRes = await browseStorageDir({ source_key: dirPicker.sourceKey, path: '/', refresh: false })
+        const rootRes = await browseStorageDir({
+          source_key: dirPicker.sourceKey,
+          path: '/',
+          refresh: false,
+          intent: 'dir_picker',
+        })
         dirPicker.currentPath = rootRes.path || '/'
         dirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
         dirPicker.fromCache = Boolean(rootRes.from_cache)
@@ -551,7 +559,13 @@ async function startInlineQr() {
 onBeforeUnmount(stopInlineQrPoll)
 
 // 路径类配置字段：label 旁展示「路径说明」文档跳转
-const PATH_FIELD_KEYS = new Set(['lsdir_cache_path', 'strm_scan_path', 'static_lsdir_cache_path', '302_path'])
+const PATH_FIELD_KEYS = new Set([
+  'lsdir_cache_path',
+  'strm_scan_path',
+  'static_lsdir_cache_path',
+  'strm_output_subdir',
+  '302_path',
+])
 const MULTI_ROOT_PATH_KEYS = new Set(['lsdir_cache_path', 'strm_scan_path'])
 function isPathField(key: string): boolean {
   return PATH_FIELD_KEYS.has(String(key || '').trim())
@@ -584,10 +598,48 @@ function parseMultiRootForSubmit(val: unknown): string[] | string {
 }
 
 const advancedPathsOpen = ref(false)
+const advancedOptionsOpen = ref(false)
+const dirtyConfirmOpen = ref(false)
+const initialFormSnapshot = ref('')
+
+function buildFormSnapshot(): string {
+  return JSON.stringify({
+    name: state.name,
+    drive_type: state.drive_type,
+    configData: state.configData,
+    enabled: state.enabled,
+    is_default: state.is_default,
+    priority: Number(state.priority) || 100,
+    dl2_weight: Number(state.dl2_weight) || 100,
+    default_transfer_dir: state.default_transfer_dir,
+    default_library_root: state.default_library_root,
+    capacity_warning_threshold: Number(state.capacity_warning_threshold) || 85,
+  })
+}
+
+const isDirty = computed(() => {
+  if (!props.open) return false
+  if (!isEditing.value && state.step === 'pick') return false
+  return Boolean(initialFormSnapshot.value) && buildFormSnapshot() !== initialFormSnapshot.value
+})
+
+const hasCustomAdvancedOptions = computed(
+  () =>
+    Number(state.priority) !== 100 ||
+    Number(state.dl2_weight) !== 100 ||
+    Number(state.capacity_warning_threshold) !== 85 ||
+    state.enabled === false ||
+    state.is_default === true,
+)
+
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) advancedPathsOpen.value = false
+    if (isOpen) {
+      advancedPathsOpen.value = false
+      advancedOptionsOpen.value = false
+      dirtyConfirmOpen.value = false
+    }
   },
 )
 
@@ -608,7 +660,8 @@ const hasCustomAdvancedPaths = computed(() =>
   Boolean(
     normalizeDisplayPath(state.configData.lsdir_cache_path) ||
       normalizeDisplayPath(state.configData.static_lsdir_cache_path) ||
-      normalizeDisplayPath(state.configData.strm_scan_path),
+      normalizeDisplayPath(state.configData.strm_scan_path) ||
+      String(state.configData.strm_output_subdir || '').trim(),
   ),
 )
 
@@ -616,6 +669,10 @@ const effectivePathSummary = computed(() => {
   const explicitDynamic = normalizeDisplayPath(state.configData.lsdir_cache_path)
   const explicitStatic = normalizeDisplayPath(state.configData.static_lsdir_cache_path)
   const explicitStrm = normalizeDisplayPath(state.configData.strm_scan_path)
+  const outputSubdir = String(state.configData.strm_output_subdir || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
   const defaultTransfer = state.default_transfer_dir.trim()
   const defaultLibrary = state.default_library_root.trim()
 
@@ -646,9 +703,27 @@ const effectivePathSummary = computed(() => {
     staticAuto,
     strmVal,
     strmAuto,
-    hasAny: Boolean(dynamicVal || staticVal || strmVal),
+    outputSubdir,
+    hasAny: Boolean(dynamicVal || staticVal || strmVal || outputSubdir),
   }
 })
+
+const suggestedOutputSubdir = computed(() => {
+  const rawFirst = (effectivePathSummary.value.strmVal || '').split('、')[0]?.trim() || ''
+  if (!rawFirst || rawFirst === '/') return ''
+  const parts = rawFirst.replace(/\\/g, '/').split('/').filter(Boolean)
+  return parts[parts.length - 1] || ''
+})
+
+function fillOutputSubdirFromScanPath() {
+  const seg = suggestedOutputSubdir.value
+  if (!seg) {
+    toast.info('请先填写「默认媒体库根目录」或「STRM 扫描路径」（非根目录 /）')
+    return
+  }
+  state.configData.strm_output_subdir = seg
+  toast.success(`已填入本地 STRM 输出子目录：${seg}`)
+}
 
 function applyDefaultDirsToAdvancedPaths() {
   const transfer = state.default_transfer_dir.trim()
@@ -669,6 +744,7 @@ function clearAdvancedPathsToAuto() {
   state.configData.lsdir_cache_path = ''
   state.configData.static_lsdir_cache_path = ''
   state.configData.strm_scan_path = ''
+  state.configData.strm_output_subdir = ''
   toast.success('已清空自定义路径，恢复由上方默认业务目录自动推导')
 }
 
@@ -758,6 +834,7 @@ function syncState() {
     state.default_transfer_dir = String(loadedConfig.default_transfer_dir || '').trim()
     state.default_library_root = String(loadedConfig.default_library_root || '').trim()
     state.capacity_warning_threshold = props.editAccount.capacity_warning_threshold || 85
+    initialFormSnapshot.value = buildFormSnapshot()
     return
   }
   state.step = 'pick'
@@ -771,6 +848,7 @@ function syncState() {
   state.default_transfer_dir = ''
   state.default_library_root = ''
   state.capacity_warning_threshold = 85
+  initialFormSnapshot.value = buildFormSnapshot()
 }
 
 watch(
@@ -810,6 +888,7 @@ watch(
     resetInlineSms()
     const target = props.driveTypes.find((item) => item.code === value)
     state.configData = cloneConfig(target?.default_config || {})
+    initialFormSnapshot.value = buildFormSnapshot()
   },
 )
 
@@ -842,12 +921,43 @@ function hasFilledLoginCredentials(config: Record<string, any>): boolean {
   return false
 }
 
-function handleClose() {
+function forceClose() {
+  dirtyConfirmOpen.value = false
   resetRevealedSecretFields()
   resetInlineQr()
   resetInlineSms()
   emit('close')
 }
+
+function handleClose() {
+  if (props.submitting) return
+  if (isDirty.value) {
+    dirtyConfirmOpen.value = true
+    return
+  }
+  forceClose()
+}
+
+function handleKeydown(ev: KeyboardEvent) {
+  if (!props.open || ev.key !== 'Escape') return
+  if (dirPicker.open) {
+    dirPicker.open = false
+    return
+  }
+  if (dirtyConfirmOpen.value) {
+    dirtyConfirmOpen.value = false
+    return
+  }
+  handleClose()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown)
+})
 
 function handleSubmit() {
   const prio = Math.max(1, Math.min(999, Math.round(Number(state.priority) || 100)))
@@ -1007,68 +1117,99 @@ function handleSubmit() {
               </div>
             </div>
 
-            <!-- 状态、优先级与预警 -->
-            <div class="space-y-4">
-              <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">状态、优先级与预警</h4>
+            <!-- Batch UX-3: 进阶选项（优先级 · 302 权重 · 容量预警 · 启用状态，默认折叠） -->
+            <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
+                @click="advancedOptionsOpen = !advancedOptionsOpen"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <ChevronDown v-if="advancedOptionsOpen" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                  <ChevronRight v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                      <span>进阶选项（优先级 · 播放权重 · 容量预警 · 状态开关）</span>
+                      <span
+                        v-if="hasCustomAdvancedOptions"
+                        class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                      >
+                        已自定义
+                      </span>
+                      <span
+                        v-else
+                        class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      >
+                        默认推荐
+                      </span>
+                    </div>
+                    <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                      同网盘多账号负载均衡、故障备胎或调整容量预警线时再展开设置。
+                    </p>
+                  </div>
+                </div>
+              </button>
 
-              <div class="grid gap-4 sm:grid-cols-3">
-                <div class="space-y-2">
-                  <label class="text-sm text-[hsl(var(--muted-foreground))]">选号优先级 (1–999，越小越优先)</label>
-                  <Input
-                    v-model="state.priority"
-                    type="number"
-                    min="1"
-                    max="999"
-                    placeholder="100"
-                  />
-                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    转存选号与主备顺序中，数字越小越优先。
-                  </p>
+              <div v-if="advancedOptionsOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
+                <div class="grid gap-4 sm:grid-cols-3">
+                  <div class="space-y-2">
+                    <label class="text-sm text-[hsl(var(--muted-foreground))]">选号优先级 (1–999，越小越优先)</label>
+                    <Input
+                      v-model="state.priority"
+                      type="number"
+                      min="1"
+                      max="999"
+                      placeholder="100"
+                    />
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      转存选号与主备顺序中，数字越小越优先。
+                    </p>
+                  </div>
+
+                  <div class="space-y-2">
+                    <label class="text-sm text-[hsl(var(--muted-foreground))]">302 播放权重 (0–100)</label>
+                    <Input
+                      v-model="state.dl2_weight"
+                      type="number"
+                      min="0"
+                      max="100"
+                      placeholder="100"
+                    />
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      加权轮询/智能选路分流占比；填 0 表示仅作故障备胎。
+                    </p>
+                  </div>
+
+                  <div class="space-y-2">
+                    <label class="text-sm text-[hsl(var(--muted-foreground))]">容量预警阈值 (%)</label>
+                    <Input
+                      v-model="state.capacity_warning_threshold"
+                      type="number"
+                      min="1"
+                      max="100"
+                      placeholder="85"
+                    />
+                  </div>
                 </div>
 
-                <div class="space-y-2">
-                  <label class="text-sm text-[hsl(var(--muted-foreground))]">302 播放权重 (0–100)</label>
-                  <Input
-                    v-model="state.dl2_weight"
-                    type="number"
-                    min="0"
-                    max="100"
-                    placeholder="100"
-                  />
-                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    加权轮询/智能选路分流占比；填 0 表示仅作故障备胎。
-                  </p>
+                <div class="flex flex-wrap gap-4">
+                  <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      v-model="state.enabled"
+                      class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                    />
+                    启用账号
+                  </label>
+                  <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      v-model="state.is_default"
+                      class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                    />
+                    设为同网盘默认
+                  </label>
                 </div>
-
-                <div class="space-y-2">
-                  <label class="text-sm text-[hsl(var(--muted-foreground))]">容量预警阈值 (%)</label>
-                  <Input
-                    v-model="state.capacity_warning_threshold"
-                    type="number"
-                    min="1"
-                    max="100"
-                    placeholder="85"
-                  />
-                </div>
-              </div>
-
-              <div class="flex flex-wrap gap-4">
-                <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    v-model="state.enabled"
-                    class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
-                  />
-                  启用账号
-                </label>
-                <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    v-model="state.is_default"
-                    class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
-                  />
-                  设为同网盘默认
-                </label>
               </div>
             </div>
 
@@ -1151,6 +1292,10 @@ function handleSubmit() {
                 <span>
                   STRM 扫描
                   <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.strmVal || '未设' }}</code>
+                </span>
+                <span v-if="effectivePathSummary.outputSubdir">
+                  本地输出子目录
+                  <code class="rounded bg-sky-500/15 px-1 py-0.5 text-sky-700 dark:text-sky-300">/{{ effectivePathSummary.outputSubdir }}/</code>
                 </span>
               </div>
             </div>
@@ -1519,8 +1664,9 @@ function handleSubmit() {
                     </div>
                     <div>• <b class="text-[hsl(var(--foreground))]">缓存路径（动态）</b>：定时扫盘的云盘变动目录（如 <code>/转存目录</code>），留空自动沿用上方「默认转存目录」；不要把几十 T 大库放这里。</div>
                     <div>• <b class="text-[hsl(var(--foreground))]">静态缓存路径</b>：已整理归档的云盘大库（如 <code>/媒体库</code>），仅首扫一次并支持断点续扫，留空自动沿用上方「默认媒体库根目录」。</div>
-                    <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：需要扫描生成 <code>.strm</code> 的云盘目录（如 <code>/媒体库</code>）；留空按「默认媒体库根目录 → 静态缓存路径 → 动态缓存路径」自动推导。</div>
-                    <div>• <b class="text-[hsl(var(--foreground))]">本地落地路径说明</b>：生成的 <code>.strm</code> 默认写入 NAS 容器 <code>/strm</code>（在「设置 → 播放与 302」的 <code>StrmRootDir</code> 修改，无需在此填写）。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：需要扫描生成 <code>.strm</code> 的云盘目录（如 <code>/媒体库</code> 或 <code>/video</code>）；留空按「默认媒体库根目录 → 静态缓存路径 → 动态缓存路径」自动推导。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">STRM 输出子目录（可选）</b>：仅影响本地 NAS 落盘位置（相对 <code>StrmRootDir</code>，如填 <code>video</code> 或 <code>123/video</code>）；当云盘只扫 <code>/video</code> 又不想让内容直接平铺到 <code>/strm</code> 根目录时填写，不影响网盘直链路径。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">本地根目录说明</b>：生成的 <code>.strm</code> 默认写入 NAS 容器 <code>/strm</code>（在「设置 → 播放与 302」的 <code>StrmRootDir</code> 修改）。</div>
                   </div>
 
                   <div v-for="field in advancedPathDriveFields" :key="field.key" class="space-y-1.5">
@@ -1552,6 +1698,22 @@ function handleSubmit() {
                       :placeholder="field.placeholder || '留空自动沿用上方默认媒体库根目录'"
                       class="h-9 text-xs font-mono"
                     />
+                    <div
+                      v-if="field.key === 'strm_output_subdir' && suggestedOutputSubdir"
+                      class="flex flex-wrap items-center gap-2 pt-0.5"
+                    >
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300 cursor-pointer"
+                        @click="fillOutputSubdirFromScanPath"
+                      >
+                        <Sparkles class="h-3 w-3" />
+                        一键复用扫描目录名：{{ suggestedOutputSubdir }}
+                      </button>
+                      <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        落盘示例：<code class="rounded bg-[hsl(var(--muted))] px-1">/strm/{{ state.configData.strm_output_subdir || suggestedOutputSubdir }}/电影/...</code>
+                      </span>
+                    </div>
                     <p v-if="field.description" class="text-[11px] text-[hsl(var(--muted-foreground))]">
                       {{ field.description }}
                     </p>
@@ -1627,8 +1789,16 @@ function handleSubmit() {
         </div>
 
         <div class="flex-1 overflow-y-auto px-4 py-3 space-y-1.5">
-          <div v-if="dirPicker.error" class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-            {{ dirPicker.error }}
+          <div v-if="dirPicker.error" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <span>{{ dirPicker.error }}</span>
+            <button
+              v-if="/登录|过期|失效|存储源|启用/.test(dirPicker.error)"
+              type="button"
+              class="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold hover:bg-amber-500/25 cursor-pointer"
+              @click="dirPicker.open = false"
+            >
+              返回重新扫码/填凭据
+            </button>
           </div>
           <div v-if="dirPicker.loading" class="flex items-center justify-center py-8 text-xs text-[hsl(var(--muted-foreground))]">
             <Loader2 class="mr-2 h-4 w-4 animate-spin" />
@@ -1660,6 +1830,26 @@ function handleSubmit() {
               使用当前目录
             </Button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Batch UX-5: 表单脏态防误关确认框（居中毛玻璃弹窗） -->
+    <div
+      v-if="dirtyConfirmOpen"
+      class="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+      @click.self="dirtyConfirmOpen = false"
+    >
+      <div class="modal-surface w-full max-w-sm rounded-[24px] sm:rounded-[28px] p-5 space-y-4">
+        <div>
+          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">放弃未保存的改动？</h4>
+          <p class="mt-1.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            当前网盘账号配置有未保存的修改，直接关闭将丢失本次填写内容。
+          </p>
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="outline" @click="dirtyConfirmOpen = false">继续编辑</Button>
+          <Button type="button" size="sm" variant="destructive" @click="forceClose">放弃并关闭</Button>
         </div>
       </div>
     </div>

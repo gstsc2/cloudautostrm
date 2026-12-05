@@ -124,6 +124,7 @@ def reset_webdav_runtime_state() -> None:
     """测试辅助：清空内存鉴权缓存、限流窗口与访问统计。"""
     with _LOCK:
         _AUTH_FAILURES.clear()
+        _AUTH_USER_FAILURES.clear()
         _AUTH_VERIFIED_CACHE.clear()
         _ACCESS_TELEMETRY.clear()
 
@@ -350,43 +351,67 @@ def _prune_auth_verified_cache_locked(now: float) -> None:
         _AUTH_VERIFIED_CACHE.pop(oldest_key, None)
 
 
+_AUTH_USER_FAILURES: dict[str, deque[float]] = {}
+
+
+def _prune_auth_map_locked(store: dict[str, deque[float]], now: float) -> None:
+    stale_keys = [k for k, q in store.items() if (not q) or (now - q[-1]) > 60.0]
+    for k in stale_keys:
+        store.pop(k, None)
+    while len(store) > _AUTH_FAILURES_MAXSIZE:
+        oldest_key = next(iter(store))
+        store.pop(oldest_key, None)
+
+
 def _prune_auth_failures_locked(now: float) -> None:
-    stale_ips = [ip for ip, q in _AUTH_FAILURES.items() if (not q) or (now - q[-1]) > 60.0]
-    for ip in stale_ips:
-        _AUTH_FAILURES.pop(ip, None)
-    while len(_AUTH_FAILURES) > _AUTH_FAILURES_MAXSIZE:
-        oldest_ip = next(iter(_AUTH_FAILURES))
-        _AUTH_FAILURES.pop(oldest_ip, None)
+    _prune_auth_map_locked(_AUTH_FAILURES, now)
+    _prune_auth_map_locked(_AUTH_USER_FAILURES, now)
 
 
-def _is_ip_rate_limited(client_ip: str, limit: int) -> bool:
+def _is_bucket_rate_limited(store: dict[str, deque[float]], key: str, limit: int) -> bool:
     now = time.monotonic()
     with _LOCK:
-        q = _AUTH_FAILURES.get(client_ip)
+        q = store.get(key)
         if not q:
-            if client_ip in _AUTH_FAILURES:
-                _AUTH_FAILURES.pop(client_ip, None)
+            if key in store:
+                store.pop(key, None)
             return False
         while q and (now - q[0]) > 60.0:
             q.popleft()
         if not q:
-            _AUTH_FAILURES.pop(client_ip, None)
+            store.pop(key, None)
             return False
         return len(q) >= max(3, int(limit or 12))
 
 
-def _record_auth_failure(client_ip: str) -> None:
+def _record_bucket_failure(store: dict[str, deque[float]], key: str) -> None:
     now = time.monotonic()
     with _LOCK:
-        q = _AUTH_FAILURES.get(client_ip)
+        q = store.get(key)
         if q is None:
             q = deque()
-            _AUTH_FAILURES[client_ip] = q
+            store[key] = q
         while q and (now - q[0]) > 60.0:
             q.popleft()
         q.append(now)
-        if len(_AUTH_FAILURES) > _AUTH_FAILURES_MAXSIZE:
-            _prune_auth_failures_locked(now)
+        if len(store) > _AUTH_FAILURES_MAXSIZE:
+            _prune_auth_map_locked(store, now)
+
+
+def _is_ip_rate_limited(client_ip: str, limit: int) -> bool:
+    return _is_bucket_rate_limited(_AUTH_FAILURES, client_ip, limit)
+
+
+def _is_user_rate_limited(username_norm: str, limit: int) -> bool:
+    if not username_norm:
+        return False
+    return _is_bucket_rate_limited(_AUTH_USER_FAILURES, username_norm, limit)
+
+
+def _record_auth_failure(client_ip: str, *, username_norm: str | None = None) -> None:
+    _record_bucket_failure(_AUTH_FAILURES, client_ip)
+    if username_norm:
+        _record_bucket_failure(_AUTH_USER_FAILURES, username_norm)
 
 
 def _record_access_telemetry(account_id: str, client_ip: str, user_agent: str) -> None:
@@ -429,12 +454,14 @@ def authenticate_webdav_basic(
         return None, "invalid_credentials"
 
     uname_norm = uname.strip().lower()
+    if _is_user_rate_limited(uname_norm, cfg.max_auth_failures_per_minute):
+        return None, "rate_limited"
     target = next((acc for acc in cfg.accounts if acc.username.lower() == uname_norm), None)
     if target is None:
-        _record_auth_failure(ip_key)
+        _record_auth_failure(ip_key, username_norm=uname_norm)
         return None, "invalid_credentials"
     if not bool(target.enabled):
-        _record_auth_failure(ip_key)
+        _record_auth_failure(ip_key, username_norm=uname_norm)
         return None, "account_disabled"
 
     pwd_digest = hashlib.sha256(f"{target.id}:{pwd}".encode("utf-8")).hexdigest()
@@ -451,13 +478,15 @@ def authenticate_webdav_basic(
 
     if not verified:
         if not verify_password(pwd, target.password_hash):
-            _record_auth_failure(ip_key)
+            _record_auth_failure(ip_key, username_norm=uname_norm)
             return None, "invalid_credentials"
         with _LOCK:
             _AUTH_VERIFIED_CACHE.pop(cache_key, None)
             _AUTH_VERIFIED_CACHE[cache_key] = (now + _AUTH_CACHE_TTL_SECONDS, target.password_hash)
             if len(_AUTH_VERIFIED_CACHE) > _AUTH_VERIFIED_CACHE_MAXSIZE:
                 _prune_auth_verified_cache_locked(now)
+    with _LOCK:
+        _AUTH_USER_FAILURES.pop(uname_norm, None)
 
     _record_access_telemetry(target.id, ip_key, user_agent)
     eff_proxy = (

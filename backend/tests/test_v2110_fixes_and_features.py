@@ -32,13 +32,10 @@ from app.db.base import Base
 from app.db.session import with_db_retry
 from app.models.drive_account import DriveAccount
 from app.models.operation_log import OperationLog
-from app.models.workflow import Workflow, WorkflowRun, WorkflowRunStep
-from app.models.workflow_lock import WorkflowTaskLock
 from app.services import operation_logs, task_heartbeat, tmdb_settings
 from app.services.dl302_strm import _delete_managed_file
 from app.services.library_repair.service import _resolve_preview_scope
 from app.services.monitor_organize import applier
-from app.services.workflows import engine as wf_engine
 from app.thirdparty.tmdb_client import TMDBClient
 
 
@@ -75,74 +72,6 @@ def test_r2_74_with_db_retry_rolls_back_and_retries():
         assert seen_holders[0]["action"] == "submit"
         assert seen_holders[0]["rid"] == "rid123"
     assert task_heartbeat.snapshot_writer_holder() is None
-
-
-def test_r2_69_workflow_lock_error_finalizes_failed_and_recovers_zombie(monkeypatch):
-    Session = _make_memory_db()
-    task_heartbeat.clear_all_heartbeats()
-
-    def _locking_handler(step_db, cfg, ctx):
-        raise OperationalError("INSERT INTO monitor_organize_runs", {}, sqlite3.OperationalError("database is locked"))
-
-    monkeypatch.setitem(wf_engine.MODULE_HANDLERS, "test_lock_step", _locking_handler)
-
-    with Session() as db:
-        wf = Workflow(
-            uid=uuid.uuid4().hex,
-            name="R2-69 Lock Test",
-            enabled=True,
-            trigger_type="manual",
-            on_failure="stop",
-            steps_json='[{"module":"test_lock_step","enabled":true,"config":{}}]',
-        )
-        db.add(wf)
-        db.commit()
-        db.refresh(wf)
-
-        run = wf_engine.run_workflow(db, wf, trigger_source="cron")
-        assert run.status == "failed"
-        assert run.finished_at is not None
-
-        db.expire_all()
-        wf_reloaded = db.get(Workflow, wf.id)
-        assert wf_reloaded is not None
-        assert wf_reloaded.last_status == "failed"
-        assert wf_reloaded.last_run_at is not None
-        steps = list(db.scalars(select(WorkflowRunStep).where(WorkflowRunStep.run_id == run.id)).all())
-        assert len(steps) == 1
-        assert steps[0].status == "failed"
-        assert "数据库繁忙" in (steps[0].message or "")
-
-        # 构造僵尸 run（超过 600s 仍 running）并验证 is_workflow_running 自动回收放行
-        old_start = datetime.now(timezone.utc) - timedelta(seconds=900)
-        zombie_run = WorkflowRun(
-            run_uid=uuid.uuid4().hex,
-            workflow_id=wf.id,
-            trigger_source="cron",
-            status="running",
-            started_at=old_start,
-            finished_at=None,
-        )
-        db.add(zombie_run)
-        db.add(
-            WorkflowTaskLock(
-                workflow_id=wf.id,
-                run_id=999,
-                owner="dead-worker",
-                stop_requested=False,
-                locked_at_epoch=1.0,
-                expires_at_epoch=9_999_999_999.0,
-            )
-        )
-        db.commit()
-
-        assert wf_engine.is_workflow_running(wf.id, db=db, max_run_seconds=600.0) is False
-        db.expire_all()
-        zr = db.get(WorkflowRun, zombie_run.id)
-        assert zr is not None
-        assert zr.status == "stopped"
-        assert zr.finished_at is not None
-        assert "zombie" in (zr.summary or "")
 
 
 def test_r2_77_tmdb_log_masking_and_live_probe(monkeypatch):

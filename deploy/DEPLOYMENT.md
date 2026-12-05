@@ -1,13 +1,28 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.45.6 PB 级连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片断点/游标分批防 OOM + 极简液态玻璃 AI 胶囊版（短会话释放 + DB/网盘异常隔离 + 防重试风暴 + 10 消费方缓存闭环 + 容器 Python 3.13 自检清零，吞错基线降至 `49/54`）**（Alembic Schema Head：`20260914_strm_scrape_source_fid`，OpenAPI 449 路由，吞错基线 `49/54`，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.45.8（含全局深度审计 Batch P0 + P1 + P2 + P2-R1~R3 全量闭环加固与 Batch UX 新手易用性 6 项打磨，Alembic Schema Head：`20260914_strm_scrape_source_fid`，OpenAPI 454 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，全量隔离 `pytest` 0 错误 0 失败，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.45.6 / v2.45.5 / v2.45.4 / v2.45.3 / v2.45.2 / v2.45.1 / v2.45.0 / v2.44.3 / v2.44.2 / v2.44.1 / v2.44.0 / v2.43.4 / v2.43.3 / v2.43.2 / v2.43.1 / v2.43.0 / v2.42.1 / v2.42.0 / v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.45.8 / v2.45.7 / v2.45.6 / v2.45.5 / v2.45.4 / v2.45.3 / v2.45.2 / v2.45.1 / v2.45.0 / v2.44.3 / v2.44.2 / v2.44.1 / v2.44.0 / v2.43.4 / v2.43.3 / v2.43.2 / v2.43.1 / v2.43.0 / v2.42.1 / v2.42.0 / v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+
+- **v2.45.8-audit 全局代码与安全深度审计 Batch P0 + P1 + P2（含 P2-R1~R3 微收口）+ Batch UX 6 项打磨（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 454 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，全量隔离 `pytest` 全绿）**：
+  - **Batch P0（安全/防误删/SSRF）**：加固 `dl2_url_token` 鉴权、AI 高危强制 Web 审批、声明式导入白名单与嵌套密钥跨源防继承（含 `webdav_server_config.allowed_roots` 相对目录豁免）、`Path.resolve()` + `is_path_within()` 路径边界、百度路径型 `fid` 防误删与 DNS SSRF（云元数据/回环/`::ffff:`）防护；
+  - **Batch P1（MySQL/并发/适配器）**：MySQL 8.0 `READ COMMITTED` + 读写超时 + Token 锁原子 CAS + 反射原样迁移；拆除 `/dl2/` 与 `/dav/` 嵌套连接池签出；补齐 `cache_freshness_coordinator`、PB 级 `visited_shards` 保序与分片 sha256 校验、5 处写锁闭环与十大网盘适配器（天翼/百度/123/115/夸克/移动 139/光鸭）可靠性加固；
+  - **Batch P2 + P2-R1~R3（核心业务/前端/Nginx/Compose/全量测试与复审微收口）**：补齐 `/dl2/`、`/dav/`、流式续签与 `native_cas` 全链路防双重/三重 `unquote()`、流式代理/反代/WebDAV/STRM 缓存（含 `invalidate_strm_prefix_audit_cache` 加锁）与 O(1) 单文件预览、`123pan`/`aliyun` CAS 源/目标能力矩阵、`native_cas`/`cas_automation` 与追剧/整理/回滚/软删局部清缓存/观测无伪绿与 5,000 行主键游标及 `library_health` `_escape_sql_like`；修复前端 8 处路由/并发/轮询缺陷；Nginx 封堵 `/api/{dl302,notifications}/internal/` 并恢复 `python_backend` `keepalive 32`；Compose 端口统一对齐 `8097`、默认 `DRIVE_CREDENTIALS_ENCRYPT_ALL=1`；清理残留 `backend/Users/`、14 个遗留工作流测试与 `Dockerfile` 过时描述并恢复全量隔离 `pytest` 全绿；
+  - **Batch UX（前端丝滑度与新手易用性 6 项打磨，纯前端零新依赖）**：`SettingsPage` 8 子区块按需懒加载、`HomePage` 可折叠「4 步开播引导卡」、网盘「进阶选项」折叠与 302/CAS/反代白话副标 + `SetupPage` 一键复制查日志命令、`OrganizeTasksSection` 3 张一键场景预设卡 + 实时样例目录树预览与恢复默认、3 大高频表单脏态防误关确认与报错一键修复跳转、`DocsPage` 补齐「3 分钟开播指南」与「5 大常见排障速查」、悬浮 AI 状态点绑定真实可用态及 `HeaderShortcutsPopover` 沙盒弹窗对齐 `.modal-surface`。
+
+- **v2.45.8 后端三大核心引擎纯拆薄模块化重构 + 账号级 STRM 输出子目录版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 454 路由，吞错基线 `0/0`，5 项架构门禁全 `0`）**：
+  - 拆薄 `dl302_strm.py`（4,266 → 2,391 行 + `dl302_strm_parts/{audit,preview,jobs}.py`）、`dl2_redirect.py`（2,826 → 1,194 行 + `dl2_redirect_parts/{primitives,router,prewarm}.py`）与 `library_repair/service.py`（2,690 → 1,440 行 + `library_repair/{jobs_store,helpers,rollback}.py`），原入口完整保留 façade 聚合导出与动态回调，100% 兼容外部调用与测试 monkeypatch；
+  - 新增账号级可选「STRM 输出子目录（`strm_output_subdir`）」（10 盘全支持、零迁移、严格防路径穿越）：仅扫 `/video` 等子目录时可自定义本地输出子目录（如 `video` 或 `123/video`），全布局支持且不改变直链 URL，同步对齐 NFO 落盘路径与前端「一键复用扫描目录名」。
+
+- **v2.45.7 静态大库父目录 mtime 低频轻探针 + PB 级后台全量前缀审计 + 静默吞错清零 `0/0` 版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 454 路由，吞错基线 `0/0`，5 项架构门禁全 `0`）**：
+  - **静态大库父目录轻探针**：新增 `static_library_probe.py`（默认关闭、热加载调度、单层 `ls_dir` 0 递归探测、写锁互斥避让、命中变更防抖补刷与诊断指标），新增 `GET/PUT /api/dl302/static-probe` 与 `POST /api/dl302/static-probe/run`；
+  - **PB 级异步全量前缀审计**：新增 `POST/GET /api/dl302/strm/prefix-audit/jobs` 与 `/cancel`（0 DB 长连接、流式 `O(1)` 内存、单飞防重入、完成后回填缓存），登记 `STATIC_PROBE_CONFIG_INVALID` 与 `STRM_PREFIX_AUDIT_JOB_NOT_FOUND`；
+  - **全仓静默吞错彻底清零**：清零全仓 37 文件剩余 49 处历史静默 `except`，`swallow_baseline.json` 永久锁死在 `0/0`。
 
 - **v2.45.6 PB 级连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片断点/游标分批防 OOM + 液态玻璃 AI 胶囊版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 449 路由，吞错基线 `49/54`，5 项架构门禁全 `0`）**：
   - **PB 级 MySQL 连接池雪崩止血**：`/strm/preview` 与 `/strm/prefix-audit` 释放长 DB 会话并引入 O(当前层) 逐层浏览、Single-Flight、TTL 缓存、抽样上限、并发信号量（`429 STRM_PREVIEW_BUSY`）与 60s 游标媒体计数缓存；`drive_account_lsdir_scan.py` 将本地 DB 异常与上游网盘风控彻底隔离并支持失败目录队尾重排队；`http.ts` 拆除超时指数递归重试炸弹并给预览/审计加 `AbortController` 与互斥锁；
@@ -613,37 +628,39 @@
 
 ## 1. 系统架构与核心功能清单
 
-`cloudautostrm` 采用单容器多进程架构（`supervisord` 托管）：
+`cloudautostrm` 采用 **100% 纯 Python 单容器双进程架构**（`supervisord` 托管 `uvicorn` + `nginx`，`v2.33.0` 起已彻底移除闭源 Go `/app/dl302` 与 `:9000/:9001`）：
 
 ```text
-客户端 / 浏览器 / Emby / 播放器
+客户端 / 浏览器 / Emby / Infuse / 播放器
        │
-       ├── :5115 (Nginx)
-       │     ├── /         ──► 前端静态资源 (Vue 3 + Tailwind)
-       │     ├── /api/*    ──► FastAPI / Uvicorn (:8000) + APScheduler 后台调度器
-       │     └── /dl/*     ──► dl302 HTTP (:9000) + 自动写 dl302_access.log (JSON 播放遥测)
+       ├── :5115 (Nginx, keepalive 32)
+       │     ├── /           ──► 前端静态资源 (Vue 3 + Tailwind)
+       │     ├── /api/*      ──► FastAPI / Uvicorn (:8000) + APScheduler 后台调度器（封堵 /api/*/internal/* 返回 404）
+       │     ├── /dl/* /dl2/*──► 纯 Python 8 盘 302 直连 / 窗口流式反代 / CAS 备源切换 + dl302_access.log 播放遥测
+       │     └── /dav/*      ──► 内置只读 WebDAV 融合媒体库（0 网盘扫库、多子账号目录隔离、真 302 优先）
        │
-       └── :5225 (dl302)   ──► STRM / 302 播放器反代与直链负载均衡（gRPC :9001 供后端调用）
+       └── :8097 (可选纯 Python 反代插件，默认 REVERSE_PROXY_302_ENABLED=0 关闭)
+                             ──► Emby / Jellyfin 外网透明 302 反代与 PlaybackInfo 改写
 ```
 
 ### 已实现的 8 大核心模块
 
 | 模块 | 页面路由 / API 前缀 | 核心能力 |
 |---|---|---|
-| **1. 追剧转存与同步引擎** | `/tasks` · `/sync` | 多网盘账号管理（支持 **115 / 天翼 / 阿里云盘 / 夸克网页扫码自动取 Cookie / UC TV 离线二维码扫码**）、自动转存、魔法重命名、多网盘同步（秒传能力由容器内置 `dl302` Go 二进制驱动）、目录缓存、执行日志拆表 v2 与跨进程令牌锁 |
-| **2. 云盘 / 本地监控整理** | `/tasks/monitor-organize` · `/settings?section=ai` · `/api/monitor-organize` | 云盘与本地目录监控源、三阶识别（规则/TMDB/**Web 可配 AI 兜底与连通性测试**）、题材分类、移动/原地改名/洗版择优/清空空目录、**作品→季→分集人工校对看板**（TMDB 重绑/季集覆盖/跳过/锁定）、质量预检、伴随字幕联动、跨进程数据库互斥锁与协同停止、整理后处理链 |
-| **3. 独立 STRM NFO 刮削器** | `/tools/strm-scrape` · `/api/strm-scrape` | 扫描 `/strm` 建立索引、按目录/仅补缺失/全量覆盖刮削、生成 Emby 兼容 NFO（含演员/导演/制片商）与下载海报/背景图/分集缩略图、手动重匹配锁定、孤立元数据安全白名单清理 |
-| **4. 外部媒体库目标** | `/media-targets` · `/api/media-targets` | **Emby / Plex / 飞牛（`fnv_refresh_v2` 完整协议）** 统一管理、远端媒体库列表拉取、多库/整库/局部路径刷新、刷新日志自动清理 |
-| **5. 302 反代 / CAS / STRM + 播放遥测** | `/dl302` · `/api/playback` | 内置 Go `dl302` 服务生成 CAS/STRM 与 302 直链分发；Nginx `/dl/` 自动输出 `dl302_json` 日志，后台增量采集至 `playback_records`，提供 **24h/7d/30d 播放趋势图、热点影片 Top 10、客户端/网盘分布与延迟统计** |
-| **6. 订阅与求片中心** | `/tools/subscriptions-hub` · `/api/subscriptions` `/api/hdhive` `/api/subreq` | **豆瓣用户想看/在看/看过（RSS+Rexxar）、豆瓣公开片单/豆列、豆瓣分类榜单**、MoviePilot 订阅同步、HDHive 账号签到与限额解锁、求片审批与 Telegram/企微 Webhook 入站、自动派生追剧任务 |
-| **7. 工作流编排引擎** | `/workflows` · `/api/workflows` | **可视化流程图画布 + 9 大模块专属结构化配置表单**（无需手写 JSON，可选高级 JSON 切换），支持 `cron` / `drama_hook` / `webhook` / `manual` 触发与 **6 层静态/运行时循环防呆熔断** |
-| **8. 安全与多角色 RBAC** | `/settings` · `/api/roles` `/api/tmdb` | 多角色权限（`user_roles` / `role_permissions`）、审计日志、Webhook 密钥脱敏与轮换、TMDB 搜索持久化缓存（`tmdb_search_cache`） |
+| **1. 追剧转存与跨盘同步引擎** | `/tasks` · `/sync` | 10 大网盘账号管理（支持 **115 8 端型 / 天翼 / 阿里云盘 / 夸克与 UC 网页扫码自动得 Cookie / 天翼·移动 139·光鸭短信登录**）、自动转存、魔法重命名、纯 Python 跨盘直传（天翼 189 / 115 / 移动 139 原生流式上传）与 OpenList/本地同步、PB 级分片目录缓存、执行日志拆表 v2 与跨进程原子令牌锁 |
+| **2. 云盘 / 本地监控整理与文件管理** | `/organize/directories` · `/files` · `/api/monitor-organize` | 云盘与本地目录监控源、三阶识别（规则 / TMDB / **Web 可配 AI 兜底**）、题材分类、移动/原地改名/洗版择优/清空空目录、**作品→季→分集人工校对看板**、文件夹一键手动整理/回滚、伴随字幕联动、账号写锁协调器与整理后处理链 |
+| **3. 独立 STRM NFO 刮削器** | `/tools/strm-scrape` · `/api/strm-scrape` | 扫描 `/strm` 建立索引（含 `source_fid` 改名保锁）、按目录/仅补缺失/全量覆盖刮削、生成 Emby 兼容 NFO（含演员/导演/制片商）与海报/背景图/分集图、手动重匹配锁定、孤立元数据安全白名单清理 |
+| **4. 外部媒体库目标** | `/media-targets` · `/api/media-targets` | **Emby / Plex / 飞牛（`fnv_refresh_v2` 完整协议）** 统一管理、远端媒体库拉取、多库/整库/局部双路径刷新、Emby MediaInfo 一键同步与漂移反向对账 |
+| **5. 纯 Python 302 / CAS / STRM / WebDAV + 播放遥测** | `/settings?section=dl302` · `/api/dl2` · `/api/dl302` · `/api/webdav` | 纯 Python 8 盘 302 直连与 8 MiB 窗口流式反代（123/阿里云盘同时支持 CAS 源盘与秒传备源）、自研 CAS 秒传与自动化增量引擎、内置只读 WebDAV `/dav/`、可选 `:8097` Emby/Jellyfin 302 反代、账号级 `strm_output_subdir`、Nginx 播放日志增量采集至 `playback_records` 输出 **24h/7d/30d 播放趋势与热点 Top 10** |
+| **6. 订阅与求片中心** | `/tools/subscriptions-hub` · `/api/subscriptions` `/api/hdhive` `/api/subreq` | **豆瓣用户想看/在看/看过、公开片单/豆列、分类榜单**、关键词/RSS/TMDB 榜单订阅、115 磁力离线（Torznab / 磁力 RSS + 广告过滤）、MoviePilot 订阅同步、HDHive 账号签到、求片审批与 Telegram/企微入站自动追剧 |
+| **7. 内置 AI 智能体与扩展中心** | `/agent` · `/settings?section=plugins` · `/api/ai-agent` `/api/plugins` | OpenAI/Anthropic 兼容多模态 AI 智能体（全屏页 + 全局液态玻璃悬浮气泡岛，30 项真实业务工具 + 三档风险审批，高危强制 Web 端批准；支持 Telegram/企微双向对话）；卡片化插件市场与 5 层 AST 沙箱护栏自定义插件 |
+| **8. 运维观测与多角色 RBAC 安全** | `/logs` · `/scheduler` · `/settings` · `/api/roles` `/api/diagnostics` | 多角色权限（`user_roles` / `role_permissions`）、全量 10 盘凭据 Fernet 加密落库、一键只读全量自检、24h 调度日历、实时写锁/缓存新鲜度与脱敏诊断包、ZIP 快照/声明式配置备份恢复、Prometheus `/api/metrics/prometheus` 与 `/api/health/probes` 探针 |
 
 ---
 
 ## 2. 镜像构建与离线打包
 
-> 说明：Windows 开发机若未安装 Docker，已将精简且规范化为 Linux LF 换行符的构建上下文提前打包为 **`deploy/cloudautostrm-build-context.tar.gz`**（约 43 MB，已排除 `.git`、`.venv`、`node_modules`、`tests`、`data`，纯 Python FastAPI + Nginx 双进程上下文，支持 `amd64`/`arm64`）。
+> 说明：Windows 开发机若未安装 Docker，已将精简且规范化为 Linux LF 换行符的构建上下文提前打包为 **`deploy/cloudautostrm-build-context.tar.gz`**（已排除 `.git`、`.venv`、`node_modules`、`tests`、`data`，100% 纯 Python，零 Go 二进制依赖）。
 
 ### 方式一：单行管道直接构建（推荐，无需解压）
 
@@ -704,14 +721,14 @@ gunzip -c cloudautostrm-latest-amd64.tar.gz | docker load
 | 方案 | 文件 | 适用场景 |
 |---|---|---|
 | **方案 A（推荐起步）** | `cloudautostrm.compose.yaml` | 单容器极速部署（内置 SQLite），个人/家庭影音库首选 |
-| **方案 B（高并发生产）** | `cloudautostrm-mysql.compose.yaml` | `cloudautostrm` + `MySQL 8.0`（utf8mb4），大媒体库、多并发同步、高频 302 播放与工作流场景 |
+| **方案 B（高并发生产）** | `cloudautostrm-mysql.compose.yaml` | `cloudautostrm` + `MySQL 8.0`（utf8mb4 / `READ COMMITTED`），PB 级大媒体库、多并发同步与高频 302/WebDAV 播放场景 |
 
 ### 方案 A：SQLite 单容器部署
 
 ```bash
 cd deploy
 cp .env.example .env
-# 按需修改 .env 中的 WEB_PORT / PROXY_PORT / STRM_DIR（默认 5116/5226，全新机器可改 5115/5225）
+# 按需修改 .env 中的 WEB_PORT / PROXY_PORT / STRM_DIR（默认 5116/8097，全新机器可按需改 5115/8097）
 
 mkdir -p data strm
 docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
@@ -736,14 +753,14 @@ mkdir -p data strm mysql-data
 docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
 ```
 
-> 容器启动后，`cloudautostrm` 会等待 `mysql` 健康检查通过，然后自动执行 `alembic upgrade head`（创建全部业务表）并初始化 RBAC 权限种子；`dl302` 会自动创建 `dl302_*` 状态表。
+> 容器启动后，`cloudautostrm` 会等待 `mysql` 健康检查通过，然后自动执行 `alembic upgrade head`（创建全部业务表）并初始化 RBAC 权限种子；纯 Python 自研 CAS 引擎会在 `data/dl302.db`（本地 SQLite WAL）自动创建 `dl302_cas_*` 与哈希缓存表。
 
 ### 端口规划与多实例共存注意
 
 | 容器端口 | 用途 | 默认宿主映射 | 说明 |
 |---|---|---|---|
-| `5115` | Web 管理后台 + REST API + `/dl/` 302 直链 | `5116`（`.env` 中 `WEB_PORT`） | 若宿主机无旧实例占用 `5115`，建议改为 `5115:5115` |
-| `5225` | `dl302` 播放器反代端口 | `5226`（`.env` 中 `PROXY_PORT`） | STRM 走反代流媒体时暴露；纯 302 直链可按需开放 |
+| `5115` | Web 管理后台 + REST API + `/dl/` `/dl2/` 302 直链 + `/dav/` 只读 WebDAV | `5116`（`.env` 中 `WEB_PORT`） | 若宿主机无旧实例占用 `5115`，建议改为 `5115:5115` |
+| `8097` | 可选纯 Python Emby/Jellyfin 播放器 302 反代端口 | `8097`（`.env` 中 `PROXY_PORT`） | 仅开启 `REVERSE_PROXY_302_ENABLED=1` 并配置反代目标时监听；纯 302 直链或 `/dav/` 场景无需开放 |
 
 ### 目录挂载规范
 
@@ -763,14 +780,15 @@ docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
 | `DB_DRIVER` | `sqlite` | 数据库引擎：`sqlite` 或 `mysql` |
 | `DATABASE_URL` | （按驱动自动拼接） | 显式数据库连接串（MySQL 模式建议配 `mysql+pymysql://user:pass@mysql:3306/db?charset=utf8mb4`） |
 | `RUN_MIGRATIONS` | `1` | 启动时自动执行 `alembic upgrade head`；多副本部署时仅主实例设为 `1` |
-| `SCHEDULER_ENABLED` | `true` | 是否启动内置定时调度器（追剧、同步、监控轮询、播放采集、订阅、工作流） |
+| `SCHEDULER_ENABLED` | `true` | 是否启动内置定时调度器（追剧、同步、监控轮询、播放采集、订阅、CAS 补漏、静态库轻探针） |
 | `DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS` | `30` | 追剧批次内单任务间最大随机间隔（秒），防网盘风控 |
 | `DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS` | `300` | 追剧定时触发最大随机抖动（秒） |
 | `DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS` | `0` | 追剧失败自动重试次数（`0` 表示不重试，防频繁请求触发风控） |
 | `DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND` | `1.0` | 网盘目录扫描限速（次/秒） |
-| `DL302_PLAYBACK_LOG_PATH` | `/app/backend/data/dl302_access.log` | Nginx `/dl/` JSON 访问日志路径，供 `playback_collector` 增量采集 |
+| `DL302_PLAYBACK_LOG_PATH` | `/app/backend/data/dl302_access.log` | Nginx `/dl/` `/dl2/` JSON 访问日志路径，供 `playback_collector` 增量采集 |
+| `REVERSE_PROXY_302_ENABLED` | `0` | 可选纯 Python Emby/Jellyfin 播放器反代 302 插件总开关（`0` 关闭零开销 / `1` 按需开启监听 `:8097`） |
 | `CREDENTIAL_ENCRYPTION_KEY` | （默认自动写入 `secrets.json`） | 业务凭据 Fernet 落库加密主密钥；不设置时首次启动自动生成并持久化到 `data/secrets.json`（务必随数据备份） |
-| `DRIVE_CREDENTIALS_ENCRYPT_ALL` | `0` | 默认仅对非 `dl302` 网盘（阿里/百度/123/迅雷）加密以保持 Go `/app/dl302` 直接读库兼容；设为 `1` 时对全部网盘强制落库加密 |
+| `DRIVE_CREDENTIALS_ENCRYPT_ALL` | `1` | `v2.33.0` 起已移除 Go `/app/dl302`，默认对全部 10 大网盘强制 Fernet 落库加密（向后兼容读旧明文） |
 | `MONITOR_AI_ENABLED` | `0` | 是否启用监控整理 AI 兜底识别（`1` 启用 / `0` 关闭） |
 | `MONITOR_AI_BASE_URL` | `http://host.docker.internal:8045/v1` | OpenAI 兼容接口地址 |
 | `MONITOR_AI_MODEL` | `claude-sonnet-5-5-low` | 模型名称 |
@@ -809,8 +827,9 @@ docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
 8. **配置订阅与求片中心（按需）**
    - 进入「订阅与播放中心」添加豆瓣用户/榜单、MoviePilot 地址与 API Key、HDHive 账号或配置求片渠道。
    - 若接入 Telegram / 企业微信机器人求片，将机器人的回调地址指向 `POST http://<公网或反代域名>/api/subreq/webhook/<channel>` 并配置对应密钥。
-9. **配置工作流编排（推荐）**
-   - 进入「工作流」点击推荐模板一键生成端到端流水线：**追剧任务 → 监控整理 → STRM 生成 → NFO 刮削 → 媒体库刷新 → 通知推送**，选择 `cron` 定时或 `drama_hook`（仅追剧有新文件时自动触发）。
+9. **按需启用外网播放与 AI 智能体助手**
+   - 外网播放可按需三选一：内置只读 WebDAV（`/dav/`，0 网盘扫库、多子账号目录隔离）、可选 `:8097` Emby/Jellyfin 透明 302 反代（`REVERSE_PROXY_302_ENABLED=1`），或直接用反代域名配合 `StrmPrefixURL`；
+   - 进入「设置 → 搜索与 AI 引擎」配置 OpenAI/Anthropic 兼容大模型后，即可在 `/agent` 或右下角悬浮气泡岛自然语言调度 30 项系统运维与媒体库工具（高危删除操作强制 Web 端手动批准）。
 
 ---
 

@@ -5,9 +5,9 @@
 #   - 网盘追剧转存 / 多网盘同步 / 目录缓存 / 跨进程令牌锁 / 执行日志 v2
 #   - 云盘 & 本地监控整理（人工校对看板 / 质量预检 / 伴随字幕 / 洗版 / 后处理链）
 #   - 独立 STRM NFO 刮削器 / 外部媒体库目标（Emby / Plex / 飞牛完整协议）
-#   - 纯 Python /dl2/ 8 盘播放引擎（真 302 / 8M 流式反代）+ 原生 CAS 秒传 + 播放遥测
+#   - 纯 Python 自研 302 / 流式反代 / 原生 CAS / STRM / 内置只读 WebDAV（/dav/）
 #   - 多源订阅（豆瓣 / MoviePilot）/ HDHive / 求片审批与 Bot Webhook
-#   - 工作流编排引擎（9 大模块 / Cron / 追剧钩子 / Webhook）与多角色 RBAC
+#   - AI 运维助手（MCP 工具 + 审批流）与多角色 RBAC
 #
 # 快速启动：
 #   1. 准备镜像（二选一）：
@@ -40,8 +40,8 @@ services:
     ports:
       # 管理后台 + API + 302 直链（/dl/）；默认宿主 5116 防冲突，独立部署可在 .env 改为 5115
       - "${WEB_PORT:-5116}:5115"
-      # 可选纯 Python 播放器反代端口（仅 REVERSE_PROXY_302_ENABLED=1 时使用）
-      - "${PROXY_PORT:-5226}:5225"
+      # 可选纯 Python 透明反代 302 端口（开启 REVERSE_PROXY_302_ENABLED=1 时监听 8097）
+      - "${PROXY_PORT:-8097}:8097"
     extra_hosts:
       # 方便容器内通过 host.docker.internal 访问宿主机上的 Emby / MoviePilot / AI 网关
       - "host.docker.internal:host-gateway"

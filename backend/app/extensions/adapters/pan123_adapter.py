@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 import uuid
 import zlib
@@ -34,6 +35,7 @@ def set_config_saver(config_path: Any):
 class Pan123Adapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "123pan"
     DRIVE_NAME = "123 网盘"
+    delete_semantics = "recycle"
     CONFIG_FORMAT = "kv"
     default_config = {
         "username": "",
@@ -48,6 +50,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -158,6 +161,15 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             "secret": False,
             "placeholder": "/媒体库",
         },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
+        },
     ]
     DEFAULT_BASE_URL = "https://www.123pan.cn"
 
@@ -182,6 +194,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     ):
         super().__init__(cookie, index, config=config, no_login=no_login)
         self._api_base = self.DEFAULT_BASE_URL
+        self._share_local = threading.local()
         self._share_base = self.DEFAULT_BASE_URL
         self._last_share_key = ""
         self._last_share_url = ""
@@ -429,19 +442,63 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         except Exception as e:
             logger.warning(f"[123pan] share session prepare failed: share_url={share_url} err={e}")
 
+    @property
+    def _share_base(self) -> str:
+        return str(getattr(self._share_local, "share_base", self.DEFAULT_BASE_URL) or self.DEFAULT_BASE_URL)
+
+    @_share_base.setter
+    def _share_base(self, val: str) -> None:
+        self._share_local.share_base = str(val or self.DEFAULT_BASE_URL)
+
+    @property
+    def _last_share_key(self) -> str:
+        return str(getattr(self._share_local, "last_share_key", "") or "")
+
+    @_last_share_key.setter
+    def _last_share_key(self, val: str) -> None:
+        self._share_local.last_share_key = str(val or "")
+
+    @property
+    def _last_share_url(self) -> str:
+        return str(getattr(self._share_local, "last_share_url", "") or "")
+
+    @_last_share_url.setter
+    def _last_share_url(self, val: str) -> None:
+        self._share_local.last_share_url = str(val or "")
+
+    @property
+    def _share_session_ready_key(self) -> str:
+        return str(getattr(self._share_local, "share_session_ready_key", "") or "")
+
+    @_share_session_ready_key.setter
+    def _share_session_ready_key(self, val: str) -> None:
+        self._share_local.share_session_ready_key = str(val or "")
+
     def _save_cookie_string(self):
         global _global_config_saver
+        # P1-4 (M-27): 持久化优先使用真实 DB account_name，同步调用 persist_adapter_runtime_config
+        real_account_name = str(getattr(self, "account_name", None) or self._account_name or "").strip()
+        try:
+            from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
+
+            persist_adapter_runtime_config(
+                self.DRIVE_TYPE,
+                real_account_name or None,
+                self.export_runtime_config(),
+            )
+        except Exception as persist_exc:
+            logger.debug("[123pan] persist_adapter_runtime_config skipped: %s", persist_exc)
         if not _global_config_saver:
             if self._debug:
-                logger.debug(f"[123pan] config_saver not set, skip persist account={self._account_name}")
+                logger.debug(f"[123pan] config_saver not set, skip persist account={real_account_name}")
             return
         cookie_str = self._format_cookie_string()
         try:
-            updated = _global_config_saver(cookie_str, self._account_name)
+            updated = _global_config_saver(cookie_str, real_account_name)
             if self._debug:
-                logger.debug(f"[123pan] persist cookie to db: updated={updated} account={self._account_name}")
+                logger.debug(f"[123pan] persist cookie to db: updated={updated} account={real_account_name}")
         except Exception as e:
-            logger.warning(f"[123pan] persist cookie to db failed: account={self._account_name} err={e}")
+            logger.warning(f"[123pan] persist cookie to db failed: account={real_account_name} err={e}")
 
     def _format_cookie_string(self) -> str:
         parts: List[str] = []
@@ -970,10 +1027,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 resp = self._request("GET", endpoint_path, params=params, timeout=30)
 
             if resp.get("code") != 0:
-                if page_idx == 1:
-                    return {"code": resp.get("code", 500), "message": resp.get("message", ""), "data": {"list": []}}
-                logger.warning("[123pan] ls_dir 第 %d 页返回非 0，返回已收集 %d 项: %s", page_idx, len(converted), resp.get("message", ""))
-                break
+                # P1-4 (B-13): 任意页遇非 0 错码一律 Fail-Closed，严禁第 2+ 页 break 返 code=0 截断列表
+                return {
+                    "code": resp.get("code", 500),
+                    "message": f"第 {page_idx} 页列出目录失败: {resp.get('message', '')}",
+                    "data": {"list": []},
+                }
 
             data_obj = resp.get("data") or {}
             info_list = data_obj.get("InfoList") or []
@@ -999,6 +1058,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             next_val = str(raw_next).strip() if raw_next is not None else ""
             if not next_val or next_val in ("-1", "0") or next_val == next_cursor:
                 break
+            if page_idx >= max_pages:
+                return {
+                    "code": 500,
+                    "message": f"123云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                    "data": {"list": []},
+                }
             next_cursor = next_val
 
         if self._debug:

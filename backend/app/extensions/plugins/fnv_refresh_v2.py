@@ -556,8 +556,8 @@ class Fnv_refresh_v2:
             serialized = urlencode(sorted(params.items()), quote_via=quote)
             try:
                 serialized = unquote(serialized)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("handled exception at extensions/plugins/fnv_refresh_v2.py:559: %s", _exc)
             return self._md5(serialized)
         return self._md5(self._serialize_data(data))
 
@@ -671,7 +671,8 @@ class Fnv_refresh_v2:
                 if decoded and all(32 <= ord(c) < 127 for c in decoded):
                     logger.debug("_extract_api_key: 策略 %s 命中, xorKey=%d, len=%d", name, xor_key, len(decoded))
                     return decoded
-            except Exception:
+            except Exception as _exc:
+                logger.debug("handled exception at extensions/plugins/fnv_refresh_v2.py:674: %s", _exc)
                 continue
 
         for ref_match in re.finditer(r'\bapiKey\s*:\s*([a-zA-Z_$][\w$]*)', js_text):

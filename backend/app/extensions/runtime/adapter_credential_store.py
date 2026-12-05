@@ -199,7 +199,8 @@ def token_refresh_lock_context(
                     lock_table_available = False
                     db.rollback()
                     logger.debug("[credential_store] 前置刷新锁降级 drive_type=%s err=%s", dt, lock_exc)
-                # 持锁后（或超时后）回读最新 DB 凭据（双检：若前序 worker 刚刷新过则可直接复用）
+                # 持锁后（或超时后）先结束旧事务快照再回读最新 DB 凭据（双检：防止 MySQL MVCC 读回旧快照）
+                db.rollback()
                 db.expire_all()
                 fresh = db.get(DriveAccount, account_id)
                 if fresh is not None:

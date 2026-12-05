@@ -97,23 +97,39 @@ def _clean_text(value: Any) -> str:
 def _is_success(payload: Any) -> bool:
     if not isinstance(payload, dict):
         return bool(payload)
-    if payload.get("success") is True:
+    # P1-4 (B-15) + P1-R4: 优先拦截显式失败；bool 必须在 int/float 之前判定，且 dict/list result 视为业务载荷
+    if _has_explicit_failure(payload):
+        return False
+    if payload.get("success") is False or payload.get("ok") is False:
+        return False
+    scalar_status_keys = [
+        k
+        for k in ("code", "status", "result")
+        if k in payload and not (k == "result" and isinstance(payload.get(k), (dict, list)))
+    ]
+    if scalar_status_keys:
+        for key in scalar_status_keys:
+            value = payload.get(key)
+            if isinstance(value, bool):
+                if value is True:
+                    continue
+                return False
+            if isinstance(value, (int, float)) and int(value) in (0, 200):
+                continue
+            if str(value or "").strip().lower() in {"0", "200", "ok", "success", "true"}:
+                continue
+            return False
         return True
-    if payload.get("ok") is True:
+    if payload.get("success") is True or payload.get("ok") is True:
         return True
     for key in ("msg", "message"):
         value = payload.get(key)
         if str(value or "").strip().lower() == "success":
             return True
-    for key in ("code", "status", "result"):
-        if key not in payload:
-            continue
-        value = payload.get(key)
-        if isinstance(value, (int, float)) and int(value) in (0, 200):
-            return True
-        if str(value).strip().lower() in {"0", "200", "ok", "success"}:
-            return True
-    if "data" in payload and payload.get("data") is not None and not _extract_message(payload):
+    if (
+        ("data" in payload and payload.get("data") is not None)
+        or isinstance(payload.get("result"), (dict, list))
+    ) and not _extract_message(payload):
         return True
     return False
 
@@ -125,6 +141,12 @@ def _has_explicit_failure(payload: Any) -> bool:
         if key not in payload:
             continue
         value = payload.get(key)
+        if key == "result" and isinstance(value, (dict, list)):
+            continue
+        if isinstance(value, bool):
+            if value is False:
+                return True
+            continue
         if isinstance(value, (int, float)):
             if int(value) not in (0, 200):
                 return True
@@ -239,21 +261,21 @@ class GuangyaClientLite:
         merged_headers = {"traceparent": generate_traceparent()}
         if headers:
             merged_headers.update(headers)
-        if self._throttle_fn is not None:
-            self._throttle_fn()
         used_token = self.token
         if self._request_fn is not None:
             response = self._request_fn(method, url, session=self._session, headers=merged_headers, timeout=timeout, **kwargs)
         else:
+            if self._throttle_fn is not None:
+                self._throttle_fn()
             response = self._session.request(method=method, url=url, headers=merged_headers, timeout=timeout, **kwargs)
         if response.status_code == 401 and retry_on_401 and self.refresh_token_value:
             self.refresh_token(failed_access_token=used_token)
             merged_headers["traceparent"] = generate_traceparent()
-            if self._throttle_fn is not None:
-                self._throttle_fn()
             if self._request_fn is not None:
                 response = self._request_fn(method, url, session=self._session, headers=merged_headers, timeout=timeout, **kwargs)
             else:
+                if self._throttle_fn is not None:
+                    self._throttle_fn()
                 response = self._session.request(method=method, url=url, headers=merged_headers, timeout=timeout, **kwargs)
         response.raise_for_status()
         return response
@@ -506,6 +528,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -570,7 +593,16 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": False,
             "placeholder": "/影视,/动漫",
-        }
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
+        },
     ]
 
     def __init__(
@@ -1357,12 +1389,18 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return aligned
 
     def _task_is_done(self, payload: dict[str, Any]) -> bool:
-        status = _deep_get(_extract_data(payload), "status", "taskStatus", "state") or _deep_get(payload, "status", "taskStatus", "state")
+        data_obj = _extract_data(payload)
+        status = _deep_get(data_obj, "status", "taskStatus", "state") if isinstance(data_obj, dict) else None
+        if status is None:
+            status = _deep_get(payload, "taskStatus", "state")
         status_text = str(status or "").strip().lower()
+        if status_text in {"0", "1", "running", "pending", "processing", "waiting", "queued"}:
+            return False
         if status_text in {"2", "3", "4", "done", "success", "completed", "finish", "finished"}:
             return True
-        message = _extract_message(payload).lower()
-        return any(token in message for token in ("完成", "成功", "finished", "success"))
+        # 仅当无明确 taskStatus 时，从 data 内部消息判断，严禁把外层 HTTP/接口 message="success" 误判为异步任务完成
+        inner_msg = _extract_message(data_obj).lower() if isinstance(data_obj, dict) else ""
+        return any(token in inner_msg for token in ("完成", "finished", "completed"))
 
     def _task_is_failed(self, payload: dict[str, Any]) -> bool:
         status = _deep_get(_extract_data(payload), "status", "taskStatus", "state") or _deep_get(payload, "status", "taskStatus", "state")
@@ -1402,13 +1440,17 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             self._raise_if_failed(payload, "转存失败")
             task_id = self._extract_task_id(payload)
             if task_id:
+                task_done = False
                 for _ in range(20):
                     status_payload = self._client.get_task_status(task_id)
                     if self._task_is_failed(status_payload):
                         raise RuntimeError(_extract_message(status_payload, "转存任务失败"))
                     if self._task_is_done(status_payload):
+                        task_done = True
                         break
                     time.sleep(1)
+                if not task_done:
+                    raise RuntimeError(f"光鸭异步转存任务超时未完成（task_id={task_id}）")
             aligned = self.align_saved_fids_from_dir(
                 dest_fid,
                 file_names,

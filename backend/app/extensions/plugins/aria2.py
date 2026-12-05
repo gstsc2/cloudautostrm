@@ -103,7 +103,7 @@ class Aria2:
             jsonrpc_data["params"].insert(0, f"token:{self.secret}")
         try:
             response = requests.post(
-                self.rpc_url, json=jsonrpc_data, timeout=10, verify=False
+                self.rpc_url, json=jsonrpc_data, timeout=10, allow_redirects=False
             )
             response.raise_for_status()
             return response.json()

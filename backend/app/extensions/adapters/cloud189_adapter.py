@@ -56,6 +56,7 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
         "protocol": "pc",
         "name": "",
         "debug": False,
@@ -123,6 +124,15 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": False,
             "placeholder": "/影视,/动漫",
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
         },
         {
             "key": "protocol",
@@ -1569,6 +1579,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             "lsdir_cache_path",
             "static_lsdir_cache_path",
             "strm_scan_path",
+            "strm_output_subdir",
             "302_path",
             "302Path",
             "cas_root_dir",
@@ -1595,13 +1606,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     self._session.cookies.set("SSON", safe_sson["SSON"])
                 except Exception as exc:
                     logger.debug("[cloud189] set SSON cookie skipped: %s", exc)
-        try:
-            d = self._session.cookies.get_dict()
-            _, cookie_str = self.sanitize_cookie_header_pairs(d, reserved_keys=reserved)
-            if cookie_str:
-                self._session.headers["Cookie"] = cookie_str
-        except Exception as exc:
-            logger.debug("[cloud189] build session Cookie header skipped: %s", exc)
+        # P1-4 (M-27): 仅通过 session.cookies.set 装载 CookieJar，严禁硬写 headers["Cookie"] 屏蔽服务端 Set-Cookie 续期
+        self._session.headers.pop("Cookie", None)
 
     def _has_valid_unmasked_cookie_creds(self) -> bool:
         """R2-44: 过滤掩码占位符（如 e3ad****282f），防止假 Cookie 阻塞账号密码登录分支。"""
@@ -2596,19 +2602,46 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             if str(fid) == "-11":
                 url = f"{self.HOST_URL}/api/portal/listFiles.action"
                 merged: List[Dict[str, Any]] = []
+                seen_fids: set[str] = set()
                 page = 1
+                root_page_size = 60
                 while True:
-                    j = self._request_json("GET", url, params={"fileId": "-11", "noCache": str(time.time())}, timeout=15)
-                    if not isinstance(j, dict) or "errorCode" in j:
-                        raise RuntimeError("获取目录列表失败")
-                    data = j.get("data") or []
-                    if not isinstance(data, list):
+                    j = self._request_json(
+                        "GET",
+                        url,
+                        params={
+                            "fileId": "-11",
+                            "pageNum": page,
+                            "pageSize": root_page_size,
+                            "noCache": str(time.time()),
+                        },
+                        timeout=15,
+                    )
+                    if not isinstance(j, dict) or self._has_api_error(j) or "data" not in j:
+                        err_detail = (
+                            j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
+                            if isinstance(j, dict)
+                            else "invalid response"
+                        )
+                        raise RuntimeError(f"获取天翼根目录列表失败: {err_detail}")
+                    data = j.get("data")
+                    if data is None:
                         data = []
+                    if not isinstance(data, list):
+                        raise RuntimeError("获取天翼根目录列表失败: data 字段格式异常")
+                    added_in_page = 0
                     for it in data:
+                        if not isinstance(it, dict):
+                            continue
+                        item_fid = str(it.get("fileId", "") or "")
+                        if item_fid and item_fid in seen_fids:
+                            continue
+                        if item_fid:
+                            seen_fids.add(item_fid)
                         is_folder = bool(it.get("isFolder"))
                         merged.append(
                             {
-                                "fid": str(it.get("fileId", "")),
+                                "fid": item_fid,
                                 "file_name": it.get("fileName", "") or "",
                                 "dir": bool(is_folder),
                                 "size": it.get("fileSize", 0) or 0,
@@ -2616,17 +2649,23 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                                 "share_fid_token": "",
                             }
                         )
+                        added_in_page += 1
+                    if max_items > 0 and len(merged) >= max_items:
+                        merged = merged[:max_items]
+                        break
                     record_count = j.get("recordCount")
-                    page_size = j.get("pageSize")
-                    page_num = j.get("pageNum")
+                    page_size = j.get("pageSize") or root_page_size
+                    page_num = j.get("pageNum") or page
                     if isinstance(record_count, int) and isinstance(page_size, int) and isinstance(page_num, int):
                         if record_count <= page_size * page_num:
                             break
-                    if not data:
+                    if not data or added_in_page == 0:
                         break
                     page += 1
                     if page > 100:
-                        break
+                        raise RuntimeError(
+                            f"天翼根目录分页超过上限(100页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
+                        )
                     time.sleep(0.2)
                 if max_items > 0 and len(merged) > max_items:
                     merged = merged[:max_items]
@@ -2634,6 +2673,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
             url = f"{self.HOST_URL}/api/open/file/listFiles.action"
             merged: List[Dict[str, Any]] = []
+            seen_fids: set[str] = set()
             page = 1
             while True:
                 params = {
@@ -2647,9 +2687,14 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     "noCache": str(time.time()),
                 }
                 j = self._request_json("GET", url, params=params, timeout=15)
-                if not isinstance(j, dict) or "errorCode" in j:
-                    raise RuntimeError("获取目录列表失败")
-                ao = j.get("fileListAO") or {}
+                if not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict):
+                    err_detail = (
+                        j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
+                        if isinstance(j, dict)
+                        else "invalid response"
+                    )
+                    raise RuntimeError(f"获取天翼子目录列表失败: {err_detail}")
+                ao = j["fileListAO"]
                 folder_list = ao.get("folderList") or []
                 file_list = ao.get("fileList") or []
                 batch = []
@@ -2657,11 +2702,19 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     batch.extend(folder_list)
                 if isinstance(file_list, list):
                     batch.extend(file_list)
+                added_in_page = 0
                 for it in batch:
+                    if not isinstance(it, dict):
+                        continue
+                    item_fid = str(it.get("id", "") or "")
+                    if item_fid and item_fid in seen_fids:
+                        continue
+                    if item_fid:
+                        seen_fids.add(item_fid)
                     is_folder = "fileCount" in it or bool(it.get("isFolder"))
                     merged.append(
                         {
-                            "fid": str(it.get("id", "")),
+                            "fid": item_fid,
                             "file_name": it.get("name", "") or "",
                             "dir": bool(is_folder),
                             "size": it.get("size", 0) or 0,
@@ -2669,6 +2722,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             "share_fid_token": "",
                         }
                     )
+                    added_in_page += 1
                 if max_items > 0 and len(merged) >= max_items:
                     merged = merged[:max_items]
                     break
@@ -2676,11 +2730,13 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 page_size = 60
                 if isinstance(count, int) and page * page_size >= count:
                     break
-                if not batch:
+                if not batch or added_in_page == 0:
                     break
                 page += 1
                 if page > 200:
-                    break
+                    raise RuntimeError(
+                        f"天翼子目录分页超过上限(200页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
+                    )
                 time.sleep(0.2)
             return {"code": 0, "message": "success", "data": {"list": merged}}
         except Exception as e:

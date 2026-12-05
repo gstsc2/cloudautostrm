@@ -452,8 +452,9 @@ def resolve_strm_rel_dir(
     *,
     account_name: Any = None,
     strm_layout: Any = None,
+    strm_output_subdir: Any = None,
 ) -> str | None:
-    """推导 NFO 相对目录；同时对齐 `account` 布局与非根 `target_root` 下的真实 STRM 目录。"""
+    """推导 NFO 相对目录；同时对齐 `account` 布局、`strm_output_subdir` 与非根 `target_root` 下的真实 STRM 目录。"""
     rel = relative_dir_of(target_dir, target_root)
     if rel is None:
         return None
@@ -465,6 +466,30 @@ def resolve_strm_rel_dir(
 
     account_seg = _sanitize_account_segment(account_name)
     layout = str(strm_layout or "").strip().lower()
+    out_subdir = _normalize_rel(strm_output_subdir).strip("/")
+    if out_subdir and any(seg in {".", ".."} for seg in out_subdir.split("/")):
+        out_subdir = ""
+
+    def _with_subdir(cand: str) -> str:
+        if not out_subdir:
+            return cand
+        return f"{out_subdir}/{cand}" if cand else out_subdir
+
+    # 0) 若账号显式配置了 strm_output_subdir（如 video），优先匹配带子目录的真实 STRM 路径
+    if out_subdir:
+        sub_cands = [_with_subdir(rel)]
+        if full_rel and full_rel != rel:
+            sub_cands.append(_with_subdir(full_rel))
+        if account_seg:
+            for cand in sub_cands:
+                if cand and (root / account_seg / cand).is_dir():
+                    return f"{account_seg}/{cand}"
+        for cand in sub_cands:
+            if cand and (root / cand).exists():
+                return cand
+        if layout == "account" and account_seg:
+            return f"{account_seg}/{_with_subdir(rel)}"
+        return _with_subdir(rel)
 
     # 1) 若指定了账号，优先探测 <root>/<account>/full_rel 与 <root>/<account>/rel
     if account_seg:
@@ -660,6 +685,20 @@ def write_nfo_for_items(
 
     detail_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
     written_tvshow: set[tuple[str, int]] = set()
+    account_output_subdir = ""
+    if not is_local and str(account_name or "").strip():
+        try:
+            from sqlalchemy import select as _sa_select
+            from app.models.drive_account import DriveAccount as _DriveAccount
+            from app.services.dl302_settings import extract_dl302_strm_output_subdir
+
+            acc_row = db.execute(
+                _sa_select(_DriveAccount).where(_DriveAccount.name == str(account_name).strip()).limit(1)
+            ).scalar_one_or_none()
+            if acc_row is not None:
+                account_output_subdir = extract_dl302_strm_output_subdir(acc_row)
+        except Exception as exc:
+            logger.debug("lookup strm_output_subdir for nfo skipped account=%s err=%s", account_name, exc)
 
     for item in rows:
         status = str(getattr(item, "status", None) or "").strip().lower()
@@ -692,6 +731,7 @@ def write_nfo_for_items(
                 target_root,
                 account_name=account_name,
                 strm_layout=eff_layout,
+                strm_output_subdir=account_output_subdir,
             )
             if rel_dir is None:
                 stats["skipped"] += 1

@@ -39,8 +39,8 @@ def _derive_fernet_key(raw_secret: str) -> bytes:
             # 已经是标准 Fernet key
             Fernet(raw_bytes)
             return raw_bytes
-    except Exception:
-        pass
+    except Exception as _exc:
+        logger.debug("handled exception at core/crypto.py:42: %s", _exc)
     # 非标准 Fernet 字符串时使用 SHA-256 派生稳定 32 字节密钥
     return base64.urlsafe_b64encode(hashlib.sha256(raw_bytes).digest())
 

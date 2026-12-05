@@ -1442,6 +1442,9 @@ export function useDl302State(props: Dl302SectionProps) {
   const strmSyncAccounts = ref<Array<{ id: number; name: string; drive_type: string }>>([])
   const strmPausing = ref(false)
   let strmJobPollTimer: number | null = null
+  let strmJobDisposed = false
+  let strmJobAbortController: AbortController | null = null
+  let strmJobPollFailures = 0
 
   const globalSyncState = computed(() => {
     const list = strmSyncState.value?.states || []
@@ -1453,13 +1456,23 @@ export function useDl302State(props: Dl302SectionProps) {
       window.clearTimeout(strmJobPollTimer)
       strmJobPollTimer = null
     }
+    if (strmJobAbortController !== null) {
+      strmJobAbortController.abort()
+      strmJobAbortController = null
+    }
   }
 
-  function scheduleStrmJobPoll(jobId: string) {
+  function scheduleStrmJobPoll(jobId: string, delayMs = 1500) {
     stopStrmJobPoll()
+    if (strmJobDisposed) return
     strmJobPollTimer = window.setTimeout(async () => {
+      if (strmJobDisposed) return
+      const ctrl = new AbortController()
+      strmJobAbortController = ctrl
       try {
-        const latest = await fetchStrmSyncJob(jobId)
+        const latest = await fetchStrmSyncJob(jobId, ctrl.signal)
+        if (strmJobDisposed) return
+        strmJobPollFailures = 0
         if (!latest?.found) {
           strmSyncing.value = false
           return
@@ -1479,11 +1492,22 @@ export function useDl302State(props: Dl302SectionProps) {
           await Promise.all([loadStrmSyncState(), loadActiveStrmSyncJob(), loadPrefixAudit(), refreshConfig()])
           return
         }
-        scheduleStrmJobPoll(jobId)
+        scheduleStrmJobPoll(jobId, 1500)
       } catch {
-        scheduleStrmJobPoll(jobId)
+        if (strmJobDisposed) return
+        strmJobPollFailures += 1
+        if (strmJobPollFailures >= 10) {
+          strmSyncing.value = false
+          return
+        }
+        const nextDelay = Math.min(15000, 1500 * Math.pow(2, strmJobPollFailures))
+        scheduleStrmJobPoll(jobId, nextDelay)
+      } finally {
+        if (strmJobAbortController === ctrl) {
+          strmJobAbortController = null
+        }
       }
-    }, 1500)
+    }, delayMs)
   }
 
   async function loadStrmSyncState() {
@@ -1574,6 +1598,7 @@ export function useDl302State(props: Dl302SectionProps) {
     strmLongJob.restoreIfActive()
   })
   onBeforeUnmount(() => {
+    strmJobDisposed = true
     stopPoller()
     stopStrmJobPoll()
   })

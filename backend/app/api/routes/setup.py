@@ -44,8 +44,12 @@ def _resolve_required_setup_token(request: Request | None = None) -> tuple[str, 
     if allow_open or settings.environment == "test" or os.environ.get("PYTEST_CURRENT_TEST"):
         return "", False
     if request is not None:
-        client_ip = str(get_client_ip(request) or "").strip().lower()
-        if client_ip in _LOOPBACK_IPS:
+        has_proxy_header = any(
+            str(request.headers.get(h) or "").strip()
+            for h in ("x-forwarded-for", "x-real-ip", "forwarded")
+        )
+        peer_ip = str(getattr(getattr(request, "client", None), "host", "") or "").strip().lower()
+        if not has_proxy_header and peer_ip in _LOOPBACK_IPS:
             return "", False
     tok_path = _auto_setup_token_path()
     try:

@@ -565,17 +565,25 @@ def _iter_fixed_chunks(stream: Iterable[bytes], part_size: int) -> Iterable[byte
 
 
 def _parse_115_callback_result(resp: requests.Response) -> dict[str, Any]:
+    """P1-4 (B-14): 严格校验 115 OSS 回调入库响应，拒绝非 JSON / XML <Error> 及缺失 file_id/pick_code 的假成功。"""
     text = (resp.text or "").strip()
     if not text.startswith("{"):
-        return {"ok": True, "file_id": "", "pick_code": "", "raw": text[:200]}
-    body = json.loads(text)
-    if body.get("state") is False:
-        raise Cloud115UploadError(f"115 OSS 回调入库失败: {body.get('error') or body.get('message') or body}")
+        raise Cloud115UploadError(f"115 OSS 回调返回非 JSON 响应（疑似回调入库失败）: {text[:240]}")
+    try:
+        body = json.loads(text)
+    except ValueError as exc:
+        raise Cloud115UploadError(f"115 OSS 回调响应 JSON 解析失败: {text[:200]}") from exc
+    if not isinstance(body, dict) or body.get("state") is False:
+        raise Cloud115UploadError(f"115 OSS 回调入库失败: {body.get('error') or body.get('message') or body if isinstance(body, dict) else body}")
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    file_id = str(data.get("file_id") or data.get("fid") or "").strip()
+    pick_code = str(data.get("pick_code") or "").strip()
+    if not file_id and not pick_code:
+        raise Cloud115UploadError(f"115 OSS 回调缺少 file_id 与 pick_code，拒绝视为入库成功: {text[:240]}")
     return {
         "ok": True,
-        "file_id": str(data.get("file_id") or data.get("fid") or ""),
-        "pick_code": str(data.get("pick_code") or ""),
+        "file_id": file_id,
+        "pick_code": pick_code,
         "sha1": str(data.get("sha1") or ""),
         "raw": body,
     }
@@ -604,10 +612,30 @@ def _oss_put_single(
         extra_oss_headers=callback_headers,
     )
     url = f"https://{bucket}.{endpoint}/{object_key.lstrip('/')}"
-    resp = requests.put(url, data=payload, headers=headers, timeout=timeout)
-    if resp.status_code not in (200, 201, 203):
-        raise Cloud115UploadError(f"115 OSS PutObject 失败 HTTP {resp.status_code}: {resp.text[:300]}")
-    return _parse_115_callback_result(resp)
+    last_err: Exception | None = None
+    # P1-4 (M-29): 单 PUT 补 3 次指数退避重试；仅接受 HTTP 200/201（彻底拒收 203 回调失败码）
+    for attempt in range(1, 4):
+        try:
+            resp = requests.put(url, data=payload, headers=headers, timeout=timeout)
+            if resp.status_code in (200, 201):
+                return _parse_115_callback_result(resp)
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                wait_s = min(8.0, 1.5 * attempt)
+                logger.warning("115 OSS PutObject HTTP %s，第 %d 次重试 (%.1fs)", resp.status_code, attempt, wait_s)
+                time.sleep(wait_s)
+                continue
+            raise Cloud115UploadError(f"115 OSS PutObject 失败 HTTP {resp.status_code}: {resp.text[:300]}")
+        except Cloud115UploadError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            if attempt < 3:
+                wait_s = min(8.0, 1.5 * attempt)
+                logger.warning("115 OSS PutObject 网络异常，第 %d 次重试 (%.1fs): %s", attempt, wait_s, exc)
+                time.sleep(wait_s)
+                continue
+            raise Cloud115UploadError(f"115 OSS PutObject 网络失败: {exc}") from exc
+    raise Cloud115UploadError(f"115 OSS PutObject 失败: {last_err}")
 
 
 def _oss_upload_multipart(
@@ -733,7 +761,11 @@ def _oss_upload_multipart(
                 except Exception as cb_exc:
                     logger.debug("cloud115_upload progress_cb 异常（忽略）: %s", cb_exc)
 
-        # 3. CompleteMultipartUpload（携带 115 callback 触发云端入库）
+        # 3. CompleteMultipartUpload 前强校验上传总字节数一致，杜绝截断损坏文件提交入库（P1-4 M-29）
+        if file_size > 0 and uploaded_bytes != file_size:
+            raise Cloud115UploadError(
+                f"115 OSS 分片上传字节数不匹配：已传 {uploaded_bytes} != 预期 {file_size}，已中止提交"
+            )
         _maybe_refresh_token()
         xml_parts = "".join(
             f"<Part><PartNumber>{pn}</PartNumber><ETag>{et}</ETag></Part>"
@@ -751,7 +783,7 @@ def _oss_upload_multipart(
             extra_oss_headers=callback_headers,
         )
         comp_resp = requests.post(f"{base_url}?{comp_sub}", data=xml_body, headers=comp_headers, timeout=60)
-        if comp_resp.status_code not in (200, 201, 203):
+        if comp_resp.status_code not in (200, 201):
             raise Cloud115UploadError(
                 f"115 OSS CompleteMultipartUpload 失败 HTTP {comp_resp.status_code}: {comp_resp.text[:300]}"
             )
@@ -928,6 +960,10 @@ def upload_stream(
 
         if actual_size <= _SINGLE_PUT_MAX_BYTES:
             payload = b"".join(chunk for chunk in active_stream if chunk)
+            if actual_size > 0 and len(payload) != actual_size:
+                raise Cloud115UploadError(
+                    f"115 OSS 单次上传字节数不匹配：已读 {len(payload)} != 预期 {actual_size}，已中止上传"
+                )
             oss_token = get_oss_token(adapter)
             res = _oss_put_single(
                 endpoint=endpoint,

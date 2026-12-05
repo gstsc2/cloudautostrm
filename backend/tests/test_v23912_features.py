@@ -46,9 +46,9 @@ def db_session():
 
 
 def test_p2_agent_tools_registry_parity():
-    """验证 P2 拆分后 32 项工具定义完整、Schema 合法且含全部高危与核心业务工具。"""
-    assert len(TOOL_REGISTRY) == 32
-    assert len(TOOL_MAP) == 32
+    """验证拆分后 30 项工具定义完整（移除 2 项已下线 workflow 工具）、Schema 合法且含全部高危与核心业务工具。"""
+    assert len(TOOL_REGISTRY) == 30
+    assert len(TOOL_MAP) == 30
     assert [t.name for t in TOOL_REGISTRY] == list(TOOL_MAP.keys())
     for name, spec in TOOL_MAP.items():
         schema = spec.to_openai_schema()

@@ -21,7 +21,8 @@ def _load_json(payload: str | None) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(payload)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/system_settings.py:24: %s", _exc)
         return {}
     return data if isinstance(data, dict) else {}
 

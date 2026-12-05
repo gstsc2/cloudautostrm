@@ -18,7 +18,6 @@ from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.models.task import Task
 from app.models.user import User
-from app.models.workflow import Workflow
 from app.services import dl302_strm, offline_downloads, three_way_reconcile
 
 
@@ -66,17 +65,9 @@ def test_v290_clone_endpoints_task_organize_workflow() -> None:
         db.add_all([t, src])
         db.flush()
         ot = MonitorOrganizeTask(name="测试克隆整理", source_id=src.id, target_root="/out", enabled=True)
-        wf = Workflow(
-            uid=uuid.uuid4().hex,
-            name="测试克隆工作流",
-            enabled=True,
-            trigger_type="webhook",
-            webhook_token="orig-secret-token",
-            steps_json='[{"module":"notify","enabled":true,"config":{}}]',
-        )
-        db.add_all([ot, wf])
+        db.add(ot)
         db.commit()
-        t_id, ot_id, wf_id, src_id = t.id, ot.id, wf.id, src.id
+        t_id, ot_id, src_id = t.id, ot.id, src.id
 
     try:
         r_t = client.post(f"/api/tasks/{t_id}/clone", headers=headers)
@@ -92,14 +83,6 @@ def test_v290_clone_endpoints_task_organize_workflow() -> None:
         assert bo["name"].endswith(" - 副本")
         assert bo["enabled"] is False
         assert bo["id"] != ot_id
-
-        r_w = client.post(f"/api/workflows/{wf_id}/clone", headers=headers)
-        assert r_w.status_code == 200, r_w.text
-        bw = r_w.json()
-        assert bw["name"].endswith(" - 副本")
-        assert bw["enabled"] is False
-        assert bw["id"] != wf_id
-        assert bw["uid"] != ""
     finally:
         with SessionLocal() as db:
             for tid in (t_id, bt["id"] if "bt" in locals() else None):
@@ -115,11 +98,6 @@ def test_v290_clone_endpoints_task_organize_workflow() -> None:
             srow = db.get(MonitorSource, src_id)
             if srow:
                 db.delete(srow)
-            for wid in (wf_id, bw["id"] if "bw" in locals() else None):
-                if wid:
-                    row = db.get(Workflow, wid)
-                    if row:
-                        db.delete(row)
             db.commit()
 
 

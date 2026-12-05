@@ -511,12 +511,19 @@ class TaskExecutor:
                 from app.services.drive_accounts import account_sort_key
 
                 drive_hint = self._detect_drive_type_for_task(task) if hasattr(self, "_detect_drive_type_for_task") else None
-                q = select(DriveAccount).where(DriveAccount.enabled.is_(True))
-                if drive_hint:
-                    q = q.where(DriveAccount.drive_type == drive_hint)
-                candidates = sorted(self.db.execute(q).scalars().all(), key=account_sort_key)
-                if candidates:
-                    raw_acc_name = str(candidates[0].name or "").strip()
+
+                def _resolve_default_acc(rdb: Session) -> str:
+                    q = select(DriveAccount).where(DriveAccount.enabled.is_(True))
+                    if drive_hint:
+                        q = q.where(DriveAccount.drive_type == drive_hint)
+                    candidates = sorted(rdb.execute(q).scalars().all(), key=account_sort_key)
+                    return str(candidates[0].name or "").strip() if candidates else ""
+
+                # P1-3 (M-15): 兼容 TaskExecutor(db=None)，避免默认账号写锁键退化为 "cloud:__default__"
+                if self.db is not None:
+                    raw_acc_name = _resolve_default_acc(self.db)
+                else:
+                    raw_acc_name = self._read_with_session(_resolve_default_acc)
             except Exception as acc_exc:
                 logger.debug("task_executor resolve default account_name skipped: %s", acc_exc)
         acc_key = normalize_account_key(raw_acc_name or None, is_local=False)

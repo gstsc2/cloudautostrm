@@ -6,7 +6,7 @@
 
 **10 大网盘自动追剧 · 云盘/本地监控整理 · 纯 Python `/dl2/` 真 302 与 8M 反代 · 原生 CAS 秒传 · STRM / NFO 刮削 · AI 智能体 · Telegram 抓链**
 
-[![Version](https://img.shields.io/badge/Version-v2.45.6-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.45.8-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b45309?style=flat-square)](./LICENSE)
 [![Python](https://img.shields.io/badge/Runtime-100%25%20Pure%20Python%20%2B%20Vue3-0f766e?style=flat-square)](./Dockerfile)
 [![Official Site & Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -24,9 +24,9 @@
 >
 > 本项目基于开源项目 **`github.com/OzoO0/cloud-auto-save-x`**（**AGPL-3.0**）于上游作者 2026-08-06「归档」清空 `master` 前的最后公开提交基线（`8e3ce1c`，2026-08-02，详见 [`ORIGIN.md`](./ORIGIN.md)）进行衍生、重构与持续迭代，并严格遵守 **AGPL-3.0** 协议完整保留 [`LICENSE`](./LICENSE) 与 [`ORIGIN.md`](./ORIGIN.md)。
 >
-> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.45.6`**）：
+> 在上述公开基线之上，本项目独立设计与新增了包括但不限于以下核心模块（并持续演进至 **`v2.45.8`**）：
 > - **100% 纯 Python 运行时重构（`v2.33.0`+）**：彻底移除 84 MB 闭源 Go `dl302` 二进制，由纯 Python 自研 `/dl2/` 8 盘真 302（含夸克全场景转码 302 与内外网独立画质 `quark_play_mode` / 3 板块优缺点预设、冷启动 Token Fail-Closed 与 80T 后台断点 STRM 扫盘）与 8 MiB 有界窗口流式反代引擎（可选 `DL2_PROXY_PARALLEL` 多路预取 + 零泄漏防惊群保护）、纯 Python CAS 秒传与 **天翼 / 115 / 移动 139 原生流式跨盘同步**（含 `cloud139_upload.py` 免 OpenList 直传 / 单向防自毁删源 / `.iso` 假后缀 / 强制洗码 / 互通矩阵与 OpenList 弹窗）全面替代；
-> - **统一「文件管理」「整理记录」、MP v2 文件夹一键整理与刮削 & 全站同源 5 层识别（`v2.39.11`–`v2.45.6`）**：新增 `/organize/records` 整理记录总账、统一「手动整理」居中毛玻璃面板及全站 30+ 弹窗大圆角视觉统一（目标库下拉 + 零风控可视化目录树 + 模板/综艺编集覆写 + `tmdb_season` 全季智能匹配）与多级路径精准三档彻底清理防复活、统一 8 盘+本地全宽「文件管理」中心（`cache_freshness_coordinator` 智能新鲜度协调 + 分区差异化软 TTL + 写锁 Write-Through 缓存防 ABA 脏覆写 + 200 万分片断点异步扫盘 + 文件夹一键整理与 TMDB 手动刮削 + 双端实时进度条与历史批次回滚）、内置只读 WebDAV `/dav/`（8 大播放器兼容 + 多子账号与 FRP 带宽保护）与 `:8097` Emby/Jellyfin 外网 302 反代 `PlaybackInfo` 改写、CAS 自动化增量任务与四层媒体双向同步自愈；全站统一 5 层识别命名引擎、追剧多账号优先队列 / 原生云解压（zip/rar/7z）/ 139 提取码回写 / 发现页库内实时核验与批管换链 / 诊断模式与一键脱敏诊断包 / 纯正则通知模板与 0 变动静默防刷屏；
+> - **统一「文件管理」「整理记录」、MP v2 文件夹一键整理与刮削 & 全站同源 5 层识别（`v2.39.11`–`v2.45.8`）**：新增 `/organize/records` 整理记录总账、统一「手动整理」居中毛玻璃面板及全站 30+ 弹窗大圆角视觉统一（目标库下拉 + 零风控可视化目录树 + 模板/综艺编集覆写 + `tmdb_season` 全季智能匹配）与多级路径精准三档彻底清理防复活、统一 8 盘+本地全宽「文件管理」中心（`cache_freshness_coordinator` 智能新鲜度协调 + 分区差异化软 TTL + 写锁 Write-Through 缓存防 ABA 脏覆写 + 200 万分片断点异步扫盘 + 静态大库父目录轻探针 + 账号级 STRM 输出子目录 + 文件夹一键整理与 TMDB 手动刮削 + 双端实时进度条与历史批次回滚）、内置只读 WebDAV `/dav/`（8 大播放器兼容 + 多子账号与 FRP 带宽保护）与 `:8097` Emby/Jellyfin 外网 302 反代 `PlaybackInfo` 改写、CAS 自动化增量任务与四层媒体双向同步自愈；全站统一 5 层识别命名引擎、追剧多账号优先队列 / 原生云解压（zip/rar/7z）/ 139 提取码回写 / 发现页库内实时核验与批管换链 / 诊断模式与一键脱敏诊断包 / 纯正则通知模板与 0 变动静默防刷屏；
 > - **MP v2 极简 `3/3/3/3` 全宽 12 栅格控制台 & 扩展中心与安全闭环**：极简「首页 + 3/3/3/3」导航与顶部横排 8 Tab 悬浮白卡全宽系统设置、顶栏 `2×4` 「捷径」浮层、全局可拖拽悬浮 AI 小机器人（位置记忆 + 快速定位轨道，32 工具 + 脱敏加密落库 + 高危仅 Web 审批）、卡片化「扩展中心」（GitHub 扩展市场 SSRF 逐跳阻断 + AI 一句话生成插件 + 严格 AST 白名单零主进程执行）、Telegram & 企业微信双向收发、115 磁力订阅与广告过滤、工作流编排、全站 Fernet 加密、`swallow_baseline=174` 与 6 道静态门禁。
 
 > [!CAUTION]
@@ -127,7 +127,6 @@ docker run -d \
   --name cloudautostrm \
   --restart unless-stopped \
   -p 5115:5115 \
-  -p 5225:5225 \
   -e TZ=Asia/Shanghai \
   -e RUN_MIGRATIONS=1 \
   -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
@@ -135,7 +134,7 @@ docker run -d \
   -v ~/cloudautostrm/strm:/strm \
   ghcr.io/hufangchao123/cloudautostrm:latest
 ```
-> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需指定版本标签可将 `:latest` 改为 `:v2.45.6`。
+> 若需挂载宿主机本地电影文件夹进行监控整理，额外追加 `-v /你的媒体目录:/media:ro` 即可；如需开启 Emby/Jellyfin 外网 302 反代，可追加 `-e REVERSE_PROXY_302_ENABLED=1 -p 8097:8097`；如需指定版本标签可将 `:latest` 改为 `:v2.45.8`。
 
 ### 方式 3：Docker Compose + MySQL 8.0 生产版（大库高并发推荐）
 
@@ -157,7 +156,7 @@ cd cloudautostrm
 # 构建单容器纯 Python + Nginx 镜像（自动构建前端 + 后端）
 docker build -t cloudautostrm:latest .
 # 也可使用部署脚本（自动识别本机 amd64/arm64 与执行静态门禁检查）：
-# sh deploy/build-image.sh --tag v2.45.6
+# sh deploy/build-image.sh --tag v2.45.8
 # 如需使用本地自建镜像启动，在 deploy/.env 中设置 CLOUDAUTOSTRM_IMAGE=cloudautostrm:latest
 ```
 
@@ -181,7 +180,7 @@ npm run build   # 构建静态站点至 website/dist/
 3. **填好 TMDB 与媒体库**：
    - 在「设置 → TMDB 设置」填入 API Key（若网络受限，可在「出站代理」单独给 TMDB 勾上代理）；
    - 在「媒体库目标」添加你的 Emby / Plex / 飞牛地址与 API Token 并点测试通过。
-4. **打开 302 与 `.strm` 前缀**：进入「302 代理 → 302 设置」，启用 STRM 生成，**前缀 URL 填 `http://<你的机器IP>:<宿主机WEB端口>`**（例如 `http://192.168.1.100:5116`，切勿填成 `127.0.0.1` 或反代端口 `5225`），勾选走 `/dl2/` 引擎。
+4. **打开 302 与 `.strm` 前缀**：进入「302 代理 → 302 设置」，启用 STRM 生成，**前缀 URL 填 `http://<你的机器IP>:<宿主机WEB端口>`**（例如 `http://192.168.1.100:5116`，切勿填成 `127.0.0.1` 或反代端口 `8097`），勾选走 `/dl2/` 引擎。
 5. **挂载 `/strm` 到 Emby 开播**：将部署时映射的 `./strm` 目录以只读或同路径挂进 Emby/Jellyfin 媒体库扫描即可；每个视频在本地仅生成几十字节 `.strm` + 元数据，点播时自动 302 直链网盘原文件。
 
 ### 2. 常见用法速查
@@ -203,7 +202,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、声明、功能首页图与使用入口
 ├── ORIGIN.md                 # 上游 OzoO0/cloud-auto-save-x 归属与基线说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.45.6 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.45.8 全版本详细变更日志
 ├── Dockerfile                # 单容器 Pure Python (uvicorn + nginx) 生产构建文件
 ├── backend/                  # FastAPI 后端源码、Alembic 迁移、4 道门禁脚本与 pytest 单测
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

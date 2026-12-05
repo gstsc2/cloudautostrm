@@ -324,10 +324,24 @@ def _cleanup_overwrite_conflict(
         if old_fids:
             rm_fn = getattr(adapter, "delete", None) or getattr(adapter, "delete_files", None)
             if callable(rm_fn):
-                rm_fn(old_fids)
+                rm_resp = rm_fn(old_fids)
+                if isinstance(rm_resp, dict) and rm_resp.get("code") not in (None, 0, "0"):
+                    logger.warning(
+                        "cloud139_upload overwrite delete old conflict failed desired=%s resp=%s",
+                        desired_name,
+                        rm_resp,
+                    )
+                    return False
         rename_fn = getattr(adapter, "rename", None)
         if callable(rename_fn):
-            rename_fn(new_file_id, desired_name)
+            ren_resp = rename_fn(new_file_id, desired_name)
+            if isinstance(ren_resp, dict) and ren_resp.get("code") not in (None, 0, "0"):
+                logger.warning(
+                    "cloud139_upload overwrite rename failed desired=%s resp=%s",
+                    desired_name,
+                    ren_resp,
+                )
+                return False
             return True
         return False
     except Exception as exc:

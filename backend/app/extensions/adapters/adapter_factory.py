@@ -83,12 +83,12 @@ class AdapterFactory:
         account_name: str = "",
         *,
         no_login: bool = False,
-    ) -> str:
-        """生成缓存键"""
+    ) -> tuple[str, str, str, str]:
+        """P1-4 (M-26): 使用 4 元组作为缓存键，彻底消灭账号名含 ':' 导致的 split 歧义。"""
         raw = json.dumps(config_payload, ensure_ascii=False, sort_keys=True)
         config_hash = hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
         mode = "no_login" if bool(no_login) else "login"
-        return f"{drive_type}:{account_name}:{mode}:{config_hash}"
+        return (str(drive_type or ""), str(account_name or ""), mode, config_hash)
 
     @classmethod
     def register_adapter(cls, drive_type: str, adapter_class: Type[BaseCloudDriveAdapter]):
@@ -176,9 +176,13 @@ class AdapterFactory:
                 return removed
             to_del = []
             for k in list(cls._instance_cache.keys()):
-                parts = k.split(":", 3)
-                k_dt = parts[0] if len(parts) > 0 else ""
-                k_an = parts[1] if len(parts) > 1 else ""
+                if isinstance(k, tuple):
+                    k_dt = str(k[0] or "") if len(k) > 0 else ""
+                    k_an = str(k[1] or "") if len(k) > 1 else ""
+                else:
+                    parts = str(k).split(":", 3)
+                    k_dt = parts[0] if len(parts) > 0 else ""
+                    k_an = parts[1] if len(parts) > 1 else ""
                 if (not dt or k_dt == dt) and (not an or k_an == an):
                     to_del.append(k)
             for k in to_del:

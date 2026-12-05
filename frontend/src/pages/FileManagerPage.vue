@@ -133,22 +133,34 @@ const cacheStale = ref(false)
 const liveBrowseMode = ref(false)
 const silentRefreshing = ref(false)
 const lastSilentRefreshAt = new Map<string, number>()
-let writeWatchTimer: ReturnType<typeof setInterval> | null = null
+let writeWatchTimer: ReturnType<typeof setTimeout> | null = null
+let writeWatchInFlight = false
+let pageDisposed = false
+let loadDirSeq = 0
+let loadDirAbort: AbortController | null = null
 
 const isDirWriteLocked = computed(() => activeWrites.value.length > 0)
 
 function stopWriteWatch() {
   if (writeWatchTimer !== null) {
-    clearInterval(writeWatchTimer)
+    clearTimeout(writeWatchTimer)
     writeWatchTimer = null
   }
 }
 
 function syncWriteWatch() {
   stopWriteWatch()
+  if (pageDisposed) return
   if (activeWrites.value.length > 0 && activeSourceKey.value) {
-    writeWatchTimer = setInterval(() => {
-      void loadDir(false, currentPath.value, { silent: true })
+    writeWatchTimer = setTimeout(async () => {
+      writeWatchTimer = null
+      if (pageDisposed || writeWatchInFlight) return
+      writeWatchInFlight = true
+      try {
+        await loadDir(false, currentPath.value, { silent: true })
+      } finally {
+        writeWatchInFlight = false
+      }
     }, 4000)
   }
 }
@@ -375,10 +387,15 @@ async function loadSources() {
 }
 
 async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: boolean }) {
-  if (!activeSourceKey.value) return
+  if (!activeSourceKey.value || pageDisposed) return
   const silent = Boolean(opts?.silent)
   const effectiveRefresh = refresh || (liveBrowseMode.value && activeSource.value?.storage_kind === 'cloud' && !silent)
+  const reqSeq = ++loadDirSeq
   if (!silent) {
+    if (loadDirAbort) {
+      loadDirAbort.abort()
+      loadDirAbort = null
+    }
     if (effectiveRefresh) refreshing.value = true
     else loading.value = true
     deepSearchMode.value = false
@@ -387,14 +404,22 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
   } else {
     silentRefreshing.value = true
   }
+  const ctrl = new AbortController()
+  if (!silent) {
+    loadDirAbort = ctrl
+  }
   const prevHadWrites = activeWrites.value.length > 0
   try {
     const pathArg = targetPath !== undefined ? targetPath : currentPath.value
-    const res = await browseStorageDir({
-      source_key: activeSourceKey.value,
-      path: pathArg,
-      refresh: effectiveRefresh,
-    })
+    const res = await browseStorageDir(
+      {
+        source_key: activeSourceKey.value,
+        path: pathArg,
+        refresh: effectiveRefresh,
+      },
+      ctrl.signal,
+    )
+    if (pageDisposed || reqSeq !== loadDirSeq) return
     currentPath.value = res.path
     breadcrumbs.value = res.breadcrumbs || []
     fromCache.value = Boolean(res.from_cache)
@@ -429,14 +454,23 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
         void loadDir(true, res.path, { silent: true })
       }
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (pageDisposed || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') {
+      return
+    }
+    if (reqSeq !== loadDirSeq) return
     if (!silent) toast.error(extractErrorMessage(err, '读取目录失败'))
   } finally {
-    if (!silent) {
-      loading.value = false
-      refreshing.value = false
-    } else {
-      silentRefreshing.value = false
+    if (loadDirAbort === ctrl) {
+      loadDirAbort = null
+    }
+    if (reqSeq === loadDirSeq) {
+      if (!silent) {
+        loading.value = false
+        refreshing.value = false
+      } else {
+        silentRefreshing.value = false
+      }
     }
   }
 }
@@ -608,6 +642,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  pageDisposed = true
+  if (loadDirAbort) {
+    loadDirAbort.abort()
+    loadDirAbort = null
+  }
   stopJobPolling()
   stopWriteWatch()
   window.removeEventListener('keydown', handleModalKeydown)

@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
     <Transition name="shortcut-pop">
       <div
         v-if="open"
-        class="cinema-dropdown absolute right-0 top-[calc(100%+12px)] z-50 w-[328px] max-w-[calc(100vw-24px)] rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3 shadow-2xl"
+        class="modal-surface cinema-dropdown absolute right-0 top-[calc(100%+12px)] z-50 w-[328px] max-w-[calc(100vw-24px)] rounded-[22px] p-3 shadow-2xl"
       >
         <div class="mb-2.5 flex items-center justify-between px-1">
           <div>
@@ -252,18 +252,22 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="testModalOpen"
-        class="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        role="dialog"
+        aria-modal="true"
+        aria-label="片名试认沙盒"
+        class="fixed inset-0 z-[70] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="testModalOpen = false"
       >
-        <div class="w-full max-w-lg rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl">
-          <div class="mb-3 flex items-center justify-between">
+        <div class="modal-surface w-full max-w-lg overflow-hidden rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
+          <div class="mb-3 flex items-center justify-between gap-3">
             <div>
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">片名试认沙盒</h3>
               <p class="text-[11px] text-[hsl(var(--muted-foreground))]">输入任意目录与文件名，实时查看规则 + TMDB + AI 识别结果</p>
             </div>
             <button
               type="button"
-              class="rounded-md p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]"
+              aria-label="关闭弹窗"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
               @click="testModalOpen = false"
             >
               <X class="h-4 w-4" />

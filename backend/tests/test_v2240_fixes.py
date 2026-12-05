@@ -24,11 +24,8 @@ from app.db.session import get_db
 from app.main import app
 from app.models.drive_account import DriveAccount
 from app.models.monitor_source import MonitorSource
-from app.models.workflow import Workflow, WorkflowRun, WorkflowRunStep
 from app.services import drive_account_lsdir_refresh_status as refresh_status
 from app.services import drive_account_lsdir_scan as lsdir_scan
-from app.services.workflows import engine as wf_engine
-from app.services.workflows import modules as wf_modules
 
 
 def _make_session(tmp_path: Path):
@@ -76,124 +73,6 @@ def test_r2_144_lsdir_busy_error_has_chinese_context_and_pending_dirs():
         with lsdir_scan._running_accounts_lock:
             lsdir_scan._running_accounts.discard(acc_id)
         refresh_status.clear_status(acc_id)
-
-
-def test_r2_144_refresh_cache_timeout_degrades_to_partial_and_workflow_continues(tmp_path: Path, monkeypatch):
-    """R2-144: WORKFLOW_LSDIR_WAIT_MAX_SECONDS=0.1 时刷新步骤降级 partial，工作流继续执行第 3 步 STRM 且整体 success。"""
-    _engine, SessionLocal = _make_session(tmp_path)
-    db = SessionLocal()
-    try:
-        acc = DriveAccount(name="夸克测试", drive_type="quark", cookie="c=1", enabled=True, runtime_status="active")
-        db.add(acc)
-        db.flush()
-        acc_id = int(acc.id)
-
-        wf = Workflow(
-            uid="wf-v2240-test",
-            name="待整理→刷新→STRM",
-            enabled=True,
-            on_failure="stop",
-            steps_json=json.dumps(
-                [
-                    {"module": "step_ok_1", "name": "整理入库", "enabled": True, "config": {}},
-                    {"module": "refresh_cache", "name": "刷新 lsdir 缓存", "enabled": True, "config": {"account_ids": [acc_id]}},
-                    {"module": "strm_sync", "name": "STRM 增量生成", "enabled": True, "config": {}},
-                ],
-                ensure_ascii=False,
-            ),
-        )
-        db.add(wf)
-        db.commit()
-
-        refresh_status.clear_status(acc_id)
-        refresh_status.mark_running(acc_id, drive_type="quark", kind="targeted", source="startup.recover_static_lsdir", savepath="/媒体库")
-        refresh_status.update_progress(acc_id, scanned_dirs=12, cached_items=50, current_path="/媒体库", pending_dirs=28)
-        monkeypatch.setenv("WORKFLOW_LSDIR_WAIT_MAX_SECONDS", "0.1")
-
-        strm_called = {"count": 0}
-
-        def _fake_step1(_step_db, _cfg, _ctx):
-            return {"ok": True, "message": "整理完成 3 项"}
-
-        def _fake_strm(_step_db, _cfg, _ctx):
-            strm_called["count"] += 1
-            return {"ok": True, "message": "STRM 增量同步完成 total=66"}
-
-        patched_handlers = {
-            **wf_engine.MODULE_HANDLERS,
-            "step_ok_1": _fake_step1,
-            "refresh_cache": wf_modules._run_refresh_cache,
-            "strm_sync": _fake_strm,
-        }
-
-        with lsdir_scan._running_accounts_lock:
-            lsdir_scan._running_accounts.add(acc_id)
-        try:
-            with patch.dict(wf_engine.MODULE_HANDLERS, patched_handlers, clear=True):
-                run = wf_engine.run_workflow(db, wf, trigger_source="manual")
-        finally:
-            with lsdir_scan._running_accounts_lock:
-                lsdir_scan._running_accounts.discard(acc_id)
-            refresh_status.clear_status(acc_id)
-
-        # 验证结果：整轮 success，第 2 步 partial 含 pending_dirs/扫描进行中，第 3 步 STRM 必须执行
-        run_row = db.get(WorkflowRun, run.id)
-        assert run_row is not None
-        assert run_row.status == "success"
-        assert "部分 1" in (run_row.summary or "")
-        assert strm_called["count"] == 1
-
-        steps = list(
-            db.scalars(
-                select(WorkflowRunStep).where(WorkflowRunStep.run_id == run.id).order_by(WorkflowRunStep.seq.asc())
-            ).all()
-        )
-        assert len(steps) == 3
-        assert steps[0].status == "success"
-        assert steps[1].status == "partial"
-        assert "扫描进行中" in (steps[1].message or "")
-        assert f"account={acc_id}" in (steps[1].message or "")
-        assert "pending_dirs=28" in (steps[1].message or "")
-        assert "STRM 使用现有缓存" in (steps[1].message or "")
-        assert steps[2].status == "success"
-        assert "total=66" in (steps[2].message or "")
-    finally:
-        db.close()
-
-
-def test_r2_144_default_wait_limit_aligned_to_600s_and_scales_with_pending_dirs(tmp_path: Path, monkeypatch):
-    """R2-144: 默认等待上限对齐 600s（不再是 60s），且随 pending_dirs 动态计算并封顶 600s。"""
-    monkeypatch.delenv("WORKFLOW_LSDIR_WAIT_MAX_SECONDS", raising=False)
-    _engine, SessionLocal = _make_session(tmp_path)
-    db = SessionLocal()
-    try:
-        acc = DriveAccount(name="夸克动态", drive_type="quark", cookie="c=1", enabled=True, runtime_status="active")
-        db.add(acc)
-        db.commit()
-        acc_id = int(acc.id)
-
-        captured_waits: list[float] = []
-
-        def _fake_refresh(_acc_id, **kwargs):
-            captured_waits.append(float(kwargs.get("max_wait_seconds") or 0.0))
-            return lsdir_scan.ScanStats(scanned_dirs=5, cached_items=20)
-
-        refresh_status.clear_status(acc_id)
-        with patch("app.services.drive_account_lsdir_scan.refresh_drive_account_lsdir_paths", side_effect=_fake_refresh):
-            res0 = wf_modules._run_refresh_cache(db, {"account_ids": [acc_id]}, {})
-            assert res0["ok"] is True
-            assert captured_waits[-1] == 600.0
-
-            refresh_status.mark_running(acc_id, drive_type="quark", kind="targeted", source="startup.recover_static_lsdir", savepath="/媒体库")
-            refresh_status.update_progress(acc_id, scanned_dirs=2, cached_items=8, current_path="/媒体库", pending_dirs=150)
-            res1 = wf_modules._run_refresh_cache(db, {"account_ids": [acc_id]}, {})
-            assert res1["ok"] is True
-            assert captured_waits[-1] == 300.0
-            assert "pending_dirs=150" in res1["message"]
-            assert "扫描进行中" in res1["message"]
-        refresh_status.clear_status(acc_id)
-    finally:
-        db.close()
 
 
 # ---------------------------------------------------------------- R2-145

@@ -35,10 +35,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import get_client_ip
+from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services import native_cas
 from app.services.dl2_redirect import (
     DL2_DRIVE_SPECS,
+    DL2_SUPPORTED,
     Dl2Error,
     dl2_adapter_cache,
     dl2_link_cache,
@@ -119,9 +121,16 @@ class WebDavEntry:
 
 
 def resolve_strm_root_dir(db: Session) -> Path | None:
+    from app.core.net_safety import validate_strm_root_path
+
     cfg = load_dl302_config(get_or_create_dl302_setting(db))
     raw = str(cfg.get("strm_root_dir") or "").strip()
     if not raw:
+        return None
+    try:
+        validate_strm_root_path(raw)
+    except ValueError as exc:
+        logger.warning("WebDAV 拒绝访问受限 STRM 根目录 raw=%s err=%s", raw, exc)
         return None
     root = Path(raw).resolve()
     if not root.exists() or not root.is_dir():
@@ -232,43 +241,78 @@ def _make_etag(seed: str, size: int, mtime_ts: float) -> str:
 
 
 def _batch_lookup_cached_sizes(db: Session, targets: list[ParsedStrmTarget]) -> dict[str, int]:
-    """按文件名批量查询 `DriveAccountLsdirCache` 真实文件体积（零网盘 API 请求）。"""
+    """P2-2 (M-20): 按 (drive_type, full_path) 分片批量查询 `DriveAccountLsdirCache` 真实体积（支持 .cas 去后缀，防跨盘撞体积）。"""
     if not targets:
         return {}
-    names = sorted({PurePosixPath(t.clean_path).name for t in targets if t.clean_path})
+
+    def _effective_path(raw: str) -> str:
+        p = str(raw or "").lstrip("/")
+        if p.lower().endswith(".cas"):
+            p = p[:-4]
+        return p
+
+    names = sorted({PurePosixPath(_effective_path(t.clean_path)).name for t in targets if _effective_path(t.clean_path)})
     if not names:
         return {}
-    rows = db.execute(
-        select(
-            DriveAccountLsdirCache.full_path,
-            DriveAccountLsdirCache.name,
-            DriveAccountLsdirCache.size,
-        ).where(
-            DriveAccountLsdirCache.is_dir.is_(False),
-            DriveAccountLsdirCache.name.in_(names),
+
+    rows: list[tuple[Any, Any, Any, Any]] = []
+    chunk_size = 400
+    for i in range(0, len(names), chunk_size):
+        batch = names[i : i + chunk_size]
+        rows.extend(
+            db.execute(
+                select(
+                    DriveAccountLsdirCache.drive_type,
+                    DriveAccountLsdirCache.full_path,
+                    DriveAccountLsdirCache.name,
+                    DriveAccountLsdirCache.size,
+                ).where(
+                    DriveAccountLsdirCache.is_dir.is_(False),
+                    DriveAccountLsdirCache.name.in_(batch),
+                )
+            ).all()
         )
-    ).all()
-    by_suffix: list[tuple[str, int]] = []
-    by_name: dict[str, int] = {}
-    for full_path, name, size in rows:
+
+    by_drive_suffix: list[tuple[str, str, int]] = []
+    by_drive_name: dict[tuple[str, str], int] = {}
+    by_any_name: dict[str, int] = {}
+    for drive_type, full_path, name, size in rows:
         sz = int(size or 0)
         if sz <= 0:
             continue
+        dt_norm = str(drive_type or "").strip().lower()
         fp_norm = "/" + str(full_path or "").strip().lstrip("/")
-        by_suffix.append((fp_norm, sz))
-        if name and str(name) not in by_name:
-            by_name[str(name)] = sz
+        by_drive_suffix.append((dt_norm, fp_norm, sz))
+        if name:
+            n_str = str(name)
+            if dt_norm and (dt_norm, n_str) not in by_drive_name:
+                by_drive_name[(dt_norm, n_str)] = sz
+            if n_str not in by_any_name:
+                by_any_name[n_str] = sz
 
     size_map: dict[str, int] = {}
     for t in targets:
-        want_suffix = "/" + t.clean_path.lstrip("/")
+        eff_clean = _effective_path(t.clean_path)
+        if not eff_clean:
+            continue
+        want_dt = str(DL2_SUPPORTED.get(t.drive_key, "") or "").strip().lower()
+        want_suffix = "/" + eff_clean.lstrip("/")
+        want_name = PurePosixPath(eff_clean).name
         matched = 0
-        for fp_norm, sz in by_suffix:
-            if fp_norm == want_suffix or fp_norm.endswith(want_suffix):
-                matched = sz
-                break
-        if matched <= 0:
-            matched = by_name.get(PurePosixPath(t.clean_path).name, 0)
+        if want_dt:
+            for dt_norm, fp_norm, sz in by_drive_suffix:
+                if dt_norm == want_dt and (fp_norm == want_suffix or fp_norm.endswith(want_suffix)):
+                    matched = sz
+                    break
+            if matched <= 0:
+                matched = by_drive_name.get((want_dt, want_name), 0)
+        else:
+            for _dt_norm, fp_norm, sz in by_drive_suffix:
+                if fp_norm == want_suffix or fp_norm.endswith(want_suffix):
+                    matched = sz
+                    break
+            if matched <= 0:
+                matched = by_any_name.get(want_name, 0)
         if matched > 0:
             size_map[t.clean_path] = matched
     return size_map
@@ -573,32 +617,61 @@ def build_virtual_video_head_response(entry: WebDavEntry) -> Response:
     return Response(status_code=200, headers=headers)
 
 
-def _find_cas_302_backup_source(db: Session, clean_path: str) -> tuple[str, str] | None:
-    """当源盘需要流式反代（如夸克/UC）时，优先查本地 `.cas` 清单是否存在真 302 备源（189/139/123/115/阿里）。"""
+def _find_cas_302_backup_sources(db: Session, clean_path: str) -> list[tuple[str, str]]:
+    """P2-2 (M-20): 查询全部健康（enabled & active）的 `.cas` 真 302 备源列表，支持依次降级。"""
     dl_cfg = load_dl302_config(get_or_create_dl302_setting(db))
     cas_root = str(dl_cfg.get("cas_root_dir") or "").strip()
     manifest = native_cas.read_local_cas_manifest(clean_path, cas_root_dir=cas_root)
     if not manifest:
-        return None
+        return []
     sources = manifest.get("sources") or []
+    if not sources:
+        return []
+    healthy_drive_types = {
+        str(dt or "").strip().lower()
+        for dt in db.execute(
+            select(DriveAccount.drive_type).where(
+                DriveAccount.enabled.is_(True),
+                DriveAccount.runtime_status == "active",
+            )
+        ).scalars().all()
+        if str(dt or "").strip()
+    }
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for src in sources:
         if not isinstance(src, dict):
             continue
         dkey = str(src.get("drive") or "").strip().lower()
         spath = str(src.get("path") or "").strip().lstrip("/")
-        if dkey in _TRUE_302_DRIVE_KEYS and spath:
-            return dkey, spath
-    return None
+        if dkey not in _TRUE_302_DRIVE_KEYS or not spath:
+            continue
+        dt_target = str(DL2_SUPPORTED.get(dkey, "") or "").strip().lower()
+        if dt_target and dt_target not in healthy_drive_types:
+            continue
+        pair = (dkey, spath)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def _find_cas_302_backup_source(db: Session, clean_path: str) -> tuple[str, str] | None:
+    """兼容旧单返回签名：返回首个健康 `.cas` 真 302 备源。"""
+    items = _find_cas_302_backup_sources(db, clean_path)
+    return items[0] if items else None
 
 
 async def build_virtual_video_get_response(
-    db: Session,
+    db: Session | None,
     request: Request,
     entry: WebDavEntry,
     *,
     account: AuthenticatedWebDavAccount,
 ) -> Response:
     """响应 WebDAV 视频 GET：真 302 盘（含 .cas 302 备源）返 302 Found；非 302 盘按账号策略决定代理或拒绝。"""
+    from app.db.session import engine as db_engine, get_db, session_scope
+
     target = entry.strm_target
     if target is None:
         return Response(status_code=404)
@@ -611,56 +684,104 @@ async def build_virtual_video_get_response(
 
     ua = str(request.headers.get("user-agent") or "")
     client_ip = get_client_ip(request)
-    playback_opts = get_dl2_playback_options(db)
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    use_override_db = (db is not None) and (get_db in overrides or True)
 
-    drive_key = target.drive_key
-    clean_path = normalize_dl2_path(target.clean_path)
+    orig_drive_key = target.drive_key
+    orig_clean_path = normalize_dl2_path(target.clean_path, decode=False)
+    spec = DL2_DRIVE_SPECS.get(orig_drive_key)
+    backup_candidates: list[tuple[str, str]] = []
 
-    # 若源盘为流式反代盘（如夸克/UC），先探查是否存在 .cas 真 302 备源（189/139 等）以节省 FRP/家宽上行
-    spec = DL2_DRIVE_SPECS.get(drive_key)
+    if db is not None:
+        playback_opts = get_dl2_playback_options(db)
+        if spec is not None and str(spec.mode or "") == "proxy":
+            backup_candidates = [
+                (b_dk, normalize_dl2_path(b_path, decode=False))
+                for b_dk, b_path in _find_cas_302_backup_sources(db, orig_clean_path)
+            ]
+    else:
+        def _load_opts_and_backups() -> tuple[dict[str, Any], list[tuple[str, str]]]:
+            with session_scope(auto_commit=False) as sdb:
+                opts = get_dl2_playback_options(sdb)
+                bkps = (
+                    [
+                        (b_dk, normalize_dl2_path(b_path, decode=False))
+                        for b_dk, b_path in _find_cas_302_backup_sources(sdb, orig_clean_path)
+                    ]
+                    if (spec is not None and str(spec.mode or "") == "proxy")
+                    else []
+                )
+                return opts, bkps
+
+        playback_opts, backup_candidates = await asyncio.to_thread(_load_opts_and_backups)
+
+    refresh_bind: Any = db.get_bind() if db is not None else db_engine
+    attempts: list[tuple[str, str, bool]] = [
+        (b_dk, b_path, True) for b_dk, b_path in backup_candidates
+    ]
+    attempts.append((orig_drive_key, orig_clean_path, False))
+
+    drive_key = orig_drive_key
+    clean_path = orig_clean_path
     cas_promoted = False
-    if spec is not None and str(spec.mode or "") == "proxy":
-        backup = _find_cas_302_backup_source(db, clean_path)
-        if backup is not None:
-            drive_key, clean_path = backup[0], normalize_dl2_path(backup[1])
-            cas_promoted = True
+    eff_quality = ""
+    link = None
+    cache_state = "miss"
+    resolve_ms = 0.0
+    hop_ms = 0.0
+    last_exc: Dl2Error | None = None
 
-    eff_quality = resolve_effective_quark_quality(
-        drive_key,
-        playback_opts,
-        client_ip=client_ip,
-    )
-    overrides = getattr(request.app, "dependency_overrides", None) or {}
-    from app.db.session import get_db
-
-    try:
-        if get_db in overrides:
-            link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
-                db,
-                drive_key,
-                clean_path,
-                user_agent=ua,
-                nocache=False,
-                is_head=False,
-                quality=eff_quality,
-            )
-        else:
-            db_bind = db.get_bind()
-
-            def _resolve_in_thread():
-                return resolve_for_redirect_in_fresh_session(
-                    db_bind,
-                    drive_key,
-                    clean_path,
+    for cand_dk, cand_path, is_cas_bkp in attempts:
+        cand_quality = resolve_effective_quark_quality(
+            cand_dk,
+            playback_opts,
+            client_ip=client_ip,
+        )
+        try:
+            if db is not None and (get_db in overrides or use_override_db):
+                link, cache_state, resolve_ms, hop_ms = resolve_for_redirect(
+                    db,
+                    cand_dk,
+                    cand_path,
                     user_agent=ua,
                     nocache=False,
                     is_head=False,
-                    quality=eff_quality,
+                    quality=cand_quality,
+                    already_decoded=True,
                 )
+            else:
+                def _resolve_in_thread(dk=cand_dk, cp=cand_path, q=cand_quality):
+                    return resolve_for_redirect_in_fresh_session(
+                        refresh_bind,
+                        dk,
+                        cp,
+                        user_agent=ua,
+                        nocache=False,
+                        is_head=False,
+                        quality=q,
+                        already_decoded=True,
+                    )
 
-            link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
-    except Dl2Error as exc:
-        logger.warning("WebDAV 播放直链解析失败 drive=%s path=%s err=%s", drive_key, clean_path, exc)
+                link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
+            drive_key = cand_dk
+            clean_path = cand_path
+            cas_promoted = is_cas_bkp
+            eff_quality = cand_quality
+            break
+        except Dl2Error as exc:
+            last_exc = exc
+            if is_cas_bkp:
+                logger.warning(
+                    "WebDAV .cas 302 备源解析失败，降级下一备源/原盘 drive=%s path=%s err=%s",
+                    cand_dk,
+                    cand_path,
+                    exc,
+                )
+                continue
+            logger.warning("WebDAV 播放直链解析失败 drive=%s path=%s err=%s", cand_dk, cand_path, exc)
+
+    if link is None:
+        exc = last_exc or Dl2Error("WebDAV 播放直链解析失败")
         return Response(
             status_code=int(getattr(exc, "http_status", 502) or 502),
             content=str(getattr(exc, "message", None) or exc),
@@ -720,8 +841,6 @@ async def build_virtual_video_get_response(
                 record_dl2_auth_failure(aid, active_account["name"], drive_key, "webdav_proxy_401_403")
                 dl2_link_cache.evict_account_path(aid, clean_path)
 
-        refresh_bind = db.get_bind()
-
         def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
             old_id = int(active_account["id"] or 0)
             if old_id > 0:
@@ -734,6 +853,7 @@ async def build_virtual_video_get_response(
                 nocache=True,
                 is_head=False,
                 quality=eff_quality,
+                already_decoded=True,
             )
             active_account["id"] = int(refreshed.account_id or 0)
             active_account["name"] = str(refreshed.account_name or "")

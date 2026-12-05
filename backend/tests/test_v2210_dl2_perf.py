@@ -133,9 +133,12 @@ def test_r2136_hop_session_pool_headers_prewarm_and_stats(db_session, monkeypatc
             assert closed_count == 1
 
             # 2) 首播命中预热缓存 → X-DL2-Cache: prewarm，且不触发新的 hop
+            dl2_tok = dl2_redirect.get_dl2_playback_options(db_session).get("dl2_url_token") or ""
+            tok_hdr = {"X-DL2-Token": dl2_tok} if dl2_tok else {}
             client = TestClient(app, raise_server_exceptions=False)
             r_warm = client.get(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",
+                headers=tok_hdr,
                 follow_redirects=False,
             )
             assert r_warm.status_code == 307
@@ -148,6 +151,7 @@ def test_r2136_hop_session_pool_headers_prewarm_and_stats(db_session, monkeypatc
             # 3) 第二次播放同一文件 → X-DL2-Cache: hit
             r_hit = client.get(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",
+                headers=tok_hdr,
                 follow_redirects=False,
             )
             assert r_hit.status_code == 307

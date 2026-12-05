@@ -102,7 +102,9 @@ def test_list_supported_dl302_drivers_includes_123pan_and_aliyun() -> None:
         matched = [a for a in by_code["123pan"]["accounts"] if a["account_name"] == "__test_123pan_overview__"]
         assert len(matched) == 1
         assert matched[0]["supports_302"] is True
-        assert matched[0]["supports_cas"] is False
+        assert matched[0]["supports_cas"] is True
+        assert matched[0]["supports_cas_source"] is True
+        assert matched[0]["supports_cas_target"] is True
         assert matched[0]["has_302_path"] is True
         assert matched[0]["strm_scan_base_path"] == "/媒体库"
     finally:

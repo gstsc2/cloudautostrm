@@ -151,7 +151,12 @@ def _load_account_and_adapter(
     if not bool(account.enabled):
         raise bad_request("DRIVE_ACCOUNT_DISABLED", f"账号「{account.name}」已停用")
     cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
-    adapter = AdapterFactory.create_adapter(account.drive_type, cookie=account.cookie or "", config=cfg)
+    adapter = AdapterFactory.create_adapter(
+        account.drive_type,
+        cookie=account.cookie or "",
+        config=cfg,
+        account_name=str(account.name or ""),
+    )
     if adapter is None:
         raise bad_request("DRIVE_ADAPTER_UNSUPPORTED", f"不支持的网盘类型：{account.drive_type}")
     try:
@@ -641,12 +646,28 @@ def trash_drive_files(
                         purge_after=purge_after,
                     )
                     db.add(row)
+                    # P2-2 (M-24): 每次网盘 move_files 成功后立即提交台账，防止后续项失败 rollback 丢失已移入 /_回收 的记录
+                    db.flush()
+                    db.commit()
                     created_rows.append(row)
-                db.flush()
                 record_ids = [int(r.id) for r in created_rows]
-                db.commit()
             except Exception as exc:
                 db.rollback()
+                partial_record_ids = [int(r.id) for r in created_rows if getattr(r, "id", None) is not None]
+                if created_rows:
+                    partial_fids = [str(r.fid) for r in created_rows if getattr(r, "fid", None)]
+                    partial_targets = [
+                        {"fid": str(r.fid), "full_path": str(r.src_path), "is_dir": bool(r.is_dir)}
+                        for r in created_rows
+                    ]
+                    try:
+                        _clean_lsdir_cache(db, int(account.id), partial_fids, partial_targets)
+                    except Exception as clean_exc:
+                        logger.warning(
+                            "软删除中途异常后补清部分 lsdir 缓存失败 account_id=%s err=%s",
+                            account.id,
+                            clean_exc,
+                        )
                 err_msg = humanize_adapter_error(exc)
                 operation_logs.write_operation_log(
                     None,
@@ -659,7 +680,13 @@ def trash_drive_files(
                     target_name=account.name,
                     summary=f"软删除失败（{account.name}，{len(fid_list)} 项）：{err_msg}",
                     error_message=err_msg,
-                    detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics, "soft_deleted": False},
+                    detail={
+                        "fids": fid_list,
+                        "targets": targets,
+                        "delete_semantics": semantics,
+                        "soft_deleted": bool(partial_record_ids),
+                        "partial_record_ids": partial_record_ids,
+                    },
                     entries=[("ERROR", "soft_delete", err_msg)],
                 )
                 raise bad_request("DRIVE_TRASH_FAILED", f"软删除移入隔离区失败：{err_msg}")
@@ -1125,7 +1152,7 @@ def restore_drive_trash(
 
             notify_mutation(
                 account,
-                ["/"],
+                restore_lock_paths,
                 write_through_done=False,
                 invalidate_adapter_cache=True,
                 source="drive_trash:restore_soft_delete",
@@ -1322,10 +1349,12 @@ def restore_drive_trash(
     )
     if restored_count > 0:
         from app.services.cache_freshness_coordinator import notify_mutation
+        from app.services.dl302_settings import extract_dl302_cache_base_paths
 
+        native_restore_paths = extract_dl302_cache_base_paths(account) or ["/"]
         notify_mutation(
             account,
-            ["/"],
+            native_restore_paths,
             write_through_done=False,
             invalidate_adapter_cache=True,
             source="drive_trash:restore_native",

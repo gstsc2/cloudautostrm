@@ -84,7 +84,11 @@ const {
       <Dl302CasAutoCard />
 
       <!-- CAS settings -->
-      <SettingCard title="CAS 设置" description="CAS 秒传数据生成的全局参数" :icon="Database">
+      <SettingCard
+        title="CAS 秒传设置"
+        description="跨网盘零流量秒传备源：提前算好文件指纹后，主盘限速或失效时可无缝切换至 189 / 139 / 115 等备源盘 302 直连"
+        :icon="Database"
+      >
         <template #actions>
           <a
             href="/docs#cas-settings"

@@ -110,9 +110,11 @@ class Settings(BaseSettings):
     db_charset: str = "utf8mb4"
 
     db_connect_timeout_seconds: int = 10
+    db_read_timeout_seconds: int = 30
+    db_write_timeout_seconds: int = 30
     db_pool_size: int = 10
     db_pool_max_overflow: int = 20
-    db_pool_recycle_seconds: int = 3600
+    db_pool_recycle_seconds: int = 1800
 
     tasks_share_preview_batch_cache_ttl_seconds: int = 300
     tasks_share_preview_batch_cache_max_entries: int = 2000

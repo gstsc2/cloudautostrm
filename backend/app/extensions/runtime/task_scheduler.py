@@ -230,6 +230,15 @@ class TaskSchedulerManager:
                 self.apply_cas_auto_schedule_job(_ccfg)
             except Exception as _ca_err:
                 logger.warning("加载 CAS 自动化定时补漏任务失败: %s", _ca_err)
+            # v2.45.7: 静态大库父目录 mtime 低频轻探针（默认关闭，按 static_library_probe_config 热加载）
+            try:
+                from app.services.static_library_probe import load_static_library_probe_config
+
+                with SessionLocal() as _pdb:
+                    _pcfg = load_static_library_probe_config(_pdb)
+                self.apply_static_library_probe_job(_pcfg)
+            except Exception as _sp_err:
+                logger.warning("加载静态大库父目录轻探针定时任务失败: %s", _sp_err)
         except Exception as e:
             logger.error(f"系统内建周期调度加载失败: {e}")
     def shutdown(self) -> None:
@@ -302,6 +311,29 @@ class TaskSchedulerManager:
         self.scheduler.add_job(
             run_cas_auto_reconcile_job,
             trigger=CronTrigger(hour=str(hour), minute=str(minute), timezone="Asia/Shanghai"),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=1800,
+            jitter=45,
+        )
+
+    def apply_static_library_probe_job(self, cfg: dict[str, Any]) -> None:
+        """v2.45.7: 热重载静态大库父目录 mtime 低频轻探针定时任务（默认关闭）。"""
+        if self.scheduler is None:
+            return
+        job_id = "static_library_mtime_probe"
+        if not bool(cfg.get("enabled", False)):
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+            return
+        from app.services.static_library_probe import run_static_library_mtime_probe_job
+
+        minutes = max(30, min(10080, int(cfg.get("interval_minutes", 360) or 360)))
+        self.scheduler.add_job(
+            run_static_library_mtime_probe_job,
+            trigger=IntervalTrigger(minutes=minutes),
             id=job_id,
             replace_existing=True,
             max_instances=1,

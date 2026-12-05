@@ -28,7 +28,8 @@ def _parse_air_date(value: Any) -> date | None:
         if not s:
             return None
         return date.fromisoformat(s)
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/drama_update_progress.py:31: %s", _exc)
         return None
 
 

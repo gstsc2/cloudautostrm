@@ -122,16 +122,20 @@ export async function fetchStorageSources() {
   return data.sources
 }
 
-export async function browseStorageDir(params: {
-  source_key: string
-  path?: string
-  refresh?: boolean
-  intent?: 'browse' | 'dir_picker' | 'pre_write'
-}) {
+export async function browseStorageDir(
+  params: {
+    source_key: string
+    path?: string
+    refresh?: boolean
+    intent?: 'browse' | 'dir_picker' | 'pre_write'
+  },
+  signal?: AbortSignal,
+) {
   const { data } = await http.get<StorageBrowseResponse>('/organize-hub/files/browse', {
     params,
     ...SILENT,
     timeout: params.refresh ? 60000 : 25000,
+    signal,
   })
   return data
 }

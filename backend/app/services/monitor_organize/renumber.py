@@ -863,6 +863,30 @@ def renumber_variety(
                         "message": f"已完成 ({idx}/{total_to_rename})：{pair_text}",
                     }
                 )
+        if changed > 0:
+            try:
+                from app.db.session import SessionLocal
+                from app.models.drive_account import DriveAccount
+                from app.services.cache_freshness_coordinator import notify_mutation
+                from sqlalchemy import select as _sa_select
+
+                with SessionLocal() as _ndb:
+                    _acc_row = _ndb.execute(
+                        _sa_select(DriveAccount).where(DriveAccount.name == str(resolved or ""))
+                    ).scalars().first()
+                if _acc_row is not None:
+                    notify_mutation(
+                        {
+                            "id": int(_acc_row.id),
+                            "name": str(_acc_row.name or ""),
+                            "drive_type": str(_acc_row.drive_type or ""),
+                        },
+                        renumber_lock_paths,
+                        write_through_done=False,
+                        source="variety_renumber",
+                    )
+            except Exception as _mut_exc:
+                logger.debug("variety_renumber notify_mutation skipped: %s", _mut_exc)
 
     final_msg = (
         f"已安全停止：已处理 {changed}/{total_to_rename}，跳过 {skipped}，失败 {failed}"

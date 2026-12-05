@@ -202,7 +202,11 @@ const {
   </SettingCard>
 
   <!-- 播放加速（Nginx 零缓冲直通 + 片头首段 LRU 缓存） -->
-  <SettingCard title="播放加速" description="Nginx /dl/ 零缓冲直通 + 长连接复用已启用，并支持本地片头首段 LRU 缓存参数管理" :icon="Zap">
+  <SettingCard
+    title="播放加速（片头首段 LRU 缓存）"
+    description="预缓每部影片前几 MB，让 Emby / Infuse 探测与起播首帧快至秒开；容量满后按 LRU 自动淘汰旧片"
+    :icon="Zap"
+  >
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-300">
       <span>Nginx /dl/ 零缓冲直通 + upstream keepalive 32 已激活</span>
       <span v-if="accelStats">

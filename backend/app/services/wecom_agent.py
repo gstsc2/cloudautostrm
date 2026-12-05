@@ -30,7 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.crypto import decrypt_secret, encrypt_secret
-from app.core.net_safety import is_masked_secret_placeholder, mask_secrets, validate_outbound_url
+from app.core.net_safety import is_masked_secret_placeholder, is_same_origin, mask_secrets, validate_outbound_url
 from app.db.session import SessionLocal
 from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services import operation_logs, telegram_capture
@@ -307,8 +307,14 @@ def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, A
     if "auto_save_links" in payload and payload["auto_save_links"] is not None:
         stored["auto_save_links"] = bool(payload["auto_save_links"])
     if "api_origin" in payload and payload["api_origin"] is not None:
+        old_origin = str(stored.get("api_origin") or _WECOM_DEFAULT_ORIGIN).strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
         origin = str(payload["api_origin"]).strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
         validate_outbound_url(origin)
+        has_existing_secret = bool(str(stored.get("corp_secret_enc") or "").strip())
+        if has_existing_secret and not is_same_origin(origin, old_origin):
+            in_sec = str(payload.get("corp_secret") or "").strip() if "corp_secret" in payload else ""
+            if "corp_secret" not in payload or not in_sec or is_masked_secret_placeholder(in_sec):
+                raise ValueError("更换企业微信接口域名（api_origin）时必须重新填写 CorpSecret（安全策略禁止将已保存密钥发往其他主机）")
         stored["api_origin"] = origin
     if "allowed_users" in payload and payload["allowed_users"] is not None:
         raw_u = payload["allowed_users"]

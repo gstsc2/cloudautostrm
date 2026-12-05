@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
+import logging
+logger = logging.getLogger(__name__)
 
 
 def _safe_json_object(value: str | None) -> dict:
@@ -17,7 +19,8 @@ def _safe_json_object(value: str | None) -> dict:
         return {}
     try:
         data = json.loads(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
+        logger.debug("handled exception at services/dashboard_drama.py:20: %s", _exc)
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -28,7 +31,8 @@ def _normalize_weekdays(value: object) -> list[int]:
     for item in arr:
         try:
             n = int(item)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _exc:
+            logger.debug("handled exception at services/dashboard_drama.py:31: %s", _exc)
             continue
         if 1 <= n <= 7:
             days.append(n)

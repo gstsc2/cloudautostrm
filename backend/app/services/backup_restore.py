@@ -17,8 +17,17 @@ import zipfile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.crypto import is_encrypted
-from app.core.net_safety import mask_secrets
+from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
+from app.core.net_safety import (
+    is_masked_secret_placeholder,
+    is_same_origin,
+    is_secret_key,
+    mask_secrets,
+    merge_preserved_secrets,
+    validate_local_organize_path,
+    validate_outbound_url,
+    validate_strm_root_path,
+)
 from app.core.settings import settings
 from app.core.version import APP_BRAND, APP_VERSION
 from app.models.category_rule import CategoryRule
@@ -44,6 +53,226 @@ _DECLARATIVE_CONFIG_SECTIONS: tuple[str, ...] = (
     "media_targets",
     "notification_channels",
 )
+
+# P0-6 / M-06: 声明式配置导入允许的 SystemConfig 白名单（阻断未知键或敏感会话/VAPID 私钥键注入）
+_DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "save_rules",
+        "monitor_organize",
+        "quota_scheduler_config",
+        "backup_schedule",
+        "cas_automation_config",
+        "diagnostic_mode_config",
+        "login_background",
+        "magnet_subscriptions",
+        "offline_ad_filter",
+        "playback_accel_config",
+        "plugin_market_sources",
+        "static_library_probe_config",
+        "subreq_settings",
+        "telegram_capture_config",
+        "telegram_user_monitor",
+        "webdav_server_config",
+        "wecom_agent_config",
+        "ai_agent_settings",
+        "ai_provider",
+        "outbound_proxy",
+    }
+)
+
+
+_DECLARATIVE_URL_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "url",
+        "base_url",
+        "api_base",
+        "api_url",
+        "api_origin",
+        "origin",
+        "endpoint",
+        "proxy",
+        "proxy_url",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "server",
+        "host_url",
+        "rss_url",
+        "webhook",
+        "webhook_url",
+        "image_url",
+        "bg_url",
+    }
+)
+_DECLARATIVE_URL_SUFFIXES: tuple[str, ...] = (
+    "_url",
+    "_origin",
+    "_endpoint",
+    "_base_url",
+    "_api_base",
+    "_proxy",
+    "_webhook",
+)
+_DECLARATIVE_LOCAL_PATH_KEYS: frozenset[str] = frozenset(
+    {
+        "local_root",
+        "local_dir",
+        "watch_dir",
+        "backup_dir",
+        "dir_path",
+        "target_root",
+        "root_dir",
+        "allowed_root",
+        "allowed_roots",
+    }
+)
+_SYSTEM_CONFIG_DEFAULT_ORIGINS: dict[tuple[str, str], str] = {
+    ("wecom_agent_config", "api_origin"): "https://qyapi.weixin.qq.com",
+    ("ai_provider", "base_url"): "https://api.openai.com/v1",
+    ("ai_agent_settings", "base_url"): "https://api.openai.com/v1",
+}
+
+
+def _is_declarative_url_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return low in _DECLARATIVE_URL_EXACT_KEYS or low.endswith(_DECLARATIVE_URL_SUFFIXES)
+
+
+def _validate_declarative_url_value(val: str, *, field_label: str) -> None:
+    text = str(val or "").strip()
+    if not text:
+        return
+    low = text.lower()
+    if low.startswith(("http://", "https://")):
+        validate_outbound_url(text)
+    elif low.startswith(("socks5://", "socks5h://", "socks4://")):
+        # 代理协议转换为 http://host:port 复用出网 SSRF 校验（拦截元数据/回环/高危端口）
+        from urllib.parse import urlparse
+
+        parsed = urlparse(text)
+        host = (parsed.hostname or "").strip()
+        if not host:
+            raise ValueError(f"{field_label} 代理地址缺少主机名")
+        port_part = f":{parsed.port}" if parsed.port else ""
+        validate_outbound_url(f"http://{host}{port_part}")
+
+
+def _assert_no_inherited_secrets_recursive(
+    old_node: Any,
+    in_node: Any,
+    *,
+    has_in_node: bool,
+    context_label: str,
+) -> None:
+    """P0-R6: 递归确保旧对象中的所有敏感键在跨源变更时均重新提供了非空非脱敏值。"""
+    if isinstance(old_node, dict):
+        for sk, sv in old_node.items():
+            if isinstance(sv, (dict, list)):
+                child_has = has_in_node and isinstance(in_node, dict) and (sk in in_node)
+                _assert_no_inherited_secrets_recursive(
+                    sv,
+                    in_node.get(sk) if child_has else None,
+                    has_in_node=child_has,
+                    context_label=context_label,
+                )
+                continue
+            if not (is_secret_key(str(sk)) and str(sv or "").strip()):
+                continue
+            iv = in_node.get(sk) if (has_in_node and isinstance(in_node, dict)) else None
+            iv_text = "" if iv is None else str(iv).strip()
+            if (
+                not has_in_node
+                or not isinstance(in_node, dict)
+                or sk not in in_node
+                or not iv_text
+                or is_masked_secret_placeholder(iv_text)
+                or "****" in iv_text
+            ):
+                raise ValueError(
+                    f"安全限制：更换 {context_label} 地址时必须重新填写认证密钥 {sk}（禁止将已保存密钥发往其他主机）"
+                )
+    elif isinstance(old_node, list):
+        for idx, item in enumerate(old_node):
+            if isinstance(item, (dict, list)):
+                child_has = has_in_node and isinstance(in_node, list) and idx < len(in_node)
+                _assert_no_inherited_secrets_recursive(
+                    item,
+                    in_node[idx] if child_has else None,
+                    has_in_node=child_has,
+                    context_label=context_label,
+                )
+
+
+def _validate_declarative_system_config_node(
+    config_key: str,
+    incoming_node: Any,
+    old_node: Any,
+) -> None:
+    """P0-R6: 递归校验 system_configs 中的内嵌 URL（SSRF + 跨源禁继承旧密钥）与本地路径。"""
+    if isinstance(incoming_node, list):
+        old_list = old_node if isinstance(old_node, list) else []
+        for idx, item in enumerate(incoming_node):
+            prev_item = old_list[idx] if idx < len(old_list) else None
+            _validate_declarative_system_config_node(config_key, item, prev_item)
+        return
+    if not isinstance(incoming_node, dict):
+        return
+
+    old_dict = old_node if isinstance(old_node, dict) else {}
+    origin_changed = False
+
+    for k, v in incoming_node.items():
+        kl = str(k or "").strip().lower()
+        if isinstance(v, dict):
+            _validate_declarative_system_config_node(config_key, v, old_dict.get(k))
+            continue
+        if isinstance(v, list):
+            if kl in _DECLARATIVE_LOCAL_PATH_KEYS and config_key != "save_rules":
+                # P0 备注 1: webdav_server_config.allowed_roots 是相对 STRM 根的虚拟子目录（如 ["/电影"]），
+                # 仅校验禁止路径穿越段 ".."，豁免宿主机本地白名单校验
+                if config_key == "webdav_server_config" and kl == "allowed_roots":
+                    for elem in v:
+                        if isinstance(elem, str):
+                            seg_list = [s for s in elem.replace("\\", "/").split("/") if s]
+                            if ".." in seg_list:
+                                raise ValueError(f"webdav_server_config.allowed_roots 包含非法路径穿越段：{elem}")
+                else:
+                    for elem in v:
+                        if isinstance(elem, str) and elem.strip():
+                            validate_local_organize_path(elem.strip(), field_name=f"{config_key}.{k}")
+            else:
+                _validate_declarative_system_config_node(config_key, v, old_dict.get(k))
+            continue
+        if not isinstance(v, str):
+            continue
+        text = v.strip()
+        if not text:
+            continue
+
+        if kl == "strm_root_dir":
+            validate_strm_root_path(text)
+            continue
+        if kl in _DECLARATIVE_LOCAL_PATH_KEYS and config_key != "save_rules":
+            validate_local_organize_path(text, field_name=f"{config_key}.{k}")
+            continue
+
+        is_url_field = _is_declarative_url_key(kl) or text.lower().startswith(("http://", "https://", "socks5://", "socks5h://"))
+        if is_url_field:
+            _validate_declarative_url_value(text, field_label=f"{config_key}.{k}")
+            if text.lower().startswith(("http://", "https://")):
+                prev_url_raw = str(old_dict.get(k) or "").strip()
+                if not prev_url_raw:
+                    prev_url_raw = _SYSTEM_CONFIG_DEFAULT_ORIGINS.get((config_key, kl), "")
+                if prev_url_raw and prev_url_raw.lower().startswith(("http://", "https://")) and not is_same_origin(text, prev_url_raw):
+                    origin_changed = True
+
+    if origin_changed and old_dict:
+        _assert_no_inherited_secrets_recursive(
+            old_dict,
+            incoming_node,
+            has_in_node=True,
+            context_label=f"system_configs.{config_key}",
+        )
 
 
 def backup_dir() -> Path:
@@ -256,22 +485,56 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         for section in _DECLARATIVE_CONFIG_SECTIONS
     }
 
-    # 0. SystemConfig 键值对（忽略脱敏占位符 "***"）
+    # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，禁止 "***"/"****" 覆写原密钥）
     if isinstance(config.get("system_configs"), dict):
         existing_sc = {r.config_key: r for r in db.scalars(select(SystemConfig)).all()}
         for k, v in config["system_configs"].items():
             key = str(k or "").strip()[:64]
-            if not key or v == "***":
+            if not key:
                 continue
-            val_str = str(v) if v is not None else ""
+            if key not in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS:
+                raise ValueError(f"安全限制：不允许通过声明式配置导入修改未知或受保护系统配置键：{key}")
+            if v is None or is_masked_secret_placeholder(v):
+                continue
+            val_str = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            if is_masked_secret_placeholder(val_str):
+                continue
+            try:
+                incoming_obj = json.loads(val_str)
+            except (TypeError, ValueError):
+                incoming_obj = None
             if key in existing_sc:
-                if existing_sc[key].config_json != val_str:
+                old_raw = existing_sc[key].config_json or ""
+                final_val = val_str
+                if isinstance(incoming_obj, (dict, list)):
+                    was_encrypted = is_encrypted(old_raw)
+                    old_plain = decrypt_secret(old_raw) if was_encrypted else old_raw
+                    try:
+                        old_obj = json.loads(old_plain) if old_plain else ({} if isinstance(incoming_obj, dict) else [])
+                    except (TypeError, ValueError):
+                        old_obj = {} if isinstance(incoming_obj, dict) else []
+                    _validate_declarative_system_config_node(key, incoming_obj, old_obj)
+                    if isinstance(incoming_obj, dict) and isinstance(old_obj, dict):
+                        merged_obj = merge_preserved_secrets(incoming_obj, old_obj)
+                        merged_json = json.dumps(merged_obj, ensure_ascii=False)
+                        if merged_obj == old_obj:
+                            diff["system_configs"]["unchanged"] += 1
+                            continue
+                        final_val = encrypt_secret(merged_json) if was_encrypted else merged_json
+                else:
+                    if val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
+                        _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
+                if existing_sc[key].config_json != final_val:
                     diff["system_configs"]["update"] += 1
                     if not dry_run:
-                        existing_sc[key].config_json = val_str
+                        existing_sc[key].config_json = final_val
                 else:
                     diff["system_configs"]["unchanged"] += 1
             else:
+                if isinstance(incoming_obj, (dict, list)):
+                    _validate_declarative_system_config_node(key, incoming_obj, None)
+                elif val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
+                    _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
                 diff["system_configs"]["create"] += 1
                 if not dry_run:
                     db.add(SystemConfig(config_key=key, config_json=val_str))
@@ -287,7 +550,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         else:
             diff["quota_scheduler"]["unchanged"] = 1
 
-    # 2. 监控源（按 name 幂等合并）
+    # 2. 监控源（按 name 幂等合并；local 类型强校验本地目录白名单）
     existing_sources = {s.name: s for s in db.scalars(select(MonitorSource)).all()}
     for item in config.get("monitor_sources") or []:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
@@ -295,36 +558,51 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         name = str(item["name"]).strip()
         if name in existing_sources:
             row = existing_sources[name]
+            eff_type = str(item.get("source_type") or row.source_type or "account").strip().lower()
+            next_dir = str(item.get("dir_path") or row.dir_path or "/")
+            if eff_type == "local":
+                validate_local_organize_path(next_dir, field_name="dir_path")
             changed = (
-                row.dir_path != str(item.get("dir_path") or row.dir_path)
+                row.dir_path != next_dir
                 or row.account_name != str(item.get("account_name") or row.account_name)
                 or bool(row.enabled) != bool(item.get("enabled", True))
             )
             if changed:
                 diff["monitor_sources"]["update"] += 1
                 if not dry_run:
-                    row.dir_path = str(item.get("dir_path") or row.dir_path)
+                    row.dir_path = next_dir
                     row.account_name = str(item.get("account_name") or "")
                     row.enabled = bool(item.get("enabled", True))
             else:
                 diff["monitor_sources"]["unchanged"] += 1
         else:
+            src_type = str(item.get("source_type") or "account").strip().lower()
+            dir_path = str(item.get("dir_path") or "/")
+            if src_type == "local":
+                validate_local_organize_path(dir_path, field_name="dir_path")
             diff["monitor_sources"]["create"] += 1
             if not dry_run:
                 db.add(
                     MonitorSource(
                         name=name,
-                        source_type=str(item.get("source_type") or "account"),
+                        source_type=src_type,
                         account_name=str(item.get("account_name") or ""),
-                        dir_path=str(item.get("dir_path") or "/"),
+                        dir_path=dir_path,
                         enabled=bool(item.get("enabled", True)),
                     )
                 )
 
-    # 3. R2-97: 监控整理任务（按 name 幂等合并，依赖 monitor_sources）
+    # 3. R2-97: 监控整理任务（按 name 幂等合并，依赖 monitor_sources；local 源强校验 target_root）
     if not dry_run:
         db.flush()
-    src_by_name = {s.name: s for s in db.scalars(select(MonitorSource)).all()}
+    incoming_src_types: dict[str, str] = {
+        str(s.get("name") or "").strip(): str(s.get("source_type") or "account").strip().lower()
+        for s in (config.get("monitor_sources") or [])
+        if isinstance(s, dict) and str(s.get("name") or "").strip()
+    }
+    src_rows = list(db.scalars(select(MonitorSource)).all())
+    src_by_name = {s.name: s for s in src_rows}
+    src_by_id = {int(s.id): s for s in src_rows}
     existing_org_tasks = {t.name: t for t in db.scalars(select(MonitorOrganizeTask)).all()}
     for item in config.get("monitor_organize_tasks") or []:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
@@ -335,6 +613,16 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         if name in existing_org_tasks:
             row = existing_org_tasks[name]
             target_root = str(item.get("target_root") or row.target_root or "")
+            eff_src_type = (
+                str(src_obj.source_type or "").strip().lower()
+                if src_obj is not None
+                else incoming_src_types.get(
+                    src_name,
+                    str(getattr(src_by_id.get(int(row.source_id)), "source_type", "") or "").strip().lower(),
+                )
+            )
+            if eff_src_type == "local":
+                validate_local_organize_path(target_root, field_name="target_root")
             post_json = item.get("post_actions_json")
             changed = (
                 row.target_root != target_root
@@ -364,6 +652,14 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
             else:
                 diff["monitor_organize_tasks"]["unchanged"] += 1
         else:
+            new_target_root = str(item.get("target_root") or "/媒体库")
+            eff_src_type = (
+                str(src_obj.source_type or "").strip().lower()
+                if src_obj is not None
+                else incoming_src_types.get(src_name, "")
+            )
+            if eff_src_type == "local":
+                validate_local_organize_path(new_target_root, field_name="target_root")
             if src_obj is None and not dry_run:
                 continue
             diff["monitor_organize_tasks"]["create"] += 1
@@ -372,7 +668,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     MonitorOrganizeTask(
                         name=name,
                         source_id=int(src_obj.id),
-                        target_root=str(item.get("target_root") or "/媒体库"),
+                        target_root=new_target_root,
                         mode=str(item.get("mode") or "dry_run"),
                         action_type=str(item.get("action_type") or "move"),
                         media_type=str(item.get("media_type") or "auto"),
@@ -425,21 +721,67 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     )
                 )
 
-    # 6. R2-97: 外部媒体库目标（按 name 幂等合并；token 为 "***" 时保留现有真值不覆盖）
+    # 6. R2-97: 外部媒体库目标（按 name 幂等合并；强校验出网 URL，跨源改 URL 禁止继承旧密钥）
     existing_targets = {mt.name: mt for mt in db.scalars(select(ExternalMediaTarget)).all()}
     for item in config.get("media_targets") or []:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
             continue
         tname = str(item["name"]).strip()
         turl = str(item.get("url") or "").strip()
+        validate_outbound_url(turl)
         tkind = str(item.get("kind") or "emby").strip()
         tlib = item.get("library_id_or_path")
         tprefix = item.get("path_prefix")
         tenabled = bool(item.get("enabled", True))
         raw_tok = item.get("token")
-        tok_valid = raw_tok if (isinstance(raw_tok, str) and raw_tok and raw_tok != "***") else None
+        tok_valid = raw_tok if (isinstance(raw_tok, str) and raw_tok.strip() and not is_masked_secret_placeholder(raw_tok)) else None
         if tname in existing_targets:
             row = existing_targets[tname]
+            if row.url and not is_same_origin(turl, row.url):
+                for sf in ("token", "password", "secret", "api_key"):
+                    existing_secret = getattr(row, sf, None)
+                    if not (isinstance(existing_secret, str) and existing_secret.strip()):
+                        continue
+                    raw_sv = item.get(sf)
+                    sv_valid = (
+                        raw_sv.strip()
+                        if (
+                            isinstance(raw_sv, str)
+                            and raw_sv.strip()
+                            and not is_masked_secret_placeholder(raw_sv)
+                            and "****" not in raw_sv
+                        )
+                        else None
+                    )
+                    if sv_valid is None:
+                        raise ValueError(
+                            f"更换媒体库目标 {tname} 的地址时必须提供新的 {sf}（安全策略禁止将已保存密钥发往其他主机）"
+                        )
+                raw_prev_extra = getattr(row, "extra_config_json", None)
+                prev_extra_obj: Any = None
+                if isinstance(raw_prev_extra, str) and raw_prev_extra.strip():
+                    try:
+                        prev_extra_obj = json.loads(raw_prev_extra)
+                    except (TypeError, ValueError):
+                        prev_extra_obj = None
+                if isinstance(prev_extra_obj, (dict, list)):
+                    in_extra_obj: Any = None
+                    has_in_extra = False
+                    if isinstance(item.get("extra_config"), (dict, list)):
+                        in_extra_obj = item["extra_config"]
+                        has_in_extra = True
+                    elif isinstance(item.get("extra_config_json"), str) and item["extra_config_json"].strip():
+                        try:
+                            in_extra_obj = json.loads(item["extra_config_json"])
+                            has_in_extra = isinstance(in_extra_obj, (dict, list))
+                        except (TypeError, ValueError):
+                            in_extra_obj = None
+                    _assert_no_inherited_secrets_recursive(
+                        prev_extra_obj,
+                        in_extra_obj,
+                        has_in_node=has_in_extra,
+                        context_label=f"media_targets.{tname}.extra_config",
+                    )
             changed = (
                 row.kind != tkind
                 or row.url != turl
@@ -573,6 +915,21 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
             sets = [f"{c} = ''" for c in ("token", "password", "secret", "api_key") if c in cols]
             if sets:
                 cur.execute(f"UPDATE {mt_tbl} SET " + ", ".join(sets))
+            if "extra_config_json" in cols:
+                extra_rows = cur.execute(
+                    f"SELECT id, extra_config_json FROM {mt_tbl} WHERE extra_config_json IS NOT NULL AND extra_config_json != ''"
+                ).fetchall()
+                for mt_id, raw_extra in extra_rows:
+                    try:
+                        parsed_extra = json.loads(raw_extra)
+                        cleaned_extra = _redact_nested_secrets(parsed_extra)
+                        cur.execute(
+                            f"UPDATE {mt_tbl} SET extra_config_json = ? WHERE id = ?",
+                            (json.dumps(cleaned_extra, ensure_ascii=False), mt_id),
+                        )
+                    except Exception as exc:
+                        logger.debug("脱敏备份副本 %s.extra_config_json 失败 id=%s err=%s", mt_tbl, mt_id, exc)
+                        cur.execute(f"UPDATE {mt_tbl} SET extra_config_json = '{{}}' WHERE id = ?", (mt_id,))
     if "notification_settings" in tables:
         cur.execute("UPDATE notification_settings SET config_json = '{}' WHERE config_json IS NOT NULL")
     if "system_configs" in tables:

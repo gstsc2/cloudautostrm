@@ -383,6 +383,16 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "大库全量预览/搜索同一时刻仅允许 1 个任务执行；可先返回默认磁盘视图逐层浏览。",
         retryable=True,
     ),
+    "STRM_PREFIX_AUDIT_JOB_NOT_FOUND": _entry(
+        "未找到指定的 STRM 全量前缀审计任务",
+        "任务可能已过期或服务已重启，请重新发起全量前缀审计。",
+        retryable=False,
+    ),
+    "STATIC_PROBE_CONFIG_INVALID": _entry(
+        "静态大库父目录轻探针配置参数无效",
+        "请检查探测间隔（30~10080 分钟）、单账号最大顶层目录数（1~200）及账号 ID 列表后重试。",
+        retryable=False,
+    ),
     "DL2_TOKEN_INVALID": _entry(
         "播放直链鉴权 Token 无效或缺失",
         "请在播放链接中携带正确的 ?token= 参数，或在「302 设置与加速」中核对访问 Token。",
@@ -837,6 +847,11 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "DL302_CAS_TASK_NOT_TERMINAL": _entry(
         "仅允许清理终态 CAS 任务（已完成/失败/已取消）",
         "运行中或已暂停的 CAS 任务请先执行取消（cancel），待进入终态后再清理。",
+        retryable=False,
+    ),
+    "DL302_CAS_TASK_NOT_RESUMABLE": _entry(
+        "原暂停的 CAS 任务因进程重启无法恢复",
+        "请重新提交该账号的 CAS 生成任务，已计算的本地哈希缓存会自动复用。",
         retryable=False,
     ),
     "DL302_CAS_STORE_UNAVAILABLE": _entry(

@@ -223,7 +223,26 @@ class Dl302SyncExecutor:
         log: ExecutionLog | None = None,
         strategy_override: dict[str, Any] | None = None,
     ) -> SyncExecution:
-        if not bool(getattr(task, "enabled", True)):
+        # P2-2 (M-24): 入口即快照全部 task 标量属性，彻底杜绝后续跨短事务触发 DetachedInstanceError
+        from types import SimpleNamespace
+
+        task_snap = SimpleNamespace(
+            id=int(getattr(task, "id", 0) or 0),
+            uid=str(getattr(task, "uid", "") or ""),
+            name=str(getattr(task, "name", "") or ""),
+            enabled=bool(getattr(task, "enabled", True)),
+            mode=str(getattr(task, "mode", "one_way") or "one_way"),
+            source_type=str(getattr(task, "source_type", "") or ""),
+            source_path=str(getattr(task, "source_path", "") or ""),
+            source_account_id=getattr(task, "source_account_id", None),
+            target_type=str(getattr(task, "target_type", "") or ""),
+            target_path=str(getattr(task, "target_path", "") or ""),
+            target_account_id=getattr(task, "target_account_id", None),
+            strategy_json=getattr(task, "strategy_json", None),
+            addition_json=getattr(task, "addition_json", None),
+        )
+        task = task_snap
+        if not bool(task.enabled):
             raise bad_request("SYNC_TASK_DISABLED", "同步任务已禁用")
 
         log = log or ExecutionLog()

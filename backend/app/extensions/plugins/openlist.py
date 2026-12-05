@@ -184,7 +184,8 @@ class Openlist:
             data = self._request_json("GET", url, params={"id": str(storage_id)})
             if isinstance(data, dict) and data.get("code") == 200 and isinstance(data.get("data"), dict):
                 return data["data"]
-        except Exception:
+        except Exception as _exc:
+            logger.warning("handled exception at extensions/plugins/openlist.py:187: %s", _exc)
             return {}
         return {}
 
@@ -222,7 +223,8 @@ class Openlist:
                     break
                 if ep.endswith("/get"):
                     break
-            except Exception:
+            except Exception as _exc:
+                logger.debug("handled exception at extensions/plugins/openlist.py:225: %s", _exc)
                 continue
 
         if discovered:

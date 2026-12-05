@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import threading
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -82,10 +85,18 @@ def load_lsdir_scan_state(account_id: int, drive_type: str) -> dict[str, Any] | 
 
 
 def _write_state(path: str, payload: dict[str, Any]) -> dict[str, Any]:
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError as rm_exc:
+            logger.debug("cleanup state tmp file skipped path=%s err=%s", tmp_path, rm_exc)
+        raise
     return payload
 
 
@@ -239,6 +250,7 @@ def mark_lsdir_scan_completed(account_id: int, drive_type: str, *, base_path: st
     existing = load_lsdir_scan_state(account_id, drive_type) or {}
     now = _now().isoformat()
     _cleanup_visited_shards(account_id, drive_type)
+    _cleanup_queue_shards(account_id, drive_type)
     payload = {
         "account_id": int(account_id),
         "drive_type": str(drive_type or ""),
@@ -309,7 +321,7 @@ def mark_lsdir_scan_paused(
 
 
 def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, Any] | None:
-    """轻量读取账号未完成断点摘要（不展开 visited 分片，适合页面轮询与续扫提示）。"""
+    """轻量读取账号未完成断点摘要（不展开 visited/queue 分片，兼容 PB 级 queue_shards，适合页面轮询与续扫提示）。"""
     state = load_lsdir_scan_state(account_id, drive_type)
     if not state:
         return None
@@ -320,7 +332,12 @@ def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, 
     if not isinstance(cp, dict):
         return None
     pending = cp.get("pending_queue")
-    if not isinstance(pending, list) or not pending:
+    inline_count = len(pending) if isinstance(pending, list) else 0
+    queue_shards = cp.get("queue_shards")
+    has_queue_shards = isinstance(queue_shards, list) and len(queue_shards) > 0
+    queue_total = int(cp.get("queue_total") or 0)
+    pending_dirs = inline_count if inline_count > 0 else queue_total
+    if pending_dirs <= 0 and not has_queue_shards:
         return None
     return {
         "account_id": int(account_id),
@@ -329,7 +346,7 @@ def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, 
         "base_path": str(state.get("base_path") or ""),
         "saved_at": str(cp.get("saved_at") or state.get("updated_at") or "") or None,
         "scanned_dirs": int(cp.get("scanned_dirs") or 0),
-        "pending_dirs": len(pending),
+        "pending_dirs": max(pending_dirs, len(queue_shards) if has_queue_shards else 0),
         "cached_items": int(cp.get("cached_items") or 0),
         "failed_dirs": int(cp.get("failed_dirs") or 0),
     }
@@ -384,7 +401,22 @@ def save_lsdir_scan_checkpoint(
     truncated = visited_total > max_total
     effective_visited = visited_keys[-max_total:] if truncated else visited_keys
 
+    same_scan = (
+        isinstance(existing, dict)
+        and str(existing.get("status") or "").strip().lower() != "completed"
+        and str(existing.get("base_path") or "").strip() == str(base_path or "").strip()
+        and str(existing.get("signature") or "").strip() == str(signature or "").strip()
+    )
+    prev_cp = existing.get("checkpoint") if (same_scan and isinstance(existing.get("checkpoint"), dict)) else {}
+    prev_visited_shards = set(prev_cp.get("visited_shards") or []) if isinstance(prev_cp.get("visited_shards"), list) else set()
+    prev_shard_hashes = (
+        prev_cp.get("visited_shard_hashes")
+        if isinstance(prev_cp.get("visited_shard_hashes"), dict)
+        else {}
+    )
+
     shard_names: list[str] = []
+    shard_hashes: dict[str, str] = {}
     inline_visited: list[list[Any]] = []
     if len(effective_visited) <= _CHECKPOINT_VISITED_SHARD_SIZE:
         inline_visited = list(effective_visited)
@@ -392,14 +424,27 @@ def save_lsdir_scan_checkpoint(
     else:
         state_dir = ensure_drive_account_lsdir_scan_state_dir()
         prefix = _build_visited_shard_prefix(account_id, drive_type)
+        # P1-R1: 增量写优化仅在同次未完成扫描且分片内容 sha256 完全一致且文件存在时跳过重写，
+        # 彻底杜绝顺序变化、局部 pop 或跨签名/跨 base_path 复用旧分片导致丢目录
         for idx in range(0, len(effective_visited), _CHECKPOINT_VISITED_SHARD_SIZE):
             shard_idx = idx // _CHECKPOINT_VISITED_SHARD_SIZE
             fname = f"{prefix}{shard_idx}.json"
             shard_path = os.path.join(state_dir, fname)
             chunk = list(effective_visited[idx : idx + _CHECKPOINT_VISITED_SHARD_SIZE])
-            tmp_shard = f"{shard_path}.tmp"
+            chunk_json = json.dumps(chunk, ensure_ascii=False)
+            chunk_hash = hashlib.sha256(chunk_json.encode("utf-8")).hexdigest()
+            shard_hashes[fname] = chunk_hash
+            if (
+                same_scan
+                and fname in prev_visited_shards
+                and prev_shard_hashes.get(fname) == chunk_hash
+                and os.path.exists(shard_path)
+            ):
+                shard_names.append(fname)
+                continue
+            tmp_shard = f"{shard_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp_shard, "w", encoding="utf-8") as sfh:
-                json.dump(chunk, sfh, ensure_ascii=False)
+                sfh.write(chunk_json)
             os.replace(tmp_shard, shard_path)
             shard_names.append(fname)
         _cleanup_visited_shards(account_id, drive_type, keep_names=set(shard_names))
@@ -422,7 +467,7 @@ def save_lsdir_scan_checkpoint(
             q_fname = f"{q_prefix}{shard_idx}.json"
             q_path = os.path.join(state_dir, q_fname)
             q_chunk = list(effective_queue[idx : idx + _CHECKPOINT_QUEUE_SHARD_SIZE])
-            tmp_q = f"{q_path}.tmp"
+            tmp_q = f"{q_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp_q, "w", encoding="utf-8") as qfh:
                 json.dump(q_chunk, qfh, ensure_ascii=False)
             os.replace(tmp_q, q_path)
@@ -438,6 +483,7 @@ def save_lsdir_scan_checkpoint(
         "queue_total": queue_total,
         "truncated": bool(truncated or queue_truncated),
         "visited_shards": shard_names,
+        "visited_shard_hashes": shard_hashes,
         "queue_shards": queue_shard_names,
         "pending_queue": inline_queue,
         "visited_keys": inline_visited,
@@ -447,11 +493,11 @@ def save_lsdir_scan_checkpoint(
         "drive_type": str(drive_type or ""),
         "base_path": str(base_path or ""),
         "signature": signature,
-        "status": str(existing.get("status") or "running"),
-        "started_at": existing.get("started_at") or now,
+        "status": str(existing.get("status") or "running") if same_scan else "running",
+        "started_at": (existing.get("started_at") or now) if same_scan else now,
         "updated_at": now,
         "completed_at": None,
-        "last_error": existing.get("last_error"),
+        "last_error": existing.get("last_error") if same_scan else None,
         "checkpoint": checkpoint,
     }
     return _write_lsdir_scan_state(account_id, drive_type, payload)

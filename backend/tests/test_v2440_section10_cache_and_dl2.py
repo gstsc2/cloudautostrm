@@ -128,9 +128,10 @@ def test_a1_write_epoch_wait_and_aba_scan_guard(mem_db, monkeypatch):
     ]
     assert "/转存/新剧S01E02.mp4" in paths
     assert "/转存/旧文件.mp4" not in paths
-    # 脏目录已自动入队待补刷
+    # 脏目录已自动入队待补刷（P1-3 M-11：savepath="/" + 去前导 "/" 相对路径，防双前缀死路径）
     queued = drive_account_lsdir_scan._pending_targeted_scans.pop(int(acc.id), [])
-    assert queued and "/转存" in (queued[0].get("relative_dir_paths") or [])
+    assert queued and queued[0].get("savepath") == "/"
+    assert "转存" in (queued[0].get("relative_dir_paths") or [])
 
 
 def test_a2_a3_b5_b6_file_manager_write_through_lock_and_zones(mem_db, monkeypatch):

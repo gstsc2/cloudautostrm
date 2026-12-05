@@ -13,10 +13,7 @@ from app.main import app
 from app.models.operation_log import OperationLog
 from app.models.tmdb_setting import TMDBSetting
 from app.models.user import User
-from app.models.workflow import Workflow
 from app.services import tmdb_settings
-from app.services.workflows import engine as wf_engine
-from app.services.workflows import modules as wf_modules
 
 
 def _admin_headers() -> dict[str, str]:
@@ -44,39 +41,6 @@ def _admin_headers() -> dict[str, str]:
         _roles, perms = load_user_roles_permissions(db, user.id)
         token = create_access_token(subject=str(user.id), permissions=perms)
         return {"Authorization": f"Bearer {token}"}
-
-
-def test_r2_67_normal_workflow_run_succeeds_without_unbound_local(db_session, monkeypatch) -> None:
-    """R2-67: 工作流走正常（未超时）路径执行完毕，成功落库 finished_at/summary 与 operation_logs，不抛 UnboundLocalError。"""
-    monkeypatch.setitem(wf_modules.MODULE_HANDLERS, "_test_ok_step", lambda step_db, cfg, ctx: {"ok": True, "message": "done"})
-    wf = Workflow(
-        uid=uuid.uuid4().hex,
-        name="正常三步测试工作流",
-        enabled=True,
-        trigger_type="manual",
-        on_failure="stop",
-        steps_json=(
-            '[{"module":"_test_ok_step","name":"步骤1","enabled":true,"config":{}},'
-            '{"module":"_test_ok_step","name":"步骤2","enabled":true,"config":{}},'
-            '{"module":"_test_ok_step","name":"步骤3","enabled":true,"config":{}}]'
-        ),
-    )
-    db_session.add(wf)
-    db_session.commit()
-
-    run = wf_engine.run_workflow(db_session, wf, trigger_source="manual")
-    assert run.status == "success"
-    assert run.finished_at is not None
-    assert "成功 3 / 跳过 0 / 失败 0" in str(run.summary or "")
-
-    oplog = (
-        db_session.query(OperationLog)
-        .filter(OperationLog.module == "workflow", OperationLog.action == "run:manual", OperationLog.target_id == str(wf.id))
-        .order_by(OperationLog.id.desc())
-        .first()
-    )
-    assert oplog is not None
-    assert oplog.status == "success"
 
 
 def test_r2_67_static_f823_zero_conditional_shadow_imports() -> None:

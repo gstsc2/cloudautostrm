@@ -56,7 +56,8 @@ def should_trigger_linked_sync_for_drama_execution(execution: object | None) -> 
         try:
             if int(m.group(1)) > 0:
                 return True
-        except Exception:
+        except Exception as _exc:
+            logger.debug("handled exception at services/sync_task_triggers.py:59: %s", _exc)
             continue
     if " -> " in tree_summary:
         return True
@@ -281,6 +282,8 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
         success = 0
 
         for task_id, task_uid, task_name in tasks:
+            # P1-3 (M-16): 短会话检重并取出脱管 task 后立即释放连接，严禁持 DB 连接跨越整轮同步任务
+            task = None
             with SessionLocal() as tdb:
                 running = (
                     tdb.execute(
@@ -307,22 +310,23 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
                 if task is None:
                     skipped += 1
                     continue
-                try:
-                    execution = SyncExecutor(db=None).run_sync_task(
-                        task,
-                        audit_actor=audit.LINKED_ACTOR,
-                        audit_source=audit.SOURCE_LINKED,
-                    )
-                    success += 1
-                except Exception as e:
-                    failed += 1
-                    logger.warning(
-                        "同步任务执行失败 sync_task_id=%s uid=%s name=%s err=%s",
-                        task_id,
-                        task_uid,
-                        task_name,
-                        str(e).strip() or type(e).__name__,
-                    )
+                tdb.expunge(task)
+            try:
+                execution = SyncExecutor(db=None).run_sync_task(
+                    task,
+                    audit_actor=audit.LINKED_ACTOR,
+                    audit_source=audit.SOURCE_LINKED,
+                )
+                success += 1
+            except Exception as e:
+                failed += 1
+                logger.warning(
+                    "同步任务执行失败 sync_task_id=%s uid=%s name=%s err=%s",
+                    task_id,
+                    task_uid,
+                    task_name,
+                    str(e).strip() or type(e).__name__,
+                )
 
         logger.info(
             "关联同步任务触发完成 source=%s drama_tasks=%s sync_tasks=%s success=%s skipped=%s failed=%s",
@@ -362,6 +366,7 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
 
         logger.info("直接触发同步任务 source=%s sync_tasks=%s", source, len(tasks))
         for task_id, task_uid, task_name in tasks:
+            task = None
             with SessionLocal() as tdb:
                 running = (
                     tdb.execute(
@@ -380,18 +385,19 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
                 task = tdb.get(SyncTask, int(task_id))
                 if task is None:
                     continue
-                try:
-                    execution = SyncExecutor(db=None).run_sync_task(
-                        task,
-                        audit_actor=audit.LINKED_ACTOR,
-                        audit_source=audit.SOURCE_LINKED,
-                    )
-                    logger.info(
-                        "同步任务执行完成 uid=%s status=%s",
-                        task_uid,
-                        str(getattr(execution, "status", "") or ""),
-                    )
-                except Exception as e:
-                    logger.warning("同步任务执行失败 uid=%s name=%s err=%s", task_uid, task_name, str(e).strip() or type(e).__name__)
+                tdb.expunge(task)
+            try:
+                execution = SyncExecutor(db=None).run_sync_task(
+                    task,
+                    audit_actor=audit.LINKED_ACTOR,
+                    audit_source=audit.SOURCE_LINKED,
+                )
+                logger.info(
+                    "同步任务执行完成 uid=%s status=%s",
+                    task_uid,
+                    str(getattr(execution, "status", "") or ""),
+                )
+            except Exception as e:
+                logger.warning("同步任务执行失败 uid=%s name=%s err=%s", task_uid, task_name, str(e).strip() or type(e).__name__)
     except Exception as e:
         logger.exception("直接触发同步任务异常 sync_uids=%s source=%s err=%s", sync_uids, source, str(e).strip() or type(e).__name__)

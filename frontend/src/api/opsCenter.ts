@@ -372,9 +372,10 @@ export async function fetchActiveStrmSyncJob() {
   return data
 }
 
-export async function fetchStrmSyncJob(jobId: string) {
+export async function fetchStrmSyncJob(jobId: string, signal?: AbortSignal) {
   const { data } = await http.get<StrmSyncJobState>(`/dl302/strm/sync/jobs/${encodeURIComponent(jobId)}`, {
     headers: { 'X-Silent-Toast': '1' },
+    signal,
   })
   return data
 }
@@ -1412,7 +1413,7 @@ export async function deleteKeywordSub(id: number) {
   await http.delete(`/subscriptions/keyword/${id}`)
 }
 export async function syncKeywordSub(id: number) {
-  const { data } = await http.post<Record<string, any>>(`/subscriptions/keyword/${id}/sync`)
+  const { data } = await http.post<Record<string, any>>(`/subscriptions/keyword/${id}/run`)
   return data
 }
 

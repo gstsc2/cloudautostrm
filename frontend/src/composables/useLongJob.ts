@@ -314,7 +314,7 @@ export function useLongJob<TResult = any>(options: LongJobOptions<TResult>) {
       cancelRequested.value = false
       _stopTimers()
       _clearSnapshot()
-      const errObj = err?.response?.data?.error
+      const errObj = err?.response?.data?.error || err?.response?.data
       const catalogEntry = resolveCatalogEntry(errObj?.code)
       const title = errObj?.message || catalogEntry?.message || err?.message || `${options.label}执行失败`
       const hint = errObj?.hint || catalogEntry?.hint || ''

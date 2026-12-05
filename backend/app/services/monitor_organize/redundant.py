@@ -62,7 +62,8 @@ def _parse_log_detail(row: OperationLog) -> dict[str, Any]:
     try:
         data = json.loads(row.detail_json)
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as _exc:
+        logger.debug("handled exception at services/monitor_organize/redundant.py:65: %s", _exc)
         return {}
 
 
@@ -183,16 +184,44 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
 
     move_fid = dst_fid
     cur_name = posixpath.basename(dst_path.replace("\\", "/"))
-    if orig_name and cur_name != orig_name:
-        r_ren = adapter.rename(dst_fid, orig_name)
-        data = r_ren.get("data") if isinstance(r_ren, dict) else None
-        if isinstance(data, dict) and data.get("fid"):
-            move_fid = str(data["fid"])
+    from app.models.drive_account import DriveAccount
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+    from app.services.cache_freshness_coordinator import notify_mutation
 
-    resp = adapter.move_files([move_fid], orig_dir_fid)
-    code = resp.get("code") if isinstance(resp, dict) else None
-    if code not in (None, 0):
-        return {"ok": False, "error": f"还原移动失败：code={code}", "status_code": 400}
+    is_local_src = str(getattr(source, "source_type", "") or "").strip().lower() == "local"
+    acc_name = str(getattr(source, "account_name", "") or "").strip()
+    write_key = normalize_account_key(acc_name, is_local=is_local_src)
+    mutated_ok = False
+    with acquire_account_write(
+        write_key,
+        paths=[dst_path, src_path],
+        owner=f"redundant_restore:{log_id}",
+        wait_seconds=60.0,
+    ):
+        try:
+            if orig_name and cur_name != orig_name:
+                r_ren = adapter.rename(dst_fid, orig_name)
+                data = r_ren.get("data") if isinstance(r_ren, dict) else None
+                if isinstance(data, dict) and data.get("fid"):
+                    move_fid = str(data["fid"])
+
+            resp = adapter.move_files([move_fid], orig_dir_fid)
+            code = resp.get("code") if isinstance(resp, dict) else None
+            if code not in (None, 0):
+                return {"ok": False, "error": f"还原移动失败：code={code}", "status_code": 400}
+            mutated_ok = True
+        finally:
+            if mutated_ok and not is_local_src and acc_name:
+                acc_row = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
+                if acc_row is not None:
+                    dst_parent = posixpath.dirname(dst_path.replace("\\", "/")) or "/"
+                    notify_mutation(
+                        acc_row,
+                        [orig_dir, dst_parent],
+                        write_through_done=False,
+                        invalidate_adapter_cache=True,
+                        source=f"redundant_restore:{log_id}",
+                    )
 
     detail["restored"] = True
     detail["restored_at"] = datetime.now(timezone.utc).isoformat()
@@ -264,16 +293,38 @@ def purge_redundant_items(db: Session, *, keep_days: int = 30, dry_run: bool = T
                 if not fid:
                     errors.append(f"#{row.id}: 无法在网盘解析冗余文件 fid（{dst_path}），未标记已清理")
                     continue
-                resp = delete_fn([fid])
-                if isinstance(resp, dict):
-                    code = resp.get("code")
-                    if code not in (None, 0, "0"):
-                        msg = resp.get("message") or resp.get("msg") or f"code={code}"
-                        errors.append(f"#{row.id}: 网盘删除失败（{msg}）")
+                from app.models.drive_account import DriveAccount
+                from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+                from app.services.cache_freshness_coordinator import notify_mutation
+
+                is_local_src = str(getattr(source, "source_type", "") or "").strip().lower() == "local"
+                acc_name = str(getattr(source, "account_name", "") or "").strip()
+                with acquire_account_write(
+                    normalize_account_key(acc_name, is_local=is_local_src),
+                    paths=[dst_path],
+                    owner=f"redundant_purge:{row.id}",
+                    wait_seconds=60.0,
+                ):
+                    resp = delete_fn([fid])
+                    if isinstance(resp, dict):
+                        code = resp.get("code")
+                        if code not in (None, 0, "0"):
+                            msg = resp.get("message") or resp.get("msg") or f"code={code}"
+                            errors.append(f"#{row.id}: 网盘删除失败（{msg}）")
+                            continue
+                    elif resp is False:
+                        errors.append(f"#{row.id}: 网盘删除返回失败")
                         continue
-                elif resp is False:
-                    errors.append(f"#{row.id}: 网盘删除返回失败")
-                    continue
+                    if not is_local_src and acc_name:
+                        acc_row = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
+                        if acc_row is not None:
+                            notify_mutation(
+                                acc_row,
+                                [posixpath.dirname(dst_path.replace("\\", "/")) or "/"],
+                                write_through_done=False,
+                                invalidate_adapter_cache=True,
+                                source=f"redundant_purge:{row.id}",
+                            )
                 detail["purged"] = True
                 detail["purged_fid"] = str(fid)
                 detail["purged_at"] = datetime.now(timezone.utc).isoformat()

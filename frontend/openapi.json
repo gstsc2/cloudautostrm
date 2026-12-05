@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.45.6"
+    "version": "v2.45.8"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -618,6 +618,123 @@
         }
       }
     },
+    "/api/dl302/strm/prefix-audit/jobs": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Prefix Audit Job",
+        "description": "v2.45.7: 提交 PB 级后台全量不抽样 STRM 前缀审计作业（单飞防重入、0 DB 长连接、可随时取消）。",
+        "operationId": "post_dl302_strm_prefix_audit_job_api_dl302_strm_prefix_audit_jobs_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/prefix-audit/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Prefix Audit Job Detail",
+        "description": "v2.45.7: 查询后台全量 STRM 前缀审计作业进度与结果。",
+        "operationId": "get_dl302_strm_prefix_audit_job_detail_api_dl302_strm_prefix_audit_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/prefix-audit/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Prefix Audit Job Cancel",
+        "description": "v2.45.7: 取消运行中或排队中的后台全量 STRM 前缀审计作业。",
+        "operationId": "post_dl302_strm_prefix_audit_job_cancel_api_dl302_strm_prefix_audit_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/dl302/strm/preview": {
       "get": {
         "tags": [
@@ -706,7 +823,7 @@
           "dl302"
         ],
         "summary": "Get Dl302 Strm File Preview",
-        "description": "只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。",
+        "description": "P2-2 (M-21): 只读查看单个 .strm / .nfo / -mediainfo.json 文件内容，按需短会话 + 单文件反推，不持长连接池。",
         "operationId": "get_dl302_strm_file_preview_api_dl302_strm_file_preview_get",
         "security": [
           {
@@ -2135,6 +2252,138 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Post Dl302 Cas Automation Run Api Dl302 Cas Automation Run Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/static-probe": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Static Probe",
+        "description": "v2.45.7: 查询静态大库父目录 mtime 低频轻探针配置与运行状态。",
+        "operationId": "get_dl302_static_probe_api_dl302_static_probe_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl302 Static Probe Api Dl302 Static Probe Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Put Dl302 Static Probe",
+        "description": "v2.45.7: 更新静态大库父目录 mtime 轻探针配置并热重载定时任务。",
+        "operationId": "put_dl302_static_probe_api_dl302_static_probe_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StaticLibraryProbeConfigIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Put Dl302 Static Probe Api Dl302 Static Probe Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/static-probe/run": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Static Probe Run",
+        "description": "v2.45.7: 手动触发一轮静态大库父目录 mtime 轻探针（网盘 I/O 期间不持 DB 长连接）。",
+        "operationId": "post_dl302_static_probe_run_api_dl302_static_probe_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StaticLibraryProbeRunIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Static Probe Run Api Dl302 Static Probe Run Post"
                 }
               }
             }
@@ -43378,6 +43627,68 @@
         },
         "type": "object",
         "title": "SoftDeletePurgeIn"
+      },
+      "StaticLibraryProbeConfigIn": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "maximum": 10080.0,
+            "minimum": 30.0,
+            "title": "Interval Minutes",
+            "default": 360
+          },
+          "max_top_dirs_per_account": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Max Top Dirs Per Account",
+            "default": 30
+          },
+          "account_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Account Ids"
+          },
+          "trigger_strm_sync": {
+            "type": "boolean",
+            "title": "Trigger Strm Sync",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "StaticLibraryProbeConfigIn"
+      },
+      "StaticLibraryProbeRunIn": {
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "StaticLibraryProbeRunIn"
       },
       "StopCompletedDramaTasksOut": {
         "properties": {

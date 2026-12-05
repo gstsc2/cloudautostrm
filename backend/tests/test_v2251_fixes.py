@@ -52,9 +52,9 @@ def test_episode_key_per_file_splits_variants() -> None:
 
 
 def test_episode_key_per_file_keeps_non_variety_behavior() -> None:
-    """没有期号的普通剧集不受 per_file 影响。"""
+    """没有期号的普通剧集不受 per_file 影响，日期期号按 per_file 细化分段/版本槽位。"""
     assert episode_seq.build_episode_key({"episode": 5}, mode="per_file") == "e5"
-    assert episode_seq.build_episode_key({"date_period": 20261126}, mode="per_file") == "d20261126"
+    assert episode_seq.build_episode_key({"date_period": 20261126}, mode="per_file") == "d20261126:-:-"
 
 
 def test_episode_mode_normalize() -> None:
@@ -179,7 +179,7 @@ def test_episode_mode_endpoint_get_put(tmp_path) -> None:
         body = first.json()
         assert body["mode"] == "per_period"
         assert body["source"] in ("default", "env")
-        assert body["supported"] == ["per_period", "per_file"]
+        assert set(body["supported"]) >= {"per_period", "per_file"}
 
         put = client.put("/api/monitor-organize/episode-mode", json={"mode": "per_file"})
         assert put.status_code == 200

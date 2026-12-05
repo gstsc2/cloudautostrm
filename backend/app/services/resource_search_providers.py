@@ -1024,12 +1024,23 @@ class TorznabProvider(SearchProvider):
         if not server:
             return ProviderResult(error="未配置 Torznab 服务地址（如 Prowlarr/Jackett API）", elapsed_ms=0)
         try:
+            from app.core.net_safety import safe_http_request_bounded
+
             params: dict[str, Any] = {"t": "search", "q": keyword, "limit": 50 if deep else 30}
             if apikey:
                 params["apikey"] = apikey
-            r = requests.get(server, params=params, timeout=(12, 25))
+            r, body_bytes = safe_http_request_bounded(
+                requests,
+                "GET",
+                server,
+                params=params,
+                timeout=(12, 25),
+                max_bytes=10 * 1024 * 1024,
+                max_redirects=0,
+            )
             r.raise_for_status()
-            items = _parse_xml_magnet_items(r.text, source_label=self.display_name, keyword=keyword, filter_by_keyword=False)
+            xml_text = body_bytes.decode(r.encoding or "utf-8", errors="replace")
+            items = _parse_xml_magnet_items(xml_text, source_label=self.display_name, keyword=keyword, filter_by_keyword=False)
             elapsed = int((_t.monotonic() - started) * 1000)
             return ProviderResult(items=items, elapsed_ms=elapsed)
         except Exception as exc:
@@ -1079,14 +1090,21 @@ class MagnetRssProvider(SearchProvider):
             has_placeholder = "{q}" in raw_url
             target_url = raw_url.replace("{q}", encoded_q) if has_placeholder else raw_url
             try:
-                r = requests.get(
+                from app.core.net_safety import safe_http_request_bounded
+
+                r, body_bytes = safe_http_request_bounded(
+                    requests,
+                    "GET",
                     target_url,
                     headers={"User-Agent": "Mozilla/5.0 (compatible; cloudautostrm/2.36)"},
                     timeout=(10, 20),
+                    max_bytes=10 * 1024 * 1024,
+                    max_redirects=0,
                 )
                 r.raise_for_status()
+                xml_text = body_bytes.decode(r.encoding or "utf-8", errors="replace")
                 parsed = _parse_xml_magnet_items(
-                    r.text,
+                    xml_text,
                     source_label=self.display_name,
                     keyword=keyword,
                     filter_by_keyword=(not has_placeholder),

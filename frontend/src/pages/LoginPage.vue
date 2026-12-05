@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   AlertCircle,
   LogIn,
@@ -22,6 +22,7 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import Button from '@/components/ui/button/Button.vue'
 import Input from '@/components/ui/input/Input.vue'
 
+const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const { theme, toggleTheme } = useTheme()
@@ -126,6 +127,7 @@ onBeforeUnmount(() => {
 })
 
 async function handleLogin() {
+  if (loading.value) return
   error.value = ''
   if (!username.value.trim()) {
     error.value = '请输入用户名'
@@ -139,7 +141,12 @@ async function handleLogin() {
   loading.value = true
   try {
     await authStore.login(username.value.trim(), password.value)
-    router.replace('/')
+    const rawRedirect = typeof route.query.redirect === 'string' ? route.query.redirect.trim() : ''
+    const safeRedirect =
+      rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && !rawRedirect.startsWith('/login')
+        ? rawRedirect
+        : '/'
+    router.replace(safeRedirect)
   } catch (e: any) {
     error.value = e?.response?.data?.message || e?.response?.data?.detail || e?.message || '登录失败，请检查用户名或密码'
   } finally {
@@ -313,7 +320,6 @@ async function handleLogin() {
                   autocomplete="current-password"
                   class="h-11 pl-10 pr-10"
                   :disabled="loading"
-                  @keyup.enter="handleLogin"
                 />
                 <button
                   type="button"

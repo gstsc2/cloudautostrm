@@ -30,7 +30,6 @@ from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.models.operation_log import OperationLog
 from app.models.task import Task
-from app.models.workflow import Workflow
 from app.services import dl302_strm, item_templates, library_health, three_way_reconcile
 
 
@@ -97,21 +96,6 @@ def test_f069_migration_and_template_suite_instantiate():
         db.add(org)
         db.flush()
 
-        wf = Workflow(
-            uid="wf-seed-1",
-            name="沙丘2整理链",
-            enabled=True,
-            trigger_type="cron",
-            crontab="0 * * * *",  # 故意整点，检验实例化会自动避开整点
-            timezone="Asia/Shanghai",
-            on_failure="stop",
-            steps_json=json.dumps([
-                {"module": "monitor_organize", "name": "整理", "enabled": True, "config": {"task_ids": [org.id]}},
-                {"module": "strm_generate", "name": "STRM", "enabled": True, "config": {}},
-            ]),
-        )
-        db.add(wf)
-
         drama = Task(
             task_uid="drama-seed-1",
             task_type="drama",
@@ -124,7 +108,7 @@ def test_f069_migration_and_template_suite_instantiate():
         db.add(drama)
         db.commit()
 
-        # 从现有源反推模板（自动带出 organize_task + workflow），并补充 drama_task
+        # 从现有源反推模板（自动带出 organize_task），并补充 drama_task
         tpl = item_templates.create_template(
             db,
             name="沙丘2套装",
@@ -136,10 +120,9 @@ def test_f069_migration_and_template_suite_instantiate():
         parsed = item_templates.parse_template_payload(tpl)
         assert "monitor_source" in parsed
         assert "organize_task" in parsed
-        assert "workflow" in parsed
         assert "drama_task" in parsed
 
-        # 实例化 3 份（全部默认 enabled=False，不撞同 shareurl 拦截，cron 互不重叠且无整点）
+        # 实例化 3 份（全部默认 enabled=False，不撞同 shareurl 拦截）
         res = item_templates.instantiate_template(
             db,
             tpl.id,
@@ -152,23 +135,14 @@ def test_f069_migration_and_template_suite_instantiate():
         assert res["skipped"] == []
 
         expected_names = ["沙丘2套装 - 1", "沙丘2套装 - 2", "沙丘2套装 - 3"]
-        crons: list[str] = []
         for idx, item in enumerate(res["created"]):
             assert item["name"] == expected_names[idx]
             s_obj = db.get(MonitorSource, item["source_id"])
             o_obj = db.get(MonitorOrganizeTask, item["organize_task_id"])
-            w_obj = db.get(Workflow, item["workflow_id"])
             t_obj = db.get(Task, item["task_id"])
             assert s_obj is not None and s_obj.enabled is False and s_obj.name == expected_names[idx]
             assert o_obj is not None and o_obj.enabled is False and o_obj.source_id == s_obj.id
-            assert w_obj is not None and w_obj.enabled is False
             assert t_obj is not None and t_obj.enabled is False
-            assert w_obj.crontab is not None
-            assert not w_obj.crontab.startswith("0 ")
-            crons.append(w_obj.crontab)
-
-        # 3 个工作流 cron 互不重叠
-        assert len(set(crons)) == 3
 
         # operation_logs 记录 1 条 module=template
         logs = db.scalars(select(OperationLog).where(OperationLog.module == "template", OperationLog.action == "instantiate")).all()
@@ -180,7 +154,6 @@ def test_f069_migration_and_template_suite_instantiate():
         for item in res["created"]:
             assert db.get(MonitorSource, item["source_id"]) is not None
             assert db.get(MonitorOrganizeTask, item["organize_task_id"]) is not None
-            assert db.get(Workflow, item["workflow_id"]) is not None
 
 
 def test_f070_three_way_reconcile_drive_diff_and_csv_export():

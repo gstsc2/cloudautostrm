@@ -7,7 +7,7 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from sqlalchemy import create_engine, insert, select, text  # noqa: E402
+from sqlalchemy import MetaData, create_engine, insert, select, text  # noqa: E402
 
 from app.db.base import Base  # noqa: E402
 import app.models  # noqa: E402,F401  确保全部模型注册到 metadata
@@ -45,7 +45,18 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
         _fail(f"迁移版本不一致: sqlite={src_ver} mysql={dst_ver}，请先将两侧升级到同一 head")
     print(f"[OK] alembic_version 一致: {src_ver}")
 
-    tables = [t for t in Base.metadata.sorted_tables if t.name != "alembic_version"]
+    # P1-1 (M-17): 反射源/目标物理表结构，完全绕过 ORM EncryptedText TypeDecorator，逐字原样迁移密文与数据
+    src_meta = MetaData()
+    src_meta.reflect(bind=src_engine)
+    dst_meta = MetaData()
+    dst_meta.reflect(bind=dst_engine)
+
+    table_names = [t.name for t in Base.metadata.sorted_tables if t.name != "alembic_version"]
+    table_pairs = [
+        (src_meta.tables[name], dst_meta.tables[name])
+        for name in table_names
+        if name in src_meta.tables and name in dst_meta.tables
+    ]
 
     total_copied = 0
     total_skipped = 0
@@ -53,37 +64,39 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
     with src_engine.connect() as src, dst_engine.connect() as dst:
         dst.execute(text("SET FOREIGN_KEY_CHECKS=0"))
         try:
-            for table in tables:
-                src_count = src.execute(select(text("COUNT(*)")).select_from(table)).scalar() or 0
+            for src_table, dst_table in table_pairs:
+                tname = src_table.name
+                src_count = src.execute(select(text("COUNT(*)")).select_from(src_table)).scalar() or 0
                 if dry_run:
-                    dst_count = dst.execute(select(text("COUNT(*)")).select_from(table)).scalar() or 0
-                    print(f"[DRY] {table.name}: sqlite={src_count} 行 -> mysql={dst_count} 行")
+                    dst_count = dst.execute(select(text("COUNT(*)")).select_from(dst_table)).scalar() or 0
+                    print(f"[DRY] {tname}: sqlite={src_count} 行 -> mysql={dst_count} 行")
                     continue
                 if wipe:
-                    dst.execute(text(f"DELETE FROM `{table.name}`"))
+                    dst.execute(text(f"DELETE FROM `{tname}`"))
                 if src_count == 0:
                     continue
 
                 copied = skipped = 0
-                rows_iter = src.execute(select(table)).mappings()
+                common_cols = [c.name for c in src_table.columns if c.name in dst_table.columns]
+                rows_iter = src.execute(select(*(src_table.c[c] for c in common_cols))).mappings()
                 batch: list[dict] = []
 
                 def flush(batch: list[dict]) -> tuple[int, int]:
                     if not batch:
                         return 0, 0
                     try:
-                        dst.execute(insert(table), batch)
+                        dst.execute(insert(dst_table), batch)
                         return len(batch), 0
                     except Exception:
                         ok = bad = 0
                         for row in batch:
                             try:
-                                dst.execute(insert(table), [row])
+                                dst.execute(insert(dst_table), [row])
                                 ok += 1
                             except Exception as exc:
                                 bad += 1
                                 key = row.get("id") or next(iter(row.values()), "?")
-                                print(f"  [SKIP] {table.name} row={key!r}: {str(exc).splitlines()[0][:160]}")
+                                print(f"  [SKIP] {tname} row={key!r}: {str(exc).splitlines()[0][:160]}")
                         return ok, bad
 
                 for row in rows_iter:
@@ -101,9 +114,9 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
                 total_copied += copied
                 total_skipped += skipped
                 if skipped > 0:
-                    skipped_tables.append((table.name, skipped, int(src_count)))
+                    skipped_tables.append((tname, skipped, int(src_count)))
                 mark = "" if skipped == 0 else f"（跳过 {skipped}）"
-                print(f"[OK] {table.name}: {copied}/{src_count} 行{mark}")
+                print(f"[OK] {tname}: {copied}/{src_count} 行{mark}")
         finally:
             dst.execute(text("SET FOREIGN_KEY_CHECKS=1"))
             dst.commit()
@@ -112,12 +125,12 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
         # 校验目标行数
         mismatch = 0
         with src_engine.connect() as src, dst_engine.connect() as dst:
-            for table in tables:
-                s = src.execute(select(text("COUNT(*)")).select_from(table)).scalar() or 0
-                d = dst.execute(select(text("COUNT(*)")).select_from(table)).scalar() or 0
+            for src_table, dst_table in table_pairs:
+                s = src.execute(select(text("COUNT(*)")).select_from(src_table)).scalar() or 0
+                d = dst.execute(select(text("COUNT(*)")).select_from(dst_table)).scalar() or 0
                 if s != d:
                     mismatch += 1
-                    print(f"[WARN] 行数不一致 {table.name}: sqlite={s} mysql={d}")
+                    print(f"[WARN] 行数不一致 {src_table.name}: sqlite={s} mysql={d}")
         if skipped_tables:
             print("[SUMMARY] 跳过明细：")
             for name, sk, sc in skipped_tables:

@@ -17,7 +17,6 @@ from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.services import dl2_redirect, dl302_settings
 from app.services.monitor_organize import runner as mo_runner
-from app.services.workflows import engine as wf_engine
 
 
 @pytest.fixture()
@@ -155,71 +154,6 @@ def test_lsdir_cache_affinity_prioritizes_cached_account(db_session):
         cached_ids={a2.id},
     )
     assert [a.id for a in ordered_off] == [a1.id, a2.id]
-
-
-def test_detect_workflow_conflicts_and_skip_post_actions_resolution(db_session):
-    src = MonitorSource(
-        name="115待整理",
-        source_type="account",
-        account_name="115-主号",
-        dir_path="/待整理",
-        poll_seconds=600,
-        enabled=True,
-    )
-    db_session.add(src)
-    db_session.flush()
-
-    task = MonitorOrganizeTask(
-        name="剧集自动整理",
-        source_id=src.id,
-        target_root="/影视库",
-        mode="dry_run",
-        post_actions_json=json.dumps(["strm", "refresh"]),
-        enabled=True,
-    )
-    db_session.add(task)
-    db_session.flush()
-
-    steps_conflict = [
-        {"module": "monitor_organize", "name": "整理", "enabled": True, "config": {"task_ids": [task.id], "mode": "apply"}},
-        {"module": "strm_generate", "name": "STRM", "enabled": True, "config": {}},
-        {"module": "media_refresh", "name": "刷库", "enabled": True, "config": {}},
-    ]
-    conflicts = wf_engine.detect_workflow_conflicts(
-        db_session,
-        enabled=True,
-        trigger_type="cron",
-        crontab="0 */2 * * *",
-        steps=steps_conflict,
-    )
-    codes = {c["code"] for c in conflicts}
-    assert "monitor_poll_overlap" in codes
-    assert "post_actions_duplicate" in codes
-    assert "mode_override_plan" in codes
-
-    dup = next(c for c in conflicts if c["code"] == "post_actions_duplicate")
-    assert set(dup["overlapping_actions"]) == {"strm", "refresh"}
-    assert dup["step_index"] == 0
-
-    # 开启 skip_post_actions=True 且改为 plan + manual 后，3 项冲突全部清零
-    steps_clean = [
-        {
-            "module": "monitor_organize",
-            "name": "整理",
-            "enabled": True,
-            "config": {"task_ids": [task.id], "mode": "plan", "skip_post_actions": True},
-        },
-        {"module": "strm_generate", "name": "STRM", "enabled": True, "config": {}},
-        {"module": "media_refresh", "name": "刷库", "enabled": True, "config": {}},
-    ]
-    clean = wf_engine.detect_workflow_conflicts(
-        db_session,
-        enabled=True,
-        trigger_type="manual",
-        crontab=None,
-        steps=steps_clean,
-    )
-    assert clean == []
 
 
 def test_monitor_organize_runner_skip_post_actions(db_session, tmp_path):

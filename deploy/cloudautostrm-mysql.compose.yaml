@@ -2,7 +2,7 @@
 # cloudautostrm 生产级高并发部署（cloudautostrm + MySQL 8.0）
 #
 # 适用场景：
-#   - 媒体库较大、多任务并发执行、高频同步/302 播放遥测/工作流编排场景
+#   - 媒体库较大、多任务并发执行、高频同步/302 播放遥测/高并发扫盘场景
 #   - 避免 SQLite 长事务写锁瓶颈，支持跨进程令牌锁与执行日志 v2 高频写入
 #
 # 启动步骤：
@@ -60,7 +60,7 @@ services:
         condition: service_healthy
     ports:
       - "${WEB_PORT:-5116}:5115"
-      - "${PROXY_PORT:-5226}:5225"
+      - "${PROXY_PORT:-8097}:8097"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -69,7 +69,7 @@ services:
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-1}
       SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
 
-      # MySQL 数据库连接（backend 与 dl302 共用，dl302 会自动建 dl302_* 表）
+      # MySQL 8.0 数据库连接（业务主库；native_cas 任务明细落盘于 /app/backend/data/dl302.db）
       DB_DRIVER: mysql
       DB_HOST: mysql
       DB_PORT: "3306"

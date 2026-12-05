@@ -122,12 +122,14 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
     DRIVE_TYPE = "xunlei"
     DRIVE_NAME = "迅雷网盘"
+    delete_semantics = "permanent"
     CONFIG_FORMAT = "raw"
     default_config = {
         "refresh_token": "",
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
+        "strm_output_subdir": "",
     }
     config_fields = [
         {
@@ -165,6 +167,15 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": False,
             "placeholder": "/媒体库",
+        },
+        {
+            "key": "strm_output_subdir",
+            "label": "STRM 输出子目录（可选）",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "留空按全局布局；如填 video 或 123/video",
+            "description": "在本地 STRM 根目录（/strm）下为本账号额外套一层相对子目录（例如网盘只扫 /video，这里填 video，本地落盘为 /strm/video/4K/...），不影响网盘直链路径。",
         },
     ]
 

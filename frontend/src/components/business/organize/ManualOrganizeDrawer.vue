@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   AlertTriangle,
   Check,
@@ -75,6 +76,50 @@ const emit = defineEmits<{
 }>()
 
 const { toast } = useToast()
+const router = useRouter()
+
+const initialFormSnapshot = ref('')
+const dirtyConfirmOpen = ref(false)
+const actionError = ref<{ message: string; fixLabel?: string; fixPath?: string } | null>(null)
+
+function serializeForm(): string {
+  return JSON.stringify(form)
+}
+
+const isDirty = computed(() => {
+  if (!props.open || !initialFormSnapshot.value) return false
+  return serializeForm() !== initialFormSnapshot.value
+})
+
+function resolveQuickFix(msg: string): { fixLabel?: string; fixPath?: string } {
+  const s = String(msg || '')
+  if (/TMDB|tmdb|API\s*Key|api_key/i.test(s)) {
+    return { fixLabel: '去配置 TMDB Key', fixPath: '/settings?section=engines&sub=tmdb' }
+  }
+  if (/AI|大模型|OpenAI|LLM|看图|视觉/i.test(s)) {
+    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=ai' }
+  }
+  if (/Cookie|cookie|登录|过期|失效|Token|token|鉴权|未授权|401|账号/i.test(s)) {
+    return { fixLabel: '去重新登录网盘', fixPath: '/drives' }
+  }
+  if (/STRM|strm/i.test(s)) {
+    return { fixLabel: '去检查 STRM 设置', fixPath: '/dl302' }
+  }
+  return {}
+}
+
+function setActionError(err: unknown, fallback: string) {
+  const msg = extractErrorMessage(err, fallback)
+  actionError.value = { message: msg, ...resolveQuickFix(msg) }
+  toast.error(msg)
+}
+
+function jumpToQuickFix(path?: string) {
+  if (!path) return
+  dirtyConfirmOpen.value = false
+  emit('update:open', false)
+  void router.push(path)
+}
 
 const form = reactive({
   action: 'auto' as 'auto' | 'move' | 'rename' | 'hardlink' | 'symlink' | 'copy',
@@ -235,6 +280,9 @@ watch(
     showTmdbSearch.value = false
     tmdbQuery.value = ctx.title || inferTitleFromFirstItem(ctx.items)
     tmdbResults.value = []
+    actionError.value = null
+    dirtyConfirmOpen.value = false
+    initialFormSnapshot.value = serializeForm()
   },
   { immediate: true },
 )
@@ -309,14 +357,18 @@ async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
     pickerPath.value = res.path
     pickerBreadcrumbs.value = res.breadcrumbs || []
     pickerDirs.value = (res.items || []).filter((e) => e.is_dir)
-  } catch (err) {
+  } catch (err: any) {
+    const httpStatus = Number(err?.response?.status || 0)
+    const errCode = String(err?.response?.data?.code || '')
+    const isNotFound = httpStatus === 404 || /NOT_FOUND|DIR_NOT_FOUND|PATH_NOT_FOUND/i.test(errCode)
     const rootFallback = isCloud.value ? '/' : ''
-    if (fallbackToRoot && targetPath !== rootFallback) {
+    if (isNotFound && fallbackToRoot && targetPath !== rootFallback) {
       try {
         const res = await browseStorageDir({
           source_key: sourceKey,
           path: rootFallback,
           refresh: false,
+          intent: 'dir_picker',
         })
         pickerPath.value = res.path
         pickerBreadcrumbs.value = res.breadcrumbs || []
@@ -326,7 +378,7 @@ async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
         // 交由下方错误提示处理
       }
     }
-    toast.error(extractErrorMessage(err, '读取目录失败'))
+    setActionError(err, '读取目录失败')
   } finally {
     pickerLoading.value = false
   }
@@ -378,10 +430,11 @@ async function handleTmdbSearch() {
   if (!q) return
   tmdbSearching.value = true
   try {
+    actionError.value = null
     const res = await searchTMDB({ q, type: form.media_type })
     tmdbResults.value = (res.items || []).slice(0, 8)
   } catch (err) {
-    toast.error(extractErrorMessage(err, 'TMDB 搜索失败'))
+    setActionError(err, 'TMDB 搜索失败')
   } finally {
     tmdbSearching.value = false
   }
@@ -404,6 +457,7 @@ async function handleVisionIdentify() {
   if (!itemId) return
   visionLoading.value = true
   try {
+    actionError.value = null
     const res = await visionIdentifyPlanItem(itemId)
     if (res.title) form.title = res.title
     if (res.year) form.year = res.year
@@ -414,7 +468,7 @@ async function handleVisionIdentify() {
       description: res.reason || '已自动回填上方表单，可先点击预览核对',
     })
   } catch (err) {
-    toast.error(extractErrorMessage(err, 'AI 看图识片失败'))
+    setActionError(err, 'AI 看图识片失败')
   } finally {
     visionLoading.value = false
   }
@@ -425,6 +479,7 @@ async function handlePreview() {
   if (!payload) return
   previewing.value = true
   applyResult.value = null
+  actionError.value = null
   try {
     const res = await previewManualOrganize(payload)
     previewResult.value = res
@@ -432,7 +487,7 @@ async function handlePreview() {
       form.async_mode = true
     }
   } catch (err) {
-    toast.error(extractErrorMessage(err, '生成整理预览失败'))
+    setActionError(err, '生成整理预览失败')
   } finally {
     previewing.value = false
   }
@@ -443,30 +498,46 @@ async function handleApply() {
   const payload = buildPayload(useAsync)
   if (!payload) return
   applying.value = true
+  actionError.value = null
   try {
     const res = await applyManualOrganize(payload)
     if (res.async && res.job) {
       toast.success('已转入后台异步整理，可在页面顶部实时查看进度或安全停止')
       emit('async-started', res.job)
-      emit('update:open', false)
+      forceClose()
       return
     }
     applyResult.value = res
+    initialFormSnapshot.value = serializeForm()
     toast.success(`手动整理完成：成功 ${res.succeeded} / 跳过 ${res.skipped} / 失败 ${res.failed}`)
     emit('applied', res)
   } catch (err) {
-    toast.error(extractErrorMessage(err, '执行整理失败'))
+    setActionError(err, '执行整理失败')
   } finally {
     applying.value = false
   }
 }
 
-function close() {
+function forceClose() {
+  dirtyConfirmOpen.value = false
   emit('update:open', false)
+}
+
+function close() {
+  if (applying.value) return
+  if (isDirty.value && !applyResult.value) {
+    dirtyConfirmOpen.value = true
+    return
+  }
+  forceClose()
 }
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && props.open) {
+    if (dirtyConfirmOpen.value) {
+      dirtyConfirmOpen.value = false
+      return
+    }
     close()
   }
 }
@@ -547,6 +618,34 @@ onBeforeUnmount(() => {
 
           <!-- Body（通透滚动区） -->
           <div class="organize-glass-body relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-3.5 sm:px-5 sm:py-4 sm:space-y-4">
+            <!-- 操作错误与一键排障跳转 -->
+            <div
+              v-if="actionError"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <span class="min-w-0 flex-1">{{ actionError.message }}</span>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <Button
+                  v-if="actionError.fixPath"
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-7 rounded-lg border-rose-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 text-[11px] text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
+                  @click="jumpToQuickFix(actionError.fixPath)"
+                >
+                  {{ actionError.fixLabel }} →
+                </Button>
+                <button
+                  type="button"
+                  class="rounded-md p-1 opacity-70 hover:opacity-100 cursor-pointer"
+                  aria-label="关闭错误提示"
+                  @click="actionError = null"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
             <!-- 1. 整理方式 & 极简目的路径 -->
             <div class="grid gap-3 sm:grid-cols-3">
               <div>
@@ -1110,6 +1209,26 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Transition>
+
+    <!-- 表单脏态防误关确认弹窗 -->
+    <div
+      v-if="dirtyConfirmOpen"
+      role="alertdialog"
+      aria-modal="true"
+      class="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+      @click.self="dirtyConfirmOpen = false"
+    >
+      <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
+        <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">放弃未执行的整理设置？</h4>
+        <p class="mt-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+          当前手动整理表单已有改动，关闭弹窗将丢失已填写的片名、目标路径或命名配置。
+        </p>
+        <div class="mt-4 flex items-center justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" @click="dirtyConfirmOpen = false">继续编辑</Button>
+          <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="forceClose">放弃并关闭</Button>
+        </div>
+      </div>
+    </div>
   </Teleport>
 </template>
 

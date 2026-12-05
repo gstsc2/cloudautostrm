@@ -87,7 +87,7 @@ def test_reverse_proxy_reload_is_idempotent_three_times(monkeypatch):
                 "id": "t1",
                 "name": "emby",
                 "type": "emby",
-                "target_url": f"http://127.0.0.1:{up_port}",
+                "target_url": f"http://192.168.1.50:{up_port}",
                 "listen_addr": f"127.0.0.1:{listen_port}",
                 "enabled": True,
             }
@@ -835,20 +835,20 @@ def test_minor2_and_minor4_validate_proxy_targets_and_health_probe(db_session, m
     from app.core.errors import ApiError
     from app.services.dl302_settings import validate_proxy_targets
 
-    # 1) 兼容旧 url + listen_port 入参并统一序列化
+    # 1) 兼容旧 url + listen_port 入参并统一序列化（使用局域网 IP 符合 P0 SSRF 防回环策略）
     out_json = validate_proxy_targets(
-        [{"name": "emby", "type": "emby", "url": "http://127.0.0.1:8096", "listen_port": 8097}]
+        [{"name": "emby", "type": "emby", "url": "http://192.168.1.50:8096", "listen_port": 8097}]
     )
     items = json.loads(out_json or "[]")
     assert len(items) == 1
-    assert items[0]["target_url"] == "http://127.0.0.1:8096"
+    assert items[0]["target_url"] == "http://192.168.1.50:8096"
     assert items[0]["listen_addr"] == ":8097"
 
     # 2) 保存阶段即拦截保留端口（5115/8000）与越界端口
     for bad_addr in (":5115", ":8000", ":80", ":70000"):
         with pytest.raises(ApiError) as exc_info:
             validate_proxy_targets(
-                [{"name": "bad", "type": "emby", "target_url": "http://127.0.0.1:8096", "listen_addr": bad_addr}]
+                [{"name": "bad", "type": "emby", "target_url": "http://192.168.1.50:8096", "listen_addr": bad_addr}]
             )
         assert exc_info.value.code == "DL302_PROXY_TARGET_LISTEN_ADDR_INVALID"
 

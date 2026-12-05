@@ -24,10 +24,7 @@ from app.db.session import SessionLocal
 from app.main import app
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
-from app.models.workflow import Workflow
-from app.models.workflow_lock import WorkflowTaskLock
 from app.services import backup_restore, operation_logs, playback_accel, quota_scheduler, strm_health
-from app.services.workflows import engine as wf_engine
 
 
 def _admin_headers() -> tuple[dict[str, str], int]:
@@ -83,7 +80,7 @@ def test_alembic_single_head_upgrade_downgrade_and_mysql_ddl_rules(tmp_path):
     eng = create_engine(db_url)
     insp = inspect(eng)
     tables = set(insp.get_table_names())
-    assert {"operation_logs", "operation_log_entries", "workflow_task_locks"}.issubset(tables)
+    assert {"operation_logs", "operation_log_entries"}.issubset(tables)
     pb_cols = {c["name"] for c in insp.get_columns("playback_records")}
     assert {"session_id", "method", "bytes_sent", "resolve_ok", "resolve_reason"}.issubset(pb_cols)
 
@@ -103,7 +100,7 @@ def test_alembic_single_head_upgrade_downgrade_and_mysql_ddl_rules(tmp_path):
     eng.dispose()
 
     # MySQL 8.0 DDL 静态红线：新增模型无 Text server_default、索引 String <= 512、bytes_sent 为 BigInteger
-    for tbl_name in ("operation_logs", "operation_log_entries", "workflow_task_locks", "playback_records"):
+    for tbl_name in ("operation_logs", "operation_log_entries", "playback_records"):
         tbl = Base.metadata.tables[tbl_name]
         indexed_cols = {col.name for idx in tbl.indexes for col in idx.columns}
         for col in tbl.columns:
@@ -191,41 +188,6 @@ def test_f038_quota_scheduler_api_and_gates():
             assert status_now["active_by_account"].get("777", 0) >= 1
 
 
-# ==================== 4. F-005 工作流跨进程数据库锁与启动回收 ====================
-def test_f005_workflow_db_lock_and_startup_release():
-    with SessionLocal() as db:
-        wf = Workflow(
-            uid="test-f005-lock-wf",
-            name="F005 Lock Test",
-            trigger_type="manual",
-            on_failure="stop",
-            steps_json="[]",
-            enabled=True,
-        )
-        db.add(wf)
-        db.flush()
-        wid = int(wf.id)
-
-        ev1 = wf_engine._acquire_workflow(wid, db=db, run_id=11)
-        assert ev1 is not None
-        assert wf_engine.is_workflow_running(wid, db=db) is True
-        lock_row = db.get(WorkflowTaskLock, wid)
-        assert lock_row is not None and lock_row.run_id == 11
-
-        # 第二次获取互斥冲突
-        assert wf_engine._acquire_workflow(wid, db=db, run_id=12) is None
-
-        # 停止信号写回数据库锁行
-        assert wf_engine.request_stop_workflow(wid, db=db) is True
-        assert wf_engine._is_db_stop_requested(db, wid) is True
-
-        # 模拟重启清理
-        released = wf_engine.release_all_workflow_locks_on_startup(db)
-        assert released >= 1
-        assert wf_engine.is_workflow_running(wid, db=db) is False
-        db.rollback()
-
-
 # ==================== 5. F-047 Prometheus 指标与健康探针 ====================
 def test_f047_prometheus_metrics_and_health_probes():
     headers, _ = _admin_headers()
@@ -296,14 +258,14 @@ def test_f043_backup_restore_and_f050_config_as_code(tmp_path, monkeypatch):
     r_imp_dry = client.post(
         "/api/backup/config-import",
         headers=headers,
-        json={"config": {"system_configs": {"pytest_v250_flag": "enabled"}}, "dry_run": True},
+        json={"config": {"system_configs": {"login_background": '{"mode":"default"}'}}, "dry_run": True},
     )
     assert r_imp_dry.status_code == 200 and r_imp_dry.json()["dry_run"] is True
 
     r_imp_apply = client.post(
         "/api/backup/config-import",
         headers=headers,
-        json={"config": {"system_configs": {"pytest_v250_flag": "enabled"}}, "dry_run": False},
+        json={"config": {"system_configs": {"login_background": '{"mode":"default"}'}}, "dry_run": False},
     )
     assert r_imp_apply.status_code == 200 and r_imp_apply.json()["ok"] is True
 

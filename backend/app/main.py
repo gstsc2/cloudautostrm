@@ -164,12 +164,31 @@ def create_app() -> FastAPI:
         if bool(getattr(settings, "scheduler_enabled", True)):
             task_scheduler_manager.shutdown()
         try:
+            from app.services.drive_account_lsdir_scan import pause_all_running_scans
+
+            pause_all_running_scans()
+        except Exception as e:
+            logger.debug("活跃扫盘协作暂停异常: %s", e)
+        try:
+            from app.services.cache_freshness_coordinator import shutdown_coordinator
+
+            shutdown_coordinator()
+        except Exception as e:
+            logger.debug("缓存新鲜度协调器关闭异常: %s", e)
+        try:
+            from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
+
+            await shutdown_stream_proxy_client()
+        except Exception as e:
+            logger.debug("流式代理异步客户端关闭异常: %s", e)
+        try:
             from app.services.background_jobs import background_job_manager
 
             background_job_manager.shutdown(wait_seconds=10.0)
         except Exception as e:
             logger.debug("后台异步作业管理器关闭异常: %s", e)
         for _shutdown_label, _mod_path, _fn_name in (
+            ("monitor_organize", "app.services.monitor_organize.runner", "shutdown_organize_executor"),
             ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
             ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
             ("sync_task_triggers", "app.services.sync_task_triggers", "shutdown_sync_trigger_executor"),

@@ -11,13 +11,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.drive_account_token_lock import DriveAccountTokenLock
+import logging
+logger = logging.getLogger(__name__)
 
 
 def acquire_token_lock(
@@ -28,21 +30,32 @@ def acquire_token_lock(
     refresh_token: str | None = None,
     ttl_seconds: float = 30.0,
 ) -> bool:
+    """P1-1 (B-02): 原子 CAS 抢占或重入 Token 锁，杜绝过期锁双抢占竞态。"""
     aid = int(account_id)
     now = time.time()
     exp = now + max(1.0, float(ttl_seconds))
-    row = db.get(DriveAccountTokenLock, aid)
-    if row is not None:
-        if row.owner == owner or float(row.expires_at_epoch or 0) <= now:
-            row.owner = owner
-            if refresh_token is not None:
-                row.refresh_token = refresh_token
-            row.locked_at_epoch = now
-            row.expires_at_epoch = exp
-            db.flush()
-            return True
-        return False
 
+    # 1. 原子 CAS：仅当同 owner 重入或已过期（expires_at_epoch <= now）时更新并返回 rowcount == 1
+    values: dict[str, Any] = {
+        "owner": owner,
+        "locked_at_epoch": now,
+        "expires_at_epoch": exp,
+    }
+    if refresh_token is not None:
+        values["refresh_token"] = refresh_token
+    res = db.execute(
+        update(DriveAccountTokenLock)
+        .where(
+            DriveAccountTokenLock.account_id == aid,
+            (DriveAccountTokenLock.owner == owner) | (DriveAccountTokenLock.expires_at_epoch <= now),
+        )
+        .values(**values)
+    )
+    if int(getattr(res, "rowcount", 0) or 0) == 1:
+        db.flush()
+        return True
+
+    # 2. 若行尚不存在则通过 SAVEPOINT 原子插入；若被他人持有效锁占用则主键冲突安全回退 False
     try:
         with db.begin_nested():
             db.add(
@@ -56,7 +69,8 @@ def acquire_token_lock(
             )
             db.flush()
         return True
-    except IntegrityError:
+    except IntegrityError as _exc:
+        logger.debug("handled exception at services/drive_token_lock.py:59: %s", _exc)
         return False
 
 
@@ -119,6 +133,8 @@ def acquire_token_lock_with_wait(
 ) -> bool:
     deadline = time.time() + max(0.0, float(wait_seconds))
     while True:
+        # P1-1 (B-02): 每次轮询前先结束旧读事务快照，确保 MySQL 下实时感知其他会话释放/更新的锁
+        db.rollback()
         if acquire_token_lock(
             db,
             account_id=account_id,
@@ -127,6 +143,8 @@ def acquire_token_lock_with_wait(
             ttl_seconds=ttl_seconds,
         ):
             return True
+        # 抢锁失败后立即释放本次探测事务与锁，严禁带活跃事务 sleep 阻塞持锁方释放
+        db.rollback()
         if time.time() >= deadline:
             return False
         time.sleep(max(0.02, float(poll_interval)))

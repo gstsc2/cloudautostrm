@@ -5,6 +5,67 @@
 
 ---
 
+## [v2.45.8-audit] - 2026-12-06（全局代码与安全深度审计 Batch P0 + P1 + P2 全量闭环加固 + P2-R1~R3 微收口 + Batch UX 新手易用性 6 项打磨，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 实测 **`454`** 条路径；静默吞错基线保持 **`0/0`**；5 道静态门禁全 `0` 通过；全仓隔离库 `pytest tests -q` 全面恢复 **0 collection errors / 0 failures**）。
+>
+> 1. **Batch P0 · 紧急安全防提权、防误删、SSRF 与跨源保密闭环（含 P0-R1 ~ P0-R9 补洞）**：
+>    - 封堵 `dl2_url_token` 鉴权空窗、AI Agent 高危操作强制 Web 端审批（IM 仅限拒绝）、`backup_restore` 声明式配置白名单 + 嵌套字典敏感键跨源防继承（覆盖默认域名与 `webdav_server_config.allowed_roots` 相对目录豁免并严拦 `..`）；
+>    - 全链路路径边界收敛至 `Path.resolve()` + `is_path_within()`（移除 `/strm/` 字符串前缀捷径、`library_delete` 防单段通用目录名误杀与 `.dl302_strm_manifest_*` 保护）、百度路径型 `fid` `rename` 返回新路径防 replace 误删、DNS 出网 SSRF 强拦云元数据与回环并解包 `::ffff:` IPv4-mapped IPv6；
+>    - AI 插件沙箱与 CAS/媒体嗅探边界加固，配套新增 `tests/test_audit_p0_security_and_safety.py`。
+> 2. **Batch P1 · MySQL 8.0 生产就绪 + 并发/缓存闭环 + 十大网盘适配器可靠性（含 P1-R1 ~ P1-R7 补洞）**：
+>    - MySQL 8.0 启用 `READ COMMITTED` 与读写超时、跨进程 `drive_account_token_locks` 原子 CAS、6 处跨会话视图刷新与 `migrate_sqlite_to_mysql` 反射原样迁移；
+>    - 拆除 `/dl2/` 与 `/dav/` 嵌套连接池签出（WebDAV 阻塞 I/O 下沉 `asyncio.to_thread`）；
+>    - 补齐 `cache_freshness_coordinator` 定时器防丢失与 Single-Flight、`monitor_organize` 真实 `account_id`、PB 级 `visited_shards` 保序去重与分片 sha256 校验防跳片丢目录、5 处云盘写锁闭环与优雅停机；
+>    - 加固天翼/百度/123/115/夸克/移动 139/光鸭适配器（含夸克并发 401 快照双检、移动 `fileType=0` 目录识别、光鸭 `bool`/`dict` 判定与消除重复节流、百度非法 `fid` 防静默返根），配套新增 `tests/test_audit_p1_db_concurrency_adapters.py`。
+> 3. **Batch P2 · 核心业务边界 + 前端并发/轮询 + Nginx/Compose 对齐 + 测试门禁恢复 + 复审微收口（P2-R1 ~ P2-R3）**：
+>    - **播放 / WebDAV / STRM / CAS 边界（M-18 ~ M-23 + P2-R1）**：防 `/dl2/`、`/dav/`、流式续签 `_refresh_upstream` 与 `native_cas` `resolve_direct_link(..., already_decoded=True)` 双重/三重 `unquote()`、自愈父目录优先匹配 `cache_base_path`；加固 `dl2_stream_proxy` 异常关流与串行 `Content-Range` 钳制、`dl2_reverse_proxy` 显式 `MediaSourceId` 透传与 >10 MiB 截断保块；WebDAV `.cas` 备源仅选健康活跃账号并依次降级、`_batch_lookup_cached_sizes` 剥离 `.cas` 并按 `drive_type` 隔离；STRM 前缀审计缓存键纳入 `(strm_prefix_url, strm_root_dir, max_files)`（含全量扫描命中）且 `invalidate_strm_prefix_audit_cache()` 加锁同步、`/strm/file-preview` 移除 `Depends(get_db)` 改 O(1) 单文件反推、`_count_account_cached_media_fast` 去除全量路径集合降内存；`123pan` / `aliyun` 明确区分 `supports_cas_source` 与 `supports_cas_target`（双端均为 `True`）；`native_cas` 原子落盘、传 `account_id` 直链解析、重启后暂停任务拒绝假恢复（`DL302_CAS_TASK_NOT_RESUMABLE`）、MySQL 下仍直删 SQLite `data/dl302.db`，`cas_automation` 增补活动任务去重、定时器 token 守卫与有界重试；
+>    - **追剧 / 整理 / 观测 / OOM 与低优边界（M-24 ~ M-25 / M-09 + P2-R2/R3）**：`drama_executor` 统一 `Asia/Shanghai` 时区且 `delete_then_resave` 先验分享非空再删；`library_repair/rollback` 校验 `rename` 返回码、`renumber` 联动缓存失效、`drive_trash` 逐文件提交并在中途异常时对已提交行局部清缓存及记入 `partial_record_ids`、`sync_executor_dl302` 入口快照防 `DetachedInstanceError`、`ai_agent` 追剧工具透出真实摘要；消除 `/api/health/probes` 与 `three_way_reconcile` 伪绿汇总、`diagnostics` 原始 SQL 识别坏密文输出 `***UNDECRYPTABLE***`、`library_health`/`three_way_reconcile`/`strm_health` 全表 `.all()` 改为 5,000 行主键游标 + 列投影并补全 `library_health` `_escape_sql_like` 转义；`selfcheck` 跳过 `GET /api/diagnostics/bundle` 消除孤儿外键写入；清理残留 `backend/Users/` 与 `test_v210_security_and_contract.py` 冗余请求、`Dockerfile` OCI 描述移除已下线的「工作流编排、」、全改动文件归一化为 LF；
+>    - **前端 / Nginx / Compose / 测试门禁与文档（M-08 / M-31 ~ M-34）**：修复 `opsCenter.ts` `/run` 路由、`useLongJob.ts` 错误体拆包、`http.ts` 401 复放 token 比对、`useDl302State.ts`/`FileManagerPage.vue` 卸载取消与串行轮询、3 处 `dir_picker` 兜底与 `LoginPage.vue` 回车防重提交及安全跳转；Nginx `default` 封堵 `/api/{dl302,notifications}/internal/`（404）并恢复 `python_backend` `keepalive 32` 长连接池；Compose 与 `.env.example` 反代端口统一对齐 `8097`、默认 `DRIVE_CREDENTIALS_ENCRYPT_ALL=1`；清理 14 个遗留工作流测试并对齐全部历史漂移断言，新增 `tests/test_audit_p2_business_and_ops.py`，同步刷新 `CHANGELOG.md` / `deploy/DEPLOYMENT.md` / `fork-full/README.md`。
+> 4. **Batch UX · 前端丝滑度与新手易用性 6 项纯前端打磨（零后端接口变更、零新增依赖）**：
+>    - `SettingsPage.vue`：8 个设置子区块全部改用 `defineAsyncComponent(() => import(...))` 按需懒加载，显著降低设置首屏 chunk 体积；
+>    - `HomePage.vue`：新增可折叠「4 步开播引导卡」（扫码绑网盘 → 填 TMDB API Key → 生成 STRM → 一键复制 `/dav/` 或 `/strm` 给播放器），4 步全绿后自动收起；
+>    - `DriveAccountSheet.vue` / `Dl302Section` / `SetupPage.vue`：网盘弹窗将优先级、302 权重、容量阈值与启用状态收纳进默认折叠「进阶选项」（带「已自定义」徽标）；为 `8097 透明反代`、`CAS 秒传`、`LRU 片头缓存` 补白话效果副标；`SetupPage.vue` `X-Setup-Token` 旁新增一键复制查日志命令按钮；
+>    - `OrganizeTasksSection.vue`：新建整理任务顶部提供 3 张一键场景预设卡（「追剧自动入库」「离线下载自动归档」「原地重命名不挪目录」）；模板区下方新增纯前端「实时样例目录树预览条」与「恢复推荐默认」按钮；
+>    - `DriveAccountSheet.vue` / `OrganizeTasksSection.vue` / `ManualOrganizeDrawer.vue`：统一增加表单脏态（`isDirty`）居中 `.modal-surface` 防误关确认，并在常见配置缺失/网盘过期报错处提供一键跳转修复按钮；
+>    - `DocsPage.vue` / `FloatingAgentMascot.vue` / `HeaderShortcutsPopover.vue`：用户手册清除过时版本与已下线「工作流」说明，补齐「3 分钟开播指南」与「5 大常见排障速查」；悬浮 AI 助手状态点绑定真实 AI 可用态；顶栏快捷面板与「片名试认沙盒」弹窗全面对齐 `.modal-surface` 毛玻璃视觉体系。
+
+---
+
+## [v2.45.8] - 2026-12-05（后端三大核心巨石引擎纯拆薄模块化重构：dl302_strm / dl2_redirect / library_repair，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`454`** 路由；静默吞错基线保持 **`0/0`**；5 项架构边界门禁全 `0` 通过）。
+>
+> 1. **拆薄全仓第 1 大服务 `services/dl302_strm.py`（4,266 行 → 2,391 行核心 + 3 子模块，减重 44%）**：
+>    - 新建 [dl302_strm_parts/](./backend/app/services/dl302_strm_parts/__init__.py) 子包：`audit.py`（418 行，前缀审计、原地前缀重写与后台异步全量审计作业）、`preview.py`（1,265 行，磁盘/计划双视图目录预览、后台单飞差异统计、账号媒体游标计数缓存与单文件预览）、`jobs.py`（343 行，后台异步 STRM 同步作业管理器与断点查询）；
+>    - [dl302_strm.py](./backend/app/services/dl302_strm.py) 保留完整 façade 与全部公开/内部符号 re-export，子模块通过动态 `_facade()` 回调确保 100% 兼容既有调用方与测试 monkeypatch。
+> 2. **拆薄核心播放引擎 `services/dl2_redirect.py`（2,826 行 → 1,194 行核心 + 3 子模块，减重 58%）**：
+>    - 新建 [dl2_redirect_parts/](./backend/app/services/dl2_redirect_parts/__init__.py) 子包：`primitives.py`（876 行，驱动规格、异常体系、TTL 缓存、Single-Flight、统计收集与夸克画质/代理纯工具）、`router.py`（629 行，多账号权重路由、播放策略缓存、内外网判断与连续 401/403 鉴权告警状态机）、`prewarm.py`（300 行，异步限速预热与播放下一集预取）；
+>    - [dl2_redirect.py](./backend/app/services/dl2_redirect.py) 保留 8 盘核心链接解析与全部历史符号 re-export（含 `_HOP_SESSION` / `_PREWARM_INFLIGHT` 动态读取兼容）。
+> 3. **拆薄库内重整引擎 `services/library_repair/service.py`（2,690 行 → 1,440 行核心 + 3 子模块，减重 46%）**：
+>    - 在 `services/library_repair/` 下拆出 [jobs_store.py](./backend/app/services/library_repair/jobs_store.py)（620 行，异步作业状态持久化、线程池生命周期、写退避与预览/执行提交）、[helpers.py](./backend/app/services/library_repair/helpers.py)（581 行，路径校验、网盘扫描、刮削/刷库后处理与综艺编集规划）、[rollback.py](./backend/app/services/library_repair/rollback.py)（188 行，批次历史与安全回滚）；
+>    - [service.py](./backend/app/services/library_repair/service.py) 聚焦核心预览与执行编排并完整 re-export 全部符号；新增 [test_v2457_v2458_probe_audit_and_split.py](./backend/tests/test_v2457_v2458_probe_audit_and_split.py) 覆盖 façade 与 monkeypatch 兼容回归。
+> 4. **新增账号级可选「STRM 输出子目录（`strm_output_subdir`）」（全站 10 盘支持、零 DB 迁移）**：
+>    - [dl302_settings.py](./backend/app/services/dl302_settings.py) + [drive_accounts.py](./backend/app/services/drive_accounts.py) + [base_adapter.py](./backend/app/extensions/adapters/base_adapter.py) + 全站 10 盘适配器：新增可选 `strm_output_subdir`（严格拦截 `..` / `.` / 盘符 / 非法字符，不进入 HTTP Cookie 头、改写不触发目录缓存重扫）；
+>    - [dl302_strm.py](./backend/app/services/dl302_strm.py) + [media_post/nfo.py](./backend/app/services/media_post/nfo.py)：`auto`、`independent + flat` 与 `independent + account` 三种布局下，配置了 `strm_output_subdir`（如 `video` 或 `123/video`）的账号在本地 `StrmRootDir` 下自动套一层相对子目录（例如仅扫描网盘 `/video` 却能落盘到 `/strm/video/4K/...`，不与其他盘混在一起），直链 URL 仍指向原网盘路径不受影响，整理后 NFO/海报落盘目录同步对齐；
+>    - [DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) + [DocsPage.vue](./frontend/src/pages/DocsPage.vue)：在「高级：自定义扫盘与 STRM 路径」折叠面板内补齐「STRM 输出子目录（可选）」与「一键复用扫描目录名」快捷按钮，上方实时生效预览条与路径说明文档同步展示。
+
+---
+
+## [v2.45.7] - 2026-12-05（静态大库父目录 mtime 低频轻探针 + PB 级后台异步全量 STRM 前缀审计 + 全仓静默吞错彻底清零 `0/0`，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 新增 5 路至 **`454`** 路由；静默吞错基线清零并永久锁死 **`0/0`**；5 项架构边界门禁全 `0` 通过）。
+>
+> 1. **静态大库「父目录 `mtime` 低频轻探针」定时巡检（默认关闭，0 递归探测）**：
+>    - 新增 [static_library_probe.py](./backend/app/services/static_library_probe.py)（`TypedConfigStore("static_library_probe_config")`，默认关闭、`interval_minutes=360`、每账号限探顶层 30 目录）：短会话读配置后立即释放 DB 连接，仅对各启用账号静态根目录发 **1 次单层 `ls_dir`**，用 `cache_freshness_coordinator.probe_parent_mtime_changed()` 检测一级目录指纹变化（首次仅建基线），仅对变更目录派发防抖增量补刷与可选增量 STRM，并与 `account_write_coordinator` 写锁互斥避让；
+>    - 接入 [task_scheduler.py](./backend/app/extensions/runtime/task_scheduler.py)（`apply_static_library_probe_job` 热重载）、[scheduler_calendar.py](./backend/app/services/scheduler_calendar.py)（同步补齐 `cas_auto_reconcile` 与 `static_library_mtime_probe` 中文日程名）、[diagnostics.py](./backend/app/services/diagnostics.py)（输出 `static_library_probe` 运行指标）与 [dl302_settings.py](./backend/app/api/routes/dl302_settings.py)（`GET/PUT /api/dl302/static-probe`、`POST /api/dl302/static-probe/run`）。
+> 2. **PB 级后台异步全量不抽样 STRM 前缀审计作业**：
+>    - [dl302_strm.py](./backend/app/services/dl302_strm.py) / [dl302_settings.py](./backend/app/api/routes/dl302_settings.py)：保留现有 5,000 抽样快速审计同时，基于 `background_job_manager` 新增 `POST /api/dl302/strm/prefix-audit/jobs`、`GET /api/dl302/strm/prefix-audit/jobs/{job_id}` 与 `POST /api/dl302/strm/prefix-audit/jobs/{job_id}/cancel`——0 DB 长连接、流式首行读取 `O(1)` 内存、单飞防重入、可随时取消，完成后自动回填 `_audit_cache`；[error_catalog.py](./backend/app/core/error_catalog.py) 登记 `STATIC_PROBE_CONFIG_INVALID` 与 `STRM_PREFIX_AUDIT_JOB_NOT_FOUND`。
+> 3. **全仓剩余 `49` 处历史静默 `except` 全部清零并永久锁死 `0/0`**：
+>    - 清理全仓 37 个后端文件中最后 49 处静默 `except`（通知发送/三方对账提交/刮削日志/OpenList 异常升级 `logger.warning`，其余解析与边界回退补充 `logger.debug`），将 [swallow_baseline.json](./backend/scripts/swallow_baseline.json) 永久下锁至 **`count=0`**，后端 5 道静态门禁全面达成零技术债。
+
+---
+
 ## [v2.45.6] - 2026-12-05（PB 级大库 MySQL 连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片断点/游标分批防 OOM + 容器 Python 3.13 自检清零 + AI 悬浮胶囊重塑，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 升级至 **`449`** 路由；静默吞错基线压降至 **`49/54`**；5 项架构边界门禁全 `0` 通过）。

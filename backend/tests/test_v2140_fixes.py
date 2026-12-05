@@ -287,9 +287,14 @@ def test_r2_86_drive_trash_rejects_path_traversal():
 
 
 def test_dq_01_sanitize_shareurl_strips_spa_fragment_preserves_valid_hashes():
+    # Issue #6: 空壳 #/list/share 裁除，子目录定位片段 #/list/share/<fid> 保留
+    assert (
+        sanitize_shareurl("https://pan.quark.cn/s/29c70c74de81#/list/share")
+        == "https://pan.quark.cn/s/29c70c74de81"
+    )
     assert (
         sanitize_shareurl("https://pan.quark.cn/s/29c70c74de81#/list/share/4e9970b0e8a9")
-        == "https://pan.quark.cn/s/29c70c74de81"
+        == "https://pan.quark.cn/s/29c70c74de81#/list/share/4e9970b0e8a9"
     )
     assert (
         sanitize_shareurl("https://h5.cloud.189.cn/share.html#/t/abc123XYZ")
@@ -304,7 +309,7 @@ def test_dq_01_sanitize_shareurl_strips_spa_fragment_preserves_valid_hashes():
             db,
             task_type="drama",
             taskname="末世行者",
-            shareurl="https://pan.quark.cn/s/29c70c74de81#/list/share/4e9970b0e8a9",
+            shareurl="https://pan.quark.cn/s/29c70c74de81#/list/share",
             savepath="/转存目录/末世行者",
         )
         assert t.shareurl == "https://pan.quark.cn/s/29c70c74de81"

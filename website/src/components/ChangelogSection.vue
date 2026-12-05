@@ -6,6 +6,25 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.45.8',
+    tag: '全局安全稳定性深度审计闭环 · STRM 输出子目录 · 核心引擎拆薄 · 新手 6 项打磨',
+    title: '全局深度审计 Batch P0/P1/P2 全闭环 + 三大核心引擎模块化拆薄 + 账号级 STRM 输出子目录 + 新手开播与 UX 6 项打磨（OpenAPI 454 路由 · 吞错 0/0）',
+    highlights: [
+      '安全、MySQL 8.0 与十大网盘全闭环：堵住 dl2_url_token/SSRF/跨源密钥继承/路径边界防误删漏洞；MySQL 8.0 READ COMMITTED + 跨进程锁 + 拆除 /dl2/ 与 /dav/ 嵌套连接池；加固天翼/百度/123/115/夸克/移动/光鸭边界并统一对齐 8097 反代与 Nginx keepalive 32',
+      '新能力与核心拆薄：10 盘新增可选「STRM 输出子目录（strm_output_subdir）」隔离多盘本地目录；拆薄 dl302_strm / dl2_redirect / library_repair 三大核心服务模块，全仓 5 项架构门禁全 0、全量隔离 pytest 全绿',
+      '新手与体验 6 项打磨：首页新增「4 步开播引导卡」、整理任务 3 套一键预设 + 实时目录树预览、网盘进阶选项折叠 + 白话副标、表单脏态防误关确认、用户手册补齐「3 分钟开播指南」及 SettingsPage 懒加载',
+    ],
+  },
+  {
+    version: 'v2.45.7',
+    tag: '静态大库父目录轻探针 · PB 级后台全量前缀审计 · 静默吞错清零 0/0',
+    title: '静态大库父目录 mtime 低频轻探针 + PB 级后台异步全量不抽样 STRM 前缀审计 + 全仓历史静默吞错彻底清零（OpenAPI 454 路由 · 吞错 0/0）',
+    highlights: [
+      '新增 static_library_probe.py（默认关闭、支持热重载）：单层 ls_dir 0 递归探测一级目录变化，与写锁互斥避让，命中变更才派发防抖增量补刷',
+      '基于 background_job_manager 新增全量不抽样 STRM 前缀审计后台作业，0 DB 长连接、O(1) 内存可随时取消；清理全仓最后 49 处静默 except，swallow_baseline 永久锁死 0/0',
+    ],
+  },
+  {
     version: 'v2.45.6',
     tag: 'PB 级 MySQL 连接池雪崩止血 · 智能缓存新鲜度协调器 · 200 万分片断点 · AI 液态玻璃胶囊',
     title: 'PB 级大库 MySQL 连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片防 OOM + Python 3.13 自检清零 + AI 悬浮胶囊重塑（OpenAPI 449 路由 · 吞错 49/54）',
@@ -690,7 +709,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.45.6）
+                更新记录（最新 v2.45.8）
               </h2>
             </div>
             <button

@@ -21,10 +21,7 @@ from app.main import app
 from app.models.operation_log import OperationLog
 from app.models.ui_ack_state import UiAckState
 from app.models.user import User
-from app.models.workflow import Workflow
 from app.services import dl302_strm, operation_logs, task_heartbeat, ui_ack
-from app.services.workflows import engine as wf_engine
-from app.services.workflows import modules as wf_modules
 
 
 def _admin_headers() -> dict[str, str]:
@@ -82,50 +79,17 @@ def test_r2_65_auto_strm_rebuild_mutex_skips_overlap(db_session, monkeypatch) ->
         dl302_strm._auto_strm_rebuild_lock.release()
 
 
-def test_r2_66_workflow_step_timeout_and_heartbeat_overview(db_session, monkeypatch) -> None:
-    """R2-66: 工作流步骤超时自动熔断记 failed + operation_logs(action='timeout')；overview 暴露活跃/最久未心跳任务。"""
+def test_r2_66_heartbeat_overview(db_session, monkeypatch) -> None:
+    """R2-66: 心跳注册后 overview 暴露活跃/最久未心跳任务。"""
     task_heartbeat.clear_all_heartbeats()
-
-    def _hung_handler(step_db, cfg, ctx):
-        time.sleep(2.0)
-        return {"ok": True}
-
-    monkeypatch.setitem(wf_modules.MODULE_HANDLERS, "_test_hang", _hung_handler)
-    wf = Workflow(
-        uid=uuid.uuid4().hex,
-        name="超时自愈测试工作流",
-        enabled=True,
-        trigger_type="manual",
-        on_failure="stop",
-        steps_json='[{"module":"_test_hang","name":"慢步骤","enabled":true,"config":{"timeout_seconds":0.2}}]',
-    )
-    db_session.add(wf)
-    db_session.commit()
-
-    t0 = time.monotonic()
-    run = wf_engine.run_workflow(db_session, wf, trigger_source="manual")
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.5, f"超时熔断未及时返回: {elapsed:.2f}s"
-    assert run.status == "failed"
-
-    timeout_log = (
-        db_session.query(OperationLog)
-        .filter(OperationLog.module == "workflow", OperationLog.action == "timeout", OperationLog.status == "failed")
-        .order_by(OperationLog.id.desc())
-        .first()
-    )
-    assert timeout_log is not None
-    assert "超时" in str(timeout_log.summary or "")
-
-    # 心跳注册与 overview 暴露
     headers = _admin_headers()
     client = TestClient(app)
-    with task_heartbeat.start_task("wf:99", kind="workflow_step", name="测试长任务", stage="refresh_cache", timeout_seconds=120):
+    with task_heartbeat.start_task("job:99", kind="lsdir_scan", name="测试长任务", stage="refresh_cache", timeout_seconds=120):
         r = client.get("/api/system/overview?refresh=true", headers=headers)
         assert r.status_code == 200, r.text
         q = r.json()["queue"]
         assert q["longest_unbeaten_task"] is not None
-        assert q["longest_unbeaten_task"]["task_id"] == "wf:99"
+        assert q["longest_unbeaten_task"]["task_id"] == "job:99"
         assert q["longest_unbeaten_task"]["name"] == "测试长任务"
 
 
