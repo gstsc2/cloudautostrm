@@ -171,6 +171,8 @@ def find_undefined_names(root: Path) -> list[str]:
             continue
         module_defined = _collect_module_defined_names(top_table) | _BUILTINS_AND_SYNTHETIC
 
+        seen_findings: set[str] = set()
+
         def _walk_table(tbl: symtable.SymbolTable, scope_chain: str) -> None:
             for sym in tbl.get_symbols():
                 name = sym.get_name()
@@ -178,12 +180,43 @@ def find_undefined_names(root: Path) -> list[str]:
                     continue
                 # sym.is_referenced() + sym.is_global() 且既未在当前模块赋值/导入也不是内建符号 -> 真实 F821
                 if sym.is_referenced() and sym.is_global() and not sym.is_assigned() and not sym.is_imported():
-                    findings.append(f"{path} in {scope_chain} references undefined name '{name}'")
+                    msg = f"{path} in {scope_chain} references undefined name '{name}'"
+                    if msg not in seen_findings:
+                        seen_findings.add(msg)
+                        findings.append(msg)
             for child in tbl.get_children():
                 child_scope = f"{scope_chain}.{child.get_name()}" if scope_chain != "<module>" else child.get_name()
                 _walk_table(child, child_scope)
 
         _walk_table(top_table, "<module>")
+
+        # Python 3.13 的 symtable 会把函数体内局部 AnnAssign 注解纳入引用检查，
+        # 而旧版 Python (<3.13) 不会；这里显式补齐 AST 级局部注解检查，抹平本地与容器门禁差异。
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            local_defined = set(module_defined)
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Import):
+                    for a in n.names:
+                        local_defined.add(a.asname or a.name.split(".")[0])
+                elif isinstance(n, ast.ImportFrom):
+                    for a in n.names:
+                        local_defined.add(a.asname or a.name)
+                elif isinstance(n, ast.arg):
+                    local_defined.add(n.arg)
+                elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    local_defined.add(n.id)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local_defined.add(n.name)
+                elif isinstance(n, ast.ExceptHandler) and n.name:
+                    local_defined.add(n.name)
+            for n in _walk_own_scope(fn):
+                if isinstance(n, ast.AnnAssign) and n.annotation is not None:
+                    for sub in ast.walk(n.annotation):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in local_defined:
+                            msg = f"{path} in {fn.name} references undefined name '{sub.id}'"
+                            if msg not in seen_findings:
+                                seen_findings.add(msg)
+                                findings.append(msg)
     return findings
 
 

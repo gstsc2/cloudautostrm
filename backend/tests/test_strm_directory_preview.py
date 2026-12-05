@@ -12,10 +12,18 @@ from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.dl302_settings import update_dl302_setting
 from app.services.dl302_strm import (
+    _invalidate_strm_derived_caches,
     preview_strm_directory,
     preview_strm_file,
     rebuild_dl302_strm,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_preview_caches():
+    _invalidate_strm_derived_caches()
+    yield
+    _invalidate_strm_derived_caches()
 
 
 def _create_account(
@@ -162,7 +170,12 @@ def test_strm_directory_preview_dual_views_cache_diagnostics_and_file_security(d
     orphan_strm = strm_root / "电影" / "旧片.strm"
     orphan_strm.write_text("http://192.168.9.117:5116/dl2/189/orphan.mp4", encoding="utf-8")
 
+    # 默认磁盘视图逐层浏览不重复全扫，先走 planned 视图算一次整库差异缓存，再验证 disk 视图复用
+    full_view = preview_strm_directory(db_session, view="planned", dir_path="")
+    assert full_view["diff_summary"]["computed"] is True
+
     post_disk = preview_strm_directory(db_session, view="disk", dir_path="电影/科幻/流浪地球 (2023)")
+    assert post_disk["diff_summary"]["computed"] is True
     assert post_disk["diff_summary"]["planned_total"] == 2
     assert post_disk["diff_summary"]["disk_total"] == 3
     assert post_disk["diff_summary"]["matched_count"] == 1
@@ -171,7 +184,9 @@ def test_strm_directory_preview_dual_views_cache_diagnostics_and_file_security(d
     assert post_disk["diff_summary"]["in_sync"] is False
 
     strm_row = next(item for item in post_disk["files"] if item["kind"] == "strm")
-    assert strm_row["sync_state"] == "matched"
+    assert strm_row["sync_state"] == "unchecked"
+    sci_planned = preview_strm_directory(db_session, view="planned", dir_path="电影/科幻/流浪地球 (2023)")
+    assert sci_planned["files"][0]["sync_state"] == "matched"
     assert strm_row["prefix_ok"] is True
     assert strm_row["has_nfo"] is True
     assert strm_row["has_poster"] is True

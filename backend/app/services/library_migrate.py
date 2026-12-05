@@ -1167,6 +1167,15 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
             trigger_strm=False,
         )
         hooks["lsdir"] = {"ok": True, "scanned_dirs": int(getattr(stats, "scanned_dirs", 0) or 0)}
+        from app.services.cache_freshness_coordinator import notify_mutation
+
+        notify_mutation(
+            dst_row,
+            [dst_path or "/"],
+            write_through_done=True,
+            invalidate_adapter_cache=True,
+            source="library_migrate:dst",
+        )
     except Exception as exc:
         logger.warning("migrate 刷新 lsdir 失败 job=%s: %s", job_id, exc)
         hooks["lsdir"] = {"ok": False, "error": str(exc)[:200]}
@@ -1222,6 +1231,19 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
                     trigger="library_migrate",
                 )
             mark_account_write_epoch(src_acc_key, paths=[src_del_path or "/"])
+            try:
+                src_row = _account(db, src_acc_name)
+                from app.services.cache_freshness_coordinator import notify_mutation
+
+                notify_mutation(
+                    src_row,
+                    [src_del_path or "/"],
+                    write_through_done=False,
+                    invalidate_adapter_cache=True,
+                    source="library_migrate:delete_src",
+                )
+            except Exception as coord_exc:
+                logger.debug("migrate 删源后通知缓存协调器跳过 account=%s err=%s", src_acc_name, coord_exc)
         except Exception as exc:
             logger.warning("migrate 删除源失败 job=%s: %s", job_id, exc)
             hooks["delete_src"] = {"ok": False, "error": str(exc)[:200]}

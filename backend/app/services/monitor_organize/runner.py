@@ -1850,7 +1850,23 @@ def run_task(
                     owner=f"monitor:{task_name_snapshot or task_id}",
                     wait_seconds=180.0,
                 ):
-                    stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
+                    try:
+                        stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
+                    finally:
+                        if not ctx.is_local and int(stats.get("applied") or 0) > 0:
+                            from app.services.cache_freshness_coordinator import notify_mutation
+
+                            acc_id_val = int(getattr(ctx.source, "account_id", 0) or 0)
+                            acc_name_val = str(getattr(ctx.source, "account_name", "") or "").strip()
+                            acc_drive_val = str(getattr(ctx.source, "drive_type", "") or "").strip()
+                            if acc_id_val > 0 or acc_name_val:
+                                notify_mutation(
+                                    {"id": acc_id_val, "name": acc_name_val, "drive_type": acc_drive_val},
+                                    write_paths,
+                                    write_through_done=False,
+                                    invalidate_adapter_cache=True,
+                                    source=f"monitor_organize:{task_id}",
+                                )
                 if not stopped:
                     hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
                     renew_task_lock(task_id, run_id, db=db)

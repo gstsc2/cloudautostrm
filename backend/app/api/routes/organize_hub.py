@@ -417,10 +417,11 @@ def api_browse_storage_dir(
     source_key: str = Query(..., min_length=2, max_length=120),
     path: str = Query(default="", max_length=1000),
     refresh: bool = Query(default=False),
+    intent: str = Query(default="browse", pattern="^(browse|dir_picker|pre_write)$"),
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(require_permissions(TASK_READ)),
 ) -> dict[str, Any]:
-    res = file_manager.browse_storage_dir(db, source_key=source_key, path=path, refresh=refresh)
+    res = file_manager.browse_storage_dir(db, source_key=source_key, path=path, refresh=refresh, intent=intent)
     if refresh or not res.get("from_cache"):
         db.commit()
     return res

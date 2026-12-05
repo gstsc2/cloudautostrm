@@ -1350,9 +1350,12 @@ export function useDl302State(props: Dl302SectionProps) {
     return { error: '', warning: '' }
   })
 
-  async function loadPrefixAudit() {
+  let prefixAuditInFlight = false
+  async function runPrefixAudit(force: boolean) {
+    if (prefixAuditInFlight) return
+    prefixAuditInFlight = true
     try {
-      prefixAudit.value = await fetchStrmPrefixAudit()
+      prefixAudit.value = await fetchStrmPrefixAudit(force)
       if (!rewriteForm.old_prefix && prefixAudit.value?.entries?.length) {
         rewriteForm.old_prefix = prefixAudit.value.entries[0].base
       }
@@ -1361,7 +1364,13 @@ export function useDl302State(props: Dl302SectionProps) {
       }
     } catch {
       // 忽略目录尚未创建场景
+    } finally {
+      prefixAuditInFlight = false
     }
+  }
+
+  function loadPrefixAudit() {
+    return runPrefixAudit(true)
   }
 
   async function handleRewritePrefix(dryRun: boolean) {
@@ -1558,7 +1567,7 @@ export function useDl302State(props: Dl302SectionProps) {
   onMounted(() => {
     applyRouteTab(route.query.tab)
     void loadPage()
-    void loadPrefixAudit()
+    void runPrefixAudit(false)
     void loadStrmSyncState()
     void loadActiveStrmSyncJob()
     void loadDl2Stats()

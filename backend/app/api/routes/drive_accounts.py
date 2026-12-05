@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -683,6 +685,14 @@ def get_accounts_lsdir_cache_status(db: Session = Depends(get_db)):
     )
 
 
+@router.get('/lsdir-cache/refresh/jobs/{job_id}', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
+def get_batch_lsdir_cache_refresh_job_status(job_id: str):
+    """查询后台批量目录缓存刷新作业进度。"""
+    from app.services.drive_account_lsdir_scan import get_batch_lsdir_cache_refresh_job
+
+    return get_batch_lsdir_cache_refresh_job(job_id)
+
+
 @router.post('/lsdir-cache/refresh', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_batch_lsdir_cache_refresh(
     request: Request,
@@ -690,21 +700,25 @@ def post_batch_lsdir_cache_refresh(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """R2-130: 定向刷新指定路径（触发差集回收），支持指定 paths / account_id 或按已配置根目录刷新。"""
-    from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+    """R2-130 & PB 级防超时：定向刷新指定路径。默认转后台异步作业立即返回 job_id，传 async=false 才同步执行。"""
+    from app.services.drive_account_lsdir_scan import (
+        execute_batch_lsdir_cache_refresh_plan,
+        submit_batch_lsdir_cache_refresh_job,
+    )
 
     raw_paths = payload.get("paths")
     paths = [str(p).strip() for p in raw_paths] if isinstance(raw_paths, list) else []
     paths = [p for p in paths if p]
     target_account_id = payload.get("account_id")
+    rescan_static = bool(payload.get("rescan_static", False))
+    async_mode = bool(payload.get("async", True))
     accounts = list_drive_accounts(db)
     if target_account_id is not None:
         accounts = [a for a in accounts if int(a.id) == int(target_account_id)]
     else:
         accounts = [a for a in accounts if bool(a.enabled)]
 
-    db.commit()
-    results: list[dict[str, object]] = []
+    plan: list[tuple[int, str, list[str]]] = []
     for acc in accounts:
         acc_roots = extract_dl302_cache_base_paths(acc)
         scan_paths = paths or acc_roots
@@ -722,38 +736,13 @@ def post_batch_lsdir_cache_refresh(
             if not matched_paths:
                 continue
             scan_paths = matched_paths
-        scanned_dirs = 0
-        cached_items = 0
-        errors: list[str] = []
-        for p in scan_paths:
-            try:
-                st = refresh_drive_account_lsdir_paths(
-                    int(acc.id),
-                    savepath=p,
-                    relative_dir_paths=None,
-                    source="api.drive_accounts.lsdir_cache_refresh.paths",
-                    recursive_savepath=True,
-                    allow_static_path_rescan=bool(payload.get("rescan_static", False)),
-                    include_static_base=False,
-                    wait_if_busy=True,
-                    max_wait_seconds=30.0,
-                    trigger_strm=False,
-                )
-                scanned_dirs += int(getattr(st, "scanned_dirs", 0) or 0)
-                cached_items += int(getattr(st, "cached_items", 0) or 0)
-            except Exception as exc:
-                errors.append(f"{p}: {exc}")
-        results.append(
-            {
-                "account_id": int(acc.id),
-                "account_name": acc.name,
-                "paths": scan_paths,
-                "scanned_dirs": scanned_dirs,
-                "cached_items": cached_items,
-                "errors": errors,
-            }
-        )
-    return {"ok": True, "refreshed": results, "total_accounts": len(results)}
+        plan.append((int(acc.id), str(acc.name or ""), list(scan_paths)))
+
+    db.commit()
+    if async_mode:
+        return submit_batch_lsdir_cache_refresh_job(plan, rescan_static=rescan_static)
+    results = execute_batch_lsdir_cache_refresh_plan(plan, rescan_static=rescan_static)
+    return {"ok": True, "async": False, "refreshed": results, "total_accounts": len(results)}
 
 
 def _probe_scheduler_out(item) -> DriveAccountProbeSchedulerSettingOut:

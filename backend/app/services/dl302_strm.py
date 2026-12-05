@@ -311,6 +311,57 @@ def list_account_strm_sources(
     return sources
 
 
+_STREAM_MEDIA_BATCH_SIZE = 5000
+
+
+def iter_cached_media_items_batched(
+    db: Session,
+    account_id: int,
+    media_base_path: str,
+    *,
+    allowed_exts: set[str] | None = None,
+    since: datetime | None = None,
+    batch_size: int = _STREAM_MEDIA_BATCH_SIZE,
+    max_items: int | None = None,
+):
+    """PB 级大库游标分页流式读取媒体缓存（WHERE id > last_id ORDER BY id LIMIT batch_size），
+    仅投影 (id, full_path) 两列，避免百万行一次 .all() 加载全部 ORM 对象导致容器 OOM。"""
+    base = _normalize_posix_dir(media_base_path)
+    eff_batch = max(200, min(20000, int(batch_size or _STREAM_MEDIA_BATCH_SIZE)))
+    since_naive = None
+    if since is not None:
+        since_naive = since.astimezone(timezone.utc).replace(tzinfo=None) if since.tzinfo else since
+    last_id = 0
+    yielded = 0
+    while True:
+        stmt = select(DriveAccountLsdirCache.id, DriveAccountLsdirCache.full_path).where(
+            DriveAccountLsdirCache.account_id == int(account_id),
+            DriveAccountLsdirCache.is_dir.is_(False),
+            DriveAccountLsdirCache.id > last_id,
+        )
+        if base != "/":
+            stmt = stmt.where(
+                (DriveAccountLsdirCache.full_path == base) | (DriveAccountLsdirCache.full_path.like(f"{base}/%"))
+            )
+        if since_naive is not None:
+            stmt = stmt.where(DriveAccountLsdirCache.scanned_at >= since_naive)
+        stmt = stmt.order_by(DriveAccountLsdirCache.id.asc()).limit(eff_batch)
+        rows = db.execute(stmt).all()
+        if not rows:
+            break
+        for row_id, full_path in rows:
+            last_id = int(row_id or 0)
+            fp = str(full_path or "")
+            if not _is_allowed_media_file_path(fp, allowed_exts):
+                continue
+            yield fp
+            yielded += 1
+            if max_items is not None and yielded >= max_items:
+                return
+        if len(rows) < eff_batch:
+            break
+
+
 def list_cached_media_items(
     db: Session,
     account_id: int,
@@ -394,18 +445,18 @@ def build_auto_strm_tree(
         acc_generated = 0
         acc_skipped_cas = 0
         for source in sources:
-            for row in list_cached_media_items(
+            for raw_full_path in iter_cached_media_items_batched(
                 db,
                 int(account.id),
                 source.scan_base_path,
                 allowed_exts=source.allowed_exts,
                 since=since,
             ):
-                if _is_internal_legacy_casx_path(str(row.full_path)):
+                if _is_internal_legacy_casx_path(raw_full_path):
                     continue
-                if not include_staging and is_staging_path(str(row.full_path)):
+                if not include_staging and is_staging_path(raw_full_path):
                     continue
-                full_path = _normalize_relative_media_path(str(row.full_path))
+                full_path = _normalize_relative_media_path(raw_full_path)
                 relative_path = _to_relative_media_path(full_path, source.scan_base_path)
                 output_relative_path = _normalize_strm_output_relative_path(relative_path)
                 if not relative_path or not output_relative_path:
@@ -508,18 +559,18 @@ def build_independent_strm_tree(
         acc_generated = 0
         acc_skipped_cas = 0
         for source in sources:
-            for row in list_cached_media_items(
+            for raw_full_path in iter_cached_media_items_batched(
                 db,
                 int(account.id),
                 source.scan_base_path,
                 allowed_exts=source.allowed_exts,
                 since=since,
             ):
-                if _is_internal_legacy_casx_path(str(row.full_path)):
+                if _is_internal_legacy_casx_path(raw_full_path):
                     continue
-                if not include_staging and is_staging_path(str(row.full_path)):
+                if not include_staging and is_staging_path(raw_full_path):
                     continue
-                full_path = _normalize_relative_media_path(str(row.full_path))
+                full_path = _normalize_relative_media_path(raw_full_path)
                 relative_path = _to_relative_media_path(full_path, source.scan_base_path)
                 output_relative_path = _normalize_strm_output_relative_path(relative_path)
                 if not relative_path or not output_relative_path:
@@ -614,6 +665,7 @@ def rebuild_dl302_strm(
     prune_orphans: bool = True,
     skip_async_nfo_backfill: bool = False,
 ) -> dict[str, Any]:
+    _invalidate_strm_derived_caches()
     config = load_effective_strm_config(db, mode=mode)
     effective_mode = str(config.get("strm_mode") or "auto")
     root_dir = str(config.get("strm_root_dir") or "/strm")
@@ -651,6 +703,10 @@ def rebuild_dl302_strm(
     ) as hb:
         accounts = list_strm_source_accounts(db)
         cookie_missing_accounts = list_strm_cookie_missing_accounts(db)
+        from app.services.cache_freshness_coordinator import ensure_fresh
+
+        for acc in accounts:
+            ensure_fresh(db, acc, "/", intent="strm_sync")
         collisions = 0
         tree_stats: dict[str, Any] = {}
         if effective_mode == "independent":
@@ -1104,9 +1160,61 @@ def iter_safe_strm_files(root: Path):
 _iter_safe_strm_files = iter_safe_strm_files
 
 
-def audit_strm_prefixes(db: Session, *, root_dir: str | None = None) -> dict[str, Any]:
+_AUDIT_MAX_FILES = 20000
+_AUDIT_ROUTE_MAX_FILES = 5000
+_AUDIT_CACHE_TTL_SEC = 120.0
+_audit_cache_lock = threading.Lock()
+_audit_cache: dict[str, Any] = {"at": 0.0, "result": None}
+
+
+def audit_strm_prefixes_cached(*, force: bool = False, max_files: int = _AUDIT_ROUTE_MAX_FILES) -> dict[str, Any]:
+    """F-057 / P0-2: 带 TTL 缓存 + Single-Flight 的前缀审计（供 HTTP 路由使用）。
+    - 短会话读配置后立即释放 DB 连接，磁盘遍历期间 0 占用连接池；
+    - 并发请求由 Single-Flight 锁合并为 1 次磁盘遍历；
+    - TTL 内直接复用，仅 force=True 强制重扫。
+    """
+    from app.db.session import SessionLocal
+
+    now = time.monotonic()
+    cached = _audit_cache.get("result")
+    if not force and cached is not None and (now - float(_audit_cache.get("at") or 0.0)) < _AUDIT_CACHE_TTL_SEC:
+        return cached
+    with _audit_cache_lock:
+        cached = _audit_cache.get("result")
+        now = time.monotonic()
+        if not force and cached is not None and (now - float(_audit_cache.get("at") or 0.0)) < _AUDIT_CACHE_TTL_SEC:
+            return cached
+        with SessionLocal() as short_db:
+            config = load_effective_strm_config(short_db)
+        result = _audit_strm_prefixes_impl(config, root_dir=None, max_files=max_files)
+        _audit_cache["result"] = result
+        _audit_cache["at"] = time.monotonic()
+        return result
+
+
+def invalidate_strm_prefix_audit_cache() -> None:
+    """前缀迁移/重写或 STRM 重建后丢弃审计缓存。"""
+    _audit_cache["result"] = None
+    _audit_cache["at"] = 0.0
+
+
+def audit_strm_prefixes(
+    db: Session,
+    *,
+    root_dir: str | None = None,
+    max_files: int = _AUDIT_MAX_FILES,
+) -> dict[str, Any]:
     """F-057: 扫描磁盘上现有 .strm 文件的首行地址前缀分布并与当前配置比对。"""
     config = load_effective_strm_config(db)
+    return _audit_strm_prefixes_impl(config, root_dir=root_dir, max_files=max_files)
+
+
+def _audit_strm_prefixes_impl(
+    config: dict[str, Any],
+    *,
+    root_dir: str | None,
+    max_files: int,
+) -> dict[str, Any]:
     eff_root = Path(str(root_dir or config.get("strm_root_dir") or "/strm").strip() or "/strm")
     configured_raw = str(config.get("strm_prefix_url") or "").strip().rstrip("/")
     configured_base = ""
@@ -1119,10 +1227,16 @@ def audit_strm_prefixes(db: Session, *, root_dir: str | None = None) -> dict[str
     buckets: dict[str, dict[str, Any]] = {}
     total_files = 0
     invalid_files = 0
+    truncated = False
+    limit = max(1, int(max_files))
     for fpath, rel in _iter_safe_strm_files(eff_root):
+        if total_files >= limit:
+            truncated = True
+            break
         total_files += 1
         try:
-            first_line = (fpath.read_text(encoding="utf-8", errors="replace").splitlines() or [""])[0].strip()
+            with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline().strip()
         except OSError:
             invalid_files += 1
             continue
@@ -1145,6 +1259,7 @@ def audit_strm_prefixes(db: Session, *, root_dir: str | None = None) -> dict[str
         "entries": entries,
         "configured_prefix": configured_base or configured_raw,
         "mismatch": mismatch,
+        "truncated": truncated,
     }
 
 
@@ -1387,6 +1502,7 @@ def run_strm_sync(
     _lock_preacquired: bool = False,
 ) -> dict[str, Any]:
     """F-060: 显式全量同步（full，默认不删孤儿）与增量同步（incremental，合并 manifest 绝不删）。"""
+    _invalidate_strm_derived_caches()
     sync_mode = "full" if str(mode or "").strip().lower() == "full" else "incremental"
     effective_prune = bool(prune_orphans) if sync_mode == "full" else False
     effective_skip_static = (sync_mode == "incremental") if skip_static_if_cached is None else bool(skip_static_if_cached)
@@ -2384,20 +2500,22 @@ def reconcile_orphan_strm_files(
         for k in tree.keys()
     }
 
-    disk_files: list[tuple[Path, str]] = []
-    for abs_path, rel_posix in _iter_safe_strm_files(root):
-        if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
-            continue
-        disk_files.append((abs_path, rel_posix))
-
+    disk_count = 0
+    orphan_count = 0
     orphans: list[str] = []
     trashed_count = 0
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     trash_base = root / ".trash" / ts
-    for abs_path, rel_posix in disk_files:
+    # 流式遍历磁盘 .strm 并即时对账，避免 PB 级大库将几十万路径全部积攒在内存 list 中
+    for abs_path, rel_posix in _iter_safe_strm_files(root):
+        if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
+            continue
+        disk_count += 1
         if rel_posix in expected_set:
             continue
-        orphans.append(rel_posix)
+        orphan_count += 1
+        if len(orphans) < 100:
+            orphans.append(rel_posix)
         if not dry_run:
             dst = (trash_base / Path(rel_posix)).resolve()
             if is_path_within(dst, trash_base.resolve(), strict_child=True):
@@ -2424,8 +2542,8 @@ def reconcile_orphan_strm_files(
                     logger.warning("移动孤儿 STRM 至回收区失败：%s", rel_posix, exc_info=True)
 
     summary = (
-        f"{'[预览] ' if dry_run else ''}STRM 孤儿对账完成：缓存应有 {len(expected_set)}，磁盘 {len(disk_files)}，"
-        f"孤儿 {len(orphans)}，已移入 .trash/ {trashed_count}"
+        f"{'[预览] ' if dry_run else ''}STRM 孤儿对账完成：缓存应有 {len(expected_set)}，磁盘 {disk_count}，"
+        f"孤儿 {orphan_count}，已移入 .trash/ {trashed_count}"
     )
     try:
         from app.services import operation_logs
@@ -2441,8 +2559,8 @@ def reconcile_orphan_strm_files(
             summary=summary,
             detail={
                 "expected_count": len(expected_set),
-                "disk_count": len(disk_files),
-                "orphan_count": len(orphans),
+                "disk_count": disk_count,
+                "orphan_count": orphan_count,
                 "trashed_count": trashed_count,
                 "sample_orphans": orphans[:30],
             },
@@ -2454,8 +2572,8 @@ def reconcile_orphan_strm_files(
         "ok": True,
         "dry_run": bool(dry_run),
         "expected_count": len(expected_set),
-        "disk_count": len(disk_files),
-        "orphan_count": len(orphans),
+        "disk_count": disk_count,
+        "orphan_count": orphan_count,
         "trashed_count": trashed_count,
         "orphans": orphans[:100],
         "trash_dir": str(trash_base) if trashed_count > 0 else None,
@@ -2593,6 +2711,78 @@ def _scan_disk_strm_index(root: Path) -> tuple[dict[str, dict[str, Any]], bool]:
     return disk_map, truncated
 
 
+_ACCOUNT_MEDIA_COUNT_TTL_SEC = 60.0
+_account_media_count_lock = threading.Lock()
+# key: (account_id, cache_total, last_scanned_iso, sources_sig) -> (monotonic_ts, media_count)
+_account_media_count_cache: dict[tuple[int, int, str, tuple[tuple[str, tuple[str, ...]], ...]], tuple[float, int]] = {}
+
+
+def _invalidate_account_media_count_cache() -> None:
+    with _account_media_count_lock:
+        _account_media_count_cache.clear()
+
+
+def _count_account_cached_media_fast(
+    db: Session,
+    *,
+    account_id: int,
+    sources: list[Any],
+    cache_total: int,
+    last_scanned: Any,
+) -> int:
+    """PB 级大库账号可生成媒体计数：
+    1. 结合 (account_id, cache_total, last_scanned, sources_sig) 做 60s 进程内缓存，日常预览/轮询 0ms 命中；
+    2. 缓存未命中时走主键游标投影分页（仅取 id, full_path），单 source 真正 O(1) 内存，且 100% 精准过滤后缀与 staging 目录。
+    """
+    if not sources or cache_total <= 0:
+        return 0
+    sources_sig = tuple(
+        (
+            _normalize_posix_dir(src.scan_base_path),
+            tuple(sorted(src.allowed_exts)) if src.allowed_exts else (),
+        )
+        for src in sources
+    )
+    cache_key = (int(account_id), int(cache_total), str(_iso_dt(last_scanned) or ""), sources_sig)
+    now_mono = time.monotonic()
+    with _account_media_count_lock:
+        hit = _account_media_count_cache.get(cache_key)
+        if hit is not None and (now_mono - hit[0]) < _ACCOUNT_MEDIA_COUNT_TTL_SEC:
+            return hit[1]
+
+    if len(sources) == 1:
+        src = sources[0]
+        count = 0
+        for fp in iter_cached_media_items_batched(
+            db,
+            account_id,
+            src.scan_base_path,
+            allowed_exts=src.allowed_exts,
+        ):
+            if is_staging_path(fp):
+                continue
+            count += 1
+    else:
+        media_paths: set[str] = set()
+        for src in sources:
+            for fp in iter_cached_media_items_batched(
+                db,
+                account_id,
+                src.scan_base_path,
+                allowed_exts=src.allowed_exts,
+            ):
+                if is_staging_path(fp):
+                    continue
+                media_paths.add(fp)
+        count = len(media_paths)
+
+    with _account_media_count_lock:
+        if len(_account_media_count_cache) >= 256:
+            _account_media_count_cache.clear()
+        _account_media_count_cache[cache_key] = (time.monotonic(), count)
+    return count
+
+
 def _collect_accounts_cache_diagnostics(
     db: Session,
     *,
@@ -2631,18 +2821,13 @@ def _collect_accounts_cache_diagnostics(
         sources = list_account_strm_sources(config, account) if supported else []
         cache_total, last_scanned = agg_map.get(acc_id, (0, None))
 
-        media_paths: set[str] = set()
-        for src in sources:
-            for row in list_cached_media_items(
-                db,
-                acc_id,
-                src.scan_base_path,
-                allowed_exts=src.allowed_exts,
-            ):
-                if is_staging_path(str(row.full_path)):
-                    continue
-                media_paths.add(str(row.full_path))
-        cache_media_count = len(media_paths)
+        cache_media_count = _count_account_cached_media_fast(
+            db,
+            account_id=acc_id,
+            sources=sources,
+            cache_total=cache_total,
+            last_scanned=last_scanned,
+        )
 
         rstate = refresh_status.get_status(acc_id) or {}
         r_status = str(rstate.get("status") or "idle")
@@ -2754,8 +2939,123 @@ def _collect_dir_sidecar_flags(target_dir: Path) -> tuple[set[str], bool]:
     return flags, has_dir_poster
 
 
+class PreviewBusyError(RuntimeError):
+    """重型预览（缓存预期视图 / 关键字搜索）已有请求在执行，拒绝叠加。"""
+
+
+_preview_heavy_sem = threading.BoundedSemaphore(1)
+_PREVIEW_HEAVY_WAIT_SEC = 3.0
+_PREVIEW_DIFF_TTL_SEC = 120.0
+_preview_diff_lock = threading.Lock()
+_preview_diff_running = False
+_preview_diff_cache: dict[str, Any] = {"at": 0.0, "summary": None, "prefix": None}
+
+
+def _invalidate_preview_diff_cache() -> None:
+    with _preview_diff_lock:
+        _preview_diff_cache["summary"] = None
+        _preview_diff_cache["prefix"] = None
+        _preview_diff_cache["at"] = 0.0
+
+
+def _invalidate_strm_derived_caches() -> None:
+    """STRM 文件或目录缓存变化时丢弃派生缓存（预览差异统计、前缀审计、账号媒体计数）。"""
+    _invalidate_preview_diff_cache()
+    invalidate_strm_prefix_audit_cache()
+    _invalidate_account_media_count_cache()
+
+
+def _compute_diff_summary(
+    planned_tree: dict[str, str],
+    disk_strm_map: dict[str, dict[str, Any]],
+    *,
+    collisions: int,
+    disk_scan_truncated: bool,
+) -> dict[str, Any]:
+    planned_keys = set(planned_tree.keys())
+    disk_keys = set(disk_strm_map.keys())
+    matched_count = 0
+    pending_update_count = 0
+    for k in planned_keys & disk_keys:
+        if disk_strm_map[k]["url"] == planned_tree[k]:
+            matched_count += 1
+        else:
+            pending_update_count += 1
+    pending_add_count = len(planned_keys - disk_keys)
+    disk_only_count = len(disk_keys - planned_keys)
+    return {
+        "planned_total": len(planned_tree),
+        "disk_total": len(disk_strm_map),
+        "matched_count": matched_count,
+        "pending_add_count": pending_add_count,
+        "pending_update_count": pending_update_count,
+        "disk_only_count": disk_only_count,
+        "collisions": collisions,
+        "in_sync": pending_add_count == 0 and pending_update_count == 0 and disk_only_count == 0,
+        "disk_scan_truncated": disk_scan_truncated,
+    }
+
+
+def _preview_diff_worker(derived_prefix: str) -> None:
+    """后台单飞计算整库差异统计：短会话查完 DB 立即释放连接，再执行磁盘扫描。"""
+    global _preview_diff_running
+    from app.db.session import SessionLocal
+
+    acquired = _preview_heavy_sem.acquire(blocking=False)
+    try:
+        if not acquired:
+            return
+        with SessionLocal() as short_db:
+            config = load_effective_strm_config(short_db)
+            accounts = list_strm_source_accounts(short_db)
+            planned_tree, collisions = _build_planned_tree_for_preview(
+                short_db, config=config, accounts=accounts, prefix_url=derived_prefix
+            )
+        root = Path(str(config.get("strm_root_dir") or "/strm"))
+        disk_strm_map, truncated = _scan_disk_strm_index(root)
+        summary = _compute_diff_summary(
+            planned_tree, disk_strm_map, collisions=collisions, disk_scan_truncated=truncated
+        )
+        with _preview_diff_lock:
+            _preview_diff_cache["summary"] = summary
+            _preview_diff_cache["prefix"] = derived_prefix
+            _preview_diff_cache["at"] = time.monotonic()
+    except Exception:
+        logger.warning("STRM 预览差异统计后台计算失败", exc_info=True)
+    finally:
+        if acquired:
+            _preview_heavy_sem.release()
+        with _preview_diff_lock:
+            _preview_diff_running = False
+
+
+def _get_preview_diff_summary(
+    derived_prefix: str, *, spawn_bg: bool = True
+) -> tuple[dict[str, Any] | None, bool]:
+    """返回 (缓存的差异统计或 None, 是否正在后台计算)；缓存缺失/过期且允许后台计算时触发单飞线程。"""
+    global _preview_diff_running
+    with _preview_diff_lock:
+        summary = _preview_diff_cache.get("summary")
+        fresh = (
+            summary is not None
+            and _preview_diff_cache.get("prefix") == derived_prefix
+            and (time.monotonic() - float(_preview_diff_cache.get("at") or 0.0)) < _PREVIEW_DIFF_TTL_SEC
+        )
+        if fresh:
+            return summary, False
+        if spawn_bg and not _preview_diff_running:
+            _preview_diff_running = True
+            threading.Thread(
+                target=_preview_diff_worker,
+                args=(derived_prefix,),
+                name="strm-preview-diff",
+                daemon=True,
+            ).start()
+        return summary, bool(_preview_diff_running)
+
+
 def preview_strm_directory(
-    db: Session,
+    db: Session | None,
     *,
     request: Request | None = None,
     dir_path: str = "",
@@ -2763,7 +3063,260 @@ def preview_strm_directory(
     q: str = "",
     limit: int = 100,
 ) -> dict[str, Any]:
-    """只读预览 STRM 目录结构（支持磁盘实有 / 缓存预期 Dry-Run 双视图）与各账号目录缓存刷新诊断。"""
+    """只读预览 STRM 目录结构（支持磁盘实有逐层 / 缓存预期 Dry-Run 双视图）与各账号目录缓存刷新诊断。
+
+    - db 为 None 时（HTTP 路由）内部开短会话并在磁盘遍历前归还连接池；
+    - 默认磁盘视图且无关键字：仅扫描当前 dir_path 单层（O(当前层条目)），整库差异统计走后台单飞缓存；
+    - 缓存预期视图 / 关键字搜索：由信号量限流最多 1 并发（其余抛 PreviewBusyError）。
+    """
+    rel_dir = _normalize_preview_rel_path(dir_path)
+    eff_view = "planned" if str(view or "").strip().lower() == "planned" else "disk"
+    keyword = str(q or "").strip().lower()
+
+    own_session = db is None
+    if own_session:
+        from app.db.session import SessionLocal
+
+        db = SessionLocal()
+    try:
+        if eff_view == "disk" and not keyword:
+            return _preview_strm_directory_light(
+                db,
+                request=request,
+                rel_dir=rel_dir,
+                limit=limit,
+                release_db=own_session,
+            )
+        if not _preview_heavy_sem.acquire(timeout=_PREVIEW_HEAVY_WAIT_SEC):
+            raise PreviewBusyError("STRM 全量预览正在计算中，请稍后再试（或返回默认的磁盘视图逐层浏览）")
+        try:
+            return _preview_strm_directory_full(
+                db,
+                request=request,
+                dir_path=dir_path,
+                view=view,
+                q=q,
+                limit=limit,
+                release_db=own_session,
+            )
+        finally:
+            _preview_heavy_sem.release()
+    finally:
+        if own_session:
+            db.close()
+
+
+def _preview_strm_directory_light(
+    db: Session,
+    *,
+    request: Request | None,
+    rel_dir: str,
+    limit: int,
+    release_db: bool,
+) -> dict[str, Any]:
+    """默认磁盘视图：短会话读配置与账号缓存诊断，随后立即释放连接，仅列举当前一层目录。"""
+    from app.core.net_safety import is_path_within
+
+    eff_limit = max(10, min(500, int(limit or 100)))
+    config = load_effective_strm_config(db)
+    effective_mode = "independent" if str(config.get("strm_mode") or "auto") == "independent" else "auto"
+    effective_layout = "flat" if str(config.get("strm_layout") or "account") == "flat" else "account"
+    root_dir = str(config.get("strm_root_dir") or "/strm")
+    root = Path(root_dir)
+    configured_prefix = str(config.get("strm_prefix_url") or "").strip().rstrip("/")
+    derived_prefix = configured_prefix or str(derive_request_prefix_url(request) or "").strip().rstrip("/")
+
+    accounts = list_strm_source_accounts(db)
+    cookie_missing_accounts = list_strm_cookie_missing_accounts(db)
+    accounts_cache = _collect_accounts_cache_diagnostics(
+        db,
+        config=config,
+        accounts=accounts,
+        cookie_missing_accounts=cookie_missing_accounts,
+    )
+    if release_db:
+        db.close()
+
+    def _prefix_matches(url: str) -> bool:
+        if not url or not url.startswith(("http://", "https://")):
+            return False
+        if not configured_prefix:
+            return True
+        return url.startswith(f"{configured_prefix}/")
+
+    directories: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
+    total_files_in_dir = 0
+    truncated = False
+
+    if root.exists() and root.is_dir():
+        resolved_root = root.resolve()
+        target_dir = (resolved_root / rel_dir).resolve() if rel_dir else resolved_root
+        if rel_dir and not is_path_within(target_dir, resolved_root, strict_child=True):
+            raise ValueError("指定目录超出已配置的 STRM 根目录范围")
+        if target_dir.exists() and target_dir.is_dir():
+            sidecar_flags, has_dir_poster = _collect_dir_sidecar_flags(target_dir)
+            has_dir_nfo = "__DIR_NFO__" in sidecar_flags
+
+            raw_dirs: list[os.DirEntry] = []
+            raw_files: list[os.DirEntry] = []
+            try:
+                for entry in sorted(os.scandir(target_dir), key=lambda e: e.name.lower()):
+                    name = entry.name
+                    if not name or name.startswith(".") or name == ".trash":
+                        continue
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        raw_dirs.append(entry)
+                    elif entry.is_file(follow_symlinks=False):
+                        raw_files.append(entry)
+            except OSError as exc:
+                logger.debug("列举 STRM 目录失败 dir=%s err=%s", target_dir, exc)
+
+            for d_entry in raw_dirs:
+                d_rel = f"{rel_dir}/{d_entry.name}" if rel_dir else d_entry.name
+                child_cnt = 0
+                try:
+                    child_cnt = sum(
+                        1
+                        for sub in os.scandir(d_entry.path)
+                        if not sub.name.startswith(".") and sub.name != ".trash"
+                    )
+                except OSError as exc:
+                    logger.debug("统计子目录项数跳过 dir=%s err=%s", d_entry.path, exc)
+                directories.append(
+                    {
+                        "name": d_entry.name,
+                        "rel_path": d_rel,
+                        "strm_count": 0,
+                        "child_count": child_cnt,
+                        "pending_add_count": 0,
+                        "pending_update_count": 0,
+                    }
+                )
+
+            raw_files.sort(key=lambda e: (0 if e.name.lower().endswith(".strm") else 1, e.name.lower()))
+            total_files_in_dir = len(raw_files)
+            truncated = total_files_in_dir > eff_limit
+            for f_entry in raw_files[:eff_limit]:
+                f_rel = f"{rel_dir}/{f_entry.name}" if rel_dir else f_entry.name
+                kind = _classify_preview_file_kind(f_entry.name)
+                ext = Path(f_entry.name).suffix.lower()
+                try:
+                    fst = f_entry.stat(follow_symlinks=False)
+                    f_size = int(fst.st_size)
+                    f_mtime = _iso_mtime(fst.st_mtime)
+                except OSError as exc:
+                    logger.debug("读取文件元数据失败 path=%s err=%s", f_entry.path, exc)
+                    f_size = None
+                    f_mtime = None
+                if kind == "strm":
+                    try:
+                        with open(f_entry.path, "r", encoding="utf-8", errors="replace") as fh:
+                            disk_u = fh.readline().strip()
+                    except OSError as exc:
+                        logger.debug("读取 .strm 首行失败 path=%s err=%s", f_entry.path, exc)
+                        disk_u = ""
+                    stem_low = Path(f_entry.name).stem.lower()
+                    files.append(
+                        {
+                            "name": f_entry.name,
+                            "rel_path": f_rel,
+                            "kind": "strm",
+                            "size": f_size,
+                            "mtime": f_mtime,
+                            "url": disk_u,
+                            "decoded_url": unquote(disk_u),
+                            "planned_url": None,
+                            "disk_url": disk_u,
+                            "route_tag": _extract_route_tag(disk_u),
+                            "prefix_ok": _prefix_matches(disk_u),
+                            "sync_state": "unchecked",
+                            "previewable": True,
+                            "has_nfo": has_dir_nfo or f"nfo:{stem_low}" in sidecar_flags,
+                            "has_poster": has_dir_poster,
+                            "has_mediainfo": f"mi:{stem_low}" in sidecar_flags,
+                        }
+                    )
+                else:
+                    files.append(
+                        {
+                            "name": f_entry.name,
+                            "rel_path": f_rel,
+                            "kind": kind,
+                            "size": f_size,
+                            "mtime": f_mtime,
+                            "url": None,
+                            "decoded_url": None,
+                            "planned_url": None,
+                            "disk_url": None,
+                            "route_tag": "",
+                            "prefix_ok": True,
+                            "sync_state": "sidecar",
+                            "previewable": ext in _PREVIEW_TEXT_EXTS,
+                            "has_nfo": False,
+                            "has_poster": False,
+                            "has_mediainfo": False,
+                        }
+                    )
+
+    cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=release_db)
+    if cached_summary is not None:
+        diff_summary = {**cached_summary, "computed": True, "computing": computing}
+    else:
+        diff_summary = {
+            "planned_total": 0,
+            "disk_total": 0,
+            "matched_count": 0,
+            "pending_add_count": 0,
+            "pending_update_count": 0,
+            "disk_only_count": 0,
+            "collisions": 0,
+            "in_sync": False,
+            "disk_scan_truncated": False,
+            "computed": False,
+            "computing": computing,
+        }
+
+    return {
+        "view": "disk",
+        "dir_path": rel_dir,
+        "q": "",
+        "breadcrumbs": _build_breadcrumbs(rel_dir),
+        "config_snapshot": {
+            "strm_enabled": bool(config.get("strm_enabled")),
+            "strm_mode": effective_mode,
+            "strm_layout": effective_layout,
+            "strm_root_dir": root_dir,
+            "root_exists": root.exists() and root.is_dir(),
+            "strm_prefix_url": configured_prefix,
+            "effective_prefix_url": derived_prefix,
+            "prefix_ready": bool(configured_prefix),
+            "dl2_strm_drives": sorted(_effective_dl2_strm_drives(config.get("dl2_strm_drives"))),
+            "strm_source_priority": str(config.get("strm_source_priority") or "video_first"),
+            "strm_include_cas_root_dir": bool(config.get("strm_include_cas_root_dir")),
+        },
+        "diff_summary": diff_summary,
+        "accounts_cache": accounts_cache,
+        "directories": directories,
+        "files": files,
+        "total_files_in_dir": total_files_in_dir,
+        "truncated": truncated,
+    }
+
+
+def _preview_strm_directory_full(
+    db: Session,
+    *,
+    request: Request | None = None,
+    dir_path: str = "",
+    view: str = "disk",
+    q: str = "",
+    limit: int = 100,
+    release_db: bool = False,
+) -> dict[str, Any]:
+    """整库视图（缓存预期 / 关键字搜索）：先完成全部 DB 读取并归还连接，再执行磁盘扫描。"""
     from app.core.net_safety import is_path_within
 
     rel_dir = _normalize_preview_rel_path(dir_path)
@@ -2787,27 +3340,27 @@ def preview_strm_directory(
         accounts=accounts,
         prefix_url=derived_prefix,
     )
-    disk_strm_map, disk_scan_truncated = _scan_disk_strm_index(root)
-
-    # 计算缓存预期 vs 磁盘实有差集统计
-    planned_keys = set(planned_tree.keys())
-    disk_keys = set(disk_strm_map.keys())
-    matched_count = 0
-    pending_update_count = 0
-    for k in planned_keys & disk_keys:
-        if disk_strm_map[k]["url"] == planned_tree[k]:
-            matched_count += 1
-        else:
-            pending_update_count += 1
-    pending_add_count = len(planned_keys - disk_keys)
-    disk_only_count = len(disk_keys - planned_keys)
-
     accounts_cache = _collect_accounts_cache_diagnostics(
         db,
         config=config,
         accounts=accounts,
         cookie_missing_accounts=cookie_missing_accounts,
     )
+    if release_db:
+        db.close()
+
+    disk_strm_map, disk_scan_truncated = _scan_disk_strm_index(root)
+
+    full_diff = _compute_diff_summary(
+        planned_tree,
+        disk_strm_map,
+        collisions=collisions,
+        disk_scan_truncated=disk_scan_truncated,
+    )
+    with _preview_diff_lock:
+        _preview_diff_cache["summary"] = full_diff
+        _preview_diff_cache["prefix"] = derived_prefix
+        _preview_diff_cache["at"] = time.monotonic()
 
     directories: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
@@ -3130,17 +3683,7 @@ def preview_strm_directory(
             "strm_source_priority": str(config.get("strm_source_priority") or "video_first"),
             "strm_include_cas_root_dir": bool(config.get("strm_include_cas_root_dir")),
         },
-        "diff_summary": {
-            "planned_total": len(planned_tree),
-            "disk_total": len(disk_strm_map),
-            "matched_count": matched_count,
-            "pending_add_count": pending_add_count,
-            "pending_update_count": pending_update_count,
-            "disk_only_count": disk_only_count,
-            "collisions": collisions,
-            "in_sync": pending_add_count == 0 and pending_update_count == 0 and disk_only_count == 0,
-            "disk_scan_truncated": disk_scan_truncated,
-        },
+        "diff_summary": {**full_diff, "computed": True, "computing": False},
         "accounts_cache": accounts_cache,
         "directories": directories,
         "files": files,

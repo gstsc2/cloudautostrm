@@ -304,6 +304,7 @@ async function loadPickerDir(targetPath: string, fallbackToRoot = false) {
       source_key: sourceKey,
       path: targetPath,
       refresh: false,
+      intent: 'dir_picker',
     })
     pickerPath.value = res.path
     pickerBreadcrumbs.value = res.breadcrumbs || []

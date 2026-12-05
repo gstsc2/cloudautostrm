@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, Copy, FolderOpen, History, ListChecks, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, Zap } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, ChevronUp, Copy, Folder, FolderOpen, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, Search, Trash2, TriangleAlert, X, Zap } from 'lucide-vue-next'
+import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
+import type { StorageEntryItem, StorageSourceItem } from '@/types/organizeHub'
 
 import {
   applyOrganizeTask,
@@ -663,6 +665,176 @@ function closeRunDrawer() {
   runDrawer.selectedRunId = null
 }
 
+// v2.45.5: 监控源目录 / 目标根目录 可视化目录树选择器（支持云盘账号与本地目录）
+const taskDirPicker = reactive({
+  open: false,
+  targetField: 'source_dir' as 'source_dir' | 'target_root',
+  sourceKey: '',
+  storageKind: 'cloud' as 'cloud' | 'local',
+  localSources: [] as StorageSourceItem[],
+  currentPath: '/',
+  rootPath: '/',
+  items: [] as StorageEntryItem[],
+  loading: false,
+  error: '',
+  fromCache: true,
+})
+
+const taskDirPickerBreadcrumbs = computed(() => {
+  if (taskDirPicker.storageKind === 'local') {
+    const root = taskDirPicker.rootPath.replace(/\/+$/, '') || '/'
+    const cur = taskDirPicker.currentPath.replace(/\/+$/, '') || root
+    const crumbs: Array<{ label: string; path: string }> = [{ label: root, path: root }]
+    if (cur.startsWith(root) && cur.length > root.length) {
+      const rest = cur.slice(root.length).replace(/^\/+/, '').split('/').filter(Boolean)
+      let acc = root === '/' ? '' : root
+      for (const seg of rest) {
+        acc += `/${seg}`
+        crumbs.push({ label: seg, path: acc })
+      }
+    }
+    return crumbs
+  }
+  const clean = taskDirPicker.currentPath.replace(/^\/+|\/+$/g, '')
+  const segs = clean ? clean.split('/').filter(Boolean) : []
+  const crumbs: Array<{ label: string; path: string }> = [{ label: '根目录', path: '/' }]
+  let acc = ''
+  for (const seg of segs) {
+    acc += `/${seg}`
+    crumbs.push({ label: seg, path: acc })
+  }
+  return crumbs
+})
+
+function resolveTaskPickerContext(): { storageKind: 'cloud' | 'local'; accountName: string } {
+  if (taskDialog.sourceMode === 'existing' && taskDialog.form.source_id != null) {
+    const src = sources.value.find((s) => s.id === taskDialog.form.source_id)
+    if (src) {
+      return {
+        storageKind: src.source_type === 'local' ? 'local' : 'cloud',
+        accountName: String(src.account_name || '').trim(),
+      }
+    }
+  }
+  return {
+    storageKind: taskDialog.sourceForm.source_type === 'local' ? 'local' : 'cloud',
+    accountName: String(taskDialog.sourceForm.account_name || '').trim(),
+  }
+}
+
+async function loadTaskDirPickerPath(path: string, refresh = false) {
+  if (!taskDirPicker.sourceKey) return
+  taskDirPicker.loading = true
+  taskDirPicker.error = ''
+  try {
+    const res = await browseStorageDir({
+      source_key: taskDirPicker.sourceKey,
+      path: path || taskDirPicker.rootPath || '/',
+      refresh,
+      intent: 'dir_picker',
+    })
+    taskDirPicker.currentPath = res.path || path || taskDirPicker.rootPath || '/'
+    taskDirPicker.items = (res.items || []).filter((it) => it.is_dir)
+    taskDirPicker.fromCache = Boolean(res.from_cache)
+  } catch (e: unknown) {
+    const fallbackRoot = taskDirPicker.rootPath || '/'
+    if (path && path !== fallbackRoot) {
+      try {
+        const rootRes = await browseStorageDir({
+          source_key: taskDirPicker.sourceKey,
+          path: fallbackRoot,
+          refresh: false,
+        })
+        taskDirPicker.currentPath = rootRes.path || fallbackRoot
+        taskDirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
+        taskDirPicker.fromCache = Boolean(rootRes.from_cache)
+        taskDirPicker.error = `原目录「${path}」不存在，已回退至根目录`
+        return
+      } catch {
+        // fall through
+      }
+    }
+    taskDirPicker.error = extractErrorMessage(e, '读取目录失败')
+    taskDirPicker.items = []
+  } finally {
+    taskDirPicker.loading = false
+  }
+}
+
+async function switchTaskDirPickerLocalSource(sourceKey: string) {
+  const matched = taskDirPicker.localSources.find((s) => s.source_key === sourceKey)
+  if (!matched) return
+  taskDirPicker.sourceKey = matched.source_key
+  taskDirPicker.rootPath = matched.root_path || '/'
+  await loadTaskDirPickerPath(taskDirPicker.rootPath, false)
+}
+
+async function openTaskDirPicker(field: 'source_dir' | 'target_root') {
+  const ctx = resolveTaskPickerContext()
+  if (ctx.storageKind === 'cloud' && !ctx.accountName) {
+    toast.info('请先选择网盘账号，再打开目录选择器')
+    return
+  }
+  taskDirPicker.targetField = field
+  taskDirPicker.storageKind = ctx.storageKind
+  taskDirPicker.open = true
+  taskDirPicker.loading = true
+  taskDirPicker.error = ''
+  taskDirPicker.items = []
+  taskDirPicker.localSources = []
+  try {
+    const allSources = await fetchStorageSources()
+    const currentInput =
+      field === 'source_dir'
+        ? String(taskDialog.sourceForm.dir_path || '').trim()
+        : String(taskDialog.form.target_root || '').trim()
+
+    if (ctx.storageKind === 'local') {
+      const locals = allSources.filter((s) => s.storage_kind === 'local')
+      taskDirPicker.localSources = locals
+      if (!locals.length) {
+        taskDirPicker.sourceKey = ''
+        taskDirPicker.error = '未检测到可用的本地媒体目录源，请检查容器挂载或直接手动输入路径'
+        taskDirPicker.loading = false
+        return
+      }
+      const matched =
+        locals.find((s) => currentInput && s.root_path && currentInput.startsWith(s.root_path)) || locals[0]
+      taskDirPicker.sourceKey = matched.source_key
+      taskDirPicker.rootPath = matched.root_path || '/'
+      await loadTaskDirPickerPath(currentInput || taskDirPicker.rootPath, false)
+      return
+    }
+
+    const matchedCloud = allSources.find(
+      (s) => s.storage_kind === 'cloud' && s.account_name === ctx.accountName,
+    )
+    if (!matchedCloud) {
+      taskDirPicker.sourceKey = ''
+      taskDirPicker.error = `未找到账号「${ctx.accountName}」的存储源，请确认该账号已启用并成功登录`
+      taskDirPicker.loading = false
+      return
+    }
+    taskDirPicker.sourceKey = matchedCloud.source_key
+    taskDirPicker.rootPath = '/'
+    await loadTaskDirPickerPath(currentInput || '/', false)
+  } catch (e: unknown) {
+    taskDirPicker.error = extractErrorMessage(e, '加载存储源失败')
+    taskDirPicker.loading = false
+  }
+}
+
+function confirmTaskDirPicker(chosen?: string) {
+  const val = String(chosen ?? taskDirPicker.currentPath ?? '').trim()
+  if (!val) return
+  if (taskDirPicker.targetField === 'source_dir') {
+    taskDialog.sourceForm.dir_path = val
+  } else {
+    taskDialog.form.target_root = val
+  }
+  taskDirPicker.open = false
+}
+
 function handlePlan(row: OrganizeTaskItem) {
   confirm.ask({
     title: '生成计划',
@@ -1072,10 +1244,22 @@ defineExpose({
 
               <label class="block" :class="isLocalSourceForm ? 'sm:col-span-12' : 'sm:col-span-8'">
                 <span class="field-label">{{ isLocalSourceForm ? '本地绝对路径（容器内）' : isOfflineSourceForm ? '离线下载目录（网盘内）' : '监控源目录（网盘内）' }}</span>
-                <Input
-                  v-model="taskDialog.sourceForm.dir_path"
-                  :placeholder="isLocalSourceForm ? '/media/待整理' : isOfflineSourceForm ? '/离线下载' : '例如：/媒体库/待整理'"
-                />
+                <div class="flex items-center gap-1.5">
+                  <Input
+                    v-model="taskDialog.sourceForm.dir_path"
+                    :placeholder="isLocalSourceForm ? '/media/待整理' : isOfflineSourceForm ? '/离线下载' : '例如：/媒体库/待整理'"
+                    class="flex-1"
+                  />
+                  <button
+                    type="button"
+                    class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] transition-colors hover:border-[hsl(var(--primary)/0.5)] hover:bg-[hsl(var(--muted)/0.5)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                    title="浏览并选择目录"
+                    aria-label="选择监控源目录"
+                    @click.prevent="openTaskDirPicker('source_dir')"
+                  >
+                    <FolderOpen class="h-4 w-4" />
+                  </button>
+                </div>
                 <div v-if="isOfflineSourceForm" class="mt-1 flex flex-wrap gap-1.5 text-[11px]">
                   <button
                     v-for="preset in ['/离线下载', '/离线磁力', '/云下载', '/来自：分享']"
@@ -1162,7 +1346,24 @@ defineExpose({
 
         <label class="block">
           <span class="field-label">目标根目录（留空 = 用监控源目录）</span>
-          <Input v-model="taskDialog.form.target_root" :disabled="isRename" placeholder="例如：/媒体库" />
+          <div class="flex items-center gap-1.5">
+            <Input
+              v-model="taskDialog.form.target_root"
+              :disabled="isRename"
+              placeholder="例如：/媒体库"
+              class="flex-1"
+            />
+            <button
+              type="button"
+              :disabled="isRename"
+              class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] transition-colors hover:border-[hsl(var(--primary)/0.5)] hover:bg-[hsl(var(--muted)/0.5)] hover:text-[hsl(var(--primary))] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              title="浏览并选择目标根目录"
+              aria-label="选择目标根目录"
+              @click.prevent="openTaskDirPicker('target_root')"
+            >
+              <FolderOpen class="h-4 w-4" />
+            </button>
+          </div>
         </label>
 
         <div class="grid gap-4 sm:grid-cols-4">
@@ -1558,5 +1759,148 @@ defineExpose({
     />
 
     <ConfirmDialog :state="confirm.state" @accept="confirm.accept" @cancel="confirm.cancel" />
+
+    <!-- v2.45.5: 监控源目录 / 目标根目录 可视化目录树选择器 -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div
+          v-if="taskDirPicker.open"
+          class="fixed inset-0 z-[95] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          @click.self="taskDirPicker.open = false"
+        >
+          <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+            <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.7)] px-5 py-3.5">
+              <div class="flex min-w-0 items-center gap-2">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
+                  <FolderOpen class="h-4 w-4" />
+                </span>
+                <h4 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
+                  选择{{ taskDirPicker.targetField === 'source_dir' ? '监控源目录' : '目标根目录' }}
+                </h4>
+                <span
+                  v-if="taskDirPicker.sourceKey"
+                  class="shrink-0 rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
+                >
+                  {{ taskDirPicker.storageKind === 'local' ? '本地目录' : taskDirPicker.fromCache ? '缓存 0 风控' : '云端实时' }}
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <Button
+                  v-if="taskDirPicker.sourceKey && taskDirPicker.storageKind === 'cloud'"
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
+                  :disabled="taskDirPicker.loading"
+                  title="向网盘实时拉取当前目录最新子文件夹"
+                  @click="loadTaskDirPickerPath(taskDirPicker.currentPath, true)"
+                >
+                  <RefreshCw class="mr-1 h-3.5 w-3.5" :class="taskDirPicker.loading ? 'animate-spin' : ''" />
+                  实时刷新
+                </Button>
+                <button
+                  type="button"
+                  class="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]"
+                  aria-label="关闭目录选择器"
+                  @click="taskDirPicker.open = false"
+                >
+                  <X class="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 多本地根目录切换 -->
+            <div
+              v-if="taskDirPicker.storageKind === 'local' && taskDirPicker.localSources.length > 1"
+              class="flex flex-wrap items-center gap-1.5 border-b border-[hsl(var(--border)/0.6)] bg-[hsl(var(--muted)/0.2)] px-4 py-2 text-xs"
+            >
+              <span class="text-[hsl(var(--muted-foreground))]">本地根目录：</span>
+              <button
+                v-for="ls in taskDirPicker.localSources"
+                :key="ls.source_key"
+                type="button"
+                class="rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer"
+                :class="
+                  ls.source_key === taskDirPicker.sourceKey
+                    ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
+                    : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                "
+                @click="switchTaskDirPickerLocalSource(ls.source_key)"
+              >
+                {{ ls.root_path || ls.label }}
+              </button>
+            </div>
+
+            <!-- 面包屑 -->
+            <div class="flex flex-wrap items-center gap-1 border-b border-[hsl(var(--border)/0.6)] bg-[hsl(var(--muted)/0.25)] px-4 py-2 text-xs">
+              <template v-for="(crumb, idx) in taskDirPickerBreadcrumbs" :key="crumb.path">
+                <ChevronRight v-if="idx > 0" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 font-mono transition-colors hover:bg-[hsl(var(--muted))] cursor-pointer"
+                  :class="idx === taskDirPickerBreadcrumbs.length - 1 ? 'font-semibold text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))]'"
+                  @click="loadTaskDirPickerPath(crumb.path, false)"
+                >
+                  {{ crumb.label }}
+                </button>
+              </template>
+            </div>
+
+            <div class="flex-1 overflow-y-auto p-3">
+              <div
+                v-if="taskDirPicker.error"
+                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+              >
+                {{ taskDirPicker.error }}
+              </div>
+              <div v-if="taskDirPicker.loading" class="flex items-center justify-center gap-2 py-10 text-xs text-[hsl(var(--muted-foreground))]">
+                <Loader2 class="h-4 w-4 animate-spin" />
+                正在加载目录...
+              </div>
+              <div v-else-if="!taskDirPicker.items.length" class="py-10 text-center text-xs text-[hsl(var(--muted-foreground))]">
+                当前目录下没有子文件夹，可直接点击下方「选择当前目录」。
+              </div>
+              <div v-else class="space-y-1">
+                <div
+                  v-for="item in taskDirPicker.items"
+                  :key="item.path"
+                  class="group flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs transition-colors hover:bg-[hsl(var(--muted)/0.6)]"
+                >
+                  <button
+                    type="button"
+                    class="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                    @click="loadTaskDirPickerPath(item.path, false)"
+                  >
+                    <Folder class="h-4 w-4 shrink-0 text-amber-500" />
+                    <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
+                  </button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    class="h-7 shrink-0 px-2 text-[11px] opacity-80 group-hover:opacity-100"
+                    @click="confirmTaskDirPicker(item.path)"
+                  >
+                    选此项
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-4 py-3">
+              <div class="min-w-0 truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]" :title="taskDirPicker.currentPath">
+                当前：{{ taskDirPicker.currentPath }}
+              </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <Button type="button" size="sm" variant="outline" @click="taskDirPicker.open = false">取消</Button>
+                <Button type="button" size="sm" :disabled="!taskDirPicker.sourceKey" @click="confirmTaskDirPicker()">
+                  选择当前目录
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>

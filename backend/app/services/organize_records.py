@@ -1094,10 +1094,14 @@ def apply_manual_organize(
 
     plan_res = _compute_manual_organize_plan(db, payload)
     storage_kind = plan_res["storage_kind"]
+    acc_row: DriveAccount | None = None
     acc_name_raw = str(payload.get("account_name") or "").strip()
-    if storage_kind == "cloud" and not acc_name_raw and payload.get("account_id"):
-        acc_row = db.get(DriveAccount, int(payload["account_id"]))
-        if acc_row is not None:
+    if storage_kind == "cloud":
+        if payload.get("account_id"):
+            acc_row = db.get(DriveAccount, int(payload["account_id"]))
+        elif acc_name_raw:
+            acc_row = db.execute(select(DriveAccount).where(DriveAccount.name == acc_name_raw)).scalar_one_or_none()
+        if acc_row is not None and not acc_name_raw:
             acc_name_raw = str(acc_row.name or "").strip()
     write_key = normalize_account_key(acc_name_raw, is_local=(storage_kind != "cloud"))
     target_root_raw = _norm_path(payload.get("target_root") or "")
@@ -1109,21 +1113,36 @@ def apply_manual_organize(
         )
     )
     write_paths = [p for p in ([target_root_raw] + src_roots) if p] or ["/"]
-    with acquire_account_write(
-        write_key,
-        paths=write_paths,
-        owner=f"manual_organize:{actor or 'user'}",
-        wait_seconds=120.0,
-    ):
-        return _apply_manual_organize_locked(
-            db,
-            payload,
-            plan_res=plan_res,
-            actor=actor,
-            defer_media_sync=defer_media_sync,
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
+    from contextlib import nullcontext
+    from app.services.cache_freshness_coordinator import track_mutation
+
+    mutation_ctx = (
+        track_mutation(
+            acc_row,
+            write_paths,
+            write_through_done=False,
+            invalidate_adapter_cache=True,
+            source=f"manual_organize:{actor or 'user'}",
         )
+        if (storage_kind == "cloud" and acc_row is not None)
+        else nullcontext()
+    )
+    with mutation_ctx:
+        with acquire_account_write(
+            write_key,
+            paths=write_paths,
+            owner=f"manual_organize:{actor or 'user'}",
+            wait_seconds=120.0,
+        ):
+            return _apply_manual_organize_locked(
+                db,
+                payload,
+                plan_res=plan_res,
+                actor=actor,
+                defer_media_sync=defer_media_sync,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
 
 
 def _collect_cleanup_protected_roots(

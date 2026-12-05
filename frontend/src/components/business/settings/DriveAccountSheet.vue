@@ -2,7 +2,7 @@
 import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, ChevronRight, Loader2 } from 'lucide-vue-next'
+import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, ChevronRight, ChevronDown, Loader2, Sparkles } from 'lucide-vue-next'
 import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
 import type { StorageEntryItem } from '@/types/organizeHub'
 import {
@@ -105,6 +105,7 @@ async function loadDirPickerPath(path: string, refresh = false) {
       source_key: dirPicker.sourceKey,
       path: path || '/',
       refresh,
+      intent: 'dir_picker',
     })
     dirPicker.currentPath = res.path || path || '/'
     dirPicker.items = (res.items || []).filter((it) => it.is_dir)
@@ -582,6 +583,95 @@ function parseMultiRootForSubmit(val: unknown): string[] | string {
   return parts
 }
 
+const advancedPathsOpen = ref(false)
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) advancedPathsOpen.value = false
+  },
+)
+
+const nonPathDriveFields = computed(() =>
+  currentDriveFields.value.filter((field) => !isPathField(field.key)),
+)
+const advancedPathDriveFields = computed(() =>
+  currentDriveFields.value.filter((field) => isPathField(field.key)),
+)
+
+function normalizeDisplayPath(raw: unknown): string {
+  const parts = parseMultiRootForSubmit(raw)
+  if (Array.isArray(parts)) return parts.join('、')
+  return String(raw ?? '').trim()
+}
+
+const hasCustomAdvancedPaths = computed(() =>
+  Boolean(
+    normalizeDisplayPath(state.configData.lsdir_cache_path) ||
+      normalizeDisplayPath(state.configData.static_lsdir_cache_path) ||
+      normalizeDisplayPath(state.configData.strm_scan_path),
+  ),
+)
+
+const effectivePathSummary = computed(() => {
+  const explicitDynamic = normalizeDisplayPath(state.configData.lsdir_cache_path)
+  const explicitStatic = normalizeDisplayPath(state.configData.static_lsdir_cache_path)
+  const explicitStrm = normalizeDisplayPath(state.configData.strm_scan_path)
+  const defaultTransfer = state.default_transfer_dir.trim()
+  const defaultLibrary = state.default_library_root.trim()
+
+  const dynamicVal = explicitDynamic || defaultTransfer
+  const dynamicAuto = !explicitDynamic && Boolean(defaultTransfer)
+
+  let staticVal = explicitStatic
+  let staticAuto = false
+  if (!staticVal && defaultLibrary) {
+    const dynRoots = parseMultiRootForSubmit(state.configData.lsdir_cache_path)
+    const dynList = Array.isArray(dynRoots) ? dynRoots : []
+    const coveredByExplicitDynamic = dynList.some(
+      (b) => defaultLibrary === b || b === '/' || defaultLibrary.startsWith(`${b.replace(/\/+$/, '')}/`),
+    )
+    if (!coveredByExplicitDynamic) {
+      staticVal = defaultLibrary
+      staticAuto = true
+    }
+  }
+
+  const strmVal = explicitStrm || defaultLibrary || explicitStatic || dynamicVal
+  const strmAuto = !explicitStrm && Boolean(strmVal)
+
+  return {
+    dynamicVal,
+    dynamicAuto,
+    staticVal,
+    staticAuto,
+    strmVal,
+    strmAuto,
+    hasAny: Boolean(dynamicVal || staticVal || strmVal),
+  }
+})
+
+function applyDefaultDirsToAdvancedPaths() {
+  const transfer = state.default_transfer_dir.trim()
+  const library = state.default_library_root.trim()
+  if (!transfer && !library) {
+    toast.info('请先在上方填写「默认转存目录」或「默认媒体库根目录」')
+    return
+  }
+  if (transfer) state.configData.lsdir_cache_path = transfer
+  if (library) {
+    state.configData.static_lsdir_cache_path = library
+    state.configData.strm_scan_path = library
+  }
+  toast.success('已按上方默认目录套用动静分离路径')
+}
+
+function clearAdvancedPathsToAuto() {
+  state.configData.lsdir_cache_path = ''
+  state.configData.static_lsdir_cache_path = ''
+  state.configData.strm_scan_path = ''
+  toast.success('已清空自定义路径，恢复由上方默认业务目录自动推导')
+}
+
 // R2-34: 检测 Cookie 字段是否误粘了非 ASCII 字符（如中文路径或说明文字）
 function hasNonAsciiCookieWarning(field: ConfigFieldItem): boolean {
   const k = String(field.key || '').toLowerCase()
@@ -982,17 +1072,17 @@ function handleSubmit() {
               </div>
             </div>
 
-            <!-- v2.41.3: 默认业务目录（彻底解耦对监控任务的依赖，全站追剧/手动整理/新建监控统一复用） -->
+            <!-- v2.41.3 / v2.45.5: 默认业务目录（云盘内路径 · 一次配置全站复用并自动推导动静分离与 STRM 路径） -->
             <div class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.2)] p-4">
               <div>
-                <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">默认业务目录（选填 · 全站复用）</h4>
+                <h4 class="text-sm font-medium text-[hsl(var(--foreground))]">默认业务目录（全部填云盘内路径 · 一次配置全站复用）</h4>
                 <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                  一次配置后，追剧保存路径推荐、文件管理「手动整理」目标库下拉、新建监控整理任务均优先自动使用此处目录，不再依赖是否建过监控任务。
+                  均填写<b>网盘内目录</b>（不是 NAS 本地目录）；配好后追剧推荐路径、手动整理目标库、监控目录预设与底层的<b>动静分离缓存 / STRM 扫描路径</b>均自动对齐，无需重复手填。
                 </p>
               </div>
               <div class="grid gap-4 sm:grid-cols-2">
                 <div class="space-y-1.5">
-                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认转存目录</label>
+                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认转存目录（云盘内 · 动态区）</label>
                   <div class="flex items-center gap-1.5">
                     <Input
                       v-model="state.default_transfer_dir"
@@ -1012,12 +1102,12 @@ function handleSubmit() {
                     </Button>
                   </div>
                   <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    新建追剧任务默认落此目录下（如 <code>/转存目录/剧名 (年份)</code>），便于交给监控整理。
+                    新建追剧任务默认落此目录下（如 <code>/转存目录/剧名 (年份)</code>），且未自定义时自动作为动态缓存路径。
                   </p>
                 </div>
 
                 <div class="space-y-1.5">
-                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认媒体库根目录</label>
+                  <label class="text-xs font-medium text-[hsl(var(--foreground))]">默认媒体库根目录（云盘内 · 归档大库）</label>
                   <div class="flex items-center gap-1.5">
                     <Input
                       v-model="state.default_library_root"
@@ -1037,9 +1127,31 @@ function handleSubmit() {
                     </Button>
                   </div>
                   <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    手动整理目标库下拉预设与追剧「直达媒体库」胶囊直接读取此目录。
+                    手动整理/监控目标库预设，且未自定义时自动作为静态缓存与 STRM 扫描路径。
                   </p>
                 </div>
+              </div>
+
+              <!-- 实时生效路径预览条 -->
+              <div
+                v-if="advancedPathDriveFields.length"
+                class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+              >
+                <span class="font-medium text-[hsl(var(--foreground))]">
+                  {{ hasCustomAdvancedPaths ? '当前生效（含高级自定义）' : '已自动生效（动静分离）' }}：
+                </span>
+                <span>
+                  动态缓存
+                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.dynamicVal || '未设' }}</code>
+                </span>
+                <span>
+                  静态大库
+                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.staticVal || '未设' }}</code>
+                </span>
+                <span>
+                  STRM 扫描
+                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.strmVal || '未设' }}</code>
+                </span>
               </div>
             </div>
 
@@ -1230,33 +1342,9 @@ function handleSubmit() {
                 </div>
               </div>
 
-              <div v-for="(field, fieldIdx) in currentDriveFields" :key="field.key" class="space-y-2">
-                <!-- 路径类字段组前插入一次简明填写指南（动静分离避风控） -->
-                <div
-                  v-if="
-                    isPathField(field.key) &&
-                    currentDriveFields.findIndex((f) => isPathField(f.key)) === fieldIdx
-                  "
-                  class="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1"
-                >
-                  <div class="font-semibold text-[hsl(var(--foreground))]">💡 路径推荐填法（动静分离 · 防大库高频扫盘风控）</div>
-                  <div>• <b class="text-[hsl(var(--foreground))]">静态缓存路径</b>：填<b>已整理归档的大库</b>（如 <code>/媒体库</code>），仅首扫一次并支持断点续扫，日常不反复全扫；后续监控整理/迁移新片进该库时会自动秒刷单个目录并补出 STRM。</div>
-                  <div>• <b class="text-[hsl(var(--foreground))]">目录缓存路径</b>（动态）：只填<b>每天变动的追更/转存目录</b>（如 <code>/待整理</code>），不要把几十 T 归档大库放这里。</div>
-                  <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：填最终需要生成 <code>.strm</code> 给 Emby 播放的根目录（如 <code>/媒体库</code>），留空则沿用缓存路径。</div>
-                </div>
+              <div v-for="field in nonPathDriveFields" :key="field.key" class="space-y-2">
                 <label class="flex items-center justify-between text-sm text-[hsl(var(--muted-foreground))]">
                   <span>{{ field.label || field.key }}</span>
-                  <a
-                    v-if="isPathField(field.key)"
-                    href="/docs#drive-paths"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="查看路径配置说明（新页面打开）"
-                    class="inline-flex items-center gap-0.5 text-xs text-[hsl(var(--primary))] hover:underline"
-                  >
-                    <BookOpen class="h-3 w-3" />
-                    路径说明
-                  </a>
                 </label>
 
                 <!-- Switch -->
@@ -1365,6 +1453,110 @@ function handleSubmit() {
                 <p v-if="field.description" class="text-xs text-[hsl(var(--muted-foreground))]">
                   {{ field.description }}
                 </p>
+              </div>
+
+              <!-- v2.45.5: 高级自定义扫盘与 STRM 路径（默认折叠，留空自动沿用上方默认业务目录） -->
+              <div
+                v-if="advancedPathDriveFields.length"
+                class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
+                  @click="advancedPathsOpen = !advancedPathsOpen"
+                >
+                  <div class="flex min-w-0 items-center gap-2">
+                    <ChevronDown v-if="advancedPathsOpen" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <ChevronRight v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                        <span>高级：自定义扫盘与 STRM 路径</span>
+                        <span
+                          v-if="hasCustomAdvancedPaths"
+                          class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                        >
+                          已自定义
+                        </span>
+                        <span
+                          v-else
+                          class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          自动推导中
+                        </span>
+                      </div>
+                      <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                        多根目录或特殊目录隔离时才需展开填写；留空将自动沿用上方「默认业务目录」。
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                <div v-if="advancedPathsOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
+                  <!-- 新版清晰路径说明卡 + 一键联动按钮 -->
+                  <div class="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="font-semibold text-[hsl(var(--foreground))]">
+                        💡 扫描与 STRM 路径说明（以下全部填「云盘内路径」，不是本地 NAS 目录）
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300 cursor-pointer"
+                          @click="applyDefaultDirsToAdvancedPaths"
+                        >
+                          <Sparkles class="h-3 w-3" />
+                          一键按上方默认目录套用动静分离
+                        </button>
+                        <button
+                          v-if="hasCustomAdvancedPaths"
+                          type="button"
+                          class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] cursor-pointer"
+                          @click="clearAdvancedPathsToAuto"
+                        >
+                          清空恢复自动推导
+                        </button>
+                      </div>
+                    </div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">缓存路径（动态）</b>：定时扫盘的云盘变动目录（如 <code>/转存目录</code>），留空自动沿用上方「默认转存目录」；不要把几十 T 大库放这里。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">静态缓存路径</b>：已整理归档的云盘大库（如 <code>/媒体库</code>），仅首扫一次并支持断点续扫，留空自动沿用上方「默认媒体库根目录」。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：需要扫描生成 <code>.strm</code> 的云盘目录（如 <code>/媒体库</code>）；留空按「默认媒体库根目录 → 静态缓存路径 → 动态缓存路径」自动推导。</div>
+                    <div>• <b class="text-[hsl(var(--foreground))]">本地落地路径说明</b>：生成的 <code>.strm</code> 默认写入 NAS 容器 <code>/strm</code>（在「设置 → 播放与 302」的 <code>StrmRootDir</code> 修改，无需在此填写）。</div>
+                  </div>
+
+                  <div v-for="field in advancedPathDriveFields" :key="field.key" class="space-y-1.5">
+                    <label class="flex items-center justify-between text-xs font-medium text-[hsl(var(--foreground))]">
+                      <span>{{ field.label || field.key }}</span>
+                      <a
+                        href="/docs#drive-paths"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="查看路径配置说明（新页面打开）"
+                        class="inline-flex items-center gap-0.5 text-[11px] font-normal text-[hsl(var(--primary))] hover:underline"
+                      >
+                        <BookOpen class="h-3 w-3" />
+                        路径说明
+                      </a>
+                    </label>
+
+                    <div v-if="isMultiRootPathField(field.key)" class="space-y-1">
+                      <textarea
+                        v-model="state.configData[field.key]"
+                        :placeholder="field.placeholder || '留空自动沿用上方默认业务目录；支持多根目录（每行一个）'"
+                        rows="2"
+                        class="flex w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] placeholder:text-[hsl(var(--muted-foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-y"
+                      />
+                    </div>
+                    <Input
+                      v-else
+                      v-model="state.configData[field.key]"
+                      :placeholder="field.placeholder || '留空自动沿用上方默认媒体库根目录'"
+                      class="h-9 text-xs font-mono"
+                    />
+                    <p v-if="field.description" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      {{ field.description }}
+                    </p>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

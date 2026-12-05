@@ -352,6 +352,8 @@ export interface StrmDirectoryPreviewResult {
     collisions: number
     in_sync: boolean
     disk_scan_truncated: boolean
+    computed?: boolean
+    computing?: boolean
   }
   accounts_cache: StrmPreviewAccountCacheItem[]
   directories: StrmPreviewDirItem[]
@@ -386,13 +388,17 @@ export interface StrmFilePreviewResult {
   }>
 }
 
-export async function fetchStrmDirectoryPreview(params?: {
-  dir_path?: string
-  view?: 'disk' | 'planned'
-  q?: string
-  limit?: number
-}) {
+export async function fetchStrmDirectoryPreview(
+  params?: {
+    dir_path?: string
+    view?: 'disk' | 'planned'
+    q?: string
+    limit?: number
+  },
+  signal?: AbortSignal,
+) {
   const { data } = await http.get<StrmDirectoryPreviewResult>('/dl302/strm/preview', {
+    signal,
     params: {
       dir_path: params?.dir_path || '',
       view: params?.view || 'disk',

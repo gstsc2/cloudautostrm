@@ -1,0 +1,616 @@
+"""v2.45.6 第十二区 #5：后端统一智能缓存新鲜度协调器（与 account_write_coordinator 孪生配合）。
+
+将分散在文件管理、目录树弹窗、整理、搬运、同步、回收站、302 播放与 STRM/CAS 间的缓存刷新决策收口：
+1. `ensure_fresh(db, account, path, *, intent, force=False, ...)`：
+   - `dir_picker`：当前单层距上次刷新超过 45s 自动同步单层快刷（Single-Flight 合并，仅 1 次 API）；
+   - `browse`：缓存空或 force 同步拉；超冷热软 TTL 且无活跃写锁时先秒返缓存 + 后台 Single-Flight 静默刷新；
+   - `pre_write`：写前核验不盲信旧缓存，单飞预热最新单层；
+   - `strm_sync` / `cas`：等活跃写锁释放并先消化脏目录，无脏标记 0 网盘请求直读缓存。
+2. `notify_mutation(...)` / `track_mutation(...)`（强绑 `try...finally`）：
+   - 单点精准写（`write_through_done=True`）：推进 write_epoch + 按 `(drive_type, account_name)` 精准失效适配器缓存（0 额外请求）；
+   - 批量结构写（`write_through_done=False`）：写入脏目录集合并父子自动向上合并 → 写锁释放后防抖合并单次定向补刷。
+3. `report_cache_miss_and_heal(...)`：
+   - `/dl2/` 播放或文件操作撞到外部云盘 App 改名/移动/删除导致的 `FILE_NOT_FOUND / fid 失效` 时，
+     绕过普通 15s 冷却（保留 3s 防循环护栏）对该单层目录执行 1 次受控急诊快刷并统计 `self_heal_hits`。
+4. `probe_parent_mtime_changed(...)`：
+   - 可选父目录 `mtime` 轻探针：记录顶层目录上次修改时间戳/指纹，仅发生变动时才钻入对应子目录。
+5. `snapshot_coordinator_stats()`：
+   - 供 `/api/diagnostics/status` 输出 `pending_dirty_dirs`、`inflight_refreshes`、`coalesced_count`、`self_heal_hits`。
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import logging
+import threading
+import time
+from typing import Any, Callable, Iterator
+
+from app.services.account_write_coordinator import (
+    find_overlapping_active_writes,
+    get_write_epoch,
+    mark_account_write_epoch,
+    normalize_account_key,
+    paths_overlap,
+    wait_until_writes_clear,
+)
+
+logger = logging.getLogger(__name__)
+
+DIR_PICKER_TTL_SECONDS = 45.0
+DEFAULT_COOLDOWN_SECONDS = 15.0
+SELF_HEAL_MIN_INTERVAL_SECONDS = 3.0
+DEFAULT_DEBOUNCE_SECONDS = 6.0
+
+
+def _norm_path(raw: str | None) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text or text == "/":
+        return "/"
+    if not text.startswith("/"):
+        text = "/" + text
+    while "//" in text:
+        text = text.replace("//", "/")
+    text = text.rstrip("/")
+    return text or "/"
+
+
+def _account_meta(account: Any) -> tuple[int, str, str]:
+    if isinstance(account, dict):
+        acc_id = int(account.get("id") or account.get("account_id") or 0)
+        acc_name = str(account.get("name") or account.get("account_name") or "").strip()
+        drive_type = str(account.get("drive_type") or "").strip()
+        return acc_id, acc_name, drive_type
+    acc_id = int(getattr(account, "id", 0) or 0)
+    acc_name = str(getattr(account, "name", "") or "").strip()
+    drive_type = str(getattr(account, "drive_type", "") or "").strip()
+    return acc_id, acc_name, drive_type
+
+
+def coalesce_dirty_paths(paths: list[str] | set[str] | tuple[str, ...]) -> list[str]:
+    """父子目录重叠自动向上合并：若同时存在 `/a` 与 `/a/b`，仅保留祖先 `/a` 避免重复扫盘。"""
+    cleaned = sorted({_norm_path(p) for p in paths if str(p or "").strip()}, key=lambda s: (len(s), s))
+    if not cleaned:
+        return []
+    if "/" in cleaned:
+        return ["/"]
+    merged: list[str] = []
+    for cand in cleaned:
+        if any(cand == parent or cand.startswith(parent + "/") for parent in merged):
+            continue
+        merged.append(cand)
+    return merged
+
+
+@dataclass
+class FreshnessDecision:
+    action: str  # "use_cache" | "sync_refreshed" | "bg_refresh_queued" | "coalesced" | "cooldown_skip" | "drained_dirty"
+    path: str
+    intent: str
+    refreshed: bool = False
+    coalesced: bool = False
+    write_epoch: int = 0
+    result: Any = None
+    dirty_paths_drained: list[str] = field(default_factory=list)
+
+
+_LOCK = threading.Lock()
+_INFLIGHT: dict[tuple[int, str], tuple[threading.Event, dict[str, Any]]] = {}
+_LAST_REFRESH_AT: dict[tuple[int, str], float] = {}
+_LAST_HEAL_AT: dict[tuple[int, str], float] = {}
+_PARENT_MTIME_TOKENS: dict[tuple[int, str], str] = {}
+_DIRTY_DIRS: dict[int, set[str]] = {}
+_DIRTY_ACCOUNT_META: dict[int, tuple[str, str]] = {}
+_DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
+
+_STATS: dict[str, int] = {
+    "coalesced_count": 0,
+    "self_heal_hits": 0,
+    "cooldown_skips": 0,
+    "dirty_flushes": 0,
+    "adapter_cache_invalidations": 0,
+}
+
+_DIRTY_DRAIN_HANDLER: Callable[[int, list[str], str], Any] | None = None
+
+
+def register_dirty_drain_handler(handler: Callable[[int, list[str], str], Any] | None) -> None:
+    """注册自定义脏目录补刷处理器（默认回退至 drive_account_lsdir_scan.refresh_drive_account_lsdir_paths）。"""
+    global _DIRTY_DRAIN_HANDLER
+    with _LOCK:
+        _DIRTY_DRAIN_HANDLER = handler
+
+
+def reset_coordinator_state() -> None:
+    """仅供单元测试重置协调器进程内状态。"""
+    with _LOCK:
+        for timer in _DEBOUNCE_TIMERS.values():
+            try:
+                timer.cancel()
+            except Exception as exc:
+                logger.debug("cancel debounce timer on reset ignored: %s", exc)
+        _DEBOUNCE_TIMERS.clear()
+        _INFLIGHT.clear()
+        _LAST_REFRESH_AT.clear()
+        _LAST_HEAL_AT.clear()
+        _PARENT_MTIME_TOKENS.clear()
+        _DIRTY_DIRS.clear()
+        _DIRTY_ACCOUNT_META.clear()
+        for key in _STATS:
+            _STATS[key] = 0
+
+
+def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None:
+    from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+
+    for p in paths:
+        try:
+            refresh_drive_account_lsdir_paths(
+                int(account_id),
+                savepath=p,
+                relative_dir_paths=None,
+                source=source,
+                recursive_savepath=(p != "/"),
+                allow_static_path_rescan=False,
+                include_static_base=False,
+                wait_if_busy=True,
+                max_wait_seconds=15.0,
+                trigger_strm=False,
+            )
+        except Exception as exc:
+            logger.debug("cache_freshness dirty drain skipped account_id=%s path=%s err=%s", account_id, p, exc)
+
+
+def _invalidate_process_adapter_cache(*, drive_type: str, account_name: str) -> int:
+    """按真实签名精确失效进程内适配器实例缓存（绝不传位置参数或误清无关账号）。"""
+    dt = str(drive_type or "").strip()
+    an = str(account_name or "").strip()
+    if not dt and not an:
+        return 0
+    try:
+        from app.extensions.adapters.adapter_factory import AdapterFactory
+
+        removed = int(
+            AdapterFactory.clear_cache(
+                drive_type=dt or None,
+                account_name=an or None,
+            )
+            or 0
+        )
+        if removed > 0:
+            with _LOCK:
+                _STATS["adapter_cache_invalidations"] += removed
+        return removed
+    except Exception as exc:
+        logger.debug(
+            "cache_freshness adapter cache clear skipped drive_type=%s account=%s err=%s",
+            dt,
+            an,
+            exc,
+        )
+        return 0
+
+
+def _run_single_flight(
+    account_id: int,
+    norm_path: str,
+    fn: Callable[[], Any],
+    *,
+    bypass_cooldown: bool = False,
+    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+) -> tuple[Any, bool, bool]:
+    """Single-Flight 并发合并：同账号同目录并发 N 路合并为 1 次上游刷新。
+    返回 (result, was_coalesced, skipped_by_cooldown)。
+    """
+    key = (int(account_id), norm_path)
+    now_mono = time.monotonic()
+    is_leader = False
+    ev: threading.Event | None = None
+    box: dict[str, Any] | None = None
+
+    with _LOCK:
+        existing = _INFLIGHT.get(key)
+        if existing is not None:
+            ev, box = existing
+            _STATS["coalesced_count"] += 1
+        else:
+            if not bypass_cooldown and cooldown_seconds > 0:
+                last_t = _LAST_REFRESH_AT.get(key, 0.0)
+                if last_t > 0.0 and (now_mono - last_t) < cooldown_seconds:
+                    _STATS["cooldown_skips"] += 1
+                    return None, False, True
+            ev = threading.Event()
+            box = {}
+            _INFLIGHT[key] = (ev, box)
+            is_leader = True
+
+    if not is_leader and ev is not None and box is not None:
+        ev.wait(timeout=30.0)
+        if "error" in box:
+            raise box["error"]
+        return box.get("result"), True, False
+
+    try:
+        res = fn()
+        with _LOCK:
+            _LAST_REFRESH_AT[key] = time.monotonic()
+            if box is not None:
+                box["result"] = res
+        return res, False, False
+    except Exception as exc:
+        if box is not None:
+            box["error"] = exc
+        raise
+    finally:
+        if is_leader:
+            with _LOCK:
+                _INFLIGHT.pop(key, None)
+            if ev is not None:
+                ev.set()
+
+
+def ensure_fresh(
+    db: Any,
+    account: Any,
+    path: str,
+    *,
+    intent: str = "browse",
+    force: bool = False,
+    cache_age_seconds: float | None = None,
+    soft_ttl_seconds: float = 600.0,
+    cache_empty: bool = False,
+    refresh_fn: Callable[[], Any] | None = None,
+) -> FreshnessDecision:
+    """操作前统一新鲜度决策原语。"""
+    _ = db
+    acc_id, acc_name, _ = _account_meta(account)
+    norm = _norm_path(path)
+    eff_intent = str(intent or "browse").strip().lower()
+    acc_key = normalize_account_key(acc_name) if acc_name else f"cloud:id:{acc_id}"
+    epoch = get_write_epoch(acc_key, norm)
+
+    # 1. 下游衍生消费（strm_sync / cas）：先等活跃写锁释放，再消化脏目录；无脏标记 0 请求直读缓存
+    if eff_intent in {"strm_sync", "cas"}:
+        if acc_name:
+            wait_until_writes_clear(acc_key, paths=norm, timeout_seconds=15.0)
+        drained = flush_dirty_dirs_now(acc_id, path_filter=norm, source=f"coordinator.{eff_intent}")
+        if drained:
+            return FreshnessDecision(
+                action="drained_dirty",
+                path=norm,
+                intent=eff_intent,
+                refreshed=True,
+                write_epoch=get_write_epoch(acc_key, norm),
+                dirty_paths_drained=drained,
+            )
+        return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
+
+    if refresh_fn is None:
+        return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
+
+    # 2. 弹窗选目录（dir_picker）：45s 内复用，超过阈值或空缓存同步单层快刷
+    if eff_intent == "dir_picker":
+        need_sync = bool(
+            force
+            or cache_empty
+            or (cache_age_seconds is None)
+            or (cache_age_seconds >= DIR_PICKER_TTL_SECONDS)
+        )
+        if not need_sync:
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
+        res, coalesced, skipped = _run_single_flight(
+            acc_id,
+            norm,
+            refresh_fn,
+            bypass_cooldown=bool(force or cache_empty),
+            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+        )
+        if skipped:
+            return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
+        return FreshnessDecision(
+            action="coalesced" if coalesced else "sync_refreshed",
+            path=norm,
+            intent=eff_intent,
+            refreshed=True,
+            coalesced=coalesced,
+            write_epoch=epoch,
+            result=res,
+        )
+
+    # 3. 写前核验（pre_write）：单飞预热最新单层
+    if eff_intent == "pre_write":
+        res, coalesced, skipped = _run_single_flight(
+            acc_id,
+            norm,
+            refresh_fn,
+            bypass_cooldown=bool(force),
+            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+        )
+        if skipped:
+            return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
+        return FreshnessDecision(
+            action="coalesced" if coalesced else "sync_refreshed",
+            path=norm,
+            intent=eff_intent,
+            refreshed=True,
+            coalesced=coalesced,
+            write_epoch=epoch,
+            result=res,
+        )
+
+    # 4. 默认文件浏览（browse）：空缓存或 force 同步拉；超软 TTL 且无活跃写锁时后台单飞静默刷新
+    if force or cache_empty:
+        res, coalesced, skipped = _run_single_flight(
+            acc_id,
+            norm,
+            refresh_fn,
+            bypass_cooldown=bool(force or cache_empty),
+            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+        )
+        if skipped:
+            return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
+        return FreshnessDecision(
+            action="coalesced" if coalesced else "sync_refreshed",
+            path=norm,
+            intent=eff_intent,
+            refreshed=True,
+            coalesced=coalesced,
+            write_epoch=epoch,
+            result=res,
+        )
+
+    if cache_age_seconds is not None and cache_age_seconds >= float(soft_ttl_seconds):
+        if acc_name and find_overlapping_active_writes(acc_key, norm):
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
+
+        def _bg_worker() -> None:
+            try:
+                _run_single_flight(
+                    acc_id,
+                    norm,
+                    refresh_fn,
+                    bypass_cooldown=False,
+                    cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+                )
+            except Exception as exc:
+                logger.debug("cache_freshness bg refresh skipped account_id=%s path=%s err=%s", acc_id, norm, exc)
+
+        threading.Thread(target=_bg_worker, name=f"cache-bg-{acc_id}", daemon=True).start()
+        return FreshnessDecision(action="bg_refresh_queued", path=norm, intent=eff_intent, write_epoch=epoch)
+
+    return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
+
+
+def flush_dirty_dirs_now(
+    account_id: int,
+    *,
+    path_filter: str | None = None,
+    source: str = "coordinator.dirty_flush",
+) -> list[str]:
+    """立即消化指定账号的脏目录集合（按父子关系向上合并后执行定向补刷）。"""
+    acc_id = int(account_id)
+    with _LOCK:
+        timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception as exc:
+                logger.debug("cancel debounce timer on flush ignored account_id=%s err=%s", acc_id, exc)
+        raw_dirty = _DIRTY_DIRS.get(acc_id)
+        if not raw_dirty:
+            return []
+        if path_filter:
+            nf = _norm_path(path_filter)
+            matched = {p for p in raw_dirty if paths_overlap(p, nf)}
+            if not matched:
+                return []
+            raw_dirty.difference_update(matched)
+            if not raw_dirty:
+                _DIRTY_DIRS.pop(acc_id, None)
+            to_drain = coalesce_dirty_paths(matched)
+        else:
+            to_drain = coalesce_dirty_paths(raw_dirty)
+            _DIRTY_DIRS.pop(acc_id, None)
+        acc_meta = _DIRTY_ACCOUNT_META.get(acc_id)
+        handler = _DIRTY_DRAIN_HANDLER or _default_dirty_drain
+        _STATS["dirty_flushes"] += 1
+
+    if acc_meta and acc_meta[0]:
+        wait_until_writes_clear(normalize_account_key(acc_meta[0]), paths=to_drain, timeout_seconds=15.0)
+
+    handler(acc_id, to_drain, source)
+    return to_drain
+
+
+def notify_mutation(
+    account: Any,
+    affected_paths: list[str] | tuple[str, ...] | set[str] | str,
+    *,
+    write_through_done: bool = False,
+    invalidate_adapter_cache: bool = True,
+    debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+    source: str = "coordinator.mutation",
+) -> dict[str, Any]:
+    """操作后统一记账原语（建议始终放在 try...finally 中调用）。"""
+    acc_id, acc_name, drive_type = _account_meta(account)
+    if isinstance(affected_paths, str):
+        raw_list = [affected_paths]
+    else:
+        raw_list = list(affected_paths or ())
+    merged = coalesce_dirty_paths(raw_list) or ["/"]
+
+    acc_key = normalize_account_key(acc_name) if acc_name else f"cloud:id:{acc_id}"
+    new_epoch = mark_account_write_epoch(acc_key, paths=merged)
+
+    if invalidate_adapter_cache and (acc_name or drive_type):
+        _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
+
+    if write_through_done or acc_id <= 0:
+        return {
+            "account_id": acc_id,
+            "write_epoch": new_epoch,
+            "write_through_done": True,
+            "dirty_queued": [],
+        }
+
+    with _LOCK:
+        bucket = _DIRTY_DIRS.setdefault(acc_id, set())
+        before_cnt = len(bucket) + len(merged)
+        bucket.update(merged)
+        collapsed = coalesce_dirty_paths(bucket)
+        _DIRTY_DIRS[acc_id] = set(collapsed)
+        if len(collapsed) < before_cnt:
+            _STATS["coalesced_count"] += max(0, before_cnt - len(collapsed))
+        _DIRTY_ACCOUNT_META[acc_id] = (acc_name, drive_type)
+
+        prev_timer = _DEBOUNCE_TIMERS.pop(acc_id, None)
+        if prev_timer is not None:
+            try:
+                prev_timer.cancel()
+            except Exception as exc:
+                logger.debug("cancel prev debounce timer ignored account_id=%s err=%s", acc_id, exc)
+        delay = max(0.05, float(debounce_seconds))
+        timer = threading.Timer(delay, flush_dirty_dirs_now, kwargs={"account_id": acc_id, "source": source})
+        timer.daemon = True
+        _DEBOUNCE_TIMERS[acc_id] = timer
+        timer.start()
+
+    return {
+        "account_id": acc_id,
+        "write_epoch": new_epoch,
+        "write_through_done": False,
+        "dirty_queued": collapsed,
+    }
+
+
+@contextmanager
+def track_mutation(
+    account: Any,
+    affected_paths: list[str] | tuple[str, ...] | set[str] | str,
+    *,
+    write_through_done: bool = False,
+    invalidate_adapter_cache: bool = True,
+    debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+    source: str = "coordinator.mutation",
+) -> Iterator[dict[str, Any]]:
+    """强绑 try...finally 的变更记账上下文：中途异常或安全停止，只要发出过写操作仍会标脏收尾补刷。"""
+    state: dict[str, Any] = {
+        "write_through_done": bool(write_through_done),
+        "mutated": True,
+        "extra_paths": [],
+    }
+    try:
+        yield state
+    finally:
+        if state.get("mutated", True):
+            base_paths = [affected_paths] if isinstance(affected_paths, str) else list(affected_paths or ())
+            extra = state.get("extra_paths") or []
+            notify_mutation(
+                account,
+                [*base_paths, *extra],
+                write_through_done=bool(state.get("write_through_done", False)),
+                invalidate_adapter_cache=invalidate_adapter_cache,
+                debounce_seconds=debounce_seconds,
+                source=source,
+            )
+
+
+def report_cache_miss_and_heal(
+    db: Any,
+    account: Any,
+    path: str,
+    *,
+    refresh_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """外部云盘 App 改名/移走/删除撞错自愈原语。
+
+    绕过普通 15s 冷却（保留 3s 防死循环护栏），对该单层目录执行 1 次 Single-Flight 急诊快刷并统计 `self_heal_hits`。
+    """
+    _ = db
+    acc_id, acc_name, drive_type = _account_meta(account)
+    norm = _norm_path(path)
+    key = (int(acc_id), norm)
+    now_mono = time.monotonic()
+
+    with _LOCK:
+        last_heal = _LAST_HEAL_AT.get(key, 0.0)
+        if last_heal > 0.0 and (now_mono - last_heal) < SELF_HEAL_MIN_INTERVAL_SECONDS:
+            return {
+                "healed": False,
+                "reason": "heal_throttled",
+                "account_id": acc_id,
+                "path": norm,
+            }
+        _LAST_HEAL_AT[key] = now_mono
+        _STATS["self_heal_hits"] += 1
+
+    if acc_name or drive_type:
+        _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
+    if acc_name:
+        mark_account_write_epoch(normalize_account_key(acc_name), paths=norm)
+
+    if refresh_fn is None:
+        return {
+            "healed": True,
+            "coalesced": False,
+            "account_id": acc_id,
+            "path": norm,
+            "result": None,
+        }
+
+    res, coalesced, _ = _run_single_flight(
+        acc_id,
+        norm,
+        refresh_fn,
+        bypass_cooldown=True,
+        cooldown_seconds=0.0,
+    )
+    return {
+        "healed": True,
+        "coalesced": coalesced,
+        "account_id": acc_id,
+        "path": norm,
+        "result": res,
+    }
+
+
+def probe_parent_mtime_changed(account: Any, parent_path: str, current_mtime_token: str | int | float | None) -> bool:
+    """可选父目录 mtime 轻探针：仅当顶层目录修改时间指纹变化时返回 True（首次记录视为未变化或由调用方决定）。"""
+    acc_id, _, _ = _account_meta(account)
+    norm = _norm_path(parent_path)
+    token = str(current_mtime_token or "").strip()
+    if acc_id <= 0 or not token:
+        return False
+    key = (acc_id, norm)
+    with _LOCK:
+        prev = _PARENT_MTIME_TOKENS.get(key)
+        _PARENT_MTIME_TOKENS[key] = token
+        if prev is None:
+            return False
+        return prev != token
+
+
+def snapshot_coordinator_stats() -> dict[str, Any]:
+    """供 `/api/diagnostics/status` 输出协调器实时指标。"""
+    with _LOCK:
+        pending_dirty = {
+            str(acc_id): sorted(paths)
+            for acc_id, paths in _DIRTY_DIRS.items()
+            if paths
+        }
+        inflight = [
+            {"account_id": acc_id, "path": p}
+            for acc_id, p in sorted(_INFLIGHT.keys())
+        ]
+        return {
+            "pending_dirty_dirs": pending_dirty,
+            "pending_dirty_count": sum(len(v) for v in pending_dirty.values()),
+            "inflight_refreshes": inflight,
+            "inflight_count": len(inflight),
+            "coalesced_count": int(_STATS["coalesced_count"]),
+            "self_heal_hits": int(_STATS["self_heal_hits"]),
+            "cooldown_skips": int(_STATS["cooldown_skips"]),
+            "dirty_flushes": int(_STATS["dirty_flushes"]),
+            "adapter_cache_invalidations": int(_STATS["adapter_cache_invalidations"]),
+        }

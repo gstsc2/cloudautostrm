@@ -5,6 +5,42 @@
 
 ---
 
+## [v2.45.6] - 2026-12-05（PB 级大库 MySQL 连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片断点/游标分批防 OOM + 容器 Python 3.13 自检清零 + AI 悬浮胶囊重塑，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 升级至 **`449`** 路由；静默吞错基线压降至 **`49/54`**；5 项架构边界门禁全 `0` 通过）。
+>
+> 1. **PB 级大库 MySQL 连接池雪崩全链路止血（针对实机 630 次 `QueuePool TimeoutError` / 315 次 `500` 诊断包根因）**：
+>    - [dl302_settings.py](./backend/app/api/routes/dl302_settings.py) + [dl302_strm.py](./backend/app/services/dl302_strm.py) + [error_catalog.py](./backend/app/core/error_catalog.py)：`/strm/preview` 与 `/strm/prefix-audit` 移除长会话 `Depends(get_db)` 改为短会话读配置即释放；默认磁盘预览改为 O(当前层) 逐层浏览 + 后台单飞算差异统计，重型预览/搜索以信号量限流 1 并发（其余返回 `429 STRM_PREVIEW_BUSY`）；前缀审计支持 `fh.readline()` 首行读取 + 默认 5,000 抽样上限 + 120s TTL + Single-Flight；账号可生成媒体计数改为 `_count_account_cached_media_fast()`（60s 签名缓存 + 游标投影分页，精准过滤后缀与暂存目录）；
+>    - [drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py)：新增 `_LocalDbPersistError` 与异常链 `_is_local_db_error()`，严格拆分上游网盘异常与本地 DB 连接池/锁异常——遇到 `QueuePool TimeoutError` 绝不降速网盘 `current_rps`、绝不计入风控熔断，并支持目录队尾重排队最多 2 次；
+>    - [http.ts](./frontend/src/api/http.ts) + [StrmDirectoryPreviewCard.vue](./frontend/src/components/business/settings/StrmDirectoryPreviewCard.vue) + [useDl302State.ts](./frontend/src/components/business/settings/dl302/useDl302State.ts)：拆除拦截器超时指数递归重试炸弹（`_retryCount` 硬封顶、超时与主动取消绝不重试）；预览轮询加 `AbortController` + `previewInFlight` 互斥，302 设置页 `prefix-audit` 加 `prefixAuditInFlight` 互斥且进页默认走缓存。
+> 2. **PB 级刷新缓存异步化、200 万分片断点与流式分批防 OOM**：
+>    - [drive_accounts.py](./backend/app/api/routes/drive_accounts.py) + [drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py)：`POST /api/drive-accounts/lsdir-cache/refresh` 默认转后台异步作业立即返回 `job_id`（线程调度下沉服务层，路由层 0 裸线程），新增 `GET /api/drive-accounts/lsdir-cache/refresh/jobs/{job_id}` 查询进度，并兼容 `async=false` 同步模式；心跳超时放宽至 24h / 12h，中途遇 Auth 过期自动尝试 `adapter.init()` 续签一次，检查点间隔调优至 100 目录；
+>    - [drive_account_lsdir_static_state.py](./backend/app/services/drive_account_lsdir_static_state.py)：`pending_queue` 与 `visited_keys` 双双支持 200 片分片落盘（最高 **200 万目录零截断**），顺手消除 1 处旧静默 `except`（吞错降至 `49/54`）；
+>    - [dl302_strm.py](./backend/app/services/dl302_strm.py) + [mysql.py](./backend/app/db/drivers/mysql.py)：新增主键游标分页 `iter_cached_media_items_batched`（每批 5,000 行、仅投影 2 列）与流式孤儿 `.strm` 对账；MySQL 连接池开启 `pool_use_lifo=True` 并将默认池调优至 `20 + 30`。
+> 3. **后端统一智能缓存新鲜度协调器全量接通（10 个业务模块 + 4 个前端选目录弹窗）**：
+>    - 新增 [cache_freshness_coordinator.py](./backend/app/services/cache_freshness_coordinator.py)（`ensure_fresh` / `notify_mutation` / `track_mutation` / `report_cache_miss_and_heal` / `probe_parent_mtime_changed` / `snapshot_coordinator_stats`），实现 Single-Flight 去重、15s 冷却 / 3s 自愈护栏、父子脏目录防抖合并与按 `(drive_type, account_name)` 精准失效适配器缓存；
+>    - 全面接入 `file_manager`、`organize_hub`（透传 `intent`）与前端 4 个目录树弹窗（`intent: 'dir_picker'` 超 45s 自动单层快刷）、`organize_records`、`manual_organize_ops`、`monitor_organize/runner`、`library_migrate`、`sync_executor_dl302`、`drive_trash`、`dl2_redirect`（外部改盘 `not_found` 单层急诊自愈并无感重试）、`dl302_strm`（消费前自动等写锁消化脏目录，无脏 0 请求）与 `diagnostics`（`/api/diagnostics/status` 与诊断包输出 `cache_freshness` 指标）。
+> 4. **自检 `static.f823` 漏导清零 + 悬浮 AI 助手胶囊重塑**：
+>    - 修复 [drive_accounts.py](./backend/app/api/routes/drive_accounts.py#L1-L3) 漏导 `from typing import Any`，并升级 [check_static_f823.py](./backend/scripts/check_static_f823.py) 本地同步检查 `AnnAssign` 局部注解对齐容器 Python 3.13；新增 [test_v2456_pb_scale_and_pool_fixes.py](./backend/tests/test_v2456_pb_scale_and_pool_fixes.py)（12 项新回归测试）；
+>    - [FloatingAgentMascot.vue](./frontend/src/components/business/agent/FloatingAgentMascot.vue)：将黑底金边卡通机器人重塑为契合全站暖石白液态玻璃 / 黑曜石香槟金主题的极简液态玻璃胶囊（线框轻眨眼小机器人 + `AI` 字标 + 柔和翡翠点）。
+
+---
+
+## [v2.45.5] - 2026-12-05（网盘账号目录 5→2 自动动静分离推导 + 10 盘路径入口全齐 + 监控整理弹窗可视化选目录，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线降至 **`50/54`**；5 项架构边界门禁全部通过）。
+>
+> 1. **网盘账号目录配置大减法（5 个框收敛为 2 个框 + 自动动静分离推导 + 折叠高级路径）**：
+>    - [dl302_settings.py](./backend/app/services/dl302_settings.py)：下方高级字段留空时自动由上方「默认业务目录」推导——`动态缓存` 自动沿用 `default_transfer_dir`，`静态缓存` 自动沿用 `default_library_root`（不劫持显式动态目录），`STRM 扫描路径` 按 `strm_scan_path → default_library_root → static_lsdir_cache_path → 动态缓存路径` 依次回退；存量自定义与多根目录配置 100% 优先不受影响；
+>    - [DriveAccountSheet.vue](./frontend/src/components/business/settings/DriveAccountSheet.vue) + [DocsPage.vue](./frontend/src/pages/DocsPage.vue)：上方 2 个目录框新增**实时生效路径预览条**，原下方 3 个路径字段收纳进默认折叠的「高级：自定义扫盘与 STRM 路径」（含 `自动推导中 / 已自定义` 徽标、重写后的 4 条清晰路径说明卡与「一键按上方默认目录套用动静分离 / 清空恢复自动推导」按钮，明确标注全部为云盘内路径而非本地 NAS `/strm`）。
+> 2. **全站 10 大网盘适配器路径入口补齐 + 302 驱动概览覆盖 123 网盘与阿里云盘**：
+>    - 为 [pan123_adapter.py](./backend/app/extensions/adapters/pan123_adapter.py)（顺手消除 2 处既有静默 `except`，吞错降至 `50/54`）、[aliyun_adapter.py](./backend/app/extensions/adapters/aliyun_adapter.py)、[baidu_adapter.py](./backend/app/extensions/adapters/baidu_adapter.py)、[xunlei_adapter.py](./backend/app/extensions/adapters/xunlei_adapter.py) 全部补齐 `lsdir_cache_path` / `static_lsdir_cache_path` / `strm_scan_path`；
+>    - `list_supported_dl302_drivers()` 纳入 `123pan` 与 `aliyun`（如实区分 `supports_302=True, supports_cas=False`），新增 [test_v2455_drive_paths_auto_derivation.py](./backend/tests/test_v2455_drive_paths_auto_derivation.py)。
+> 3. **新建/编辑监控与整理任务弹窗增加选目录图标**：
+>    - [OrganizeTasksSection.vue](./frontend/src/components/business/monitor/OrganizeTasksSection.vue)：为「监控源目录」与「目标根目录」输入框右侧增加文件夹选择小图标，单击弹出居中毛玻璃目录树弹窗（支持云盘账号零风控浏览 + 实时刷新与容器内本地目录双端浏览）。
+
+---
+
 ## [v2.45.4] - 2026-12-05（全站弹窗与抽屉统一升级为「手动整理」同款居中毛玻璃大圆角设计，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线保持 **`52/54`**；5 项架构边界门禁全部通过）。

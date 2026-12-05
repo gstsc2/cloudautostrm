@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
 
 from app.core.settings import settings
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -64,7 +67,8 @@ def _load_state(path: str) -> dict[str, Any] | None:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.debug("load lsdir state skipped path=%s err=%s", path, exc)
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -332,8 +336,32 @@ def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, 
 
 
 _CHECKPOINT_VISITED_SHARD_SIZE = 10000
-_MAX_CHECKPOINT_VISITED_SHARDS = 50
-_MAX_CHECKPOINT_QUEUE = 10000
+_MAX_CHECKPOINT_VISITED_SHARDS = 200
+_CHECKPOINT_QUEUE_SHARD_SIZE = 10000
+_MAX_CHECKPOINT_QUEUE_SHARDS = 200
+
+
+def _build_queue_shard_prefix(account_id: int, drive_type: str) -> str:
+    safe_drive = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(drive_type or "drive"))
+    return f"lsdir_scan_queue_{safe_drive}_{int(account_id)}_shard_"
+
+
+def _cleanup_queue_shards(account_id: int, drive_type: str, keep_names: set[str] | None = None) -> None:
+    state_dir = resolve_drive_account_lsdir_scan_state_dir()
+    if not os.path.isdir(state_dir):
+        return
+    prefix = _build_queue_shard_prefix(account_id, drive_type)
+    keep = keep_names or set()
+    try:
+        for name in os.listdir(state_dir):
+            if name.startswith(prefix) and name.endswith(".json") and name not in keep:
+                target = os.path.join(state_dir, name)
+                try:
+                    os.remove(target)
+                except OSError as exc:
+                    logger.debug("cleanup queue shard skipped path=%s err=%s", target, exc)
+    except OSError as exc:
+        logger.debug("list state_dir for queue shard cleanup failed dir=%s err=%s", state_dir, exc)
 
 
 def save_lsdir_scan_checkpoint(
@@ -376,15 +404,42 @@ def save_lsdir_scan_checkpoint(
             shard_names.append(fname)
         _cleanup_visited_shards(account_id, drive_type, keep_names=set(shard_names))
 
+    # PB 级 pending_queue 同步分片落盘（最高 200 片 = 200 万待扫目录，彻底消除 10,000 条截断丢目录）
+    queue_total = len(pending_queue)
+    max_queue_total = _CHECKPOINT_QUEUE_SHARD_SIZE * _MAX_CHECKPOINT_QUEUE_SHARDS
+    queue_truncated = queue_total > max_queue_total
+    effective_queue = pending_queue[:max_queue_total] if queue_truncated else pending_queue
+    queue_shard_names: list[str] = []
+    inline_queue: list[dict[str, Any]] = []
+    if len(effective_queue) <= _CHECKPOINT_QUEUE_SHARD_SIZE:
+        inline_queue = list(effective_queue)
+        _cleanup_queue_shards(account_id, drive_type)
+    else:
+        state_dir = ensure_drive_account_lsdir_scan_state_dir()
+        q_prefix = _build_queue_shard_prefix(account_id, drive_type)
+        for idx in range(0, len(effective_queue), _CHECKPOINT_QUEUE_SHARD_SIZE):
+            shard_idx = idx // _CHECKPOINT_QUEUE_SHARD_SIZE
+            q_fname = f"{q_prefix}{shard_idx}.json"
+            q_path = os.path.join(state_dir, q_fname)
+            q_chunk = list(effective_queue[idx : idx + _CHECKPOINT_QUEUE_SHARD_SIZE])
+            tmp_q = f"{q_path}.tmp"
+            with open(tmp_q, "w", encoding="utf-8") as qfh:
+                json.dump(q_chunk, qfh, ensure_ascii=False)
+            os.replace(tmp_q, q_path)
+            queue_shard_names.append(q_fname)
+        _cleanup_queue_shards(account_id, drive_type, keep_names=set(queue_shard_names))
+
     checkpoint = {
         "saved_at": now,
         "scanned_dirs": int(scanned_dirs or 0),
         "cached_items": int(cached_items or 0),
         "failed_dirs": int(failed_dirs or 0),
         "visited_total": visited_total,
-        "truncated": bool(truncated),
+        "queue_total": queue_total,
+        "truncated": bool(truncated or queue_truncated),
         "visited_shards": shard_names,
-        "pending_queue": list(pending_queue[:_MAX_CHECKPOINT_QUEUE]),
+        "queue_shards": queue_shard_names,
+        "pending_queue": inline_queue,
         "visited_keys": inline_visited,
     }
     payload = {
@@ -425,14 +480,35 @@ def load_lsdir_scan_checkpoint(
     cp_raw = state.get("checkpoint")
     if not isinstance(cp_raw, dict):
         return None
-    pending = cp_raw.get("pending_queue")
-    if not isinstance(pending, list) or not pending:
+    pending_inline = cp_raw.get("pending_queue")
+    queue_shards = cp_raw.get("queue_shards")
+    merged_pending: list[Any] = list(pending_inline) if isinstance(pending_inline, list) else []
+    queue_shard_missing = False
+    if isinstance(queue_shards, list) and queue_shards:
+        state_dir = resolve_drive_account_lsdir_scan_state_dir()
+        for q_fname in queue_shards:
+            safe_q = os.path.basename(str(q_fname or "").strip())
+            if not safe_q:
+                continue
+            q_path = os.path.join(state_dir, safe_q)
+            try:
+                with open(q_path, "r", encoding="utf-8") as qfh:
+                    q_chunk = json.load(qfh)
+                if isinstance(q_chunk, list):
+                    merged_pending.extend(q_chunk)
+                else:
+                    queue_shard_missing = True
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("load queue shard failed path=%s err=%s", q_path, exc)
+                queue_shard_missing = True
+    if not merged_pending:
         return None
 
     cp = dict(cp_raw)
+    cp["pending_queue"] = merged_pending
     shards = cp.get("visited_shards")
     merged_visited: list[Any] = list(cp.get("visited_keys") or [])
-    shard_missing = False
+    shard_missing = queue_shard_missing
     if isinstance(shards, list) and shards:
         state_dir = resolve_drive_account_lsdir_scan_state_dir()
         for fname in shards:
@@ -448,14 +524,14 @@ def load_lsdir_scan_checkpoint(
                 else:
                     shard_missing = True
             except (OSError, json.JSONDecodeError) as exc:
-                import logging as _logging
-
-                _logging.getLogger(__name__).warning("load visited shard failed path=%s err=%s", spath, exc)
+                logger.warning("load visited shard failed path=%s err=%s", spath, exc)
                 shard_missing = True
     cp["visited_keys"] = merged_visited
     visited_total = int(cp.get("visited_total") or len(merged_visited))
     cp["visited_total"] = visited_total
-    if shard_missing or len(merged_visited) < visited_total:
+    queue_total = int(cp.get("queue_total") or len(merged_pending))
+    cp["queue_total"] = queue_total
+    if shard_missing or len(merged_visited) < visited_total or len(merged_pending) < queue_total:
         cp["truncated"] = True
         cp["missing_visited_count"] = max(0, visited_total - len(merged_visited))
     else:
@@ -466,6 +542,7 @@ def load_lsdir_scan_checkpoint(
 
 def clear_lsdir_scan_state(account_id: int, drive_type: str) -> bool:
     _cleanup_visited_shards(account_id, drive_type)
+    _cleanup_queue_shards(account_id, drive_type)
     path = build_drive_account_lsdir_scan_state_path(account_id, drive_type)
     if not os.path.exists(path):
         return False

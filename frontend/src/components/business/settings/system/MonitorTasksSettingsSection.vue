@@ -102,6 +102,7 @@ async function loadBrowserDir(path: string, refresh = false) {
       source_key: browserSourceKey.value,
       path,
       refresh,
+      intent: 'dir_picker',
     })
     browserPath.value = res.path || path
     browserEntries.value = res.items || []

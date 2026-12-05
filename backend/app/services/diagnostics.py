@@ -43,6 +43,7 @@ from app.models.sync_execution import SyncExecution
 from app.models.system_config import SystemConfig
 from app.models.task_execution import TaskExecution
 from app.services.account_write_coordinator import snapshot_active_writes
+from app.services.cache_freshness_coordinator import snapshot_coordinator_stats
 from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
@@ -301,6 +302,7 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
         "bundle_logs_cap_bytes": BUNDLE_LOGS_CAP_BYTES,
         "log_sources": sources,
         "active_writes": snapshot_active_writes(),
+        "cache_freshness": snapshot_coordinator_stats(),
     }
 
 
@@ -386,6 +388,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
         "current_log_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
         "logs_dir": str(resolve_logs_dir()),
         "active_writes": snapshot_active_writes(),
+        "cache_freshness": snapshot_coordinator_stats(),
     }
 
 

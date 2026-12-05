@@ -169,6 +169,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
     supports_move: bool = True
     default_config = {
         "refresh_token": "",
+        "lsdir_cache_path": "",
+        "static_lsdir_cache_path": "",
+        "strm_scan_path": "",
     }
     config_fields = [
         {
@@ -179,7 +182,34 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "required": True,
             "secret": True,
             "placeholder": "refresh_token",
-        }
+        },
+        {
+            "key": "lsdir_cache_path",
+            "label": "缓存路径",
+            "description": "定时扫盘的云盘变动目录（云盘内路径）；留空自动沿用上方「默认转存目录」。",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "/转存目录",
+        },
+        {
+            "key": "static_lsdir_cache_path",
+            "label": "静态缓存路径",
+            "description": "已整理归档的云盘大库（只首扫一次、日常不反复全扫）；留空自动沿用上方「默认媒体库根目录」。",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "/媒体库",
+        },
+        {
+            "key": "strm_scan_path",
+            "label": "STRM 扫描路径",
+            "description": "需要扫描生成 .strm 的云盘目录（支持多行或英文逗号分隔）；留空自动沿用「默认媒体库根目录」→「静态缓存路径」→「动态缓存路径」。",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "/媒体库",
+        },
     ]
 
     # 错误码映射

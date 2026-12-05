@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.45.4"
+    "version": "v2.45.6"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -577,8 +577,25 @@
           "dl302"
         ],
         "summary": "Get Dl302 Strm Prefix Audit",
-        "description": "F-057: 审计磁盘上现有 .strm 文件的播放地址前缀分布。",
+        "description": "F-057 / P0-2: 审计磁盘上现有 .strm 文件的播放地址前缀分布（抽样 + TTL 缓存 + Single-Flight，磁盘遍历期间不占 DB 连接）。",
         "operationId": "get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -587,13 +604,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/dl302/strm/preview": {
@@ -602,7 +624,7 @@
           "dl302"
         ],
         "summary": "Get Dl302 Strm Preview",
-        "description": "只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。",
+        "description": "P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。",
         "operationId": "get_dl302_strm_preview_api_dl302_strm_preview_get",
         "security": [
           {
@@ -3333,13 +3355,59 @@
         ]
       }
     },
+    "/api/drive-accounts/lsdir-cache/refresh/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Get Batch Lsdir Cache Refresh Job Status",
+        "description": "查询后台批量目录缓存刷新作业进度。",
+        "operationId": "get_batch_lsdir_cache_refresh_job_status_api_drive_accounts_lsdir_cache_refresh_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/drive-accounts/lsdir-cache/refresh": {
       "post": {
         "tags": [
           "drive-accounts"
         ],
         "summary": "Post Batch Lsdir Cache Refresh",
-        "description": "R2-130: 定向刷新指定路径（触发差集回收），支持指定 paths / account_id 或按已配置根目录刷新。",
+        "description": "R2-130 & PB 级防超时：定向刷新指定路径。默认转后台异步作业立即返回 job_id，传 async=false 才同步执行。",
         "operationId": "post_batch_lsdir_cache_refresh_api_drive_accounts_lsdir_cache_refresh_post",
         "requestBody": {
           "content": {
@@ -20460,6 +20528,17 @@
               "type": "boolean",
               "default": false,
               "title": "Refresh"
+            }
+          },
+          {
+            "name": "intent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(browse|dir_picker|pre_write)$",
+              "default": "browse",
+              "title": "Intent"
             }
           }
         ],

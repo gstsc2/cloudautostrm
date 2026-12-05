@@ -6,6 +6,25 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.45.6',
+    tag: 'PB 级 MySQL 连接池雪崩止血 · 智能缓存新鲜度协调器 · 200 万分片断点 · AI 液态玻璃胶囊',
+    title: 'PB 级大库 MySQL 连接池雪崩全链路止血 + 智能缓存新鲜度协调器全量接线 + 200 万分片防 OOM + Python 3.13 自检清零 + AI 悬浮胶囊重塑（OpenAPI 449 路由 · 吞错 49/54）',
+    highlights: [
+      '连接池与抗雪崩：/strm/preview 与 /strm/prefix-audit 改短会话 + 逐层预览 + 信号量/Single-Flight/TTL 缓存；drive_account_lsdir_scan 严格拆分 DB 异常与网盘风控（QueuePool Timeout 绝不降速熔断）；拆除 http.ts 超时指数重试',
+      'PB 级异步扫盘与游标防 OOM：lsdir-cache/refresh 默认后台异步返回 job_id；200 片分片落盘最高支持 200 万目录；dl302_strm 主键游标分页 5,000 行流式对账；MySQL 连接池开启 LIFO 并调优至 20+30',
+      '智能缓存新鲜度协调器与体验：新增 cache_freshness_coordinator.py 全面接入 10 个业务模块与 4 个选目录弹窗（目录选择器超 45s 自动单层快刷、/dl2/ 缺缓存单层急诊自愈）；修复 static.f823 并重塑 FloatingAgentMascot 为极简液态玻璃胶囊',
+    ],
+  },
+  {
+    version: 'v2.45.5',
+    tag: '网盘目录 5→2 自动动静分离推导 · 10 盘路径全齐 · 监控弹窗可视化选目录',
+    title: '网盘账号目录配置大减法（5 框→2 框自动推导）+ 10 大网盘路径入口全齐 + 监控整理弹窗可视化选目录（吞错基线 50/54）',
+    highlights: [
+      'DriveAccountSheet 将下方 3 个高级路径收纳折叠，留空自动沿用上方默认业务目录动静分离推导并实时预览；123/阿里/百度/迅雷补齐扫盘与 STRM 路径入口，list_supported_dl302_drivers 纳入 123pan 与 aliyun',
+      'OrganizeTasksSection 新建/编辑监控与整理任务弹窗增加居中毛玻璃目录树选择按钮，支持云盘零风控浏览与容器内本地目录双端浏览',
+    ],
+  },
+  {
     version: 'v2.45.4',
     tag: '全站弹窗与抽屉统一升级「居中毛玻璃大圆角」设计',
     title: '底层 .modal-surface 升级 + 全站 9 处业务右侧抽屉统一改为居中宽弹窗 + 修复 5 处漏包 Teleport 并统一 17 处高频独立弹窗（零新迁移）',
@@ -671,7 +690,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.45.4）
+                更新记录（最新 v2.45.6）
               </h2>
             </div>
             <button

@@ -1169,6 +1169,22 @@ class Dl302SyncExecutor:
             f"cached_items={int(getattr(stats, 'cached_items', 0) or 0)}"
         )
         try:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            notify_mutation(
+                {
+                    "id": int(endpoint.account_id),
+                    "name": str(getattr(endpoint, "account_name", "") or ""),
+                    "drive_type": str(getattr(endpoint, "drive_type", "") or ""),
+                },
+                [str(path or "/")],
+                write_through_done=True,
+                invalidate_adapter_cache=True,
+                source=f"sync_executor_dl302.{label}",
+            )
+        except Exception as coord_exc:
+            logger.debug("跨盘同步通知缓存新鲜度协调器跳过 account_id=%s err=%s", endpoint.account_id, coord_exc)
+        try:
             from app.services.cas_automation import enqueue_cas_auto_paths
 
             enqueue_cas_auto_paths(int(endpoint.account_id), dir_paths=[str(path)], source=f"sync.{label}")

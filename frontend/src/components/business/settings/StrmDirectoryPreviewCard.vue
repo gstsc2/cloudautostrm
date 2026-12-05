@@ -62,6 +62,8 @@ const filePreview = ref<StrmFilePreviewResult | null>(null)
 const plannedInlinePreview = ref<StrmPreviewFileItem | null>(null)
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let previewAbort: AbortController | null = null
+let previewInFlight = false
 
 function stopPoll() {
   if (pollTimer) {
@@ -70,30 +72,53 @@ function stopPoll() {
   }
 }
 
-onBeforeUnmount(() => stopPoll())
+onBeforeUnmount(() => {
+  stopPoll()
+  previewAbort?.abort()
+  previewAbort = null
+})
 
 const hasRefreshingAccount = computed(() =>
   Boolean(data.value?.accounts_cache.some((a) => a.status === 'refreshing')),
 )
 
 async function loadPreview(opts?: { silent?: boolean }) {
-  if (!opts?.silent) loading.value = true
+  if (opts?.silent) {
+    if (previewInFlight) return
+  } else {
+    previewAbort?.abort()
+    loading.value = true
+  }
+  const controller = new AbortController()
+  previewAbort = controller
+  previewInFlight = true
   try {
-    const res = await fetchStrmDirectoryPreview({
-      dir_path: dirPath.value,
-      view: view.value,
-      q: activeKeyword.value,
-      limit: 150,
-    })
+    const res = await fetchStrmDirectoryPreview(
+      {
+        dir_path: dirPath.value,
+        view: view.value,
+        q: activeKeyword.value,
+        limit: 150,
+      },
+      controller.signal,
+    )
+    if (controller.signal.aborted) return
     data.value = res
     stopPoll()
     if (res.accounts_cache.some((a) => a.status === 'refreshing')) {
       pollTimer = setTimeout(() => void loadPreview({ silent: true }), 2500)
+    } else if (res.diff_summary.computing) {
+      pollTimer = setTimeout(() => void loadPreview({ silent: true }), 5000)
     }
   } catch (err) {
+    if (controller.signal.aborted) return
     if (!opts?.silent) toast.error(extractErrorMessage(err, '加载 STRM 目录预览失败'))
   } finally {
-    if (!opts?.silent) loading.value = false
+    if (previewAbort === controller) {
+      previewInFlight = false
+      previewAbort = null
+      if (!opts?.silent) loading.value = false
+    }
   }
 }
 
@@ -215,6 +240,8 @@ function syncStateBadge(state: string): { label: string; cls: string } {
       return { label: '内容待更新', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
     case 'disk_only':
       return { label: '仅磁盘（缓存无）', cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300' }
+    case 'unchecked':
+      return { label: '未比对', cls: 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]' }
     default:
       return { label: '伴随侧车', cls: 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]' }
   }
@@ -317,8 +344,12 @@ onMounted(() => void loadPreview())
       >
         <div class="flex items-center gap-2">
           <CheckCircle2 v-if="data.diff_summary.in_sync && data.diff_summary.disk_total > 0" class="h-4 w-4 shrink-0" />
+          <Loader2 v-else-if="data.diff_summary.computed === false" class="h-4 w-4 shrink-0 animate-spin" />
           <AlertTriangle v-else class="h-4 w-4 shrink-0" />
-          <span v-if="data.diff_summary.planned_total === 0 && data.diff_summary.disk_total === 0">
+          <span v-if="data.diff_summary.computed === false">
+            正在后台统计整库缓存与磁盘 STRM 的差异，完成后自动显示（大库可能需要数分钟，期间不影响逐层浏览）。
+          </span>
+          <span v-else-if="data.diff_summary.planned_total === 0 && data.diff_summary.disk_total === 0">
             当前各网盘目录缓存下暂无可生成媒体文件，请先核对下方「账号目录缓存状态」并点击「刷新缓存」。
           </span>
           <span v-else-if="data.diff_summary.in_sync">

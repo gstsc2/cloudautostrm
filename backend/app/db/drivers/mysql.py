@@ -26,10 +26,11 @@ class MySQLDriver(DatabaseDriver):
         kwargs: dict[str, Any] = {
             "future": True,
             "pool_pre_ping": True,
+            "pool_use_lifo": True,
             "pool_recycle": int(self.settings.db_pool_recycle_seconds or 3600),
-            "pool_size": int(self.settings.db_pool_size or 10),
-            "max_overflow": int(self.settings.db_pool_max_overflow or 20),
-            "pool_timeout": 30,
+            "pool_size": int(self.settings.db_pool_size or 20),
+            "max_overflow": int(self.settings.db_pool_max_overflow or 30),
+            "pool_timeout": int(getattr(self.settings, "db_pool_timeout_seconds", 30) or 30),
         }
         if for_migrations:
             kwargs["pool_size"] = 2

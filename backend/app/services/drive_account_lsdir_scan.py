@@ -150,7 +150,7 @@ _DRIVE_DEFAULT_SCAN_RPS: dict[str, float] = {
     "guangya": 1.0,
 }
 _MIN_ADAPTIVE_SCAN_RPS = 0.03
-_CHECKPOINT_SAVE_INTERVAL = 20
+_CHECKPOINT_SAVE_INTERVAL = 100
 _MAX_CONSECUTIVE_DIR_FAILURES = 5
 _LSDIR_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 10.0, 25.0)
 
@@ -251,7 +251,73 @@ def _is_fatal_auth_error(exc: Exception) -> bool:
     )
 
 
+class _LocalDbPersistError(RuntimeError):
+    """目录列表已从网盘成功取回，但写入本地数据库失败（连接池耗尽/锁等待/连接断开）。
+
+    与上游网盘限流/风控无关：不得据此降低网盘请求速率，也不计入网盘连续失败熔断。
+    """
+
+
+_LOCAL_DB_BACKOFFS: tuple[float, ...] = (1.0, 3.0, 8.0, 20.0)
+_MAX_LOCAL_DB_REQUEUE_PER_DIR = 2
+_MAX_CONSECUTIVE_LOCAL_DB_FAILURES = 10
+_LOCAL_DB_ERROR_MARKERS = (
+    "queuepool limit",
+    "database is locked",
+    "lock wait timeout",
+    "deadlock found",
+    "mysql server has gone away",
+    "lost connection to mysql",
+    "can't connect to mysql",
+)
+
+
+def _is_local_db_error(exc: BaseException | None) -> bool:
+    """判断是否为本地数据库层异常（含 SQLAlchemy QueuePool TimeoutError），沿异常链递归检测。"""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (SQLAlchemyError, _LocalDbPersistError)):
+            return True
+        mod = str(type(cur).__module__ or "").lower()
+        if mod.startswith(("sqlalchemy", "pymysql", "sqlite3")):
+            return True
+        msg = str(cur or "").lower()
+        if any(marker in msg for marker in _LOCAL_DB_ERROR_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _persist_with_local_db_backoff(fn, *, is_paused, delays: tuple[float, ...]):
+    """写库带本地 DB 异常短退避重试；耗尽后包装为 _LocalDbPersistError，避免被外层误判为网盘限流。"""
+    for idx in range(len(delays) + 1):
+        try:
+            return _with_lock_retry(fn)
+        except Exception as exc:
+            if not _is_local_db_error(exc):
+                raise
+            if idx >= len(delays) or is_paused():
+                raise _LocalDbPersistError(f"local db persist failed: {exc}") from exc
+            logger.warning(
+                "lsdir scan local db error (not upstream rate-limit) retry=%s/%s sleep=%.2fs err=%s",
+                idx + 1,
+                len(delays),
+                delays[idx],
+                exc,
+            )
+            sleep_end = time.monotonic() + delays[idx]
+            while time.monotonic() < sleep_end and not is_paused():
+                time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
+    raise _LocalDbPersistError("local db persist failed")
+
+
 def _is_rate_limit_or_transient_error(exc: Exception) -> bool:
+    if _is_local_db_error(exc):
+        return False
     msg = str(exc or "").lower()
     return any(
         tok in msg
@@ -1349,7 +1415,7 @@ def _scan_drive_account_worker(account_id: int, source: str) -> None:
                 name=f"目录全量刷新（{context.account_name}）",
                 stage="scanning",
                 progress="开始全量扫描目录树...",
-                timeout_seconds=1800.0,
+                timeout_seconds=86400.0,
             ) as hb_full:
                 stats = _walk_account_tree(
                     account_id=context.account_id,
@@ -1508,7 +1574,7 @@ def _scan_drive_account_targeted_worker(
                 name=f"目录定向刷新（{context.account_name}）",
                 stage="scanning",
                 progress=f"定向刷新 {savepath or '/'}",
-                timeout_seconds=900.0,
+                timeout_seconds=43200.0,
             ) as hb_targeted:
                 # 第十区 A-1：定向刷新开始前先等待对应目录上的活跃写协调锁释放，避免扫到解压/搬运中间态
                 if target_specs and context.account_name:
@@ -1814,7 +1880,10 @@ def _refresh_account_paths(
 
     testing_fast = os.getenv("XXM_TESTING") == "1"
     backoffs = (0.01, 0.02, 0.03) if testing_fast else _LSDIR_RETRY_BACKOFFS
+    local_db_backoffs = (0.01, 0.01) if testing_fast else _LOCAL_DB_BACKOFFS
     consecutive_failures = 0
+    local_db_consecutive = 0
+    db_requeue_counts: dict[tuple[str, bool], int] = {}
 
     def _build_checkpoint_dict() -> dict[str, Any]:
         return {
@@ -1891,6 +1960,8 @@ def _refresh_account_paths(
 
         dir_exc: Exception | None = None
         is_fatal_auth = False
+        is_local_db_failure = False
+        auth_reinit_tried = False
         normalized_items: list[Any] = []
         max_attempts = 1 + len(backoffs)
 
@@ -1960,13 +2031,39 @@ def _refresh_account_paths(
                             db.rollback()
                             raise
 
-                normalized_items = _with_lock_retry(_persist_lsdir_batch)
+                normalized_items = _persist_with_local_db_backoff(
+                    _persist_lsdir_batch,
+                    is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+                    delays=local_db_backoffs,
+                )
                 dir_exc = None
                 consecutive_failures = 0
+                local_db_consecutive = 0
+                break
+            except _LocalDbPersistError as db_exc:
+                dir_exc = db_exc
+                is_local_db_failure = True
                 break
             except Exception as exc:
                 dir_exc = exc
                 if _is_fatal_auth_error(exc):
+                    if stats.scanned_dirs > 0 and not auth_reinit_tried and callable(getattr(adapter, "init", None)):
+                        auth_reinit_tried = True
+                        try:
+                            if adapter.init():
+                                logger.info(
+                                    "lsdir scan re-initialized adapter after mid-scan auth error account_id=%s path=%s",
+                                    account_id,
+                                    parent_path,
+                                )
+                                continue
+                        except Exception as reinit_exc:
+                            logger.warning(
+                                "lsdir scan adapter re-init failed account_id=%s path=%s err=%s",
+                                account_id,
+                                parent_path,
+                                reinit_exc,
+                            )
                     is_fatal_auth = True
                     break
                 if _is_rate_limit_or_transient_error(exc) and attempt < len(backoffs):
@@ -1996,9 +2093,51 @@ def _refresh_account_paths(
                 break
 
         if dir_exc is not None:
-            consecutive_failures += 1
-            is_root_first_fail = (stats.scanned_dirs == 0 and len(queue) == 0 and not resumed_lsdir_base)
-            must_abort = is_fatal_auth or consecutive_failures >= _MAX_CONSECUTIVE_DIR_FAILURES or is_root_first_fail
+            force_abort = False
+            if is_local_db_failure:
+                # 本地 DB 故障（如连接池耗尽）：不降速、不计入上游网盘连续失败熔断；
+                # 优先将目录放回队尾稍后重试，仅本地 DB 持续不可用达阈值才安全中止并落断点。
+                local_db_consecutive += 1
+                if local_db_consecutive >= _MAX_CONSECUTIVE_LOCAL_DB_FAILURES:
+                    force_abort = True
+                else:
+                    requeued = db_requeue_counts.get(visited_key, 0)
+                    if requeued < _MAX_LOCAL_DB_REQUEUE_PER_DIR:
+                        db_requeue_counts[visited_key] = requeued + 1
+                        visited_paths.discard(visited_key)
+                        queue.append((parent_fid, spec))
+                        logger.warning(
+                            "lsdir scan local db failure, requeue dir account_id=%s path=%s requeue=%s/%s err=%s",
+                            account_id,
+                            parent_path,
+                            requeued + 1,
+                            _MAX_LOCAL_DB_REQUEUE_PER_DIR,
+                            dir_exc,
+                        )
+                        continue
+                    stats.failed_dirs += 1
+                    logger.warning(
+                        "lsdir scan local db failure, give up dir account_id=%s path=%s failed_dirs=%s err=%s",
+                        account_id,
+                        parent_path,
+                        stats.failed_dirs,
+                        dir_exc,
+                    )
+                    continue
+            else:
+                consecutive_failures += 1
+            is_root_first_fail = (
+                not is_local_db_failure
+                and stats.scanned_dirs == 0
+                and len(queue) == 0
+                and not resumed_lsdir_base
+            )
+            must_abort = (
+                force_abort
+                or is_fatal_auth
+                or (not is_local_db_failure and consecutive_failures >= _MAX_CONSECUTIVE_DIR_FAILURES)
+                or is_root_first_fail
+            )
             if must_abort:
                 # 将未完成的当前目录塞回队头并落盘最终断点（含分片），下次恢复直接从此处续扫
                 visited_paths.discard(visited_key)
@@ -2223,3 +2362,124 @@ def _trigger_dl302_strm_after_scan(*, db, source: str, prune_orphans: bool = Tru
             )
     except Exception:
         logger.exception("dl302 strm auto generation failed source=%s", source)
+
+
+_BATCH_LSDIR_REFRESH_JOBS_LOCK = threading.Lock()
+_BATCH_LSDIR_REFRESH_JOBS: dict[str, dict[str, Any]] = {}
+_MAX_BATCH_LSDIR_REFRESH_JOBS = 64
+
+
+def get_batch_lsdir_cache_refresh_job(job_id: str) -> dict[str, Any]:
+    """查询后台批量目录缓存刷新作业进度。"""
+    key = str(job_id or "").strip()
+    with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
+        job = _BATCH_LSDIR_REFRESH_JOBS.get(key)
+        if job is None:
+            return {"found": False, "job_id": key}
+        return dict(job)
+
+
+def execute_batch_lsdir_cache_refresh_plan(
+    plan: list[tuple[int, str, list[str]]],
+    *,
+    rescan_static: bool = False,
+    job_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """执行多账号批量路径定向刷新计划；传入 job_id 时实时更新作业进度。"""
+    out_results: list[dict[str, Any]] = []
+    try:
+        for acc_id, acc_name, scan_paths in plan:
+            scanned_dirs = 0
+            cached_items = 0
+            errors: list[str] = []
+            for p_item in scan_paths:
+                try:
+                    st = refresh_drive_account_lsdir_paths(
+                        int(acc_id),
+                        savepath=p_item,
+                        relative_dir_paths=None,
+                        source="api.drive_accounts.lsdir_cache_refresh.paths",
+                        recursive_savepath=True,
+                        allow_static_path_rescan=bool(rescan_static),
+                        include_static_base=False,
+                        wait_if_busy=True,
+                        max_wait_seconds=30.0,
+                        trigger_strm=False,
+                    )
+                    scanned_dirs += int(getattr(st, "scanned_dirs", 0) or 0)
+                    cached_items += int(getattr(st, "cached_items", 0) or 0)
+                except Exception as exc:
+                    errors.append(f"{p_item}: {exc}")
+            out_results.append(
+                {
+                    "account_id": int(acc_id),
+                    "account_name": acc_name,
+                    "paths": list(scan_paths),
+                    "scanned_dirs": scanned_dirs,
+                    "cached_items": cached_items,
+                    "errors": errors,
+                }
+            )
+            if job_id is not None:
+                with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
+                    job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
+                    if job is not None:
+                        job["completed_accounts"] = len(out_results)
+                        job["refreshed"] = list(out_results)
+        if job_id is not None:
+            with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
+                job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
+                if job is not None:
+                    job["status"] = "completed"
+                    job["finished"] = True
+        return out_results
+    except Exception as exc:
+        logger.exception("batch lsdir cache refresh job failed job_id=%s", job_id)
+        if job_id is not None:
+            with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
+                job = _BATCH_LSDIR_REFRESH_JOBS.get(job_id)
+                if job is not None:
+                    job["status"] = "failed"
+                    job["finished"] = True
+                    job["error"] = str(exc)
+        raise
+
+
+def submit_batch_lsdir_cache_refresh_job(
+    plan: list[tuple[int, str, list[str]]],
+    *,
+    rescan_static: bool = False,
+) -> dict[str, Any]:
+    """提交后台异步批量刷新作业并立即返回 job_id（防 PB 级大库 HTTP 超时与 500）。"""
+    import uuid
+
+    job_id = uuid.uuid4().hex[:12]
+    job_state: dict[str, Any] = {
+        "found": True,
+        "job_id": job_id,
+        "status": "running",
+        "finished": False,
+        "total_accounts": len(plan),
+        "completed_accounts": 0,
+        "refreshed": [],
+    }
+    with _BATCH_LSDIR_REFRESH_JOBS_LOCK:
+        if len(_BATCH_LSDIR_REFRESH_JOBS) >= _MAX_BATCH_LSDIR_REFRESH_JOBS:
+            oldest = next(iter(_BATCH_LSDIR_REFRESH_JOBS))
+            _BATCH_LSDIR_REFRESH_JOBS.pop(oldest, None)
+        _BATCH_LSDIR_REFRESH_JOBS[job_id] = job_state
+    threading.Thread(
+        target=execute_batch_lsdir_cache_refresh_plan,
+        args=(list(plan),),
+        kwargs={"rescan_static": bool(rescan_static), "job_id": job_id},
+        name=f"lsdir-batch-refresh-{job_id}",
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "queued": True,
+        "async": True,
+        "job_id": job_id,
+        "total_accounts": len(plan),
+        "refreshed": [],
+    }

@@ -58,7 +58,10 @@ DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY = "lsdir_cache_path"
 DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY = "static_lsdir_cache_path"
 DL302_ACCOUNT_STRM_SCAN_PATH_KEY = "strm_scan_path"
 DL302_ACCOUNT_LEGACY_MEDIA_PATH_KEY = "302_path"
+DL302_ACCOUNT_DEFAULT_TRANSFER_DIR_KEY = "default_transfer_dir"
+DL302_ACCOUNT_DEFAULT_LIBRARY_ROOT_KEY = "default_library_root"
 DL302_SUPPORTED_DRIVE_TYPES = ("115", "cloud189", "cloud139", "quark", "uc", "guangya")
+DL302_OVERVIEW_DRIVE_TYPES = ("115", "cloud189", "cloud139", "quark", "uc", "guangya", "123pan", "aliyun")
 DL302_STRM_MODES = ("auto", "independent")
 DL302_STRM_LAYOUTS = ("account", "flat")
 DL302_STRM_SOURCE_PRIORITIES = ("video_first", "cas_first")
@@ -580,13 +583,23 @@ def _load_drive_account_config(account: DriveAccount) -> dict[str, object]:
     return data
 
 
-def extract_dl302_cache_base_paths(account: DriveAccount) -> list[str]:
-    """F-110: 提取账号的全部同步根目录（支持数组、换行或逗号分隔；兼容旧字段 302_path）。"""
-    data = _load_drive_account_config(account)
+def _extract_explicit_dl302_cache_base_paths(data: dict[str, object]) -> list[str]:
     raw = data.get(DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY)
     if raw is None or (isinstance(raw, str) and not raw.strip()) or (isinstance(raw, list) and not raw):
         raw = data.get(DL302_ACCOUNT_LEGACY_MEDIA_PATH_KEY)
     return _normalize_account_posix_paths(raw)
+
+
+def extract_dl302_cache_base_paths(account: DriveAccount) -> list[str]:
+    """F-110 / v2.45.5: 提取账号动态同步根目录；显式留空时自动回退至 default_transfer_dir。"""
+    data = _load_drive_account_config(account)
+    explicit = _extract_explicit_dl302_cache_base_paths(data)
+    if explicit:
+        return explicit
+    transfer_dir = _normalize_account_posix_path(data.get(DL302_ACCOUNT_DEFAULT_TRANSFER_DIR_KEY))
+    if transfer_dir:
+        return [transfer_dir]
+    return []
 
 
 def extract_dl302_cache_base_path(account: DriveAccount) -> str | None:
@@ -595,8 +608,21 @@ def extract_dl302_cache_base_path(account: DriveAccount) -> str | None:
 
 
 def extract_dl302_static_cache_base_path(account: DriveAccount) -> str | None:
+    """提取账号静态缓存大库根目录；显式留空时自动回退至 default_library_root（不覆写已显式纳入动态缓存的路径）。"""
     data = _load_drive_account_config(account)
-    return _normalize_account_posix_path(data.get(DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY))
+    explicit_static = _normalize_account_posix_path(data.get(DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY))
+    if explicit_static:
+        return explicit_static
+    library_root = _normalize_account_posix_path(data.get(DL302_ACCOUNT_DEFAULT_LIBRARY_ROOT_KEY))
+    if not library_root:
+        return None
+    explicit_dynamic = _extract_explicit_dl302_cache_base_paths(data)
+    if explicit_dynamic and any(
+        library_root == base or base == "/" or library_root.startswith(f"{base.rstrip('/')}/")
+        for base in explicit_dynamic
+    ):
+        return None
+    return library_root
 
 
 def extract_dl302_lsdir_scan_scope(account: DriveAccount) -> dict[str, object]:
@@ -629,10 +655,17 @@ def build_dl302_static_lsdir_signature(account: DriveAccount) -> str | None:
 
 
 def extract_dl302_strm_scan_base_paths(account: DriveAccount) -> list[str]:
+    """提取 STRM/CAS 扫描根目录：显式 strm_scan_path → default_library_root → static_lsdir_cache_path → 动态缓存路径 → 旧 302_path。"""
     data = _load_drive_account_config(account)
     paths = _normalize_account_posix_paths(data.get(DL302_ACCOUNT_STRM_SCAN_PATH_KEY))
     if paths:
         return paths
+    library_root = _normalize_account_posix_path(data.get(DL302_ACCOUNT_DEFAULT_LIBRARY_ROOT_KEY))
+    if library_root:
+        return [library_root]
+    static_path = _normalize_account_posix_path(data.get(DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY))
+    if static_path:
+        return [static_path]
     cache_base_paths = extract_dl302_cache_base_paths(account)
     if cache_base_paths:
         return cache_base_paths
@@ -986,7 +1019,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
             "default_account_name": None,
             "accounts": [],
         }
-        for code in DL302_SUPPORTED_DRIVE_TYPES
+        for code in DL302_OVERVIEW_DRIVE_TYPES
     }
     for item in accounts:
         drive_type = str(getattr(item, "drive_type", "") or "")
@@ -1001,6 +1034,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
         account_data = serialize_drive_account(item)
         profile = dict(account_data.get("profile") or {})
         cache_base_path = extract_dl302_cache_base_path(item)
+        static_cache_base_path = extract_dl302_static_cache_base_path(item)
         strm_scan_base_paths = extract_dl302_strm_scan_base_paths(item)
         strm_scan_base_path = ",".join(strm_scan_base_paths) if strm_scan_base_paths else None
         capability = inspect_dl302_account_capability(item)
@@ -1026,9 +1060,9 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
                 "runtime_status": account_data.get("runtime_status"),
                 "nickname": str(profile.get("nickname") or "").strip() or None,
                 "username": str(profile.get("username") or "").strip() or None,
-                "has_302_path": bool(cache_base_path),
+                "has_302_path": bool(cache_base_path or static_cache_base_path or strm_scan_base_paths),
                 "media_base_path": strm_scan_base_path,
-                "cache_base_path": cache_base_path,
+                "cache_base_path": cache_base_path or static_cache_base_path,
                 "strm_scan_base_path": strm_scan_base_path,
                 "credential_mode": str(capability.get("credential_mode") or "cookie"),
                 "supports_302": bool(capability.get("supports_302", True)),
@@ -1044,7 +1078,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
             "drive_name": str(AdapterRegistry.get_drive_type_meta(code).get("drive_name") or code),
             **summary[code],
         }
-        for code in DL302_SUPPORTED_DRIVE_TYPES
+        for code in DL302_OVERVIEW_DRIVE_TYPES
     ]
 
 

@@ -1108,6 +1108,18 @@ def rollback_organize_batch(
 
     if storage_kind == "cloud" and resolved_acc_id and touched_paths:
         organize_records.invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_paths)
+        acc_obj = db.get(DriveAccount, int(resolved_acc_id))
+        if acc_obj is not None:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            parent_dirs = [os.path.dirname(p) or "/" for p in touched_paths if p]
+            notify_mutation(
+                acc_obj,
+                parent_dirs or ["/"],
+                write_through_done=False,
+                invalidate_adapter_cache=True,
+                source="manual_organize:rollback",
+            )
 
     operation_logs.write_operation_log(
         db,

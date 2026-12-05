@@ -1190,7 +1190,7 @@ ports:
             </button>
           </h2>
           <p class="mb-3 text-sm text-[hsl(var(--muted-foreground))]">
-            编辑网盘账号时有三个容易混淆的路径配置，它们用途不同，<strong>互不替代</strong>：
+            网盘账号弹窗里的所有目录项<strong>全部填写云盘内路径（不是 NAS 本地 `/strm` 目录）</strong>。日常只需填写上方「默认转存目录」与「默认媒体库根目录」，下方三个高级扫盘与 STRM 路径留空即自动按动静分离推导；多根目录或特殊隔离时再展开自定义：
           </p>
           <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
             <table class="w-full min-w-[640px] text-sm">

@@ -7,7 +7,8 @@ import { TASK_READ } from '@/constants/permissions'
 import { hasPermission } from '@/lib/permission'
 
 const STORAGE_KEY = 'cloudautostrm_agent_mascot_pos_v1'
-const MASCOT_SIZE = 54
+const MASCOT_WIDTH = 86
+const MASCOT_HEIGHT = 44
 const EDGE_PADDING = 12
 const DRAG_THRESHOLD_PX = 6
 
@@ -37,8 +38,8 @@ let startY = 0
 let movedEnough = false
 
 function clampPos(x: number, y: number): { x: number; y: number } {
-  const maxX = Math.max(EDGE_PADDING, window.innerWidth - MASCOT_SIZE - EDGE_PADDING)
-  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - MASCOT_SIZE - EDGE_PADDING)
+  const maxX = Math.max(EDGE_PADDING, window.innerWidth - MASCOT_WIDTH - EDGE_PADDING)
+  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - MASCOT_HEIGHT - EDGE_PADDING)
   return {
     x: Math.min(maxX, Math.max(EDGE_PADDING, Math.round(x))),
     y: Math.min(maxY, Math.max(EDGE_PADDING + 56, Math.round(y))),
@@ -49,7 +50,7 @@ function defaultPos(): { x: number; y: number } {
   // 默认位于右侧中下方，巧妙避开首页右下角「自定义首页」按钮
   const isMobile = window.innerWidth < 768
   const bottomOffset = isMobile ? 148 : 96
-  return clampPos(window.innerWidth - MASCOT_SIZE - 20, window.innerHeight - MASCOT_SIZE - bottomOffset)
+  return clampPos(window.innerWidth - MASCOT_WIDTH - 20, window.innerHeight - MASCOT_HEIGHT - bottomOffset)
 }
 
 function loadSavedPos() {
@@ -170,50 +171,68 @@ onBeforeUnmount(() => {
       <!-- 悬浮气泡提示 -->
       <div
         v-if="hovered && !dragging"
-        class="pointer-events-none absolute right-[calc(100%+10px)] top-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.96)] px-3 py-1 text-[11.5px] font-medium text-[hsl(var(--foreground))] shadow-lg backdrop-blur"
+        class="pointer-events-none absolute right-[calc(100%+10px)] top-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.94)] px-3 py-1 text-[11.5px] font-medium text-[hsl(var(--foreground))] shadow-[0_8px_20px_-6px_rgba(24,24,27,0.14)] backdrop-blur-xl"
       >
         {{ drawerOpen ? '收起 AI 助手' : 'AI 智能体 · 拖动可换位' }}
       </div>
 
-      <!-- 卡通悬浮机器人本体 -->
+      <!-- 方案 B：极简液态玻璃胶囊（线框小机器人 + AI 字标 + 翡翠呼吸点，100% 识别且融入暖石白/黑曜石主题） -->
       <div
-        class="mascot-body relative flex h-[54px] w-[54px] items-center justify-center rounded-full border-2 shadow-[0_12px_28px_-6px_rgba(245,158,11,0.45)] transition-transform duration-200"
+        class="mascot-body relative flex h-11 items-center gap-2 rounded-full border px-3.5 backdrop-blur-xl transition-all duration-200"
         :class="[
           drawerOpen
-            ? 'border-amber-400 bg-gradient-to-br from-amber-500 via-orange-500 to-rose-500 scale-105'
-            : 'border-amber-300/80 bg-gradient-to-br from-[#1f2433] via-[#262d42] to-[#1a1f2e] hover:scale-105',
-          dragging ? 'scale-110 !animate-none' : 'mascot-float',
+            ? 'border-[hsl(var(--primary)/0.5)] bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-[0_12px_28px_-8px_hsl(var(--primary)/0.45)] scale-105'
+            : 'border-[hsl(var(--border)/0.95)] bg-white/92 text-[#232226] shadow-[0_10px_26px_-8px_rgba(24,24,27,0.16),0_2px_6px_rgba(24,24,27,0.05),inset_0_1px_0_rgba(255,255,255,0.95)] hover:scale-[1.06] hover:border-[hsl(var(--primary)/0.45)] hover:shadow-[0_14px_30px_-8px_hsl(var(--primary)/0.22),0_3px_8px_rgba(24,24,27,0.08)] dark:border-amber-200/25 dark:bg-[#19181c]/92 dark:text-[#f4f1ea] dark:shadow-[0_12px_28px_-6px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:border-amber-300/50',
+          dragging ? 'scale-105 !animate-none' : 'mascot-float',
         ]"
       >
-        <!-- 精致矢量小机器人 SVG -->
-        <svg viewBox="0 0 64 64" class="pointer-events-none h-10 w-10 drop-shadow-sm" fill="none">
-          <!-- 天线 -->
-          <line x1="32" y1="7" x2="32" y2="15" stroke="#FBBF24" stroke-width="3" stroke-linecap="round" />
-          <circle cx="32" cy="6" r="3.5" fill="#FDE047" class="mascot-antenna-pulse" />
-          <!-- 头部外壳 -->
-          <rect x="13" y="15" width="38" height="28" rx="13" fill="#F8FAFC" stroke="#F59E0B" stroke-width="2.2" />
-          <!-- 双耳 -->
-          <rect x="8.5" y="24" width="4.5" height="10" rx="2.25" fill="#F59E0B" />
-          <rect x="51" y="24" width="4.5" height="10" rx="2.25" fill="#F59E0B" />
-          <!-- 电子面罩 -->
-          <rect x="18" y="20" width="28" height="16" rx="7.5" fill="#0F172A" />
-          <!-- 灵动双眼 -->
-          <circle cx="26" cy="28" r="3" fill="#38BDF8" />
-          <circle cx="38" cy="28" r="3" fill="#38BDF8" />
-          <circle cx="27" cy="27" r="1" fill="#E0F2FE" />
-          <circle cx="39" cy="27" r="1" fill="#E0F2FE" />
-          <!-- 微笑弧线 -->
-          <path d="M27.5 33.5C29 35.2 35 35.2 36.5 33.5" stroke="#FBBF24" stroke-width="2" stroke-linecap="round" />
-          <!-- 圆润身体与光环 -->
-          <path d="M20 45C20 42.5 24 41.5 32 41.5C40 41.5 44 42.5 44 45L42 54C41.5 56.5 39 58 32 58C25 58 22.5 56.5 22 54L20 45Z" fill="#E2E8F0" stroke="#F59E0B" stroke-width="2" />
-          <circle cx="32" cy="49.5" r="2.8" fill="#F59E0B" />
+        <!-- 极简线框小机器人 SVG（香槟金天线/微笑 + 轻眨眼） -->
+        <svg viewBox="0 0 24 24" class="pointer-events-none h-5 w-5 shrink-0" fill="none">
+          <line
+            x1="12"
+            y1="3"
+            x2="12"
+            y2="6.2"
+            :stroke="drawerOpen ? 'currentColor' : 'var(--agent-accent, #b9832f)'"
+            stroke-width="1.8"
+            stroke-linecap="round"
+          />
+          <circle
+            cx="12"
+            cy="2.6"
+            r="1.2"
+            :fill="drawerOpen ? 'currentColor' : 'var(--agent-accent-bright, #c8943e)'"
+          />
+          <path
+            d="M2.2 11.5v2.5M21.8 11.5v2.5"
+            :stroke="drawerOpen ? 'currentColor' : 'var(--agent-accent, #b9832f)'"
+            stroke-width="1.8"
+            stroke-linecap="round"
+          />
+          <rect
+            x="4"
+            y="6.5"
+            width="16"
+            height="12.5"
+            rx="4.5"
+            stroke="currentColor"
+            stroke-width="1.75"
+            :fill="drawerOpen ? 'none' : 'var(--agent-head-fill, #ffffff)'"
+          />
+          <circle cx="9.2" cy="12.4" r="1.35" fill="currentColor" class="mascot-eye-blink" />
+          <circle cx="14.8" cy="12.4" r="1.35" fill="currentColor" class="mascot-eye-blink" />
+          <path
+            d="M9.6 15.6c.8.8 4 .8 4.8 0"
+            :stroke="drawerOpen ? 'currentColor' : 'var(--agent-accent, #b9832f)'"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
         </svg>
 
-        <!-- 在线呼吸绿点 -->
-        <span class="pointer-events-none absolute -top-0.5 -right-0.5 flex h-3.5 w-3.5">
-          <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-          <span class="relative inline-flex h-3.5 w-3.5 rounded-full border-2 border-[#1f2433] bg-emerald-400" />
-        </span>
+        <span class="pointer-events-none text-xs font-semibold tracking-wide">AI</span>
+        <span
+          class="pointer-events-none h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)] dark:bg-emerald-400"
+        />
       </div>
     </div>
   </Teleport>
@@ -225,11 +244,38 @@ onBeforeUnmount(() => {
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-4px);
+    transform: translateY(-2.5px);
+  }
+}
+
+@keyframes mascotBlink {
+  0%, 92%, 100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.15);
   }
 }
 
 .mascot-float {
-  animation: mascotFloat 3.4s ease-in-out infinite;
+  animation: mascotFloat 4.2s ease-in-out infinite;
+}
+
+.mascot-eye-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mascotBlink 4.6s ease-in-out infinite;
+}
+
+.mascot-body {
+  --agent-accent: #b9832f;
+  --agent-accent-bright: #c8943e;
+  --agent-head-fill: #ffffff;
+}
+
+:global(.dark) .mascot-body {
+  --agent-accent: #e5b869;
+  --agent-accent-bright: #f5d89e;
+  --agent-head-fill: rgba(255, 255, 255, 0.04);
 }
 </style>

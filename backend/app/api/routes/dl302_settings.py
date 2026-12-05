@@ -46,13 +46,15 @@ from app.services.dl302_cas import (
     submit_dl302_cas_task_delta,
 )
 from app.services.dl302_strm import (
-    audit_strm_prefixes,
+    PreviewBusyError,
+    audit_strm_prefixes_cached,
     cleanup_dl302_strm_outputs,
     ensure_strm_prefix_url,
     get_active_strm_sync_job,
     get_dl302_strm_summary,
     get_strm_sync_job,
     get_strm_sync_states,
+    invalidate_strm_prefix_audit_cache,
     pause_strm_sync_job,
     preview_strm_directory,
     preview_strm_file,
@@ -294,9 +296,9 @@ class DL302StrmSyncIn(BaseModel):
 
 
 @router.get("/strm/prefix-audit", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl302_strm_prefix_audit(db: Session = Depends(get_db)):
-    """F-057: 审计磁盘上现有 .strm 文件的播放地址前缀分布。"""
-    return audit_strm_prefixes(db)
+def get_dl302_strm_prefix_audit(refresh: bool = Query(default=False)):
+    """F-057 / P0-2: 审计磁盘上现有 .strm 文件的播放地址前缀分布（抽样 + TTL 缓存 + Single-Flight，磁盘遍历期间不占 DB 连接）。"""
+    return audit_strm_prefixes_cached(force=refresh)
 
 
 @router.get("/strm/preview", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -306,14 +308,13 @@ def get_dl302_strm_preview(
     view: str = Query(default="disk", pattern="^(disk|planned)$"),
     q: str = Query(default="", max_length=256),
     limit: int = Query(default=100, ge=10, le=500),
-    db: Session = Depends(get_db),
 ):
-    """只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。"""
-    from app.core.errors import bad_request
+    """P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。"""
+    from app.core.errors import ApiError, bad_request
 
     try:
         return preview_strm_directory(
-            db,
+            None,
             request=request,
             dir_path=dir_path,
             view=view,
@@ -322,6 +323,8 @@ def get_dl302_strm_preview(
         )
     except ValueError as exc:
         raise bad_request("STRM_ROOT_OUT_OF_BOUNDS", str(exc)) from exc
+    except PreviewBusyError as exc:
+        raise ApiError(code="STRM_PREVIEW_BUSY", message=str(exc), http_status=429) from exc
 
 
 @router.get("/strm/file-preview", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -363,6 +366,9 @@ def post_dl302_strm_rewrite_prefix(
         )
     except ValueError as exc:
         raise bad_request("STRM_PREFIX_INVALID", str(exc)) from exc
+
+    if not payload.dry_run:
+        invalidate_strm_prefix_audit_cache()
 
     audit.write_audit_log(
         db,

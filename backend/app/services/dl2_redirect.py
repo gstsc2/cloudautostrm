@@ -1914,6 +1914,54 @@ def _resolve_drive_link(
         cas_err = next((e for e in upstream_errors if e.startswith("cas_required:")), None)
         raise Dl2UpstreamError(cas_err or upstream_errors[-1])
     if not_found_errors:
+        # 第十二区 #5：外部云盘 App 改名/移动/重建导致的缓存 fid 失效自愈（受 3s 防死循环护栏保护）
+        if _retry_after_evict and cand_list and account_id > 0:
+            primary_cand = str(cand_list[0] or "").strip()
+            parent_dir = primary_cand.rsplit("/", 1)[0] or "/"
+            try:
+                from app.services.cache_freshness_coordinator import report_cache_miss_and_heal
+                from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+
+                def _heal_parent_once() -> Any:
+                    dl2_adapter_cache.pop(account_id)
+                    return refresh_drive_account_lsdir_paths(
+                        account_id,
+                        savepath=parent_dir,
+                        relative_dir_paths=None,
+                        source="dl2_redirect.self_heal",
+                        recursive_savepath=False,
+                        allow_static_path_rescan=True,
+                        include_static_base=False,
+                        wait_if_busy=False,
+                        max_wait_seconds=5.0,
+                        trigger_strm=False,
+                    )
+
+                heal_res = report_cache_miss_and_heal(
+                    db,
+                    account,
+                    parent_dir,
+                    refresh_fn=_heal_parent_once,
+                )
+                if heal_res.get("healed"):
+                    new_fid, new_is_dir, new_size = _lookup_cached_meta(db, account_id, cand_list)
+                    if new_fid and not new_is_dir and new_fid != cached_fid:
+                        return _resolve_drive_link(
+                            db,
+                            account,
+                            drive_key,
+                            clean_path,
+                            user_agent=user_agent,
+                            cached_fid=new_fid,
+                            cached_size=new_size or cached_size,
+                            candidates=cand_list,
+                            _retry_after_evict=False,
+                            quality=quality,
+                            quark_download_api=quark_download_api,
+                            quark_allow_raw_fallback=quark_allow_raw_fallback,
+                        )
+            except Exception as heal_exc:
+                logger.debug("dl2/%s 缓存自愈跳过 path=%s err=%s", drive_key, clean_path, heal_exc)
         raise Dl2PathNotFoundError(not_found_errors[-1])
     raise Dl2PathNotFoundError(f"网盘中未找到路径：/{clean_path}")
 

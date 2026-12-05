@@ -378,6 +378,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "当前仅支持预览 .strm、.nfo、.json、.txt 及常见字幕文件。",
         retryable=False,
     ),
+    "STRM_PREVIEW_BUSY": _entry(
+        "STRM 全量预览正在计算中，请稍后再试",
+        "大库全量预览/搜索同一时刻仅允许 1 个任务执行；可先返回默认磁盘视图逐层浏览。",
+        retryable=True,
+    ),
     "DL2_TOKEN_INVALID": _entry(
         "播放直链鉴权 Token 无效或缺失",
         "请在播放链接中携带正确的 ?token= 参数，或在「302 设置与加速」中核对访问 Token。",

@@ -196,6 +196,7 @@ export interface StrmPrefixAuditResult {
   entries: StrmPrefixAuditEntry[]
   configured_prefix: string
   mismatch: boolean
+  truncated?: boolean
 }
 
 export interface StrmRewriteResult {
@@ -214,8 +215,10 @@ export interface StrmRewriteResult {
   message: string
 }
 
-export async function fetchStrmPrefixAudit() {
-  const { data } = await http.get<StrmPrefixAuditResult>('/dl302/strm/prefix-audit')
+export async function fetchStrmPrefixAudit(force = false) {
+  const { data } = await http.get<StrmPrefixAuditResult>('/dl302/strm/prefix-audit', {
+    params: force ? { refresh: 1 } : undefined,
+  })
   return data
 }
 

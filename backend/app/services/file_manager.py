@@ -493,8 +493,11 @@ def browse_storage_dir(
     source_key: str,
     path: str = "",
     refresh: bool = False,
+    intent: str = "browse",
 ) -> dict[str, Any]:
-    """统一浏览本地或云盘目录（云盘默认读本地 lsdir_cache 零风控；refresh=True 时单层刷新覆盖缓存）。"""
+    """统一浏览本地或云盘目录（接入 cache_freshness_coordinator：dir_picker 45s 自动单层快刷，browse 超软 TTL 单飞后台静默刷新）。"""
+    from app.services.cache_freshness_coordinator import ensure_fresh
+
     src = _resolve_source(db, source_key)
     if src["storage_kind"] == "local":
         return _browse_local_dir(src["root_path"], path or src["root_path"])
@@ -505,28 +508,59 @@ def browse_storage_dir(
     norm = _norm_cloud_path(path or "/")
     zone, soft_ttl = classify_cache_zone(db, acc, norm)
     active_writes = find_overlapping_active_writes(normalize_account_key(str(acc.name or "")), norm)
-    if not refresh:
-        cached_items, cached_ts = _cache_rows_for_dir(db, int(acc.id), norm)
-        if cached_items:
-            age_sec = _compute_cache_age_seconds(cached_ts)
-            is_stale = age_sec is not None and age_sec >= soft_ttl
-            return {
-                "storage_kind": "cloud",
-                "account_id": int(acc.id),
-                "account_name": str(acc.name),
-                "drive_type": str(acc.drive_type),
-                "path": norm,
-                "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
-                "from_cache": True,
-                "data_source": "cache",
-                "cached_at": _to_utc_iso(cached_ts),
-                "cache_age_seconds": age_sec,
-                "cache_zone": zone,
-                "cache_soft_ttl_seconds": soft_ttl,
-                "cache_stale": is_stale,
-                "active_writes": active_writes,
-                "items": cached_items,
-            }
+    cached_items, cached_ts = _cache_rows_for_dir(db, int(acc.id), norm)
+    age_sec = _compute_cache_age_seconds(cached_ts)
+    is_stale = age_sec is not None and age_sec >= soft_ttl
+
+    acc_id = int(acc.id)
+
+    def _bg_single_layer_refresh() -> Any:
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as bg_db:
+            bg_acc = bg_db.get(DriveAccount, acc_id)
+            if bg_acc is None:
+                return None
+            out = _refresh_single_cloud_dir(bg_db, bg_acc, norm)
+            bg_db.commit()
+            return out
+
+    eff_intent = str(intent or "browse").strip().lower()
+    use_sync_fn = bool(refresh or not cached_items or eff_intent in {"dir_picker", "pre_write"})
+    decision = ensure_fresh(
+        db,
+        acc,
+        norm,
+        intent=eff_intent,
+        force=bool(refresh),
+        cache_age_seconds=float(age_sec) if age_sec is not None else None,
+        soft_ttl_seconds=float(soft_ttl),
+        cache_empty=not bool(cached_items),
+        refresh_fn=(lambda: _refresh_single_cloud_dir(db, acc, norm)) if use_sync_fn else _bg_single_layer_refresh,
+    )
+    if decision.refreshed and isinstance(decision.result, dict):
+        result_out = dict(decision.result)
+        result_out["freshness_action"] = decision.action
+        return result_out
+    if cached_items:
+        return {
+            "storage_kind": "cloud",
+            "account_id": acc_id,
+            "account_name": str(acc.name),
+            "drive_type": str(acc.drive_type),
+            "path": norm,
+            "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
+            "from_cache": True,
+            "data_source": "cache",
+            "cached_at": _to_utc_iso(cached_ts),
+            "cache_age_seconds": age_sec,
+            "cache_zone": zone,
+            "cache_soft_ttl_seconds": soft_ttl,
+            "cache_stale": is_stale,
+            "active_writes": active_writes,
+            "freshness_action": decision.action,
+            "items": cached_items,
+        }
     return _refresh_single_cloud_dir(db, acc, norm)
 
 
@@ -813,6 +847,15 @@ def mkdir_in_storage(db: Session, *, source_key: str, parent_path: str, name: st
             dir_fid=str(dir_fid),
         )
         db.flush()
+    from app.services.cache_freshness_coordinator import notify_mutation
+
+    notify_mutation(
+        acc,
+        [norm_parent, new_path],
+        write_through_done=True,
+        invalidate_adapter_cache=True,
+        source="file_manager:mkdir",
+    )
     return {"ok": True, "path": new_path, "fid": str(dir_fid)}
 
 
@@ -871,6 +914,9 @@ def rename_in_storage(
         if not eff_fid:
             invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
             db.commit()
+            from app.services.cache_freshness_coordinator import report_cache_miss_and_heal
+
+            report_cache_miss_and_heal(db, acc, parent)
             raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "云端文件已不存在，已自动清理过期缓存")
         adapter.rename(eff_fid, clean_name)
         _write_through_rename_cache(
@@ -891,6 +937,15 @@ def rename_in_storage(
         if not defer_media_sync:
             sync_after_storage_mutation(db, **pending_sync)
         db.flush()
+    from app.services.cache_freshness_coordinator import notify_mutation
+
+    notify_mutation(
+        acc,
+        [parent, norm, new_path],
+        write_through_done=True,
+        invalidate_adapter_cache=True,
+        source="file_manager:rename",
+    )
     out: dict[str, Any] = {"ok": True, "path": new_path}
     if defer_media_sync:
         out["_media_sync_payload"] = pending_sync
@@ -1079,6 +1134,19 @@ def execute_storage_delete(
                     errors.append(f"删除云盘项失败：{exc}")
                 if trashed_now > 0:
                     cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
+                if paths:
+                    from app.services.cache_freshness_coordinator import notify_mutation
+
+                    parent_dirs = [p.rsplit("/", 1)[0] or "/" for p in paths]
+                    acc_row = db.get(DriveAccount, acc_id)
+                    if acc_row is not None:
+                        notify_mutation(
+                            acc_row,
+                            parent_dirs,
+                            write_through_done=bool(trashed_now > 0 and not errors),
+                            invalidate_adapter_cache=True,
+                            source=f"file_manager:delete_{mode}",
+                        )
     elif src["storage_kind"] == "cloud" and src.get("account_id"):
         # record_only 在文件管理里等价于仅清过期缓存
         paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]

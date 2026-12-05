@@ -38,18 +38,16 @@ async function sleep(ms: number) {
   await new Promise((r) => setTimeout(r, ms))
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries: number) {
-  let lastErr: unknown
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await fn()
-    } catch (e) {
-      lastErr = e
-      if (i === retries) break
-      await sleep(200 * Math.pow(2, i))
-    }
-  }
-  throw lastErr
+const MAX_NETWORK_RETRIES = 2
+
+// 超时与主动取消绝不自动重发：超时说明后端仍在执行，重试只会叠加负载引发连接池雪崩。
+function isRequestCanceled(error: AxiosError): boolean {
+  return axios.isCancel(error) || error.code === 'ERR_CANCELED' || error.name === 'CanceledError'
+}
+
+function isRequestTimeout(error: AxiosError): boolean {
+  if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') return true
+  return /timeout/i.test(String(error.message || ''))
 }
 
 let refreshPromise: Promise<string> | null = null
@@ -88,7 +86,9 @@ export function createHttpClient(): AxiosInstance {
       const status = error.response?.status
       const data = error.response?.data
 
-      const originalConfig = error.config as (AxiosRequestConfig & { _retry?: boolean }) | undefined
+      const originalConfig = error.config as
+        | (AxiosRequestConfig & { _retry?: boolean; _retryCount?: number })
+        | undefined
       const silentToast = Boolean(originalConfig?.headers && (originalConfig.headers as any)['X-Silent-Toast'])
 
       if (
@@ -193,8 +193,20 @@ export function createHttpClient(): AxiosInstance {
       }
 
       if (!error.response) {
-        if (originalConfig && shouldRetry(originalConfig)) {
-          return withRetry(() => instance.request(originalConfig), 2)
+        if (isRequestCanceled(error)) {
+          return Promise.reject(error)
+        }
+        if (isRequestTimeout(error)) {
+          if (!silentToast) {
+            toast.error('请求超时，请稍后重试', { diagnostic: diagText })
+          }
+          return Promise.reject(error)
+        }
+        const retried = Number(originalConfig?._retryCount ?? 0)
+        if (originalConfig && shouldRetry(originalConfig) && retried < MAX_NETWORK_RETRIES) {
+          originalConfig._retryCount = retried + 1
+          await sleep(200 * Math.pow(2, retried))
+          return instance.request(originalConfig)
         }
         if (!silentToast) toast.error('网络异常', { diagnostic: diagText })
         return Promise.reject(error)

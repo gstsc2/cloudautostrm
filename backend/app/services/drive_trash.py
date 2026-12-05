@@ -1120,6 +1120,16 @@ def restore_drive_trash(
             },
             entries=[("INFO" if ok else "ERROR", "soft_delete_restore", msg)],
         )
+        if restored_count > 0:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            notify_mutation(
+                account,
+                ["/"],
+                write_through_done=False,
+                invalidate_adapter_cache=True,
+                source="drive_trash:restore_soft_delete",
+            )
         return {
             "ok": ok,
             "source": "soft_delete",
@@ -1310,6 +1320,16 @@ def restore_drive_trash(
             "restored_count": restored_count,
         },
     )
+    if restored_count > 0:
+        from app.services.cache_freshness_coordinator import notify_mutation
+
+        notify_mutation(
+            account,
+            ["/"],
+            write_through_done=False,
+            invalidate_adapter_cache=True,
+            source="drive_trash:restore_native",
+        )
     return {
         "ok": ok,
         "source": "native",

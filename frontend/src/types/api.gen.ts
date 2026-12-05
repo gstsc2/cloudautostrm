@@ -1553,7 +1553,7 @@ export interface paths {
         };
         /**
          * Get Dl302 Strm Prefix Audit
-         * @description F-057: 审计磁盘上现有 .strm 文件的播放地址前缀分布。
+         * @description F-057 / P0-2: 审计磁盘上现有 .strm 文件的播放地址前缀分布（抽样 + TTL 缓存 + Single-Flight，磁盘遍历期间不占 DB 连接）。
          */
         get: operations["get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get"];
         put?: never;
@@ -1573,7 +1573,7 @@ export interface paths {
         };
         /**
          * Get Dl302 Strm Preview
-         * @description 只读预览 STRM 目录树（磁盘实有 / 缓存预期 Dry-Run 双视图）与各网盘账号目录缓存刷新诊断。
+         * @description P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。
          */
         get: operations["get_dl302_strm_preview_api_dl302_strm_preview_get"];
         put?: never;
@@ -2242,9 +2242,29 @@ export interface paths {
         put?: never;
         /**
          * Post Batch Lsdir Cache Refresh
-         * @description R2-130: 定向刷新指定路径（触发差集回收），支持指定 paths / account_id 或按已配置根目录刷新。
+         * @description R2-130 & PB 级防超时：定向刷新指定路径。默认转后台异步作业立即返回 job_id，传 async=false 才同步执行。
          */
         post: operations["post_batch_lsdir_cache_refresh_api_drive_accounts_lsdir_cache_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/lsdir-cache/refresh/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Batch Lsdir Cache Refresh Job Status
+         * @description 查询后台批量目录缓存刷新作业进度。
+         */
+        get: operations["get_batch_lsdir_cache_refresh_job_status_api_drive_accounts_lsdir_cache_refresh_jobs__job_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -20299,7 +20319,9 @@ export interface operations {
     };
     get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get: {
         parameters: {
-            query?: never;
+            query?: {
+                refresh?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -20313,6 +20335,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -21555,6 +21586,37 @@ export interface operations {
                 };
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_lsdir_cache_refresh_job_status_api_drive_accounts_lsdir_cache_refresh_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -26077,6 +26139,7 @@ export interface operations {
     api_browse_storage_dir_api_organize_hub_files_browse_get: {
         parameters: {
             query: {
+                intent?: string;
                 path?: string;
                 refresh?: boolean;
                 source_key: string;
