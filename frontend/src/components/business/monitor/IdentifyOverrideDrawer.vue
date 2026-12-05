@@ -12,7 +12,6 @@ import {
 } from '@/api/monitorOrganize'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Sheet } from '@/components/ui/sheet'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type {
@@ -285,21 +284,35 @@ function goAiSettings() {
 </script>
 
 <template>
-  <Sheet :open="open" :on-close="() => emit('close')" side="right" width-class="w-full max-w-[520px]">
-    <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
-      <div class="min-w-0">
-        <div class="flex items-center gap-1.5 text-sm font-semibold text-[hsl(var(--foreground))]">
-          <Sparkles class="h-4 w-4 text-amber-500" />
-          人工识别纠正
-        </div>
-        <p v-if="item" class="mt-1 truncate font-mono text-xs text-[hsl(var(--muted-foreground))]" :title="item.origin_name">
-          {{ item.origin_name }}
-        </p>
-      </div>
-      <button type="button" class="icon-action shrink-0" aria-label="关闭纠正抽屉" @click="emit('close')">
-        <X class="h-4 w-4" />
-      </button>
-    </header>
+  <Teleport to="body">
+    <Transition name="fade">
+      <div
+        v-if="open"
+        class="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        @click.self="emit('close')"
+      >
+        <div class="modal-surface flex max-h-[91dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+          <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.7)] px-5 py-4 sm:px-6">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                  <Sparkles class="h-4 w-4" />
+                </span>
+                人工识别纠正
+              </div>
+              <p v-if="item" class="mt-1 truncate font-mono text-xs text-[hsl(var(--muted-foreground))]" :title="item.origin_name">
+                {{ item.origin_name }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]"
+              aria-label="关闭纠正弹窗"
+              @click="emit('close')"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </header>
 
     <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
       <div
@@ -516,13 +529,16 @@ function goAiSettings() {
       </div>
     </div>
 
-    <footer class="flex items-center justify-end gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
-      <Button size="sm" variant="outline" :disabled="saving" @click="emit('close')">取消</Button>
-      <Button size="sm" :disabled="saving" @click="handleSave">
-        <Loader2 v-if="saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-        <Check v-else class="mr-1.5 h-3.5 w-3.5" />
-        确认保存
-      </Button>
-    </footer>
-  </Sheet>
+          <footer class="flex items-center justify-end gap-2 border-t border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-5 py-3.5 sm:px-6">
+            <Button size="sm" variant="outline" :disabled="saving" @click="emit('close')">取消</Button>
+            <Button size="sm" :disabled="saving" @click="handleSave">
+              <Loader2 v-if="saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              <Check v-else class="mr-1.5 h-3.5 w-3.5" />
+              确认保存
+            </Button>
+          </footer>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
 </template>

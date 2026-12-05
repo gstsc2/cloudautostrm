@@ -912,16 +912,19 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
     </template>
 
     <!-- Channel Config Modal（企业微信应用为收发合一统一面板，其它渠道通用字段渲染） -->
-    <Transition name="fade">
-      <div
-        v-if="editingChannelDef"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        @click.self="closeChannelEditor"
-      >
+    <Teleport to="body">
+      <Transition name="fade">
         <div
-          class="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl"
-          :class="editingChannelDef.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
+          v-if="editingChannelDef"
+          role="dialog"
+          aria-modal="true"
+          class="fixed inset-0 z-[88] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          @click.self="closeChannelEditor"
         >
+          <div
+            class="modal-surface flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
+            :class="editingChannelDef.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
+          >
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2.5">
@@ -1277,7 +1280,8 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
           </div>
         </div>
       </div>
-    </Transition>
+      </Transition>
+    </Teleport>
 
     <template v-if="props.mode !== 'channels' && activeSubTab === 'templates'">
     <!-- F-042 通知事件矩阵、模板与静默聚合 -->

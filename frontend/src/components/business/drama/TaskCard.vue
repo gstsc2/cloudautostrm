@@ -493,10 +493,10 @@ async function handleAutoSearchNow() {
     <Teleport to="body">
       <div
         v-if="transferPlanResult"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="transferPlanResult = null"
       >
-        <div class="w-full max-w-xl rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-2xl space-y-3 text-xs">
+        <div class="modal-surface w-full max-w-xl rounded-[24px] p-5 space-y-3 text-xs sm:rounded-[28px]">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">

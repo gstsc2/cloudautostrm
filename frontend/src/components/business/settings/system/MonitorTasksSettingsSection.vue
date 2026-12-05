@@ -305,10 +305,10 @@ function setCurrentAsMonitorDir(dirPath?: string) {
     <Teleport to="body">
       <div
         v-if="browserOpen"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-xs sm:p-6"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="browserOpen = false"
       >
-        <div class="flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+        <div class="modal-surface flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3.5">
             <div class="flex min-w-0 items-center gap-2">
               <FolderOpen class="h-4.5 w-4.5 shrink-0 text-[hsl(var(--primary))]" />

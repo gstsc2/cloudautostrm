@@ -357,9 +357,9 @@ async function handleInstallAICode() {
 
   <!-- 安装前 AST 权限审计弹窗 -->
   <Teleport to="body">
-    <div v-if="previewOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/55" @click="previewOpen = false" />
-      <div class="relative z-10 flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl">
+    <div v-if="previewOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="previewOpen = false" />
+      <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <ShieldCheck class="h-4 w-4 text-emerald-500" />
@@ -419,9 +419,9 @@ async function handleInstallAICode() {
 
   <!-- GitHub 插件源管理弹窗 -->
   <Teleport to="body">
-    <div v-if="sourcesModalOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/55" @click="emit('update:sourcesModalOpen', false)" />
-      <div class="relative z-10 flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl">
+    <div v-if="sourcesModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('update:sourcesModalOpen', false)" />
+      <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div>
             <h3 class="text-sm font-semibold">自定义 GitHub 插件市场源</h3>
@@ -473,9 +473,9 @@ async function handleInstallAICode() {
 
   <!-- AI 一句话生成插件弹窗 -->
   <Teleport to="body">
-    <div v-if="aiModalOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/55" @click="emit('update:aiModalOpen', false)" />
-      <div class="relative z-10 flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl">
+    <div v-if="aiModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('update:aiModalOpen', false)" />
+      <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <Sparkles class="h-4 w-4 text-amber-500" />

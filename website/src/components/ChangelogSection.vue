@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.45.4',
+    tag: '全站弹窗与抽屉统一升级「居中毛玻璃大圆角」设计',
+    title: '底层 .modal-surface 升级 + 全站 9 处业务右侧抽屉统一改为居中宽弹窗 + 修复 5 处漏包 Teleport 并统一 17 处高频独立弹窗（零新迁移）',
+    highlights: [
+      'globals.css 升级 .modal-surface 为 rounded-[24px] sm:rounded-[28px] 明暗双色毛玻璃高光大圆角卡片；AlertDialogContent 与 MonitorModal 统一切换为轻模糊遮罩与大圆角样式',
+      'FileManagerPage（冗余区/整理历史）、CreateTaskSheet、CreateSyncSheet、DriveAccountsSection、PluginsSection、OperationLogsPage、MediaRefreshLogsDrawer、OrganizeRunDrawer、IdentifyOverrideDrawer 等 9 处业务右侧抽屉统一改为居中宽弹窗（业务侧滑抽屉清零）',
+      '修复 5 处漏包 <Teleport to="body"> 导致的顶栏截断，并统一 17 处高频独立弹窗圆角、遮罩模糊与 z-index 层级（保留 AI 悬浮助手、移动端导航与命令面板原交互）',
+    ],
+  },
+  {
     version: 'v2.45.3',
     tag: '后端并发与停机加固 · 清零 core->services 反向依赖 · telegram_bot 拆薄 · 文件管理全宽',
     title: '剩余 6 处云盘写入口接入写协调锁 + 优雅停机与线程池懒重建 + telegram_bot/handlers.py 拆薄（4036→447行）+ 文件管理全宽收敛（零新迁移 · 吞错基线 52/54）',
@@ -661,7 +671,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.45.3）
+                更新记录（最新 v2.45.4）
               </h2>
             </div>
             <button

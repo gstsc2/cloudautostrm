@@ -891,10 +891,10 @@ const totalShows = computed(() => schedules.value.length)
     <Teleport to="body">
       <div
         v-if="activeEntry"
-        class="fixed inset-0 z-[120] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+        class="fixed inset-0 z-[120] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="closeEntry"
       >
-        <div class="w-full max-w-[420px] rounded-[22px] border border-[var(--apple-hairline)] bg-[hsl(var(--card))] p-5 shadow-2xl">
+        <div class="modal-surface w-full max-w-[420px] rounded-[24px] p-5 sm:rounded-[28px]">
           <div class="flex items-start gap-3.5">
             <div class="relative h-[86px] w-[60px] shrink-0 overflow-hidden rounded-[10px] bg-[hsl(var(--muted))] shadow-sm">
               <img

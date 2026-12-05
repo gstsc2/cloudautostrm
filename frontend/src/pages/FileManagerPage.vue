@@ -591,15 +591,26 @@ async function handleEvictGhost(entry: StorageEntryItem) {
   }
 }
 
+function handleModalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (redundantDrawerOpen.value) {
+    closeRedundantDrawer()
+  } else if (historyDrawerOpen.value) {
+    historyDrawerOpen.value = false
+  }
+}
+
 onMounted(() => {
   void loadSources()
   void restoreRunningJobState()
   void loadRedundantSummary()
+  window.addEventListener('keydown', handleModalKeydown)
 })
 
 onUnmounted(() => {
   stopJobPolling()
   stopWriteWatch()
+  window.removeEventListener('keydown', handleModalKeydown)
 })
 </script>
 
@@ -999,70 +1010,93 @@ onUnmounted(() => {
       </PageFrame>
     </div>
 
-    <!-- 整理冗余区侧滑抽屉（收敛原左侧二级栏，兼容 ?tab=redundant） -->
+    <!-- 整理冗余区居中宽弹窗（与「手动整理」同款圆角毛玻璃格局，宽幅完整展示 6 列表格，兼容 ?tab=redundant） -->
     <Teleport to="body">
       <div
         v-if="redundantDrawerOpen"
-        class="fixed inset-0 z-[84] flex justify-end bg-black/50 backdrop-blur-[2px]"
+        role="dialog"
+        aria-modal="true"
+        aria-label="整理冗余区"
+        class="fixed inset-0 z-[84] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="closeRedundantDrawer"
       >
-        <div class="flex h-full w-full max-w-3xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
-            <div class="flex items-center gap-2">
-              <Archive class="h-4 w-4 text-[hsl(var(--primary))]" />
-              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">整理冗余区</h3>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                洗版 / 重复隔离台账
-              </span>
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">
+          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                  <Archive class="h-3.5 w-3.5" />
+                </span>
+                <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">整理冗余区</h3>
+                <span class="rounded-full border border-[hsl(var(--border)/0.55)] bg-[hsl(var(--muted)/0.6)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  洗版 / 重复隔离台账
+                </span>
+              </div>
+              <p class="mt-1 truncate text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
+                集中管理监控整理在洗版替换或重复判定时移入隔离目录（{{ redundantRoot }}）的旧版本文件，支持一键还原或按天数批量清理
+              </p>
             </div>
             <button
               type="button"
-              class="rounded-full p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-              aria-label="关闭"
+              aria-label="关闭弹窗"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
               @click="closeRedundantDrawer"
             >
               <X class="h-4 w-4" />
             </button>
           </div>
 
-          <div class="flex-1 overflow-y-auto px-5 py-4">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 sm:px-5 sm:py-4">
             <RedundantSection />
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-4 py-3 sm:px-5">
+            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">按 Esc 或点击遮罩可关闭</span>
+            <Button variant="outline" size="sm" class="h-8 rounded-full px-4 text-xs" @click="closeRedundantDrawer">
+              关闭
+            </Button>
           </div>
         </div>
       </div>
     </Teleport>
 
-    <!-- 整理历史 / 一键回滚轻量抽屉（云盘 + 本地 + 兼容旧批次） -->
+    <!-- 整理历史 / 一键回滚居中宽弹窗（与「手动整理」同款圆角毛玻璃格局，云盘 + 本地 + 兼容旧批次） -->
     <Teleport to="body">
       <div
         v-if="historyDrawerOpen"
-        class="fixed inset-0 z-[82] flex justify-end bg-black/50 backdrop-blur-[2px]"
+        role="dialog"
+        aria-modal="true"
+        aria-label="整理历史与一键回滚"
+        class="fixed inset-0 z-[82] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="historyDrawerOpen = false"
       >
-        <div class="flex h-full w-full max-w-xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
-            <div class="flex items-center gap-2">
-              <History class="h-4 w-4 text-[hsl(var(--primary))]" />
-              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">整理历史与一键回滚</h3>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                云盘 + 本地
-              </span>
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">
+          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                  <History class="h-3.5 w-3.5" />
+                </span>
+                <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">整理历史与一键回滚</h3>
+                <span class="rounded-full border border-[hsl(var(--border)/0.55)] bg-[hsl(var(--muted)/0.6)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  云盘 + 本地
+                </span>
+              </div>
+              <p class="mt-1 truncate text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
+                查看近期手动整理与批量重整批次明细，误整理时可按批次一键回滚还原至原路径
+              </p>
             </div>
-            <div class="flex items-center gap-1.5">
-              <Button variant="outline" size="sm" class="h-7 px-2 text-xs" :disabled="batchesLoading" @click="loadBatches">
-                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': batchesLoading }" />
-              </Button>
-              <button
-                type="button"
-                class="rounded-full p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                @click="historyDrawerOpen = false"
-              >
-                <X class="h-4 w-4" />
-              </button>
-            </div>
+            <button
+              type="button"
+              aria-label="关闭弹窗"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              @click="historyDrawerOpen = false"
+            >
+              <X class="h-4 w-4" />
+            </button>
           </div>
 
-          <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-3 sm:px-5 sm:py-4">
             <div v-if="batchesLoading" class="flex items-center justify-center py-12 text-xs text-[hsl(var(--muted-foreground))]">
               <Loader2 class="mr-2 h-4 w-4 animate-spin" />
               加载最近整理批次...
@@ -1122,6 +1156,16 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-4 py-3 sm:px-5">
+            <Button variant="outline" size="sm" class="h-8 rounded-full px-4 text-xs" @click="historyDrawerOpen = false">
+              关闭
+            </Button>
+            <Button variant="outline" size="sm" class="h-8 rounded-full px-3.5 text-xs" :disabled="batchesLoading" @click="loadBatches">
+              <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': batchesLoading }" />
+              刷新批次
+            </Button>
           </div>
         </div>
       </div>

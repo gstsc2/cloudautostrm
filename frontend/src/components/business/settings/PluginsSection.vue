@@ -484,24 +484,29 @@ async function openPluginLogs(plugin: PluginItem) {
     </template>
     </SettingsSubRail>
 
-    <!-- Config Sheet (right-side drawer) -->
+    <!-- Config Modal (unified with ManualOrganize glass modal) -->
     <Teleport to="body">
-      <Transition name="config-sheet">
-        <div v-if="sheetOpen" class="fixed inset-0 z-50 flex justify-end">
-          <div class="absolute inset-0 bg-black/50" @click="closeSheet" />
-          <div class="relative z-10 flex h-full w-full max-w-md flex-col bg-[hsl(var(--card))] shadow-xl overflow-y-auto">
+      <Transition name="fade">
+        <div v-if="sheetOpen" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+          <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="closeSheet" />
+          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
             <!-- Header -->
-            <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
-              <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
+            <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
+              <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
                 配置 · {{ currentPlugin?.plugin_key }}
               </h3>
-              <button class="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]" @click="closeSheet">
-                <X class="h-5 w-5" />
+              <button
+                type="button"
+                aria-label="关闭"
+                class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+                @click="closeSheet"
+              >
+                <X class="h-4 w-4" />
               </button>
             </div>
 
             <!-- Body -->
-            <div class="flex-1 space-y-5 p-5">
+            <div class="flex-1 space-y-5 overflow-y-auto overscroll-contain p-5">
               <!-- Control section -->
               <div class="rounded-lg border border-[hsl(var(--border))] p-4 space-y-3">
                 <div class="text-sm font-medium text-[hsl(var(--foreground))]">运行控制</div>

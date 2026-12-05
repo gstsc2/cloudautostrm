@@ -441,14 +441,14 @@ onBeforeUnmount(stopRunPolling)
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="fixed inset-0 z-50 flex">
-      <div class="absolute inset-0 bg-black/50" @click="emit('close')" />
+    <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5">
+      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('close')" />
       <aside
-        class="relative ml-auto flex h-full w-full flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl sm:w-[1060px]"
+        class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-6xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
       >
-        <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
+        <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
           <div class="min-w-0">
-            <h3 class="truncate text-base font-semibold text-[hsl(var(--foreground))]">
+            <h3 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
               运行记录与校对看板：{{ taskName }}
             </h3>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
@@ -464,18 +464,23 @@ onBeforeUnmount(stopRunPolling)
               v-if="hasRunning && canRun"
               variant="outline"
               size="sm"
-              class="border-[hsl(var(--destructive))]/50 text-[hsl(var(--destructive))]"
+              class="rounded-full border-[hsl(var(--destructive))]/50 text-[hsl(var(--destructive))]"
               :disabled="stopping"
               @click="handleStopTask"
             >
               <Square class="mr-1 h-3.5 w-3.5" />
               {{ stopping ? '停止中…' : '停止任务' }}
             </Button>
-            <Button variant="outline" size="sm" :disabled="loading" @click="loadRuns(detail?.id ?? null)">
+            <Button variant="outline" size="sm" class="rounded-full" :disabled="loading" @click="loadRuns(detail?.id ?? null)">
               <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
               刷新
             </Button>
-            <button type="button" class="icon-action" aria-label="关闭" @click="emit('close')">
+            <button
+              type="button"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              aria-label="关闭"
+              @click="emit('close')"
+            >
               <X class="h-4 w-4" />
             </button>
           </div>

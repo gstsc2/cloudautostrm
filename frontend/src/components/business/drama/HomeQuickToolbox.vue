@@ -155,10 +155,10 @@ const tiles = [
     <Teleport to="body">
       <div
         v-if="testModalOpen"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="testModalOpen = false"
       >
-        <div class="w-full max-w-lg rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-3 text-xs">
+        <div class="modal-surface w-full max-w-lg rounded-[24px] p-5 space-y-3 text-xs sm:rounded-[28px]">
           <div class="flex items-center justify-between">
             <div>
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">片名试认（即时沙盒）</h3>

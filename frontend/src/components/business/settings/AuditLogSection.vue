@@ -318,53 +318,57 @@ loadData()
     </div>
 
     <!-- Detail dialog -->
-    <Transition
-      enter-active-class="transition-opacity duration-200"
-      enter-from-class="opacity-0"
-      leave-active-class="transition-opacity duration-150"
-      leave-to-class="opacity-0"
-    >
-      <div
-        v-if="detailOpen"
-        class="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
-        @click.self="closeDetail"
+    <Teleport to="body">
+      <Transition
+        enter-active-class="transition-opacity duration-200"
+        enter-from-class="opacity-0"
+        leave-active-class="transition-opacity duration-150"
+        leave-to-class="opacity-0"
       >
-        <div class="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-[hsl(var(--border)/.6)] bg-[hsl(var(--card)/.85)] shadow-2xl backdrop-blur-xl">
-          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/.5)] px-5 py-4">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <CheckCircle2 v-if="detailRow?.success" class="h-4 w-4 shrink-0 text-emerald-500" />
-                <XCircle v-else class="h-4 w-4 shrink-0 text-[hsl(var(--destructive))]" />
-                <span class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ detailRow?.summary }}</span>
-              </div>
-              <div class="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[hsl(var(--muted-foreground))]">
-                <span>{{ detailRow ? formatTime(detailRow.created_at) : '' }}</span>
-                <span class="text-[hsl(var(--border))]">·</span>
-                <span>{{ detailRow?.action_label }}</span>
-                <template v-if="detailRow?.source_label">
+        <div
+          v-if="detailOpen"
+          role="dialog"
+          aria-modal="true"
+          class="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          @click.self="closeDetail"
+        >
+          <div class="modal-surface flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+            <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/.45)] px-5 py-4">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <CheckCircle2 v-if="detailRow?.success" class="h-4 w-4 shrink-0 text-emerald-500" />
+                  <XCircle v-else class="h-4 w-4 shrink-0 text-[hsl(var(--destructive))]" />
+                  <span class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ detailRow?.summary }}</span>
+                </div>
+                <div class="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[hsl(var(--muted-foreground))]">
+                  <span>{{ detailRow ? formatTime(detailRow.created_at) : '' }}</span>
                   <span class="text-[hsl(var(--border))]">·</span>
-                  <span>{{ detailRow?.source_label }}</span>
-                </template>
+                  <span>{{ detailRow?.action_label }}</span>
+                  <template v-if="detailRow?.source_label">
+                    <span class="text-[hsl(var(--border))]">·</span>
+                    <span>{{ detailRow?.source_label }}</span>
+                  </template>
+                </div>
               </div>
+              <button
+                class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                @click="closeDetail"
+              >
+                <X class="h-4 w-4" />
+              </button>
             </div>
-            <button
-              class="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted)/.6)] hover:text-[hsl(var(--foreground))]"
-              @click="closeDetail"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-          <div class="flex-1 overflow-auto p-5">
-            <div v-if="detailLoading" class="flex items-center justify-center gap-2 py-10 text-sm text-[hsl(var(--muted-foreground))]">
-              <Loader2 class="h-4 w-4 animate-spin" /> 加载详情…
+            <div class="flex-1 overflow-auto p-5">
+              <div v-if="detailLoading" class="flex items-center justify-center gap-2 py-10 text-sm text-[hsl(var(--muted-foreground))]">
+                <Loader2 class="h-4 w-4 animate-spin" /> 加载详情…
+              </div>
+              <pre
+                v-else
+                class="whitespace-pre-wrap break-words rounded-2xl border border-[hsl(var(--border)/.5)] bg-[hsl(var(--muted)/.5)] p-4 font-mono text-xs leading-relaxed text-[hsl(var(--foreground))]"
+              >{{ detailText || '（无详情）' }}</pre>
             </div>
-            <pre
-              v-else
-              class="whitespace-pre-wrap break-words rounded-2xl border border-[hsl(var(--border)/.5)] bg-[hsl(var(--muted)/.5)] p-4 font-mono text-xs leading-relaxed text-[hsl(var(--foreground))]"
-            >{{ detailText || '（无详情）' }}</pre>
           </div>
         </div>
-      </div>
-    </Transition>
+      </Transition>
+    </Teleport>
   </div>
 </template>

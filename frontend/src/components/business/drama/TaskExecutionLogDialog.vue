@@ -249,10 +249,10 @@ watch(
   <Teleport to="body">
     <div
       v-if="open && task"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5 backdrop-blur-[2px]"
+      class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
       @click.self="emit('update:open', false)"
     >
-      <div class="flex h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+      <div class="modal-surface flex h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <!-- Header -->
         <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="min-w-0">

@@ -576,10 +576,10 @@ function execStatusClass(status: string): string {
     <Teleport to="body">
       <div
         v-if="openlistModalOpen"
-        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="closeOpenListModal"
       >
-        <div class="relative w-full max-w-xl rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl">
+        <div class="modal-surface relative w-full max-w-xl rounded-[24px] p-5 sm:rounded-[28px]">
           <div class="mb-3 flex items-center justify-between">
             <div>
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">OpenList 服务连接配置</h3>

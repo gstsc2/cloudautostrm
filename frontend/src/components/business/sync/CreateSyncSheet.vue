@@ -470,29 +470,34 @@ function closePicker() {
     </div>
   </Teleport>
 
-  <!-- ===== Main Sheet ===== -->
+  <!-- ===== Main Dialog (unified with ManualOrganize glass modal) ===== -->
   <Teleport to="body">
-    <Transition name="sync-sheet">
-      <div v-if="open" class="fixed inset-0 z-50 flex justify-end">
+    <Transition name="fade">
+      <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
         <!-- Overlay -->
         <div
-          class="absolute inset-0 bg-black/50 transition-opacity"
+          class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
           @click="handleOverlayClick"
         />
         <!-- Panel -->
         <div
-          class="relative z-10 flex h-full w-[480px] max-w-[90vw] flex-col bg-[hsl(var(--card))] shadow-xl"
+          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[680px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
         >
           <!-- Header -->
-          <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-6 py-4">
-            <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">{{ title }}</h2>
-            <Button variant="ghost" size="icon" class="h-8 w-8" @click="emit('close')">
+          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
+            <h2 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+            <button
+              type="button"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              aria-label="关闭"
+              @click="emit('close')"
+            >
               <X class="h-4 w-4" />
-            </Button>
+            </button>
           </div>
 
           <!-- Form -->
-          <div class="flex-1 overflow-y-auto px-6 py-4 space-y-6">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-5 py-4 space-y-6">
             <!-- 基础信息 -->
             <div class="space-y-4">
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))] border-b border-[hsl(var(--border))] pb-2">基础信息</h3>

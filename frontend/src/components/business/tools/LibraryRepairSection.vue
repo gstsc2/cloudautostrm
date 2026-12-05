@@ -1100,10 +1100,10 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="confirmApplyOpen"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="confirmApplyOpen = false"
       >
-        <div class="w-full max-w-md rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-4 text-xs">
+        <div class="modal-surface w-full max-w-md rounded-[24px] p-5 space-y-4 text-xs sm:rounded-[28px]">
           <div class="flex items-center justify-between">
             <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">确认执行库内重整</h4>
             <button type="button" class="rounded p-1 hover:bg-[hsl(var(--accent))]" @click="confirmApplyOpen = false">
@@ -1151,10 +1151,10 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="rollbackTarget"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="rollbackTarget = null"
       >
-        <div class="w-full max-w-md rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-4 text-xs">
+        <div class="modal-surface w-full max-w-md rounded-[24px] p-5 space-y-4 text-xs sm:rounded-[28px]">
           <div class="flex items-center justify-between">
             <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">确认回滚批次 #{{ rollbackTarget.batch_id }}</h4>
             <button type="button" class="rounded p-1 hover:bg-[hsl(var(--accent))]" @click="rollbackTarget = null">

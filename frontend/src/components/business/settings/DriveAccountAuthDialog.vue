@@ -546,9 +546,9 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <Transition name="auth-fade">
-      <div v-if="open" class="fixed inset-0 z-[60] flex items-center justify-center p-4">
-        <div class="absolute inset-0 bg-black/50" @click="handleClose" />
-        <div class="relative z-10 flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl bg-[hsl(var(--card))] shadow-2xl">
+      <div v-if="open" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+        <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="handleClose" />
+        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2">

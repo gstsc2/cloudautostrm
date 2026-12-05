@@ -198,47 +198,55 @@ function testRegex() {
     </template>
 
     <!-- Rule Dialog -->
-    <div v-if="ruleDialog.visible" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" @click.self="ruleDialog.visible = false">
-      <div class="w-full max-w-lg rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-6 shadow-2xl">
-        <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">{{ ruleDialog.isEdit ? '编辑规则' : '新增规则' }}</h3>
-        <div class="space-y-3">
-          <div>
-            <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Key</label>
-            <Input v-model="ruleDialog.form.key" :disabled="ruleDialog.isEdit" placeholder="$MY_RULE" />
-          </div>
-          <div>
-            <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">名称（可选）</label>
-            <Input v-model="ruleDialog.form.label" placeholder="规则描述" />
-          </div>
-          <div class="flex items-center justify-between rounded-md bg-[hsl(var(--muted))]/40 px-3 py-2">
-            <span class="text-sm font-medium text-[hsl(var(--foreground))]">启用</span>
-            <ToggleSwitch v-model="ruleDialog.form.enabled" />
-          </div>
-          <div>
-            <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Pattern (正则)</label>
-            <Input v-model="ruleDialog.form.pattern" placeholder="正则表达式" />
-          </div>
-          <div>
-            <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Replace (替换)</label>
-            <Input v-model="ruleDialog.form.replace" placeholder="替换模板" />
-          </div>
-          <div class="mt-3 border-t border-[hsl(var(--border))] pt-3">
-            <label class="mb-1 block text-sm font-medium text-[hsl(var(--muted-foreground))]">测试</label>
-            <div class="flex gap-2">
-              <Input v-model="testPanel.input" placeholder="输入文件名..." class="flex-1" />
-              <Button variant="outline" size="sm" @click="testRegex"><TestTube2 class="h-4 w-4" /></Button>
+    <Teleport to="body">
+      <div
+        v-if="ruleDialog.visible"
+        role="dialog"
+        aria-modal="true"
+        class="fixed inset-0 z-[88] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        @click.self="ruleDialog.visible = false"
+      >
+        <div class="modal-surface max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">
+          <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">{{ ruleDialog.isEdit ? '编辑规则' : '新增规则' }}</h3>
+          <div class="space-y-3">
+            <div>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Key</label>
+              <Input v-model="ruleDialog.form.key" :disabled="ruleDialog.isEdit" placeholder="$MY_RULE" />
             </div>
-            <div v-if="testPanel.result" class="mt-2 rounded bg-[hsl(var(--muted))] p-2 font-mono text-sm text-[hsl(var(--foreground))]">{{ testPanel.result }}</div>
+            <div>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">名称（可选）</label>
+              <Input v-model="ruleDialog.form.label" placeholder="规则描述" />
+            </div>
+            <div class="flex items-center justify-between rounded-xl bg-[hsl(var(--muted))]/40 px-3 py-2">
+              <span class="text-sm font-medium text-[hsl(var(--foreground))]">启用</span>
+              <ToggleSwitch v-model="ruleDialog.form.enabled" />
+            </div>
+            <div>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Pattern (正则)</label>
+              <Input v-model="ruleDialog.form.pattern" placeholder="正则表达式" />
+            </div>
+            <div>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Replace (替换)</label>
+              <Input v-model="ruleDialog.form.replace" placeholder="替换模板" />
+            </div>
+            <div class="mt-3 border-t border-[hsl(var(--border))] pt-3">
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--muted-foreground))]">测试</label>
+              <div class="flex gap-2">
+                <Input v-model="testPanel.input" placeholder="输入文件名..." class="flex-1" />
+                <Button variant="outline" size="sm" @click="testRegex"><TestTube2 class="h-4 w-4" /></Button>
+              </div>
+              <div v-if="testPanel.result" class="mt-2 rounded-xl bg-[hsl(var(--muted))] p-2 font-mono text-sm text-[hsl(var(--foreground))]">{{ testPanel.result }}</div>
+            </div>
           </div>
-        </div>
-        <div class="mt-5 flex justify-end gap-2">
-          <Button variant="outline" @click="ruleDialog.visible = false">取消</Button>
-          <Button :disabled="upsertMutation.isPending.value" @click="submitRule">
-            <Loader2 v-if="upsertMutation.isPending.value" class="mr-2 h-4 w-4 animate-spin" />
-            保存
-          </Button>
+          <div class="mt-5 flex justify-end gap-2">
+            <Button variant="outline" class="rounded-full" @click="ruleDialog.visible = false">取消</Button>
+            <Button class="rounded-full" :disabled="upsertMutation.isPending.value" @click="submitRule">
+              <Loader2 v-if="upsertMutation.isPending.value" class="mr-2 h-4 w-4 animate-spin" />
+              保存
+            </Button>
+          </div>
         </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>

@@ -713,18 +713,25 @@ onMounted(refreshAll)
       </div>
     </div>
 
-    <!-- ========== Detail drawer ========== -->
+    <!-- ========== Detail modal (unified with ManualOrganize glass modal) ========== -->
     <Teleport to="body">
-      <Transition name="drawer">
-        <div v-if="drawer.visible" class="fixed inset-0 z-50 flex">
-          <div class="absolute inset-0 bg-black/50" @click="drawer.visible = false" />
-          <div class="relative z-10 ml-auto flex h-full w-full flex-col bg-[hsl(var(--card))] shadow-xl sm:w-[720px]">
-            <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
+      <Transition name="fade">
+        <div v-if="drawer.visible" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+          <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="drawer.visible = false" />
+          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+            <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <div>
-                <div class="text-base font-semibold text-[hsl(var(--foreground))]">{{ drawer.row?.display_title || '缓存详情' }}</div>
+                <div class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ drawer.row?.display_title || '缓存详情' }}</div>
                 <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ drawer.row?.media_type }}:{{ drawer.row?.tmdb_id }}</div>
               </div>
-              <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="drawer.visible = false"><X class="h-4 w-4" /></Button>
+              <button
+                type="button"
+                aria-label="关闭"
+                class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+                @click="drawer.visible = false"
+              >
+                <X class="h-4 w-4" />
+              </button>
             </div>
 
             <div class="flex-1 overflow-y-auto px-5 py-4">

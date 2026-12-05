@@ -5,6 +5,21 @@
 
 ---
 
+## [v2.45.4] - 2026-12-05（全站弹窗与抽屉统一升级为「手动整理」同款居中毛玻璃大圆角设计，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线保持 **`52/54`**；5 项架构边界门禁全部通过）。
+>
+> 1. **底层弹窗基座与确认框统一升级（覆盖全站 30+ 弹窗）**：
+>    - [globals.css](./frontend/src/styles/globals.css)：升级全局 `.modal-surface` 为 `rounded-[24px] sm:rounded-[28px]` 毛玻璃高光大圆角卡片（明暗双色适配），补充全局 `.fade-*` 缩放淡入过渡动效；
+>    - [AlertDialogContent.vue](./frontend/src/components/ui/alert-dialog/AlertDialogContent.vue) 与 [MonitorModal.vue](./frontend/src/components/business/monitor/MonitorModal.vue)：全站二次确认框与监控公共弹窗统一切换为 `bg-black/45 backdrop-blur-[4px]` 遮罩与 `.modal-surface` 大圆角样式。
+> 2. **全站 9 处业务右侧抽屉统一改为居中宽弹窗（业务侧滑抽屉清零）**：
+>    - [FileManagerPage.vue](./frontend/src/pages/FileManagerPage.vue)（「整理冗余区」`max-w-5xl` 与「整理历史 / 回滚」`max-w-[740px]`，补齐图标徽章顶栏、圆形边框关闭钮、底部操作栏与 `Esc` 快捷键）、[CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue)、[CreateSyncSheet.vue](./frontend/src/components/business/sync/CreateSyncSheet.vue)、[DriveAccountsSection.vue](./frontend/src/components/business/settings/DriveAccountsSection.vue)（账号诊断）、[PluginsSection.vue](./frontend/src/components/business/settings/PluginsSection.vue)（插件配置）、[OperationLogsPage.vue](./frontend/src/pages/OperationLogsPage.vue)（日志详情）、[MediaRefreshLogsDrawer.vue](./frontend/src/components/business/mediaTargets/MediaRefreshLogsDrawer.vue)、[OrganizeRunDrawer.vue](./frontend/src/components/business/monitor/OrganizeRunDrawer.vue)、[IdentifyOverrideDrawer.vue](./frontend/src/components/business/monitor/IdentifyOverrideDrawer.vue)（移除最后 1 处业务 `<Sheet>`）、[TmdbCachePanel.vue](./frontend/src/components/business/settings/cache/TmdbCachePanel.vue)。
+> 3. **修复 5 处漏包 `<Teleport to="body">` 的弹窗并统一 17 处高频独立弹窗**：
+>    - 修复 `OrganizeBoardSection`、`AuditLogSection`、`NotificationsSection`、`MagicRegexSection`、`NotifyAndChannelsSection` 弹窗被顶栏/吸顶栏截断问题；
+>    - 统一 `ManualScrapeDialog`、`ThoroughDeleteDialog`、`Dl302CasTaskDialog`、`DriveAccountAuthDialog`、`DriveAccountSheet`、`TaskExecutionLogDialog`、`SyncLogDialog`、`ItemTemplatesSection`、`PluginHubMarketAndAI`、`IdentifyWordsSection`、`MonitorTasksSettingsSection`、`LibraryRepairSection`、`SyncPage`、`DramaCalendar`、`HomeQuickToolbox`、`MediaDiscover`、`TaskCard` 等 17 处独立弹窗的 `.modal-surface`、圆角、遮罩模糊与 `z-index` 层级（保留右下角 AI 悬浮助手、移动端左侧导航、命令面板与图片灯箱原交互）。
+
+---
+
 ## [v2.45.3] - 2026-12-05（后端结构加固 + 首号巨石 `telegram_bot/handlers.py` 拆薄 + 文件管理单面板与 WebDAV 弹窗体验修复，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`448`** 路由；静默吞错基线降至 **`52/54`**；架构边界门禁升级至 **5 项硬/棘轮规则，新增 `NO_CORE_IMPORT_SERVICE=0` 硬红线**）。

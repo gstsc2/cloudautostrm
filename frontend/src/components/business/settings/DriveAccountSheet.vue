@@ -792,14 +792,14 @@ function handleSubmit() {
 <template>
   <Teleport to="body">
     <Transition name="dialog-pop">
-      <div v-if="open" class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
+      <div v-if="open" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
         <!-- Overlay -->
         <div
-          class="absolute inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity"
+          class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
           @click="handleClose"
         />
         <!-- Centered Modal Panel (F-065) -->
-        <div class="relative z-10 flex max-h-[88vh] w-full max-w-[900px] flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl ring-1 ring-black/10">
+        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[900px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2.5">
@@ -1388,10 +1388,10 @@ function handleSubmit() {
     <!-- v2.41.3: 账号默认目录可视化点选弹窗（严格限定在当前账号内） -->
     <div
       v-if="dirPicker.open"
-      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      class="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
       @click.self="dirPicker.open = false"
     >
-      <div class="flex max-h-[76vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+      <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
           <div class="flex items-center gap-2 min-w-0">
             <FolderOpen class="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />

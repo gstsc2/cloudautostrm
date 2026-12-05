@@ -312,49 +312,57 @@ onMounted(() => void loadTasks())
     </div>
 
     <!-- Inline Edit Modal -->
-    <div v-if="editingItem" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
-      <div class="w-full max-w-lg rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-3">
-        <div class="text-sm font-semibold">人工复核并锁定：{{ editingItem.origin_name }}</div>
-        <div class="grid gap-3 sm:grid-cols-2">
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">标题</span>
-            <Input v-model="editForm.title" class="mt-1" />
+    <Teleport to="body">
+      <div
+        v-if="editingItem"
+        role="dialog"
+        aria-modal="true"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        @click.self="editingItem = null"
+      >
+        <div class="modal-surface w-full max-w-lg rounded-[24px] p-5 space-y-3 sm:rounded-[28px]">
+          <div class="text-[15px] font-semibold text-[hsl(var(--foreground))]">人工复核并锁定：{{ editingItem.origin_name }}</div>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">标题</span>
+              <Input v-model="editForm.title" class="mt-1" />
+            </label>
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">TMDB ID</span>
+              <Input v-model="editForm.tmdb_id" type="number" class="mt-1" />
+            </label>
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">年份</span>
+              <Input v-model="editForm.year" type="number" class="mt-1" />
+            </label>
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">分类名</span>
+              <Input v-model="editForm.category" class="mt-1" />
+            </label>
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">季（Season）</span>
+              <Input v-model="editForm.season" type="number" class="mt-1" />
+            </label>
+            <label class="block text-xs">
+              <span class="text-[hsl(var(--muted-foreground))]">集（Episode）</span>
+              <Input v-model="editForm.episode" type="number" class="mt-1" />
+            </label>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input v-model="editForm.skip" type="checkbox" class="rounded" />
+            跳过此文件（不参与执行）
           </label>
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">TMDB ID</span>
-            <Input v-model="editForm.tmdb_id" type="number" class="mt-1" />
-          </label>
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">年份</span>
-            <Input v-model="editForm.year" type="number" class="mt-1" />
-          </label>
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">分类名</span>
-            <Input v-model="editForm.category" class="mt-1" />
-          </label>
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">季（Season）</span>
-            <Input v-model="editForm.season" type="number" class="mt-1" />
-          </label>
-          <label class="block text-xs">
-            <span class="text-[hsl(var(--muted-foreground))]">集（Episode）</span>
-            <Input v-model="editForm.episode" type="number" class="mt-1" />
-          </label>
-        </div>
-        <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="editForm.skip" type="checkbox" class="rounded" />
-          跳过此文件（不参与执行）
-        </label>
-        <div class="flex justify-end gap-2 pt-2">
-          <Button size="sm" variant="outline" @click="editingItem = null">取消</Button>
-          <Button size="sm" :disabled="savingEdit" @click="submitEdit">
-            <Loader2 v-if="savingEdit" class="mr-1 h-3.5 w-3.5 animate-spin" />
-            <Check v-else class="mr-1 h-3.5 w-3.5" />
-            保存并锁定
-          </Button>
+          <div class="flex justify-end gap-2 pt-2">
+            <Button size="sm" variant="outline" class="rounded-full" @click="editingItem = null">取消</Button>
+            <Button size="sm" class="rounded-full" :disabled="savingEdit" @click="submitEdit">
+              <Loader2 v-if="savingEdit" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Check v-else class="mr-1 h-3.5 w-3.5" />
+              保存并锁定
+            </Button>
+          </div>
         </div>
       </div>
-    </div>
+    </Teleport>
 
     <IdentifyOverrideDrawer
       :open="identifyDrawer.open"

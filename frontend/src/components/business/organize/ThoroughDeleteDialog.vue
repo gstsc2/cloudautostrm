@@ -182,10 +182,10 @@ function close() {
   <Teleport to="body">
     <div
       v-if="open && target"
-      class="fixed inset-0 z-[85] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
       @click.self="close"
     >
-      <div class="w-full max-w-xl overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] shadow-2xl">
+      <div class="modal-surface flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
         <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <ShieldAlert class="h-4 w-4 text-rose-500" />

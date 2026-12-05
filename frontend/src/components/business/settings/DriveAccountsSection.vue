@@ -1308,37 +1308,46 @@ async function saveScheduler() {
       </AlertDialogContent>
     </AlertDialog>
 
-    <!-- F-063: 网盘账号日志右侧抽屉（最近 30 条 + 筛选 + 底部跳转运行日志中心） -->
+    <!-- F-063: 网盘账号日志居中宽弹窗（最近 30 条 + 筛选 + 底部跳转运行日志中心） -->
     <Teleport to="body">
       <div
         v-if="diagDialog.open"
-        class="fixed inset-0 z-[65] flex justify-end bg-black/45 backdrop-blur-[1px]"
+        role="dialog"
+        aria-modal="true"
+        class="fixed inset-0 z-[82] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="diagDialog.open = false"
       >
-        <div class="flex h-full w-full max-w-xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
-          <!-- 抽屉头 -->
-          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+          <!-- 弹窗头 -->
+          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
             <div class="min-w-0">
               <div class="flex items-center gap-2">
-                <ScrollText class="h-4 w-4 text-[hsl(var(--primary))]" />
-                <h3 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
+                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                  <ScrollText class="h-3.5 w-3.5" />
+                </span>
+                <h3 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
                   账号日志 · {{ diagDialog.account?.name }}
                 </h3>
                 <Badge v-if="diagDialog.account" variant="secondary" class="text-[10px]">
                   {{ diagDialog.account.drive_type }}
                 </Badge>
               </div>
-              <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
                 展示该账号最近的签到、探测、缓存刷新、凭据变更与 302 冷却记录（敏感凭据已自动脱敏）。
               </p>
             </div>
-            <div class="flex shrink-0 items-center gap-1">
-              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="diagDialog.loading" @click="loadDiagLogs">
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Button variant="outline" size="sm" class="h-7 rounded-full px-2.5 text-xs" :disabled="diagDialog.loading" @click="loadDiagLogs">
                 <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': diagDialog.loading }" />
               </Button>
-              <Button variant="ghost" size="sm" class="h-7 w-7 p-0" aria-label="关闭" @click="diagDialog.open = false">
+              <button
+                type="button"
+                class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+                aria-label="关闭"
+                @click="diagDialog.open = false"
+              >
                 <X class="h-4 w-4" />
-              </Button>
+              </button>
             </div>
           </div>
 

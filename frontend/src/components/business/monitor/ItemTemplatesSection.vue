@@ -221,10 +221,10 @@ onMounted(() => {
     <Teleport to="body">
       <div
         v-if="detailModal"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="detailModal = null"
       >
-        <div class="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-3">
+        <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-3 sm:rounded-[28px]">
           <div class="flex items-center justify-between">
             <h3 class="text-base font-semibold">模板配置：{{ detailModal.name }}</h3>
             <button type="button" class="rounded-lg p-1 hover:bg-[hsl(var(--muted))]" @click="detailModal = null">
@@ -240,10 +240,10 @@ onMounted(() => {
     <Teleport to="body">
       <div
         v-if="instantiateModal.open && instantiateModal.tpl"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="instantiateModal.open = false"
       >
-        <div class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-2xl space-y-4">
+        <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-4 sm:rounded-[28px]">
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] pb-3">
             <div>
               <h3 class="text-base font-semibold">一键新建 N 份：{{ instantiateModal.tpl.name }}</h3>

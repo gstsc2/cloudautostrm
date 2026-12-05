@@ -1064,25 +1064,25 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <!-- F-140: 日志明细右侧抽屉（纯前端 Teleport + 遮罩点击/ESC 关闭 + 独立滚动 + 上/下一条切换） -->
+        <!-- F-140: 日志明细居中宽弹窗（纯前端 Teleport + 遮罩点击/ESC 关闭 + 独立滚动 + 上/下一条切换） -->
         <Teleport to="body">
-          <Transition name="log-drawer">
+          <Transition name="fade">
             <div
               v-if="detailDrawerOpen"
-              class="fixed inset-0 z-50 flex justify-end"
+              class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5"
               role="dialog"
               aria-modal="true"
               aria-label="运行日志明细"
             >
               <div
-                class="absolute inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity"
+                class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
                 @click="closeLogDrawer"
               />
               <aside
-                class="log-drawer-panel relative z-10 flex h-full w-full max-w-2xl flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl"
+                class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
               >
-                <!-- 抽屉顶栏 -->
-                <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
+                <!-- 弹窗顶栏 -->
+                <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-sm font-semibold text-[hsl(var(--foreground))]">

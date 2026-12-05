@@ -85,24 +85,29 @@ watch(
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="fixed inset-0 z-50 flex">
-      <div class="absolute inset-0 bg-black/50" @click="emit('close')" />
+    <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5">
+      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('close')" />
       <aside
-        class="relative ml-auto flex h-full w-full flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl sm:w-[820px]"
+        class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
       >
-        <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-4">
+        <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
           <div class="min-w-0">
-            <h2 class="truncate text-base font-semibold">{{ title }}</h2>
+            <h2 class="truncate text-[15px] font-semibold tracking-tight sm:text-base">{{ title }}</h2>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
               最近 {{ LOG_LIMIT }} 条，成功 {{ successCount }} / {{ logs.length }}
             </p>
           </div>
-          <div class="flex shrink-0 items-center gap-1">
-            <Button variant="outline" size="sm" :disabled="loading" @click="loadLogs">
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button variant="outline" size="sm" class="rounded-full" :disabled="loading" @click="loadLogs">
               <RefreshCw class="mr-1 h-4 w-4" :class="loading ? 'animate-spin' : ''" />
               刷新
             </Button>
-            <button type="button" class="icon-action" aria-label="关闭" @click="emit('close')">
+            <button
+              type="button"
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              aria-label="关闭"
+              @click="emit('close')"
+            >
               <X class="h-4 w-4" />
             </button>
           </div>

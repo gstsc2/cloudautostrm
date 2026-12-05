@@ -72,31 +72,35 @@ const {
   <!-- ===== StartFID Picker & Path Browser Modals ===== -->
   <CreateTaskPickers />
 
-  <!-- ===== Main Sheet ===== -->
+  <!-- ===== Main Dialog (unified with ManualOrganize glass modal) ===== -->
   <Teleport to="body">
-    <Transition name="sheet-right">
-      <div v-if="props.open" class="fixed inset-0 z-50 flex justify-end">
+    <Transition name="fade">
+      <div v-if="props.open" role="dialog" aria-modal="true" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
         <!-- Overlay -->
-        <div class="absolute inset-0 bg-black/50 transition-opacity" @mousedown.self="handleOverlayClick" />
+        <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity" @mousedown.self="handleOverlayClick" />
         <!-- Panel -->
-        <div class="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl">
+        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
           <!-- Header -->
-          <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-6 py-4">
-            <h2 class="text-lg font-semibold tracking-tight text-[hsl(var(--foreground))]">{{ title }}</h2>
-            <button class="icon-action" @click="resetAndClose">
-              <X class="h-5 w-5" />
+          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
+            <h2 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+            <button
+              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
+              aria-label="关闭"
+              @click="resetAndClose"
+            >
+              <X class="h-4 w-4" />
             </button>
           </div>
 
           <!-- Scrollable Form -->
-          <div class="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-5 py-4 space-y-6">
             <ShareAndAccountSection />
             <TmdbAndNamingSection />
             <PluginsAndAdvancedSection />
           </div>
 
           <!-- Footer -->
-          <div class="modal-bar flex items-center justify-between border-t border-[hsl(var(--border))] px-6 py-4">
+          <div class="flex items-center justify-between border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-5 py-3.5">
             <Button variant="outline" size="sm" class="rounded-full" @click="handleRunOnce" :disabled="submitting">
               <Play class="h-4 w-4 mr-1" />
               运行一次

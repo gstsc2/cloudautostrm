@@ -1156,25 +1156,58 @@
     color: hsl(var(--foreground));
   }
 
-  /* --- Floating modal / drawer surface --- */
+  /* --- Floating modal / dialog surface (unified with ManualOrganize glass modal) --- */
   .modal-surface {
-    border-radius: 1.35rem;
-    border: 1px solid hsl(var(--border) / 0.92);
-    background: hsl(var(--card) / 0.98);
-    backdrop-filter: blur(28px) saturate(1.5);
-    -webkit-backdrop-filter: blur(28px) saturate(1.5);
-    box-shadow: 0 28px 80px -16px rgb(20 20 19 / 0.25);
+    border-radius: 1.5rem;
+    border: 1px solid rgba(15, 23, 42, 0.1);
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(18px) saturate(1.4);
+    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 24px 60px -12px rgba(15, 23, 42, 0.22),
+      0 4px 16px -4px rgba(15, 23, 42, 0.08);
+  }
+
+  @media (min-width: 640px) {
+    .modal-surface {
+      border-radius: 1.75rem;
+    }
   }
 
   .dark .modal-surface {
-    background: hsl(var(--card) / 0.96);
-    box-shadow: 0 28px 80px -12px rgb(0 0 0 / 0.65);
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(20, 22, 26, 0.95);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 28px 80px -12px rgba(0, 0, 0, 0.68);
   }
 
   .modal-bar {
-    background: hsl(var(--muted) / 0.5);
+    background: hsl(var(--muted) / 0.35);
     backdrop-filter: blur(16px) saturate(1.4);
     -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  }
+
+  /* Global modal fade + subtle surface pop transition */
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .fade-enter-active .modal-surface,
+  .fade-leave-active .modal-surface {
+    transition:
+      transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .fade-enter-from,
+  .fade-leave-to {
+    opacity: 0;
+  }
+  .fade-enter-from .modal-surface,
+  .fade-leave-to .modal-surface {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
   }
 
   /* ===== Mobile Glassmorphism Primitives (41%/54% translucent glass + 22px blur + 1px rim + top specular) ===== */
