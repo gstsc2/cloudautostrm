@@ -20,6 +20,7 @@ import LibraryRepairSection from '@/components/business/tools/LibraryRepairSecti
 import OrganizeBoardSection from '@/components/business/monitor/OrganizeBoardSection.vue'
 import OrganizeTasksSection from '@/components/business/monitor/OrganizeTasksSection.vue'
 import RedundantSection from '@/components/business/monitor/RedundantSection.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
@@ -208,56 +209,58 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleDocumentCl
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
-        <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
-        <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
-        <!-- 识别与规则区快捷互通条（对齐规则集中体验：一键横跳全局转存/正则/TMDB 模板） -->
-        <div
-          v-if="activeTab === 'rules' || activeTab === 'identify'"
-          class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.72)] px-4 py-2.5 text-xs"
-        >
-          <span class="text-[hsl(var(--muted-foreground))]">关联识别与命名规则：</span>
-          <div class="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=magic_regex&sub=identify_words')"
-            >
-              全局自定义识别词 →
-            </button>
-            <button
-              type="button"
-              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=magic_regex')"
-            >
-              设置 · 重命名正则规则 →
-            </button>
-            <button
-              type="button"
-              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=tmdb')"
-            >
-              设置 · TMDB 命名模板 →
-            </button>
-            <button
-              type="button"
-              class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/tasks')"
-            >
-              追剧任务 · 调度与转存策略 →
-            </button>
+        <PageFrame>
+          <OrganizeTasksSection v-show="activeTab === 'tasks'" :key="`tasks-${refreshKeys.tasks}`" />
+          <OrganizeBoardSection v-if="activeTab === 'board'" :key="`board-${refreshKeys.board}`" />
+          <RedundantSection v-if="activeTab === 'redundant'" :key="`redundant-${refreshKeys.redundant}`" />
+          <!-- 识别与规则区快捷互通条（对齐规则集中体验：一键横跳全局转存/正则/TMDB 模板） -->
+          <div
+            v-if="activeTab === 'rules' || activeTab === 'identify'"
+            class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.72)] px-4 py-2.5 text-xs"
+          >
+            <span class="text-[hsl(var(--muted-foreground))]">关联识别与命名规则：</span>
+            <div class="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push('/settings?section=magic_regex&sub=identify_words')"
+              >
+                全局自定义识别词 →
+              </button>
+              <button
+                type="button"
+                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push('/settings?section=magic_regex')"
+              >
+                设置 · 重命名正则规则 →
+              </button>
+              <button
+                type="button"
+                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push('/settings?section=tmdb')"
+              >
+                设置 · TMDB 命名模板 →
+              </button>
+              <button
+                type="button"
+                class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push('/tasks')"
+              >
+                追剧任务 · 调度与转存策略 →
+              </button>
+            </div>
           </div>
-        </div>
 
-        <LibraryRepairSection
-          v-if="activeTab === 'repair'"
-          :key="`repair-${refreshKeys.repair}`"
-          :initial-mode="repairInitialMode"
-          :initial-account-id="repairInitialAccountId"
-          :initial-path="repairInitialPath"
-        />
-        <CategoryRulesSection v-show="activeTab === 'rules'" :key="`rules-${refreshKeys.rules}`" />
-        <IdentifyTestSection v-show="activeTab === 'identify'" :key="`identify-${refreshKeys.identify}`" @open-ai-config="openAiConfig" />
+          <LibraryRepairSection
+            v-if="activeTab === 'repair'"
+            :key="`repair-${refreshKeys.repair}`"
+            :initial-mode="repairInitialMode"
+            :initial-account-id="repairInitialAccountId"
+            :initial-path="repairInitialPath"
+          />
+          <CategoryRulesSection v-show="activeTab === 'rules'" :key="`rules-${refreshKeys.rules}`" />
+          <IdentifyTestSection v-show="activeTab === 'identify'" :key="`identify-${refreshKeys.identify}`" @open-ai-config="openAiConfig" />
+        </PageFrame>
       </div>
     </div>
   </div>

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import get_client_ip
@@ -54,33 +56,38 @@ def update_diagnostics_mode(
     return res
 
 
-@router.get("/bundle", dependencies=[Depends(require_permissions(AUDIT_READ))])
+@router.get("/bundle", dependencies=[Depends(require_permissions(USER_WRITE))])
 def download_diagnostics_bundle(
     request: Request,
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> Response:
-    raw_zip, filename = service.build_diagnostic_bundle_zip(db)
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="diagnostics.bundle_download",
-        target_type="system",
-        target_id=filename,
-        detail=json.dumps({"bytes": len(raw_zip)}, ensure_ascii=False),
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
-    db.commit()
-    return Response(
-        content=raw_zip,
+) -> FileResponse:
+    tmp_path, filename, size_bytes = service.build_diagnostic_bundle_file(db)
+    try:
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="diagnostics.bundle_download",
+            target_type="system",
+            target_id=filename,
+            detail=json.dumps({"bytes": size_bytes}, ensure_ascii=False),
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+        db.commit()
+    except Exception:
+        service.cleanup_temp_bundle_file(tmp_path)
+        raise
+    return FileResponse(
+        path=str(tmp_path),
+        filename=filename,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
         },
+        background=BackgroundTask(service.cleanup_temp_bundle_file, tmp_path),
     )
 
 

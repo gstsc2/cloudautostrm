@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.crypto import (
-    _UndecryptableSentinel,
+    UndecryptableSentinel,
     decrypt_secret,
     encrypt_secret,
     is_encrypted,
@@ -48,7 +48,7 @@ def read_config_raw(db: Session, key: str, *, strict: bool = False) -> Any | Non
     if row is None:
         return None
     raw = row.config_json
-    if isinstance(raw, _UndecryptableSentinel):
+    if isinstance(raw, UndecryptableSentinel):
         reason = getattr(raw, "crypto_error", "") or "整列密文与当前主密钥不匹配"
         logger.warning("系统配置 [%s] 整列解密失败：%s", key, reason)
         if strict:

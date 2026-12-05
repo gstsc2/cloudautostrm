@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import NotificationsSection from '@/components/business/settings/NotificationsSection.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import WebPushCard from '@/components/business/settings/WebPushCard.vue'
 import TelegramPage from '@/pages/TelegramPage.vue'
 import { Button } from '@/components/ui/button'
@@ -35,6 +36,12 @@ import {
 } from '@/api/opsCenter'
 
 type NotifyTab = 'channels' | 'telegram' | 'templates'
+
+const NOTIFY_TABS: SettingsSubRailItem[] = [
+  { key: 'channels', label: '推送渠道与企微', description: 'Webhook、Server酱与企微应用', icon: Bell },
+  { key: 'telegram', label: 'Telegram 机器人与监控', description: 'Bot 私聊/群抓与 MTProto 监听', icon: Bot },
+  { key: 'templates', label: '通知模板与免打扰', description: '事件变量模板、免打扰与 WebPush', icon: Sparkles },
+]
 
 const route = useRoute()
 const router = useRouter()
@@ -421,66 +428,27 @@ onMounted(() => {
 
 <template>
   <div class="min-w-0 space-y-5 overflow-x-hidden">
-    <!-- 顶部统一分段栏：推送渠道与企微 | Telegram 机器人与监控 | 通知模板与免打扰 -->
-    <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-      <div class="min-w-0">
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">通知与交互</h2>
-        <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          一站管理多端消息推送、企业微信双向 AI、Telegram 机器人/群组监控，以及可自定义的 MP 风格事件通知模板
-        </p>
-      </div>
-
-      <div class="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.5)] p-1 text-xs sm:inline-flex">
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
-          :class="
-            activeTab === 'channels'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectTab('channels')"
-        >
-          <Bell class="h-3.5 w-3.5" />
-          推送渠道与企微
-        </button>
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
-          :class="
-            activeTab === 'telegram'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectTab('telegram')"
-        >
-          <Bot class="h-3.5 w-3.5" />
-          Telegram 机器人与监控
-        </button>
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer sm:px-3"
-          :class="
-            activeTab === 'templates'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectTab('templates')"
-        >
-          <Sparkles class="h-3.5 w-3.5" />
-          通知模板与免打扰
-        </button>
-      </div>
+    <div class="min-w-0">
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">通知与交互</h2>
+      <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+        一站管理多端消息推送、企业微信双向 AI、Telegram 机器人/群组监控，以及可自定义的 MP 风格事件通知模板
+      </p>
     </div>
 
-    <!-- 分段 1：推送渠道与企业微信应用 -->
-    <NotificationsSection v-if="activeTab === 'channels'" mode="channels" />
+    <SettingsSubRail
+      :items="NOTIFY_TABS"
+      :model-value="activeTab"
+      aria-label="通知与交互子设置"
+      @update:model-value="selectTab($event as NotifyTab)"
+    >
+      <!-- 分段 1：推送渠道与企业微信应用 -->
+      <NotificationsSection v-if="activeTab === 'channels'" mode="channels" />
 
-    <!-- 分段 2：Telegram 机器人与群组监控（内嵌模式，无重复 PageHeader） -->
-    <TelegramPage v-else-if="activeTab === 'telegram'" embedded />
+      <!-- 分段 2：Telegram 机器人与群组监控（内嵌模式，无重复 PageHeader） -->
+      <TelegramPage v-else-if="activeTab === 'telegram'" embedded />
 
-    <!-- 分段 3：MP v2 风格通知模板卡片 + 免打扰窗口 + WebPush -->
-    <div v-else class="space-y-5">
+      <!-- 分段 3：MP v2 风格通知模板卡片 + 免打扰窗口 + WebPush -->
+      <div v-else class="space-y-5">
       <div v-if="templatesLoading && !notifyTemplates" class="py-10 text-center text-xs text-[hsl(var(--muted-foreground))]">
         正在加载通知模板配置...
       </div>
@@ -701,6 +669,7 @@ onMounted(() => {
         <WebPushCard />
       </template>
     </div>
+    </SettingsSubRail>
 
     <!-- MP v2 风格：通知模板弹窗编辑器（点击变量药丸插入 + 实时渲染预览 + 发送测试） -->
     <Transition name="fade">

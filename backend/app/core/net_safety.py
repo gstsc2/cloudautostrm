@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from app.core.settings import settings
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- 1. 凭据脱敏与占位符判定
 
@@ -271,7 +274,8 @@ def url_origin(raw: str | None) -> tuple[str, str, int] | None:
         return None
     try:
         parsed = urlparse(text)
-    except Exception:
+    except ValueError as exc:
+        logger.debug("url_origin parse failed: %s", exc)
         return None
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
@@ -375,9 +379,9 @@ def validate_outbound_url(
                 _check_ip_allowed(resolved_ip, allow_private=allow_priv, allow_loopback=allow_lb, allow_fake_ip=True)
         except ValueError:
             raise
-        except OSError:
+        except OSError as exc:
             # DNS 解析失败时交由后续 HTTP 请求返回可读错误，不阻断合法局域网主机名
-            pass
+            logger.debug("validate_outbound_url dns lookup skipped host=%s: %s", host, exc)
 
     return text
 
@@ -418,7 +422,8 @@ def is_path_within(path: Path | str, root: Path | str, *, strict_child: bool = F
     try:
         resolved_path = Path(path).resolve()
         resolved_root = Path(root).resolve()
-    except OSError:
+    except OSError as exc:
+        logger.debug("is_path_within resolve failed path=%s: %s", path, exc)
         return False
     if strict_child and resolved_path == resolved_root:
         return False
@@ -467,8 +472,8 @@ def validate_local_organize_path(raw_path: str | None, *, field_name: str = "dir
                 raise ValueError("安全限制：不允许将应用数据目录（含密钥与数据库）作为本地整理路径")
     except ValueError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("validate_local_organize_path app_data_dir resolve skipped: %s", exc)
 
     allowed_roots = get_allowed_local_roots()
     if allowed_roots:
@@ -577,7 +582,8 @@ def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Netw
             continue
         try:
             nets.append(ipaddress.ip_network(item, strict=False))
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("skip invalid trusted proxy cidr=%s: %s", item, exc)
             continue
     return nets
 
@@ -587,7 +593,8 @@ def _is_trusted_proxy(peer_ip: str) -> bool:
         return False
     try:
         addr = ipaddress.ip_address(peer_ip.strip())
-    except ValueError:
+    except ValueError as exc:
+        logger.debug("invalid peer_ip=%s: %s", peer_ip, exc)
         return False
     return any(addr in net for net in _trusted_proxy_networks())
 

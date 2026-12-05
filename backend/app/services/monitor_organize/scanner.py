@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.settings import get_settings
-from app.extensions.runtime.drama_executor import _get_fid, _get_name, _get_updated_at, _is_dir
+from app.extensions.runtime.drama_executor import get_fid, get_name, get_updated_at, is_dir
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.monitor_source import MonitorSource
 
@@ -214,23 +214,23 @@ def walk_videos(
             continue
 
         # v2.39.11 真蓝光/DVD 原盘目录保护：若当前目录下存在 BDMV 或 VIDEO_TS，整棵原盘目录跳过，严禁拆散内部 00001.m2ts/.vob
-        child_dir_names = {_get_name(c).strip().lower() for c in children if _is_dir(c) and _get_name(c).strip()}
+        child_dir_names = {get_name(c).strip().lower() for c in children if is_dir(c) and get_name(c).strip()}
         if child_dir_names & {"bdmv", "video_ts"}:
             logger.info("检测到蓝光/DVD 原盘结构目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", rel_dir or "/")
             continue
 
         for item in children:
-            name = _get_name(item).strip()
+            name = get_name(item).strip()
             if not name:
                 continue
-            if _is_dir(item):
+            if is_dir(item):
                 if not recursive:
                     continue
                 if name.lower() in BLURAY_DVD_DISC_DIRS:
                     continue
                 if offline_mode and name.lower() in OFFLINE_BT_IGNORE_DIRS:
                     continue
-                child_fid = _get_fid(item)
+                child_fid = get_fid(item)
                 if child_fid:
                     queue.append((_join_rel(rel_dir, name), child_fid))
                 continue
@@ -246,7 +246,7 @@ def walk_videos(
             if offline_mode and size <= 0:
                 continue
 
-            fid = _get_fid(item)
+            fid = get_fid(item)
             if not fid:
                 continue
 
@@ -257,7 +257,7 @@ def walk_videos(
                     rel_path=_join_rel(rel_dir, name),
                     parent_rel=rel_dir,
                     size=size,
-                    updated_at=str(_get_updated_at(item) or ""),
+                    updated_at=str(get_updated_at(item) or ""),
                 )
             )
             if len(files) >= max_files:

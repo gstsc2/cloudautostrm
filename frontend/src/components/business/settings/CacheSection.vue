@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { Database, HardDriveDownload, ShieldCheck } from 'lucide-vue-next'
+import { Database, HardDriveDownload } from 'lucide-vue-next'
 import ProxyImageCachePanel from '@/components/business/settings/cache/ProxyImageCachePanel.vue'
 import ShareLinkCachePanel from '@/components/business/settings/cache/ShareLinkCachePanel.vue'
 import TmdbCachePanel from '@/components/business/settings/cache/TmdbCachePanel.vue'
@@ -9,7 +8,6 @@ import DbMaintenancePanel from '@/components/business/settings/cache/DbMaintenan
 
 type CacheTabKey = 'caches' | 'db_maintenance'
 
-const router = useRouter()
 const activeKey = ref<CacheTabKey>('caches')
 </script>
 
@@ -20,14 +18,6 @@ const activeKey = ref<CacheTabKey>('caches')
         <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">💾 缓存与数据库维护</h2>
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">一屏管理代理图片、分享链接与 TMDB 缓存，或执行 SQLite 数据库维护。</p>
       </div>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-        @click="router.push('/logs?tab=backup')"
-      >
-        <ShieldCheck class="h-3.5 w-3.5" />
-        <span>安全凭据健康与备份快照 →</span>
-      </button>
     </div>
 
     <!-- Compact 2-tab switcher (4 -> 2) -->

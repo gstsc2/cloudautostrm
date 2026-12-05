@@ -155,7 +155,7 @@ def _task_item_to_dict(item) -> dict[str, object]:
     }
 
 
-def _resolve_account(
+def resolve_account(
     account_id: int,
     db,
     *,
@@ -180,6 +180,9 @@ def _resolve_account(
     if require_enabled and not bool(getattr(account, "enabled", False)):
         raise bad_request("DL302_CAS_ACCOUNT_DISABLED", "当前账号未启用")
     return account
+
+
+_resolve_account = resolve_account
 
 
 def _ensure_media_lsdir_cache_ready(

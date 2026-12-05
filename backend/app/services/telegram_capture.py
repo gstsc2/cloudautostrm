@@ -25,10 +25,10 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import not_found
 from app.models.drive_account import DriveAccount
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.models.task import Task
 from app.services import operation_logs
-from app.services.offline_downloads import _extract_info_hash, submit_offline_task
+from app.services.offline_downloads import extract_info_hash, submit_offline_task
 from app.services.tasks import create_task
 
 logger = logging.getLogger(__name__)
@@ -114,14 +114,7 @@ def _normalize_capture_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def get_capture_config(db: Session) -> dict[str, Any]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == CAPTURE_CONFIG_KEY)).scalars().first()
-    if row is None or not row.config_json:
-        return default_capture_config()
-    try:
-        loaded = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("telegram_capture parse config failed: %s", exc)
-        loaded = {}
+    loaded = read_config_raw(db, CAPTURE_CONFIG_KEY)
     return _normalize_capture_config(loaded if isinstance(loaded, dict) else {})
 
 
@@ -129,38 +122,19 @@ def save_capture_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     merged = dict(get_capture_config(db))
     merged.update(payload or {})
     normalized = _normalize_capture_config(merged)
-    raw_json = json.dumps(normalized, ensure_ascii=False)
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == CAPTURE_CONFIG_KEY)).scalars().first()
-    if row is None:
-        db.add(SystemConfig(config_key=CAPTURE_CONFIG_KEY, config_json=raw_json))
-    else:
-        row.config_json = raw_json
-    db.flush()
+    write_config_raw(db, CAPTURE_CONFIG_KEY, normalized, commit=False)
     return normalized
 
 
 def _load_history(db: Session) -> list[dict[str, Any]]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == CAPTURE_HISTORY_KEY)).scalars().first()
-    if row is None or not row.config_json:
-        return []
-    try:
-        data = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("telegram_capture parse history failed: %s", exc)
-        return []
+    data = read_config_raw(db, CAPTURE_HISTORY_KEY)
     if isinstance(data, dict) and isinstance(data.get("items"), list):
         return [x for x in data["items"] if isinstance(x, dict)]
     return []
 
 
 def _save_history(db: Session, items: list[dict[str, Any]]) -> None:
-    payload = json.dumps({"items": items[:_MAX_HISTORY_ITEMS]}, ensure_ascii=False)
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == CAPTURE_HISTORY_KEY)).scalars().first()
-    if row is None:
-        db.add(SystemConfig(config_key=CAPTURE_HISTORY_KEY, config_json=payload))
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, CAPTURE_HISTORY_KEY, {"items": items[:_MAX_HISTORY_ITEMS]}, commit=False)
 
 
 def list_capture_history(db: Session, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -193,7 +167,7 @@ def extract_resource_links(text: str) -> list[dict[str, str]]:
     # 1. 磁力链接
     for m in _MAGNET_RE.finditer(raw):
         url = m.group(0).rstrip(".,;!?）)】]")
-        ih = _extract_info_hash(url) or url.split("&")[0].lower()
+        ih = extract_info_hash(url) or url.split("&")[0].lower()
         key = f"magnet:{ih}"
         if key in seen_keys:
             continue

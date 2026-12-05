@@ -46,14 +46,16 @@ def _as_int(value: Any) -> int | None:
         return None
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("nfo _as_int parse skipped value=%r: %s", value, exc)
         return None
 
 
 def _as_float(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("nfo _as_float parse skipped value=%r: %s", value, exc)
         return None
     return number if number > 0 else None
 
@@ -535,7 +537,8 @@ def _safe_path(root: Path, rel_dir: str, file_name: str) -> Path | None:
     try:
         root_resolved = root.resolve()
         candidate = (root / rel_dir / file_name).resolve()
-    except OSError:
+    except OSError as exc:
+        logger.debug("nfo _safe_path resolve failed file=%s: %s", file_name, exc)
         return None
     if candidate != root_resolved and root_resolved not in candidate.parents:
         return None
@@ -549,8 +552,8 @@ def _write_if_changed(path: Path, payload: bytes) -> str:
             try:
                 if path.read_bytes() == payload:
                     return "unchanged"
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("nfo read existing bytes failed path=%s: %s", path, exc)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         return "written"

@@ -262,7 +262,7 @@ def _classify_media_kind(full_path: str, filename: str) -> str:
     return "movie"
 
 
-def _parse_mediainfo_file(path: Path) -> dict[str, Any] | None:
+def parse_mediainfo_file(path: Path) -> dict[str, Any] | None:
     """兼容解析 ffprobe / Emby / MediaInfo 输出的 *-mediainfo.json（含 width/height 分辨率）。"""
     try:
         raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
@@ -406,6 +406,9 @@ def _parse_mediainfo_file(path: Path) -> dict[str, Any] | None:
         "width": width,
         "height": height,
     }
+
+
+_parse_mediainfo_file = parse_mediainfo_file
 
 
 def _index_local_strm_tree(strm_root: Path) -> dict[str, Any]:

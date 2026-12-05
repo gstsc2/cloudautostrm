@@ -5,6 +5,7 @@ import {
   FileArchive,
   Info,
   Loader2,
+  Lock,
   RefreshCw,
   Stethoscope,
   Trash2,
@@ -52,6 +53,7 @@ const diskCapLabel = computed(() =>
 const bundleCapLabel = computed(() =>
   status.value ? formatBytes(status.value.bundle_logs_cap_bytes) : '128 MB',
 )
+const activeWrites = computed(() => status.value?.active_writes ?? [])
 
 async function loadStatus() {
   loading.value = true
@@ -189,7 +191,62 @@ onMounted(() => {
       </div>
     </SettingCard>
 
-    <!-- 卡片 2：一键收集并下载诊断包 -->
+    <!-- 卡片 2：实时账号/目录写协调锁 -->
+    <SettingCard
+      title="实时写入协调锁"
+      description="实时查看当前正持有云盘/本地目录写锁的后台任务，排查偶发 409 ACCOUNT_WRITE_BUSY 时可快速定位占锁来源与目录。"
+      :icon="Lock"
+    >
+      <template #actions>
+        <Badge :variant="activeWrites.length > 0 ? 'default' : 'outline'" class="text-[10px]">
+          {{ activeWrites.length > 0 ? `${activeWrites.length} 项写入中` : '空闲' }}
+        </Badge>
+        <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+          刷新
+        </Button>
+      </template>
+
+      <div v-if="activeWrites.length > 0" class="space-y-2">
+        <div
+          v-for="(lease, idx) in activeWrites"
+          :key="`${lease.account_key}-${lease.owner}-${lease.thread_id}-${idx}`"
+          class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 text-xs space-y-1.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <Badge variant="default" class="text-[10px] font-mono">
+                {{ lease.owner || 'unknown' }}
+              </Badge>
+              <span class="font-medium text-[hsl(var(--foreground))] break-all">
+                {{ lease.account_key }}
+              </span>
+            </div>
+            <span class="shrink-0 font-mono text-[11px] text-amber-600 dark:text-amber-400">
+              已持有 {{ Math.max(0, Math.round(Number(lease.held_seconds || 0))) }}s
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <code
+              v-for="(p, pIdx) in lease.paths"
+              :key="`${p}-${pIdx}`"
+              class="rounded bg-[hsl(var(--background)/0.8)] border border-[hsl(var(--border)/0.7)] px-1.5 py-0.5 font-mono text-[11px] text-[hsl(var(--muted-foreground))] break-all"
+            >
+              {{ p }}
+            </code>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-else
+        class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))]"
+      >
+        当前无活跃写入锁（追剧转存 / 监控整理 / 手动整理 / 库内重整均空闲）
+      </div>
+    </SettingCard>
+
+    <!-- 卡片 3：一键收集并下载诊断包 -->
     <SettingCard
       title="一键收集并下载诊断包"
       :description="`收集本机诊断日志、系统与运行摘要、近期失败任务/审计记录及已脱敏配置快照，打包为 zip 直接下载；导出不会清理日志，下载中断可直接重下。包内日志来源总量上限 ${bundleCapLabel}。`"

@@ -1198,13 +1198,13 @@ def _normalize_account_payload(
     if not runtime_cookie.strip():
         raise bad_request('DRIVE_ACCOUNT_CONFIG_REQUIRED', '请填写驱动账号登录参数')
     # F-110 死线①：校验多同步根目录不得互相包含
-    from app.services.dl302_settings import _normalize_account_posix_paths, validate_non_overlapping_sync_roots
+    from app.services.dl302_settings import normalize_account_posix_paths, validate_non_overlapping_sync_roots
 
     for root_key in ("lsdir_cache_path", "strm_scan_path"):
         raw_roots = normalized_config.get(root_key)
         if raw_roots is None or raw_roots == "" or raw_roots == []:
             continue
-        parsed_roots = _normalize_account_posix_paths(raw_roots)
+        parsed_roots = normalize_account_posix_paths(raw_roots)
         try:
             validated_roots = validate_non_overlapping_sync_roots(parsed_roots)
         except ValueError as exc:

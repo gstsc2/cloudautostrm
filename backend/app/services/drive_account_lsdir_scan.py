@@ -46,9 +46,15 @@ from app.services.drive_account_lsdir_static_state import (
     should_rescan_static_path,
 )
 from app.services import drive_account_lsdir_refresh_status as refresh_status
+from app.services.account_write_coordinator import (
+    find_overlapping_active_writes,
+    get_write_epoch,
+    normalize_account_key,
+    wait_until_writes_clear,
+)
 from app.services.drive_accounts import utc_naive_now
 from app.services.dl302_settings import (
-    _normalize_account_posix_paths,
+    normalize_account_posix_paths,
     extract_dl302_cache_base_path,
     extract_dl302_cache_base_paths,
     extract_dl302_static_cache_base_path,
@@ -328,6 +334,7 @@ class ScanStats:
     final_rps: float = 0.0
     paused: bool = False
     pending_dirs: int = 0
+    aba_skipped_dirs: int = 0
 
 
 def scan_is_complete(
@@ -408,7 +415,7 @@ def _build_runtime_lsdir_scope(*, account_id: int, drive_type: str, runtime_conf
     raw_cache_paths = runtime_config.get("lsdir_cache_path")
     if raw_cache_paths is None or raw_cache_paths == "" or raw_cache_paths == []:
         raw_cache_paths = runtime_config.get("302_path")
-    cache_base_paths = _normalize_account_posix_paths(raw_cache_paths)
+    cache_base_paths = normalize_account_posix_paths(raw_cache_paths)
     cache_base_path = cache_base_paths[0] if cache_base_paths else None
     static_cache_base_path = _normalize_optional_scan_path(runtime_config.get("static_lsdir_cache_path"))
     static_within_cache = bool(
@@ -659,9 +666,9 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
             )
             static_cache_empty = int(static_freshness.get("total") or 0) == 0
         prev_paths = (
-            _normalize_account_posix_paths(old_base_paths)
+            normalize_account_posix_paths(old_base_paths)
             if old_base_paths is not None
-            else (_normalize_account_posix_paths(old_base_path) if old_base_path else [])
+            else (normalize_account_posix_paths(old_base_path) if old_base_path else [])
         )
         roots_changed = bool(prev_paths) and prev_paths != base_paths
 
@@ -914,6 +921,7 @@ def refresh_drive_account_lsdir_paths(
             progress_hook=_build_refresh_progress_hook(account_key, progress_hook),
             request_interval_sec=request_interval_sec,
             cancel_event=cancel_event,
+            account_name=context.account_name,
         )
         def _post_scan_commit() -> None:
             # R2-65: 只在短事务里落运行日志并立刻提交，绝不在同一写事务内执行 18-27s 的 STRM 重建
@@ -1502,6 +1510,17 @@ def _scan_drive_account_targeted_worker(
                 progress=f"定向刷新 {savepath or '/'}",
                 timeout_seconds=900.0,
             ) as hb_targeted:
+                # 第十区 A-1：定向刷新开始前先等待对应目录上的活跃写协调锁释放，避免扫到解压/搬运中间态
+                if target_specs and context.account_name:
+                    acc_write_key = normalize_account_key(context.account_name)
+                    wait_paths = [spec.full_path for spec in target_specs]
+                    cleared = wait_until_writes_clear(acc_write_key, paths=wait_paths, timeout_seconds=15.0)
+                    if not cleared:
+                        logger.info(
+                            "drive account lsdir targeted scan write lock still busy after 15s account_id=%s paths=%s (ABA guard active)",
+                            account_id,
+                            wait_paths,
+                        )
                 stats = _refresh_account_paths(
                     account_id=context.account_id,
                     drive_type=context.drive_type,
@@ -1509,6 +1528,7 @@ def _scan_drive_account_targeted_worker(
                     target_paths=target_specs,
                     lsdir_scope=context.lsdir_scope,
                     progress_hook=_build_refresh_progress_hook(int(account_id), hb=hb_targeted),
+                    account_name=context.account_name,
                 )
                 hb_targeted.beat(stage="strm_sync", progress="定向扫描完成，按需联动 STRM...")
                 with SessionLocal() as db:
@@ -1645,6 +1665,7 @@ def _refresh_account_paths(
     progress_hook=None,
     request_interval_sec: float | None = None,
     cancel_event: threading.Event | None = None,
+    account_name: str = "",
 ) -> ScanStats:
     current_rps = _resolve_initial_scan_rps(drive_type, request_interval_sec=request_interval_sec)
     stats = ScanStats(final_rps=round(current_rps, 3))
@@ -1656,6 +1677,9 @@ def _refresh_account_paths(
     lsdir_signature = lsdir_scope.get("lsdir_signature")
     cache_base_path = _normalize_optional_scan_path(lsdir_scope.get("cache_base_path"))
     resumed_lsdir_base: str | None = None
+    eff_account_name = str(account_name or getattr(adapter, "account_name", "") or "").strip()
+    acc_write_key = normalize_account_key(eff_account_name) if eff_account_name else ""
+    aba_dirty_dirs: list[str] = []
 
     for spec in target_paths:
         normalized_path = _normalize_parent_path(spec.full_path)
@@ -1880,8 +1904,29 @@ def _refresh_account_paths(
                     visited_paths.discard(visited_key)
                     queue.appendleft((parent_fid, spec))
                     return _handle_manual_pause()
+                epoch_before = get_write_epoch(acc_write_key, parent_path) if acc_write_key else 0
                 listing = adapter.ls_dir(str(parent_fid), max_items=0) or {}
                 raw_items = _extract_listing_items("ls_dir", listing)
+                # 第十区 A-1：ABA 防脏覆写——若拉取目录期间同账号重叠路径发生过写操作（或仍持有活跃写锁），
+                # 严禁用 T0 旧快照覆盖 T1 新写入缓存，记入 aba_dirty_dirs 待本轮结束后自动补刷
+                if acc_write_key and (
+                    get_write_epoch(acc_write_key, parent_path) != epoch_before
+                    or bool(find_overlapping_active_writes(acc_write_key, parent_path))
+                ):
+                    stats.aba_skipped_dirs += 1
+                    if parent_path not in aba_dirty_dirs:
+                        aba_dirty_dirs.append(parent_path)
+                    logger.info(
+                        "lsdir scan skipped stale ABA overwrite account_id=%s account=%s path=%s epoch_before=%s",
+                        account_id,
+                        eff_account_name,
+                        parent_path,
+                        epoch_before,
+                    )
+                    normalized_items = []
+                    dir_exc = None
+                    consecutive_failures = 0
+                    break
                 # scanned_at 经 normalize_api_datetime 输出为 lsdir_cache_updated_at，
                 # 必须与库内「UTC naive」约定一致，写本地时间会被误当 UTC 而多加时区偏移
                 now = utc_naive_now()
@@ -2037,6 +2082,20 @@ def _refresh_account_paths(
 
     stats.final_rps = round(current_rps, 3)
     stats.pending_dirs = 0
+    if aba_dirty_dirs:
+        with _running_accounts_lock:
+            q = _pending_targeted_scans.setdefault(int(account_id), [])
+            if len(q) < 16:
+                q.append(
+                    {
+                        "source": "aba_dirty_rescan",
+                        "savepath": aba_dirty_dirs[0],
+                        "relative_dir_paths": list(aba_dirty_dirs[:32]),
+                        "recursive_savepath": True,
+                        "allow_static_path_rescan": False,
+                        "include_static_base": False,
+                    }
+                )
     for spec in static_targets:
         if stats.failed_dirs == 0:
             mark_static_scan_completed(

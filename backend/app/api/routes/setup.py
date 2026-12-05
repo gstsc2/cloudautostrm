@@ -53,16 +53,16 @@ def _resolve_required_setup_token(request: Request | None = None) -> tuple[str, 
             existing = tok_path.read_text(encoding="utf-8").strip()
             if len(existing) >= 16:
                 return existing, True
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("setup read auto token skipped path=%s: %s", tok_path, exc)
     generated = secrets.token_urlsafe(24)
     try:
         tok_path.parent.mkdir(parents=True, exist_ok=True)
         tok_path.write_text(generated, encoding="utf-8")
         try:
             os.chmod(tok_path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("setup chmod token file skipped path=%s: %s", tok_path, exc)
     except OSError as exc:
         logger.warning("写入一次性初始化令牌失败：%s", exc)
     logger.warning(
@@ -78,8 +78,8 @@ def _cleanup_auto_setup_token() -> None:
     try:
         if tok_path.exists():
             tok_path.unlink()
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("setup cleanup token file skipped path=%s: %s", tok_path, exc)
 
 
 @router.get("/status", response_model=SetupStatusOut)

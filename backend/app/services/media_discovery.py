@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
+import logging
 from typing import Any, Literal
 
 from cachetools import TTLCache
@@ -13,6 +14,8 @@ from app.services.tmdb_search_cache import get_cached_search, put_cached_search
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.douban_client import DoubanClient
 from app.thirdparty.tmdb_client import TMDBClient
+
+logger = logging.getLogger(__name__)
 
 
 _douban_client = DoubanClient()
@@ -161,8 +164,8 @@ def tmdb_search(
             cached_results = get_cached_search(db, language=language, media_type=st, query=q, year=year)
             if cached_results is not None:
                 return True, cached_results, 1, 1 if cached_results else 0, len(cached_results)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("tmdb_search_cache read skipped query=%s: %s", q, exc)
 
     client = TMDBClient(api_key, language=language)
 
@@ -173,8 +176,8 @@ def tmdb_search(
         if int(page) == 1:
             try:
                 put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("tmdb_search_cache write(movie) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
     if st == "tv":
         raw = client.search_tv_page(q, year=year, page=page)
@@ -183,8 +186,8 @@ def tmdb_search(
         if int(page) == 1:
             try:
                 put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("tmdb_search_cache write(tv) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
 
     raw = client.search_multi_page(q, page=page)
@@ -198,8 +201,8 @@ def tmdb_search(
     if int(page) == 1:
         try:
             put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("tmdb_search_cache write(multi) skipped query=%s: %s", q, exc)
     return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
 
 
@@ -303,7 +306,8 @@ def _infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBC
             if not ds:
                 return None
             return date.fromisoformat(ds).isoweekday()
-        except Exception:
+        except ValueError as exc:
+            logger.debug("infer tv update weekday parse failed value=%r: %s", value, exc)
             return None
 
     next_episode = details.get("next_episode_to_air")

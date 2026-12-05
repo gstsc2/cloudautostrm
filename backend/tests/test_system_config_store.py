@@ -95,3 +95,59 @@ def test_read_write_config_raw_list_roundtrip(db_sess):
     items = [{"id": "1", "pattern": "广告", "rule_type": "ignore"}]
     write_config_raw(db_sess, "raw_list_cfg", items)
     assert read_config_raw(db_sess, "raw_list_cfg") == items
+
+
+def test_v2432_a1_public_symbols_and_a2_store_convergence(db_sess):
+    """v2.43.2 A-1 & A-2 回归：8 个跨模块符号公开化+别名保活，以及收敛至 system_config_store 的核心配置模块读写闭环。"""
+    from app.core.crypto import UndecryptableSentinel, _UndecryptableSentinel
+    from app.core.outbound import load_outbound_proxy_config, save_outbound_proxy_config
+    from app.core.settings import _secrets_file_path, secrets_file_path
+    from app.services.backup_scheduler import load_backup_schedule_config, save_backup_schedule_config
+    from app.services.dl2_reverse_proxy import RESERVED_PORTS, _RESERVED_PORTS
+    from app.services.dl302_cas import _resolve_account, resolve_account
+    from app.services.dl302_settings import _normalize_account_posix_paths, normalize_account_posix_paths
+    from app.services.file_manager import _collect_authorized_local_roots, collect_authorized_local_roots
+    from app.services.im_agent_bridge import _load_session_map, _save_session_map
+    from app.services.library_health import _parse_mediainfo_file, parse_mediainfo_file
+    from app.services.monitor_organize.ai_provider import load_ai_config, save_ai_config
+    from app.services.notifications.sender import NOTIFY_TEMPLATES_KEY, load_notify_templates
+    from app.services.offline_ad_filter import get_ad_filter_config, save_ad_filter_config
+    from app.services.resource_search_providers import _resolve_juying_proxies, resolve_juying_proxies
+    from app.services.webpush import get_or_create_vapid_config
+
+    # A-1: 8 公开符号与旧 _xxx 别名严格一致
+    assert resolve_account is _resolve_account
+    assert secrets_file_path is _secrets_file_path
+    assert UndecryptableSentinel is _UndecryptableSentinel
+    assert RESERVED_PORTS is _RESERVED_PORTS
+    assert normalize_account_posix_paths is _normalize_account_posix_paths
+    assert parse_mediainfo_file is _parse_mediainfo_file
+    assert collect_authorized_local_roots is _collect_authorized_local_roots
+    assert resolve_juying_proxies is _resolve_juying_proxies
+
+    # A-2: 代表性收敛模块读写闭环（零行为变化）
+    saved_proxy = save_outbound_proxy_config(db_sess, {"enabled": False, "url": "http://192.168.1.2:7890", "timeout_s": 12.0})
+    assert saved_proxy["timeout_s"] == 12.0
+    assert load_outbound_proxy_config(db_sess)["url"] == "http://192.168.1.2:7890"
+
+    saved_bak = save_backup_schedule_config(db_sess, {"enabled": True, "hour": 4, "minute": 30, "keep": 7, "include_secrets": False})
+    assert saved_bak["keep"] == 7
+    assert load_backup_schedule_config(db_sess)["minute"] == 30
+
+    _save_session_map(db_sess, {"telegram:1001": 42})
+    assert _load_session_map(db_sess) == {"telegram:1001": 42}
+
+    saved_ad = save_ad_filter_config(db_sess, {"enabled": True, "small_txt_max_kb": 128})
+    assert saved_ad["small_txt_max_kb"] == 128
+    assert get_ad_filter_config(db_sess)["small_txt_max_kb"] == 128
+
+    ai_cfg = save_ai_config(db_sess, {"enabled": True, "model": "gpt-4o-mini", "api_key": "sk-test-v2432"})
+    assert ai_cfg.model == "gpt-4o-mini"
+    assert load_ai_config(db_sess).api_key == "sk-test-v2432"
+
+    write_config_raw(db_sess, NOTIFY_TEMPLATES_KEY, {"quiet_hours_enabled": True, "quiet_start": "23:00", "quiet_end": "07:00"})
+    assert load_notify_templates(db_sess)["quiet_hours_enabled"] is True
+
+    vapid1 = get_or_create_vapid_config(db_sess)
+    vapid2 = get_or_create_vapid_config(db_sess)
+    assert vapid1["public_key"] == vapid2["public_key"] and len(vapid1["public_key"]) > 10

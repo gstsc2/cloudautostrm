@@ -29,6 +29,7 @@ import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection
 import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
@@ -611,6 +612,7 @@ async function handleCloneTask(task: TaskItem) {
     <!-- Content -->
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
+      <PageFrame>
       <!-- Page Mode Tabs: 追剧转存 | 115 磁力离线与自动订阅 -->
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div class="mp-tabs">
@@ -1084,6 +1086,7 @@ async function handleCloneTask(task: TaskItem) {
         </div>
       </div>
       </template>
+      </PageFrame>
       </div>
     </div>
 

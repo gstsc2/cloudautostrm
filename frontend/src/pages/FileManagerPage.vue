@@ -14,7 +14,9 @@ import {
   HardDrive,
   History,
   Loader2,
+  Lock,
   Pencil,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -24,6 +26,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { Button } from '@/components/ui/button'
 import LongJobProgressBar from '@/components/common/LongJobProgressBar.vue'
 import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
@@ -50,6 +53,7 @@ import { formatTime } from '@/lib/monitorOrganize'
 import type {
   ManualOrganizeJobSnapshot,
   OrganizeBatchItem,
+  StorageActiveWriteLease,
   StorageEntryItem,
   StorageSourceItem,
 } from '@/types/organizeHub'
@@ -88,6 +92,63 @@ const refreshing = ref(false)
 // 第 1 层：当前目录瞬时过滤（0 网络请求）
 const instantFilter = ref('')
 const caseSensitive = ref(false)
+const searchInputRef = ref<HTMLInputElement | null>(null)
+
+// 第十区 A-3 / B-5 / B-6：写锁防撞 + 缓存新鲜度/分区 + 软 TTL 静默刷新 + 一键实时浏览开关
+const activeWrites = ref<StorageActiveWriteLease[]>([])
+const cacheZone = ref<'hot' | 'cold' | 'normal' | 'local'>('normal')
+const cacheAgeSeconds = ref<number | null>(null)
+const cacheStale = ref(false)
+const liveBrowseMode = ref(false)
+const silentRefreshing = ref(false)
+const lastSilentRefreshAt = new Map<string, number>()
+let writeWatchTimer: ReturnType<typeof setInterval> | null = null
+
+const isDirWriteLocked = computed(() => activeWrites.value.length > 0)
+
+function stopWriteWatch() {
+  if (writeWatchTimer !== null) {
+    clearInterval(writeWatchTimer)
+    writeWatchTimer = null
+  }
+}
+
+function syncWriteWatch() {
+  stopWriteWatch()
+  if (activeWrites.value.length > 0 && activeSourceKey.value) {
+    writeWatchTimer = setInterval(() => {
+      void loadDir(false, currentPath.value, { silent: true })
+    }, 4000)
+  }
+}
+
+function formatCacheAgeLabel(ageSec: number | null): string {
+  if (ageSec === null || ageSec === undefined) return ''
+  if (ageSec < 60) return `${ageSec} 秒前`
+  const mins = Math.floor(ageSec / 60)
+  if (mins < 60) return `${mins} 分钟前`
+  const hrs = Math.floor(mins / 60)
+  if (hrs < 24) return `${hrs} 小时前`
+  return `${Math.floor(hrs / 24)} 天前`
+}
+
+const cacheZoneLabel = computed(() => {
+  if (cacheZone.value === 'hot') return '高频变动区'
+  if (cacheZone.value === 'cold') return '媒体库冷区'
+  return ''
+})
+
+function toggleLiveBrowseMode() {
+  liveBrowseMode.value = !liveBrowseMode.value
+  if (liveBrowseMode.value) {
+    toast.info('已开启「实时浏览」：翻目录将实时拉取当前层（每次 1 请求）')
+    if (activeSource.value?.storage_kind === 'cloud') {
+      void loadDir(true, currentPath.value)
+    }
+  } else {
+    toast.info('已切回「零风控缓存浏览」（默认推荐）')
+  }
+}
 
 // 第 2 层：跨子目录搜索（本地直搜 / 云盘默认搜本地缓存，显式点按钮才走云端单次搜）
 const deepSearchMode = ref(false)
@@ -282,31 +343,70 @@ async function loadSources() {
   }
 }
 
-async function loadDir(refresh = false, targetPath?: string) {
+async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: boolean }) {
   if (!activeSourceKey.value) return
-  if (refresh) refreshing.value = true
-  else loading.value = true
-  deepSearchMode.value = false
-  deepSearchMessage.value = ''
-  selectedPaths.value = []
+  const silent = Boolean(opts?.silent)
+  const effectiveRefresh = refresh || (liveBrowseMode.value && activeSource.value?.storage_kind === 'cloud' && !silent)
+  if (!silent) {
+    if (effectiveRefresh) refreshing.value = true
+    else loading.value = true
+    deepSearchMode.value = false
+    deepSearchMessage.value = ''
+    selectedPaths.value = []
+  } else {
+    silentRefreshing.value = true
+  }
+  const prevHadWrites = activeWrites.value.length > 0
   try {
     const pathArg = targetPath !== undefined ? targetPath : currentPath.value
     const res = await browseStorageDir({
       source_key: activeSourceKey.value,
       path: pathArg,
-      refresh,
+      refresh: effectiveRefresh,
     })
     currentPath.value = res.path
     breadcrumbs.value = res.breadcrumbs || []
     fromCache.value = Boolean(res.from_cache)
     cachedAt.value = res.cached_at || null
+    cacheZone.value = res.cache_zone || 'normal'
+    cacheAgeSeconds.value = typeof res.cache_age_seconds === 'number' ? res.cache_age_seconds : null
+    cacheStale.value = Boolean(res.cache_stale)
+    activeWrites.value = Array.isArray(res.active_writes) ? res.active_writes : []
     entries.value = res.items || []
-    if (refresh) toast.success('已单层刷新当前目录并清理过期幽灵缓存')
+    syncWriteWatch()
+
+    if (refresh && !silent) {
+      toast.success('已单层刷新当前目录并清理过期幽灵缓存')
+    } else if (prevHadWrites && activeWrites.value.length === 0) {
+      // 后台写锁刚释放：自动静默刷新一次最新云端单层列表
+      if (activeSource.value?.storage_kind === 'cloud') {
+        void loadDir(true, res.path, { silent: true })
+      }
+    } else if (
+      !silent
+      && !effectiveRefresh
+      && res.storage_kind === 'cloud'
+      && res.from_cache
+      && res.cache_stale
+      && activeWrites.value.length === 0
+    ) {
+      // 第十区 B-5：超过分区软 TTL 且无写锁冲突时，后台静默执行一次单层刷新（同目录 60 秒冷却防循环）
+      const key = `${activeSourceKey.value}:${res.path}`
+      const nowMs = Date.now()
+      if (nowMs - (lastSilentRefreshAt.get(key) || 0) >= 60_000) {
+        lastSilentRefreshAt.set(key, nowMs)
+        void loadDir(true, res.path, { silent: true })
+      }
+    }
   } catch (err) {
-    toast.error(extractErrorMessage(err, '读取目录失败'))
+    if (!silent) toast.error(extractErrorMessage(err, '读取目录失败'))
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (!silent) {
+      loading.value = false
+      refreshing.value = false
+    } else {
+      silentRefreshing.value = false
+    }
   }
 }
 
@@ -320,7 +420,17 @@ function handleSwitchSource(key: string) {
 
 async function runDeepSearch(cloudLive = false) {
   const q = instantFilter.value.trim()
-  if (!q || !activeSourceKey.value) return
+  if (!activeSourceKey.value) return
+  if (!q) {
+    searchInputRef.value?.focus()
+    toast.info(cloudLive ? '请先在左侧输入至少 2 个字符后再点「云端实时搜」' : '请先在左侧搜索框输入关键词')
+    return
+  }
+  if (cloudLive && q.replace(/[*?]/g, '').length < 2) {
+    searchInputRef.value?.focus()
+    toast.info('云端实时搜至少需要输入 2 个有效字符（防触发网盘风控）')
+    return
+  }
   deepSearchLoading.value = true
   selectedPaths.value = []
   try {
@@ -457,6 +567,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   stopJobPolling()
+  stopWriteWatch()
 })
 </script>
 
@@ -481,7 +592,9 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
-    <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6 space-y-4">
+    <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
+      <PageFrame>
+      <div class="space-y-4">
       <!-- Tab 2: 整理冗余区 -->
       <RedundantSection v-if="activeTab === 'redundant'" />
 
@@ -525,11 +638,46 @@ onUnmounted(() => {
 
               <span
                 v-if="activeSource?.storage_kind === 'cloud'"
-                class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] px-2.5 py-1 text-[11px] text-[hsl(var(--muted-foreground))]"
+                class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
+                :class="
+                  !fromCache
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : cacheStale
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] text-[hsl(var(--muted-foreground))]'
+                "
+                :title="cachedAt ? `最近缓存时间：${formatTime(cachedAt)}` : '本地目录缓存（0 网络请求 / 0 风控）'"
               >
-                <Clock class="h-3 w-3" />
-                {{ fromCache ? (cachedAt ? `本地缓存 · ${formatTime(cachedAt)}` : '本地缓存（0 风控）') : '刚刚实时刷新' }}
+                <Loader2 v-if="silentRefreshing" class="h-3 w-3 animate-spin" />
+                <Clock v-else class="h-3 w-3" />
+                <span v-if="silentRefreshing">后台静默刷新中...</span>
+                <span v-else-if="!fromCache">实时 · 刚刚</span>
+                <span v-else>
+                  缓存{{ formatCacheAgeLabel(cacheAgeSeconds) ? ` · ${formatCacheAgeLabel(cacheAgeSeconds)}` : '（0 风控）' }}
+                </span>
+                <span
+                  v-if="cacheZoneLabel"
+                  class="rounded bg-[hsl(var(--background)/0.75)] px-1.5 py-0.2 text-[10px] opacity-85"
+                >
+                  {{ cacheZoneLabel }}
+                </span>
               </span>
+
+              <button
+                v-if="activeSource?.storage_kind === 'cloud'"
+                type="button"
+                class="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition cursor-pointer"
+                :class="
+                  liveBrowseMode
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                "
+                title="默认关闭（0 风控读缓存）；开启后每次切换目录将实时拉取最新 1 层列表"
+                @click="toggleLiveBrowseMode"
+              >
+                <Radio class="h-3 w-3" :class="liveBrowseMode ? 'animate-pulse' : ''" />
+                <span>{{ liveBrowseMode ? '实时浏览：开' : '实时浏览：关' }}</span>
+              </button>
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5">
@@ -537,7 +685,7 @@ onUnmounted(() => {
                 <History class="mr-1 h-3.5 w-3.5" />
                 整理历史 / 回滚
               </Button>
-              <Button variant="outline" size="sm" class="h-8 text-xs" @click="handleMkdir">
+              <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="isDirWriteLocked" @click="handleMkdir">
                 <FolderPlus class="mr-1 h-3.5 w-3.5" />
                 新建文件夹
               </Button>
@@ -546,6 +694,23 @@ onUnmounted(() => {
                 {{ activeSource?.storage_kind === 'cloud' ? '刷新当前目录（1次请求）' : '刷新目录' }}
               </Button>
             </div>
+          </div>
+
+          <!-- 第十区 A-3：前台防撞横幅（后台监控/追剧/整理正在写入当前重叠目录时温和提示，释放后自动刷新） -->
+          <div
+            v-if="isDirWriteLocked"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <Lock class="h-3.5 w-3.5 shrink-0" />
+              <span class="truncate">
+                后台任务正在写入当前目录：<strong>{{ activeWrites[0]?.owner || '写入任务' }}</strong>
+                （已持续 {{ Math.round(activeWrites[0]?.held_seconds || 0) }}s），为避免撞车已临时暂停写操作，完成后将自动刷新列表。
+              </span>
+            </div>
+            <Button variant="outline" size="sm" class="h-7 text-[11px]" @click="loadDir(false, currentPath, { silent: true })">
+              立即检查
+            </Button>
           </div>
 
           <!-- 面包屑导航 -->
@@ -568,6 +733,7 @@ onUnmounted(() => {
             <div class="relative min-w-[220px] flex-1">
               <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
               <input
+                ref="searchInputRef"
                 v-model="instantFilter"
                 type="text"
                 placeholder="当前目录秒滤（支持 * / ?，0 请求）；按回车可跨子目录检索..."
@@ -595,7 +761,14 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <Button variant="outline" size="sm" class="h-9 text-xs" :disabled="!instantFilter.trim() || deepSearchLoading" @click="runDeepSearch(false)">
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-9 text-xs"
+              :disabled="deepSearchLoading"
+              :title="instantFilter.trim() ? '在本地目录缓存中跨子目录检索（0 网络请求）' : '请先在左侧搜索框输入关键词'"
+              @click="runDeepSearch(false)"
+            >
               <Loader2 v-if="deepSearchLoading" class="mr-1 h-3.5 w-3.5 animate-spin" />
               <Search v-else class="mr-1 h-3.5 w-3.5" />
               {{ activeSource?.storage_kind === 'cloud' ? '缓存全盘搜（0风控）' : '递归子目录搜' }}
@@ -605,8 +778,8 @@ onUnmounted(() => {
               variant="outline"
               size="sm"
               class="h-9 text-xs"
-              :disabled="instantFilter.trim().length < 2 || deepSearchLoading"
-              title="显式发起单次网盘原生搜索（含 5 秒冷却防风控）"
+              :disabled="deepSearchLoading"
+              title="显式发起单次网盘原生搜索（需输入至少 2 个字符，含 5 秒冷却防风控）"
               @click="runDeepSearch(true)"
             >
               <Sparkles class="mr-1 h-3.5 w-3.5 text-[hsl(var(--primary))]" />
@@ -692,8 +865,9 @@ onUnmounted(() => {
                   <div class="inline-flex items-center gap-1">
                     <button
                       type="button"
-                      class="rounded-lg border border-[hsl(var(--border))] px-2 py-1 text-[11px] hover:bg-[hsl(var(--accent))] cursor-pointer"
-                      :title="entry.is_dir ? '一键整理整个文件夹内所有视频（支持自定义模板/综艺重编）' : '手动整理该文件'"
+                      class="rounded-lg border border-[hsl(var(--border))] px-2 py-1 text-[11px] hover:bg-[hsl(var(--accent))] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      :disabled="isDirWriteLocked"
+                      :title="isDirWriteLocked ? '后台正在写入当前目录，完成后自动解锁' : (entry.is_dir ? '一键整理整个文件夹内所有视频（支持自定义模板/综艺重编）' : '手动整理该文件')"
                       @click="openOrganizeForEntries([entry])"
                     >
                       <Wand2 class="mr-0.5 inline h-3 w-3 text-[hsl(var(--primary))]" />
@@ -710,8 +884,9 @@ onUnmounted(() => {
                     </button>
                     <button
                       type="button"
-                      class="rounded-lg border border-[hsl(var(--border))] p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-                      title="重命名"
+                      class="rounded-lg border border-[hsl(var(--border))] p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      :disabled="isDirWriteLocked"
+                      :title="isDirWriteLocked ? '后台正在写入当前目录，完成后自动解锁' : '重命名'"
                       @click="handleRename(entry)"
                     >
                       <Pencil class="h-3.5 w-3.5" />
@@ -727,8 +902,9 @@ onUnmounted(() => {
                     </button>
                     <button
                       type="button"
-                      class="rounded-lg border border-[hsl(var(--border))] p-1 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                      title="删除 / 防复活清理"
+                      class="rounded-lg border border-[hsl(var(--border))] p-1 text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      :disabled="isDirWriteLocked"
+                      :title="isDirWriteLocked ? '后台正在写入当前目录，完成后自动解锁' : '删除 / 防复活清理'"
                       @click="openDeleteForEntries([entry])"
                     >
                       <Trash2 class="h-3.5 w-3.5" />
@@ -782,6 +958,8 @@ onUnmounted(() => {
       >
         <X class="h-3.5 w-3.5" />
       </button>
+      </div>
+      </PageFrame>
     </div>
 
     <!-- 整理历史 / 一键回滚轻量抽屉（云盘 + 本地 + 兼容旧批次） -->

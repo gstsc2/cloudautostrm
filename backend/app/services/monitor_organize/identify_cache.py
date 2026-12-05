@@ -98,13 +98,13 @@ def _mem_set(cache_key: str, meta: dict[str, Any], payload: dict[str, Any], *, t
 
 
 def normalize_cache_title(title: str) -> str:
-    """复用 identify._clean_tokens 归一标题，用于构造稳定的缓存键。"""
-    from app.services.monitor_organize.identify import _clean_tokens, _tokenize
+    """复用 identify.clean_tokens 归一标题，用于构造稳定的缓存键。"""
+    from app.services.monitor_organize.identify import clean_tokens, tokenize
 
     raw = str(title or "").strip()
     if not raw:
         return ""
-    tokens = _clean_tokens(_tokenize(raw))
+    tokens = clean_tokens(tokenize(raw))
     cleaned = " ".join(tokens).strip().lower()
     return cleaned or raw.lower()
 

@@ -35,8 +35,8 @@ class TMDBClient:
         self.session.mount("https://", adapter)
         try:
             apply_outbound_proxies(self.session, "tmdb")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("TMDB apply_outbound_proxies skipped: %s", mask_secrets(exc))
 
         self._cache: dict[Any, Any] = {}
         self._cache_ttl_seconds = 600
@@ -106,8 +106,8 @@ class TMDBClient:
             try:
                 if cache_key is not None:
                     self._cache[cache_key] = (_now(), data)
-            except Exception:
-                pass
+            except TypeError as exc:
+                logger.debug("TMDB cache store skipped: %s", exc)
             return data
         except Exception as e:
             logger.debug("TMDB主地址请求失败: %s", mask_secrets(e))
@@ -121,8 +121,8 @@ class TMDBClient:
                     try:
                         if cache_key is not None:
                             self._cache[cache_key] = (_now(), data)
-                    except Exception:
-                        pass
+                    except TypeError as exc:
+                        logger.debug("TMDB backup cache store skipped: %s", exc)
                     return data
                 except Exception as backup_e:
                     logger.error("TMDB备用地址请求也失败: %s", mask_secrets(backup_e))

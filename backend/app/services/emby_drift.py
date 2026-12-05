@@ -31,11 +31,11 @@ _ITEM_TYPES = "Movie,Episode"
 _PAGE = 500
 
 
-def _text(value: Any) -> str:
+def text(value: Any) -> str:
     return "" if value is None else str(value).strip()
 
 
-def _suffix_index(local: set[str]) -> dict[str, str]:
+def suffix_index(local: set[str]) -> dict[str, str]:
     """建立「任意后缀 → 完整相对路径」索引。
 
     原因：Emby 媒体库的 Locations 可能指向 strm 根的子目录（例如
@@ -51,7 +51,7 @@ def _suffix_index(local: set[str]) -> dict[str, str]:
     return index
 
 
-def _local_strm_paths(root: Path) -> set[str]:
+def local_strm_paths(root: Path) -> set[str]:
     out: set[str] = set()
     if not root.exists():
         return out
@@ -66,7 +66,7 @@ def _local_strm_paths(root: Path) -> set[str]:
     return out
 
 
-def _emby_libraries(url: str, token: str, timeout: int) -> list[dict[str, Any]]:
+def emby_libraries(url: str, token: str, timeout: int) -> list[dict[str, Any]]:
     resp = requests.get(
         f"{url}/emby/Library/VirtualFolders",
         headers={"X-Emby-Token": token},
@@ -80,17 +80,24 @@ def _emby_libraries(url: str, token: str, timeout: int) -> list[dict[str, Any]]:
     for item in rows or []:
         if not isinstance(item, dict):
             continue
-        lid = _text(item.get("ItemId") or item.get("Id"))
+        lid = text(item.get("ItemId") or item.get("Id"))
         if not lid:
             continue
         libs.append(
             {
                 "id": lid,
-                "name": _text(item.get("Name")),
-                "locations": [_text(p) for p in (item.get("Locations") or []) if _text(p)],
+                "name": text(item.get("Name")),
+                "locations": [text(p) for p in (item.get("Locations") or []) if text(p)],
             }
         )
     return libs
+
+
+# 兼容旧私有符号别名
+_text = text
+_suffix_index = suffix_index
+_local_strm_paths = local_strm_paths
+_emby_libraries = emby_libraries
 
 
 def _emby_items(url: str, token: str, library_id: str, timeout: int) -> list[dict[str, Any]]:

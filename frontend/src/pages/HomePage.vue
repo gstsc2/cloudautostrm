@@ -36,6 +36,7 @@ import {
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { resolveDoubanDramaPreset } from '@/utils/dramaTmdbMatcher'
+import type { ActiveWriteLease } from '@/types/dashboard'
 import type { DoubanCategory, DoubanListItem } from '@/types/media'
 
 const router = useRouter()
@@ -235,6 +236,25 @@ const healthAlerts = computed<HealthPill[]>(() => {
       label: `后台执行中 ${running} 项`,
       detail: '查看实时运行日志',
       to: '/logs',
+    })
+  }
+
+  const activeWrites: ActiveWriteLease[] = Array.isArray(ov?.queue?.active_writes)
+    ? (ov.queue.active_writes as ActiveWriteLease[])
+    : []
+  if (activeWrites.length > 0) {
+    const dirCount = activeWrites.reduce(
+      (sum, item) => sum + Math.max(1, Array.isArray(item?.paths) ? item.paths.length : 0),
+      0,
+    )
+    const first = activeWrites[0]
+    const heldSec = Math.max(0, Math.round(Number(first?.held_seconds || 0)))
+    list.push({
+      key: 'active_writes',
+      tone: heldSec >= 120 ? 'amber' : 'emerald',
+      label: `正在写入 ${dirCount} 处目录`,
+      detail: `${first?.owner || '后台任务'} · ${first?.account_key || '-'} · ${heldSec}s`,
+      to: '/logs?tab=diagnostics',
     })
   }
 
@@ -1496,9 +1516,6 @@ const allWidgetIds = computed(() => layout.order)
   padding: 3px 7px;
   box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.22);
 }
-:global(.dark) .widget-ctrl-bar {
-  background: rgba(24, 23, 21, 0.98);
-}
 
 .widget-ctrl-drag {
   display: inline-flex;
@@ -1535,9 +1552,6 @@ const allWidgetIds = computed(() => layout.order)
   cursor: ns-resize;
   user-select: none;
   box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.18);
-}
-:global(.dark) .resize-handle-y {
-  background: rgba(24, 23, 21, 0.98);
 }
 .resize-handle-y:hover {
   background: var(--apple-gold);
@@ -1576,5 +1590,12 @@ const allWidgetIds = computed(() => layout.order)
 .fab-pop-leave-to {
   opacity: 0;
   transform: translateY(10px) scale(0.96);
+}
+</style>
+
+<style>
+html.dark .widget-ctrl-bar,
+html.dark .resize-handle-y {
+  background: rgba(24, 23, 21, 0.98);
 }
 </style>

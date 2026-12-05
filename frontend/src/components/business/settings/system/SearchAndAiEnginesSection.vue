@@ -2,11 +2,18 @@
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Bot, Clapperboard, Search } from 'lucide-vue-next'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import TmdbSection from '@/components/business/settings/system/TmdbSection.vue'
 import AiConfigSection from '@/components/business/monitor/AiConfigSection.vue'
 import ResourceSearchSection from '@/components/business/settings/system/ResourceSearchSection.vue'
 
 type EngineTab = 'tmdb' | 'ai' | 'search'
+
+const ENGINE_TABS: SettingsSubRailItem[] = [
+  { key: 'tmdb', label: 'TMDB 元数据', description: 'API Key、语言与刮削参数', icon: Clapperboard },
+  { key: 'ai', label: 'AI 识别与大模型', description: '兜底识别、看图识片与模型', icon: Bot },
+  { key: 'search', label: '资源搜索与 HDHive', description: '聚影、RE0 与 HDHive 搜索源', icon: Search },
+]
 
 const route = useRoute()
 const router = useRouter()
@@ -43,60 +50,23 @@ function selectSub(tab: EngineTab) {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">搜索与 AI 引擎</h2>
-        <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          统一管理 TMDB 元数据刮削、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / HDHive）
-        </p>
-      </div>
-
-      <div class="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.5)] p-1 text-xs">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
-          :class="
-            activeSub === 'tmdb'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectSub('tmdb')"
-        >
-          <Clapperboard class="h-3.5 w-3.5" />
-          TMDB 元数据
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
-          :class="
-            activeSub === 'ai'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectSub('ai')"
-        >
-          <Bot class="h-3.5 w-3.5" />
-          AI 识别与大模型
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
-          :class="
-            activeSub === 'search'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] font-semibold shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="selectSub('search')"
-        >
-          <Search class="h-3.5 w-3.5" />
-          资源搜索与 HDHive
-        </button>
-      </div>
+  <div class="space-y-5">
+    <div>
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">搜索与 AI 引擎</h2>
+      <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+        统一管理 TMDB 元数据刮削、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / HDHive）
+      </p>
     </div>
 
-    <TmdbSection v-if="activeSub === 'tmdb'" />
-    <AiConfigSection v-else-if="activeSub === 'ai'" />
-    <ResourceSearchSection v-else />
+    <SettingsSubRail
+      :items="ENGINE_TABS"
+      :model-value="activeSub"
+      aria-label="搜索与 AI 引擎子设置"
+      @update:model-value="selectSub($event as EngineTab)"
+    >
+      <TmdbSection v-if="activeSub === 'tmdb'" />
+      <AiConfigSection v-else-if="activeSub === 'ai'" />
+      <ResourceSearchSection v-else />
+    </SettingsSubRail>
   </div>
 </template>

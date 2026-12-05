@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core.crypto import encrypt_secret, verify_encrypted_secret
 from app.core.errors import bad_request
-from app.core.settings import _secrets_file_path, settings
+from app.core.settings import secrets_file_path, settings
 from app.models.audit_log import AuditLog
 from app.models.drive_account import DriveAccount
 from app.services import backup_restore, operation_logs
@@ -191,7 +191,7 @@ def get_credentials_health(db: Session) -> dict[str, Any]:
             }
         )
 
-    sec_path = _secrets_file_path()
+    sec_path = secrets_file_path()
     raw_secrets: dict[str, str] = {}
     file_mtime: datetime | None = None
     if sec_path.exists():
@@ -289,7 +289,7 @@ def rotate_secret_key(
         raise bad_request("CREDENTIAL_BACKUP_FAILED", f"轮换前自动安全备份失败，已中止：{exc}") from exc
 
     # 2. 生成新密钥并原子写入 secrets.json
-    sec_path = _secrets_file_path()
+    sec_path = secrets_file_path()
     data: dict[str, str] = {}
     if sec_path.exists():
         loaded = json.loads(sec_path.read_text(encoding="utf-8"))

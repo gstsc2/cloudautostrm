@@ -19,11 +19,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
-from app.models.system_config import SystemConfig
 from app.services import operation_logs
-from app.services.offline_downloads import _extract_info_hash, submit_offline_task
+from app.services.offline_downloads import extract_info_hash, submit_offline_task
 from app.services.resource_search import ensure_default_sources
 from app.services.resource_search_providers import get_provider
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.tasks import create_task
 
 logger = logging.getLogger(__name__)
@@ -37,14 +37,7 @@ def _now_iso() -> str:
 
 
 def _load_subs(db: Session) -> list[dict[str, Any]]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == MAGNET_SUBS_CONFIG_KEY)).scalars().first()
-    if row is None or not row.config_json:
-        return []
-    try:
-        data = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("magnet_subscriptions parse failed: %s", exc)
-        return []
+    data = read_config_raw(db, MAGNET_SUBS_CONFIG_KEY)
     if isinstance(data, dict) and isinstance(data.get("items"), list):
         return [x for x in data["items"] if isinstance(x, dict)]
     if isinstance(data, list):
@@ -53,13 +46,7 @@ def _load_subs(db: Session) -> list[dict[str, Any]]:
 
 
 def _save_subs(db: Session, items: list[dict[str, Any]]) -> None:
-    payload = json.dumps({"items": items}, ensure_ascii=False)
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == MAGNET_SUBS_CONFIG_KEY)).scalars().first()
-    if row is None:
-        db.add(SystemConfig(config_key=MAGNET_SUBS_CONFIG_KEY, config_json=payload))
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, MAGNET_SUBS_CONFIG_KEY, {"items": items})
 
 
 def _validate_regex(pattern: str, field_name: str) -> str:
@@ -196,7 +183,7 @@ def _search_magnet_candidates(db: Session, *, keyword: str, source_keys: list[st
             url = str(it.get("shareurl") or "").strip()
             if not url.lower().startswith("magnet:?"):
                 continue
-            ih = _extract_info_hash(url) or url.split("&")[0].lower()
+            ih = extract_info_hash(url) or url.split("&")[0].lower()
             if ih in seen_hashes:
                 continue
             seen_hashes.add(ih)
@@ -262,7 +249,7 @@ def run_magnet_subscription(
         for cand in selected:
             magnet_url = str(cand["shareurl"])
             title = str(cand.get("taskname") or sub["name"])[:240]
-            ih = str(cand.get("info_hash") or _extract_info_hash(magnet_url))
+            ih = str(cand.get("info_hash") or extract_info_hash(magnet_url))
             try:
                 task = create_task(
                     db,

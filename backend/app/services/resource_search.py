@@ -738,13 +738,13 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     else {"X-API-Key": token}
                 )
                 probe_url = f"{server}/api/dev/movies/" if app_id else f"{server}/api/read/v1/movies/"
-                from app.services.resource_search_providers import _resolve_juying_proxies
+                from app.services.resource_search_providers import resolve_juying_proxies
 
                 resp = requests.get(
                     probe_url,
                     params={"q": "沙丘", "page_size": 1},
                     headers=hdrs,
-                    proxies=_resolve_juying_proxies(server),
+                    proxies=resolve_juying_proxies(server),
                     timeout=6,
                     allow_redirects=False,
                 )
@@ -1037,10 +1037,10 @@ def get_juying_checkin_stats(db: Session) -> dict[str, Any]:
         return {"ok": False, "source_key": "juying", "message": "未配置聚影 API Key"}
 
     url = f"{server}/api/dev/checkin/stats/" if is_dev else f"{server}/api/key/v1/checkin/stats/"
-    from app.services.resource_search_providers import _resolve_juying_proxies
+    from app.services.resource_search_providers import resolve_juying_proxies
 
     try:
-        resp = requests.get(url, headers=headers, proxies=_resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        resp = requests.get(url, headers=headers, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
         body = resp.json() if resp.text.strip().startswith("{") else {}
         if resp.status_code in (401, 403):
             return {"ok": False, "source_key": "juying", "message": "聚影 API Key 无效或已撤销"}
@@ -1089,10 +1089,10 @@ def checkin_juying_source(db: Session, *, trigger: str = "manual") -> dict[str, 
     next_reset_at: str | None = None
     message = ""
 
-    from app.services.resource_search_providers import _resolve_juying_proxies
+    from app.services.resource_search_providers import resolve_juying_proxies
 
     try:
-        resp = requests.post(url, headers=headers, json={}, proxies=_resolve_juying_proxies(server), timeout=15, allow_redirects=False)
+        resp = requests.post(url, headers=headers, json={}, proxies=resolve_juying_proxies(server), timeout=15, allow_redirects=False)
         body = _safe_resp_json(resp)
         raw_msg = str(body.get("message") or "").strip()
         if resp.status_code in (401, 403):

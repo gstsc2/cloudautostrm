@@ -34,6 +34,19 @@ class _WriteLease:
 _COND_LOCK = threading.Lock()
 _COND = threading.Condition(_COND_LOCK)
 _ACTIVE_LEASES: list[_WriteLease] = []
+_WRITE_SEQ = 0
+_WRITE_EVENTS: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+_MAX_WRITE_EVENTS_PER_ACCOUNT = 128
+
+
+def _record_write_event_locked(account_key: str, norm_paths: tuple[str, ...]) -> int:
+    global _WRITE_SEQ
+    _WRITE_SEQ += 1
+    events = _WRITE_EVENTS.setdefault(account_key, [])
+    events.append((_WRITE_SEQ, norm_paths))
+    if len(events) > _MAX_WRITE_EVENTS_PER_ACCOUNT:
+        del events[: len(events) - _MAX_WRITE_EVENTS_PER_ACCOUNT]
+    return _WRITE_SEQ
 
 
 def normalize_account_key(account_name: str | None = None, *, is_local: bool = False) -> str:
@@ -108,6 +121,7 @@ def acquire_account_write(
             blocker = _conflicts_locked(acc, norm_paths, tid)
             if blocker is None:
                 _ACTIVE_LEASES.append(lease)
+                _record_write_event_locked(acc, norm_paths)
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -122,7 +136,93 @@ def acquire_account_write(
         with _COND:
             if lease in _ACTIVE_LEASES:
                 _ACTIVE_LEASES.remove(lease)
+            _record_write_event_locked(acc, norm_paths)
             _COND.notify_all()
+
+
+def mark_account_write_epoch(
+    account_key: str,
+    *,
+    paths: list[str] | tuple[str, ...] | str = "/",
+) -> int:
+    """显式推进账号/目录写代际（供非持锁短写或外部变更通知触发 ABA 保护）。"""
+    acc = str(account_key or "").strip() or "cloud:__default__"
+    if isinstance(paths, str):
+        norm_paths = (_norm_path(paths),)
+    else:
+        cleaned = [_norm_path(p) for p in paths if str(p or "").strip()]
+        norm_paths = tuple(dict.fromkeys(cleaned)) or ("/",)
+    with _COND:
+        return _record_write_event_locked(acc, norm_paths)
+
+
+def get_write_epoch(account_key: str, path: str = "/") -> int:
+    """返回与指定账号/目录重叠的最近一次写代际号（0 表示尚未发生写操作）。"""
+    acc = str(account_key or "").strip()
+    if not acc:
+        return 0
+    target = _norm_path(path)
+    with _COND:
+        events = _WRITE_EVENTS.get(acc)
+        if not events:
+            return 0
+        for seq, ev_paths in reversed(events):
+            for ep in ev_paths:
+                if paths_overlap(ep, target):
+                    return seq
+    return 0
+
+
+def wait_until_writes_clear(
+    account_key: str,
+    *,
+    paths: list[str] | tuple[str, ...] | str = "/",
+    timeout_seconds: float = 15.0,
+) -> bool:
+    """等待同账号重叠目录上的活跃写租约释放（不抢占写锁，专供定向扫描防读半成品）。"""
+    acc = str(account_key or "").strip()
+    if not acc:
+        return True
+    if isinstance(paths, str):
+        norm_paths = (_norm_path(paths),)
+    else:
+        cleaned = [_norm_path(p) for p in paths if str(p or "").strip()]
+        norm_paths = tuple(dict.fromkeys(cleaned)) or ("/",)
+    tid = threading.get_ident()
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with _COND:
+        while True:
+            blocker = _conflicts_locked(acc, norm_paths, tid)
+            if blocker is None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _COND.wait(timeout=min(remaining, 0.5))
+
+
+def find_overlapping_active_writes(account_key: str, path: str = "/") -> list[dict[str, Any]]:
+    """返回当前与指定账号和目录重叠的活跃写租约列表（供文件管理前台防撞横幅与扫描 ABA 判定）。"""
+    acc = str(account_key or "").strip()
+    if not acc:
+        return []
+    target = _norm_path(path)
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    with _COND:
+        for lease in _ACTIVE_LEASES:
+            if lease.account_key != acc:
+                continue
+            if any(paths_overlap(p, target) for p in lease.paths):
+                out.append(
+                    {
+                        "account_key": lease.account_key,
+                        "paths": list(lease.paths),
+                        "owner": lease.owner,
+                        "held_seconds": round(max(0.0, now - lease.acquired_at), 2),
+                    }
+                )
+    return out
 
 
 def snapshot_active_writes() -> list[dict[str, Any]]:

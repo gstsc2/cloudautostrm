@@ -19,7 +19,6 @@ from app.core.deps import CurrentUser, load_user_roles_permissions
 from app.core.errors import ApiError
 from app.core.net_safety import mask_secrets
 from app.models.ai_agent import AgentSession
-from app.models.system_config import SystemConfig
 from app.models.user import User
 from app.services.ai_agent import (
     approve_action,
@@ -28,6 +27,7 @@ from app.services.ai_agent import (
     reject_action,
     send_chat_message,
 )
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -62,36 +62,20 @@ def resolve_im_admin_user(db: Session) -> CurrentUser:
 
 
 def _load_session_map(db: Session) -> dict[str, int]:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == _IM_SESSION_MAP_KEY)
-    ).scalars().first()
-    if not row or not row.config_json:
-        return {}
-    try:
-        parsed = json.loads(row.config_json)
-        if isinstance(parsed, dict):
-            out: dict[str, int] = {}
-            for k, v in parsed.items():
-                try:
-                    out[str(k)] = int(v)
-                except (TypeError, ValueError) as exc:
-                    logger.debug("skip invalid im session mapping %r=%r: %s", k, v, exc)
-            return out
-    except Exception as exc:
-        logger.debug("parse im_agent_sessions config failed: %s", exc)
+    parsed = read_config_raw(db, _IM_SESSION_MAP_KEY)
+    if isinstance(parsed, dict):
+        out: dict[str, int] = {}
+        for k, v in parsed.items():
+            try:
+                out[str(k)] = int(v)
+            except (TypeError, ValueError) as exc:
+                logger.debug("skip invalid im session mapping %r=%r: %s", k, v, exc)
+        return out
     return {}
 
 
 def _save_session_map(db: Session, mapping: dict[str, int]) -> None:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == _IM_SESSION_MAP_KEY)
-    ).scalars().first()
-    payload = json.dumps(mapping, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=_IM_SESSION_MAP_KEY, config_json=payload))
-    else:
-        row.config_json = payload
-    db.flush()
+    write_config_raw(db, _IM_SESSION_MAP_KEY, mapping)
 
 
 def get_existing_im_session_id(

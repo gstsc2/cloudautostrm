@@ -382,7 +382,7 @@ def _strip_brackets(text: str) -> str:
     return _RE_BRACKET_SEGMENT.sub(_repl, src)
 
 
-def _tokenize(text: str) -> list[str]:
+def tokenize(text: str) -> list[str]:
     return [token for token in re.split(r"[\s._\-+]+", text) if token]
 
 
@@ -406,7 +406,7 @@ def _is_noise_token(token: str) -> bool:
     return False
 
 
-def _clean_tokens(tokens: list[str]) -> list[str]:
+def clean_tokens(tokens: list[str]) -> list[str]:
     """过滤噪声 token，并剥掉 token 两端的标点。"""
     result: list[str] = []
     for token in tokens:
@@ -418,6 +418,11 @@ def _clean_tokens(tokens: list[str]) -> list[str]:
         # 一个 token 内部可能还带着技术后缀，例如 1080p 已处理；这里只做最后的兜底
         result.append(piece)
     return result
+
+
+# 兼容旧私有符号别名
+_tokenize = tokenize
+_clean_tokens = clean_tokens
 
 
 def _split_languages(tokens: list[str]) -> tuple[str, str]:

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import CategoryRulesSection from '@/components/business/monitor/CategoryRulesSection.vue'
 import TransferAndRenameSection from '@/components/business/settings/system/TransferAndRenameSection.vue'
 import Dl302PolicySettingsSection from '@/components/business/settings/system/Dl302PolicySettingsSection.vue'
@@ -38,6 +39,7 @@ type SearchShortcut = {
   section: string
   sub?: string
   channel?: string
+  path?: string
   keywords: string[]
 }
 
@@ -86,7 +88,7 @@ const TABS: SettingsTab[] = [
   },
   {
     key: 'system',
-    label: '系统与维护',
+    label: '网络与外观',
     icon: markRaw(SlidersHorizontal),
     component: markRaw(SystemMaintenanceSection),
   },
@@ -203,34 +205,34 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
     id: 'sys_network',
     label: '出站网络代理',
-    tabLabel: '系统与维护',
+    tabLabel: '网络与外观',
     section: 'system',
     sub: 'network',
     keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络'],
   },
   {
+    id: 'sys_appearance',
+    label: '登录页壁纸与外观',
+    tabLabel: '网络与外观',
+    section: 'system',
+    sub: 'appearance',
+    keywords: ['登录', '背景', '壁纸', '外观', '豆瓣', '模糊'],
+  },
+  {
     id: 'sys_cache',
     label: '目录缓存与数据库维护',
-    tabLabel: '系统与维护',
+    tabLabel: '运维与日志',
     section: 'system',
-    sub: 'cache',
+    path: '/logs?tab=cache',
     keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护', 'vacuum'],
   },
   {
     id: 'sys_diagnostics',
-    label: '诊断模式与一键下载诊断包',
-    tabLabel: '系统与维护',
+    label: '诊断模式、诊断包与实时写锁',
+    tabLabel: '运维与日志',
     section: 'system',
-    sub: 'diagnostics',
-    keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', 'diagnostics'],
-  },
-  {
-    id: 'sys_appearance',
-    label: '登录页壁纸与外观',
-    tabLabel: '系统与维护',
-    section: 'system',
-    sub: 'appearance',
-    keywords: ['登录', '背景', '壁纸', '外观', '豆瓣', '模糊'],
+    path: '/logs?tab=diagnostics',
+    keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', '写锁', 'diagnostics'],
   },
 ]
 
@@ -239,6 +241,8 @@ const MOVED_SECTIONS: Record<string, string> = {
   subreq: '/subscriptions?tab=subreq',
   audit: '/logs?tab=audit',
   security: '/logs?tab=backup',
+  cache: '/logs?tab=cache',
+  diagnostics: '/logs?tab=diagnostics',
   openlist: '/sync?openlist=1',
 }
 
@@ -249,7 +253,6 @@ const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
   ai: { section: 'engines', sub: 'ai' },
   resource_search: { section: 'engines', sub: 'search' },
   outbound_proxy: { section: 'system', sub: 'network' },
-  cache: { section: 'system', sub: 'cache' },
   login_background: { section: 'system', sub: 'appearance' },
 }
 
@@ -260,15 +263,26 @@ const validKeys = new Set(TABS.map((t) => t.key))
 const searchQuery = ref('')
 const searchOpen = ref(false)
 
-function redirectMovedSection(value: unknown): boolean {
+function redirectMovedSection(value: unknown, subValue?: unknown): boolean {
   const key = String(value || '')
+  const sub = String(subValue ?? route.query.sub ?? '').toLowerCase()
   if (key === 'monitor_tasks') {
-    if (String(route.query.sub || '') === 'rules') {
+    if (sub === 'rules') {
       void router.replace({ path: route.path, query: { section: 'category_rules' } })
       return true
     }
     void router.replace('/organize/directories')
     return true
+  }
+  if (key === 'system') {
+    if (sub === 'cache') {
+      void router.replace('/logs?tab=cache')
+      return true
+    }
+    if (sub === 'diagnostics') {
+      void router.replace('/logs?tab=diagnostics')
+      return true
+    }
   }
   const target = MOVED_SECTIONS[key]
   if (!target) return false
@@ -282,7 +296,7 @@ function resolveTabKey(value: unknown): string {
   return validKeys.has(key) ? key : 'media_library'
 }
 
-redirectMovedSection(route.query.section)
+redirectMovedSection(route.query.section, route.query.sub)
 const activeKey = ref(resolveTabKey(route.query.section))
 
 function selectTab(key: string) {
@@ -294,9 +308,13 @@ function selectTab(key: string) {
 }
 
 function jumpToShortcut(item: SearchShortcut) {
-  activeKey.value = item.section
   searchQuery.value = ''
   searchOpen.value = false
+  if (item.path) {
+    void router.push(item.path)
+    return
+  }
+  activeKey.value = item.section
   const query: Record<string, string> = { section: item.section }
   if (item.sub) query.sub = item.sub
   if (item.channel) query.channel = item.channel
@@ -304,9 +322,9 @@ function jumpToShortcut(item: SearchShortcut) {
 }
 
 watch(
-  () => route.query.section,
-  (value) => {
-    if (redirectMovedSection(value)) return
+  () => [route.query.section, route.query.sub],
+  ([value, subValue]) => {
+    if (redirectMovedSection(value, subValue)) return
     const key = String(value || '')
     if (!key) return
     if (LEGACY_SECTION_MAP[key]) {
@@ -333,7 +351,7 @@ const matchedShortcuts = computed(() => {
   <div class="flex h-full flex-col">
     <PageHeader
       title="系统设置"
-      subtitle="精简为 8 个顶栏功能分区，全宽卡片式管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知与系统运维"
+      subtitle="集中管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知交互、AI 引擎、插件扩展与网络外观"
       :icon="Settings"
     />
 
@@ -415,10 +433,14 @@ const matchedShortcuts = computed(() => {
       </div>
     </div>
 
-    <!-- 100% 全宽设置内容区 -->
+    <!-- 100% 全宽设置内容区（统一主工作舱边框 + 分区切换微浮过渡） -->
     <main class="min-w-0 flex-1 overflow-y-auto">
-      <div class="mx-auto w-full max-w-[1440px] px-4 py-5 sm:px-6">
-        <component :is="activeTab.component" />
+      <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-8 sm:px-6">
+        <PageFrame>
+          <Transition name="page-pane" mode="out-in">
+            <component :is="activeTab.component" :key="activeKey" />
+          </Transition>
+        </PageFrame>
       </div>
     </main>
   </div>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Globe } from 'lucide-vue-next'
 import Dl302Section from '@/components/business/settings/Dl302Section.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 </script>
 
@@ -13,7 +14,9 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
     />
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <Dl302Section />
+        <PageFrame>
+          <Dl302Section />
+        </PageFrame>
       </div>
     </div>
   </div>

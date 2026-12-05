@@ -1,13 +1,47 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.43.0 TMDB 全季匹配 + 追剧自动云解压 + 诊断模式与一键诊断包 + 手动整理毛玻璃重构（含 v2.42.1 审计热更全闭环）**（Alembic Schema Head：`20260914_strm_scrape_source_fid`，OpenAPI 442 路由，SQLite / MySQL 8.0 双数据库兼容）  
+> 适用版本：**cloudautostrm v2.44.2 系统设置统一左侧轻竖栏（SettingsSubRail）三级导航版（7 大设置分区桌面左侧 196px 轻竖栏 + 手机端单行横滑底线 Tab + 继承 v2.44.0/v2.44.1 全部能力）**（Alembic Schema Head：`20260914_strm_scrape_source_fid`，OpenAPI 442 路由，SQLite / MySQL 8.0 双数据库兼容）  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI + Nginx 双进程，约 410 MB，内置 `telethon==1.38.1`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
 ---
 
-## 0. 最新版本变更摘要（v2.43.0 / v2.42.1 / v2.42.0 / v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.44.2 / v2.44.1 / v2.44.0 / v2.43.4 / v2.43.3 / v2.43.2 / v2.43.1 / v2.43.0 / v2.42.1 / v2.42.0 / v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+
+- **v2.44.2 系统设置统一左侧轻竖栏（`SettingsSubRail`）三级导航版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `54/54`）**：
+  - 新增通用组件 `SettingsSubRail.vue`：桌面端（`lg:`）在 `PageFrame` 左侧提供 `196px` 无底色轻竖栏（`1px` 右分隔线 + 香槟金选中竖条 + 标题 + 一句短说明 + 状态点），移动端（`< lg`）自动退化为单行横滑底线 Tab（隐藏副标题），完整兼容明暗双主题；
+  - 统一接入全部 7 个含子分区的系统设置模块（媒体库与刮削补全、播放与 302、识别与命名、通知与交互、搜索与 AI 引擎、插件扩展、网络与外观）。
+
+- **v2.44.1 登录页 PageFrame 样式常驻与海报磨砂热修复版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `54/54`）**：
+  - 将 `.page-workspace-frame*` 与 `.page-pane-*` 样式由 `PageFrame.vue` 迁至全局 `globals.css`（编译进入口 `index-*.css`），根治 `/login` 未登录直达时漏载异步 CSS 导致的直角无边框异常；
+  - `LoginPage.vue` 改用 `<PageFrame padding="none">`，新增海报背景专用磨砂玻璃覆盖 `.login-card--backdrop`（非 `scoped` `html.dark` 兼容）并移除底注多余横线；同步恢复 `SettingsPage.vue`「系统设置」页眉副标题。
+
+- **v2.44.0 文件管理缓存并发一致性 + 302 新手体验 + 全站 PageFrame 补齐版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `54/54`）**：
+  - **缓存并发一致性与文件管理实时性**：`account_write_coordinator` 新增单调写代际与 `wait_until_writes_clear / find_overlapping_active_writes`；`drive_account_lsdir_scan` 定向扫盘前等待重叠写锁并拦截 ABA 旧快照脏覆写（自动入队补刷）；`file_manager` `mkdir/rename/delete` 接入 5s 写协调锁并实现 Write-Through 原地缓存写入/迁树；`manual_organize_ops` 云盘文件夹默认 12 次请求内有界实时展开回写缓存（超阈值回退缓存）；
+  - **文件管理体验升级**：`browse_storage_dir` 返回重叠 `active_writes` 与分区差异化软 TTL（高频区 120s / 冷区 1800s / 常规 600s）；`FileManagerPage.vue` 上线写锁防撞横幅与自动释放刷新、缓存新鲜度与分区徽标、顶部「实时浏览」开关、超软 TTL 后台静默单层刷新及空搜索防呆聚焦引导；
+  - **302 默认全开 + 新装随机 Token + 一键更新存量 `.strm`**：`parse_dl2_strm_drives` 未配置默认全 8 盘；全新初始化自动生成 24 位随机 `Dl2UrlToken`（老用户升级不强开，随时可清空关闭）；`Dl302RoutingPanel.vue` 保存网盘集合或 Token 变更后提供一键零风控后台更新存量 `.strm`（实时进度条 + 暂停 + 刷新续接）；
+  - **界面统一收官**：补齐 6+1 管理运维页接入 `PageFrame`，并同步美化 `LoginPage.vue` 与 `SetupPage.vue`。
+
+- **v2.43.4 全站统一主工作舱边框与暗黑模式根治版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `54/54`）**：
+  - **全站统一功能页主工作舱（`PageFrame.vue`）+ 细节特效**：新建 `PageFrame.vue`（24px 纯净纸面/深曜石主工作舱 + 顶部 1px 镜面高光线 + 指针漫游 1.5px 边沿暖金/香槟金柔光跟随 + 分区切换微浮过渡），统一套用至全站 12 个核心功能页，并收紧 `MediaLibrarySettingsSection.vue` 二级胶囊与标题同行对齐；
+  - **暗黑模式全仓根治**：修复 `AgentFloatingDrawer.vue`、`ManualOrganizeDrawer.vue`、`HomePage.vue` 三处 Vue scoped `:global(.dark)` 编译失效问题，全部迁至 `html.dark .xxx` 非 scoped `<style>` 并验证产物命中；
+  - **细节打磨**：移除「系统设置」标题下方冗余副标题；手动整理「指定分类子目录」补齐清晰标题、一键清空按钮 `×` 与去套娃说明。
+
+- **v2.43.3 交互体验与信息架构打磨版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `54/54`）**：
+  - **手动整理清透雪白悬浮（方案 A）+ 文案优化**：`ManualOrganizeDrawer.vue` 改用零模糊极轻透明遮罩与纯净冷白/深曜石高对比悬浮卡，背景文件列表清晰可读；优化「按类型分类」「按类别分类」「后台异步执行（建议大文件/整目录勾选）」3 项勾选说明与悬浮提示；
+  - **AI 快捷窗升级为跨页悬浮气泡岛（方案 2）**：`AgentFloatingDrawer.vue` 改为右下角四边悬空圆角气泡岛（`440px ⇄ 720px` 一键切换、顶部可自由拖拽并记住位置、零遮罩背景可点、切页不关闭保留对话与草稿）；
+  - **理顺「系统设置」与「运维与日志」边界**：设置第 8 分区更名「网络与外观」（仅留网络代理与登录页外观）；「诊断模式与写锁」与「缓存与数据库维护」迁入「运维与日志」（`/logs?tab=diagnostics`、`/logs?tab=cache`），保留旧书签自动重定向并同步更新首页写锁胶囊、命令面板、设置搜索、快捷工具箱、顶栏捷径与 `ACCOUNT_WRITE_BUSY` 提示。
+
+- **v2.43.2 后端收口清零 + 审计 Minor 闭环 + 实时写协调锁前端可视化版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线下锁至 `54`）**：
+  - **后端收口清零**：剩余 8 个跨模块私有符号公开化并保留旧 `_xxx` 别名（11 处调用方切换）；剩余 12 个单键 `SystemConfig` 直连模块统一收敛至 `system_config_store`（`core/outbound.py` 函数内延迟导入防循环依赖，`backup_restore.py`/`system_settings.py` 原样保留）；清理 10 个核心尾部文件共 36 处静默 `except`，`swallow_baseline.json` 由 `90` 永久下锁至 **`54/54`**；
+  - **审计 2 项 Minor 闭环**：`auto_unarchive.py` 占位目录改名严格后置至 `account.delete()` 成功之后，避免与同名原压缩包冲突；`diagnostics.py` 增补独立 `Bearer`/`Basic` 脱敏正则、30s `_BUNDLE_LOCK` 并发打包防重入（超时 `409 DIAGNOSTIC_BUNDLE_BUSY` 登记至 `error_catalog.py`）与 `get_diagnostic_status()` 返回 `active_writes`；
+  - **实时写协调锁前端可视化**：新增 `ActiveWriteLease` 类型；`HomePage.vue` 顶栏在 `active_writes.length > 0` 时渲染实时写入胶囊（空闲零噪音，点击直达诊断页）；`DiagnosticsSection.vue` 新增「实时写入协调锁」卡片零新路由展示当前占锁 `owner`/`account_key`/`paths`/`held_seconds`；`ACCOUNT_WRITE_BUSY` 提示引导用户直达诊断页定位占锁任务。
+
+- **v2.43.1 结构优化与工程收紧版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线下锁至 `90`）**：
+  - **后端工程快赢收紧**：削减头部 6 文件 66 处静默 `except` 并将 `swallow_baseline.json` 由 `159` 下锁至 **`90`**；6 组 17 个跨模块私有 helper 公开化（保留旧 `_xxx` 别名防断链）并全仓替换 9 个调用方；`diagnostics`/`plugin_hub`/`wecom_agent`/`telegram_capture`/`ai_agent/config` 统一收敛至 `system_config_store`（同步修复 `plugin_hub` 误读不存在列 `config_value`/`description`）；`account_write_coordinator.snapshot_active_writes()` 接入 `/api/system/overview` 与诊断包 `system_info.json`；
+  - **审计 2 Blocker + 1 Major 全闭环**：修复 `mediainfo_sync.py` `read_text`/`write_text` 回归；加固 `auto_unarchive.py`（空/失败 `ls_dir` 禁删原包、`concurrent` 12 次有界退避防死循环、`delete` 严格校验 `code==0`、去共享实例属性防串态）；加固 `diagnostics`（补全 6 类真实凭据与 `enc:v1:` 密文脱敏、`/bundle` 升格 `USER_WRITE` + 64 KiB 分块流式临时文件下载防高内存峰值、按 `propagate` 去重杜绝日志双写）；
+  - **前端两大巨石组件纯拆薄**：`CreateTaskSheet.vue`（3,469 → **162 行**，拆出 `createTask/` 5 模块）与 `Dl302Section.vue`（3,443 → **216 行**，拆出 `dl302/` 6 模块），零样式与交互变更。
 
 - **v2.43.0 TMDB 全季匹配 + 追剧自动云解压 + 诊断模式与一键诊断包 + 手动整理毛玻璃重构版（零新迁移，Alembic Head `20260914_strm_scrape_source_fid`，OpenAPI 442 路由，吞错基线 `156/159`）**：
   - **TMDB 全季与特别篇绝对集号智能匹配**：新增 `tmdb_season_matcher.py` 并将 `variety_mode="tmdb_season"` 并入手动整理与库内重整，支持全季+`Season 0` 多信号打分、模糊待确认标红与置信度/依据回显；

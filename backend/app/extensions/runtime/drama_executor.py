@@ -183,7 +183,7 @@ def _is_archive_name(name: str) -> bool:
     return bool(ext) and ext.lower() in _ARCHIVE_EXTS
 
 
-def _is_dir(payload: dict[str, Any]) -> bool:
+def is_dir(payload: dict[str, Any]) -> bool:
     if payload.get("is_dir") is not None:
         return bool(payload.get("is_dir"))
     if payload.get("isdir") is not None:
@@ -207,7 +207,7 @@ def _is_dir(payload: dict[str, Any]) -> bool:
     return False
 
 
-def _get_name(payload: dict[str, Any]) -> str:
+def get_name(payload: dict[str, Any]) -> str:
     return str(
         payload.get("file_name")
         or payload.get("server_filename")
@@ -220,7 +220,7 @@ def _get_name(payload: dict[str, Any]) -> str:
     )
 
 
-def _get_fid(payload: dict[str, Any]) -> str:
+def get_fid(payload: dict[str, Any]) -> str:
     return str(payload.get("fid") or payload.get("fs_id") or payload.get("file_id") or payload.get("id") or payload.get("fileId") or "")
 
 
@@ -231,8 +231,15 @@ def _get_fid_token(payload: dict[str, Any]) -> str | None:
     return str(value)
 
 
-def _get_updated_at(payload: dict[str, Any]):
+def get_updated_at(payload: dict[str, Any]):
     return payload.get("updated_at") or payload.get("update_time") or payload.get("mtime") or payload.get("modified_at")
+
+
+# 兼容旧私有符号别名（供内部与历史单测平滑过渡）
+_is_dir = is_dir
+_get_name = get_name
+_get_fid = get_fid
+_get_updated_at = get_updated_at
 
 
 @dataclass(slots=True)

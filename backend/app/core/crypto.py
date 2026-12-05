@@ -99,7 +99,7 @@ def _cipher_hint(token: str) -> str:
     return f"{prefix}...(len={len(t)})"
 
 
-class _UndecryptableSentinel(str):
+class UndecryptableSentinel(str):
     """等价于空字符串 ''，额外携带解密失败上下文，供 ORM load/refresh 钩子补报 table/field/row_id。"""
 
     crypto_table: str
@@ -114,13 +114,16 @@ class _UndecryptableSentinel(str):
         field: str = "",
         key_hint: str = "",
         error: str = "",
-    ) -> _UndecryptableSentinel:
+    ) -> UndecryptableSentinel:
         obj = super().__new__(cls, "")
         obj.crypto_table = table
         obj.crypto_field = field
         obj.crypto_key_hint = key_hint
         obj.crypto_error = error
         return obj
+
+
+_UndecryptableSentinel = UndecryptableSentinel
 
 
 def _log_decrypt_failure(

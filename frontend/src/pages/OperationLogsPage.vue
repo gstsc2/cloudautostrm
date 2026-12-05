@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Database,
   Download,
   FileCode2,
   Gauge,
@@ -19,6 +20,7 @@ import {
   RotateCcw,
   ScrollText,
   ShieldCheck,
+  Stethoscope,
   Trash2,
   Upload,
   X,
@@ -64,12 +66,15 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { SettingCard } from '@/components/ui/setting-card'
 import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
 import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
 import AuditLogSection from '@/components/business/settings/AuditLogSection.vue'
+import CacheSection from '@/components/business/settings/CacheSection.vue'
 import CredentialsHealthCard from '@/components/business/settings/CredentialsHealthCard.vue'
 import Dl302Section from '@/components/business/settings/Dl302Section.vue'
+import DiagnosticsSection from '@/components/business/settings/system/DiagnosticsSection.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE, USER_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
@@ -87,16 +92,20 @@ const canWriteUser = computed(() => auth.permissions.includes(USER_WRITE))
 type OpsTab = 'logs' | 'playback' | 'scheduler' | 'probes' | 'backup'
 type LogsSubTab = 'ops' | 'audit'
 type SchedulerSubTab = 'calendar' | 'quota'
+type ProbesSubTab = 'health' | 'diagnostics'
+type BackupSubTab = 'snapshots' | 'cache'
 const activeTab = ref<OpsTab>('logs')
 const logsSubTab = ref<LogsSubTab>('ops')
 const schedulerSubTab = ref<SchedulerSubTab>('calendar')
+const probesSubTab = ref<ProbesSubTab>('health')
+const backupSubTab = ref<BackupSubTab>('snapshots')
 
 const TABS: Array<{ key: OpsTab; label: string; icon: Component }> = [
   { key: 'logs', label: '日志中心', icon: ScrollText },
   { key: 'playback', label: '播放记录', icon: PlayCircle },
   { key: 'scheduler', label: '调度管理', icon: CalendarClock },
-  { key: 'probes', label: '系统探针', icon: Activity },
-  { key: 'backup', label: '备份与安全', icon: Archive },
+  { key: 'probes', label: '探针与诊断', icon: Activity },
+  { key: 'backup', label: '维护与备份', icon: Archive },
 ]
 
 // ---------------- Tab 1: Operation Logs ----------------
@@ -613,8 +622,8 @@ function switchTab(tab: OpsTab) {
   stopRunningPoll()
   if (tab === 'logs' && logsSubTab.value === 'ops') loadLogs()
   else if (tab === 'scheduler') loadQuota()
-  else if (tab === 'probes') loadProbesAndMetrics()
-  else if (tab === 'backup') loadBackupAndSecurity()
+  else if (tab === 'probes' && probesSubTab.value === 'health') loadProbesAndMetrics()
+  else if (tab === 'backup' && backupSubTab.value === 'snapshots') loadBackupAndSecurity()
 }
 
 function selectLogsSubTab(sub: LogsSubTab) {
@@ -629,6 +638,16 @@ function selectLogsSubTab(sub: LogsSubTab) {
 function selectSchedulerSubTab(sub: SchedulerSubTab) {
   schedulerSubTab.value = sub
   if (sub === 'quota') loadQuota()
+}
+
+function selectProbesSubTab(sub: ProbesSubTab) {
+  probesSubTab.value = sub
+  if (sub === 'health') loadProbesAndMetrics()
+}
+
+function selectBackupSubTab(sub: BackupSubTab) {
+  backupSubTab.value = sub
+  if (sub === 'snapshots') loadBackupAndSecurity()
 }
 
 function applyRouteQueryFilters() {
@@ -660,7 +679,19 @@ function applyRouteQueryFilters() {
     } else if (t === 'scheduler') {
       activeTab.value = 'scheduler'
       schedulerSubTab.value = String(q.sub || '') === 'quota' ? 'quota' : 'calendar'
-    } else if (t === 'playback' || t === 'probes' || t === 'backup') {
+    } else if (t === 'diagnostics') {
+      activeTab.value = 'probes'
+      probesSubTab.value = 'diagnostics'
+    } else if (t === 'probes') {
+      activeTab.value = 'probes'
+      probesSubTab.value = String(q.sub || '') === 'diagnostics' ? 'diagnostics' : 'health'
+    } else if (t === 'cache' || t === 'maintenance') {
+      activeTab.value = 'backup'
+      backupSubTab.value = 'cache'
+    } else if (t === 'backup') {
+      activeTab.value = 'backup'
+      backupSubTab.value = String(q.sub || '') === 'cache' ? 'cache' : 'snapshots'
+    } else if (t === 'playback') {
       activeTab.value = t
     }
   }
@@ -699,12 +730,18 @@ watch(
   () => route.query,
   () => {
     const prevTab = activeTab.value
+    const prevProbesSub = probesSubTab.value
+    const prevBackupSub = backupSubTab.value
     applyRouteQueryFilters()
     void maybeAutoAckFromRoute()
     if (activeTab.value !== prevTab) {
       switchTab(activeTab.value)
-    } else if (activeTab.value === 'logs') {
+    } else if (activeTab.value === 'logs' && logsSubTab.value === 'ops') {
       loadLogs()
+    } else if (activeTab.value === 'probes' && probesSubTab.value !== prevProbesSub && probesSubTab.value === 'health') {
+      loadProbesAndMetrics()
+    } else if (activeTab.value === 'backup' && backupSubTab.value !== prevBackupSub && backupSubTab.value === 'snapshots') {
+      loadBackupAndSecurity()
     }
   },
 )
@@ -727,7 +764,7 @@ onBeforeUnmount(() => {
   <div class="space-y-6">
     <PageHeader
       title="运维与日志中心"
-      subtitle="统一汇集模块运行日志、24 小时调度日历、配额限流、依赖健康探针、备份快照与系统审计日志。"
+      subtitle="统一汇集运行日志、播放记录、调度日历、健康探针与诊断包、缓存维护、备份快照与审计日志。"
       :icon="ScrollText"
     >
       <template #tabs>
@@ -747,7 +784,9 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
-    <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6 space-y-6">
+    <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6">
+      <PageFrame>
+      <div class="space-y-6">
       <!-- ================= Tab: 播放记录与质量分析（原「播放与 302 → 播放分析」归位） ================= -->
       <div v-if="activeTab === 'playback'">
         <Dl302Section mode="analytics" />
@@ -1250,8 +1289,40 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ================= Tab 3: 系统探针与指标 ================= -->
+      <!-- ================= Tab 3: 探针与诊断（系统自检/探针 + 诊断模式与实时写锁） ================= -->
       <div v-if="activeTab === 'probes'" class="space-y-5">
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              probesSubTab === 'health'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectProbesSubTab('health')"
+          >
+            <Activity class="h-3.5 w-3.5" />
+            系统自检与探针
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              probesSubTab === 'diagnostics'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectProbesSubTab('diagnostics')"
+          >
+            <Stethoscope class="h-3.5 w-3.5" />
+            诊断模式与写锁
+          </button>
+        </div>
+
+        <DiagnosticsSection v-if="probesSubTab === 'diagnostics'" />
+
+        <template v-else>
         <SelfcheckCard :can-write="canWriteTask" />
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1296,10 +1367,43 @@ onBeforeUnmount(() => {
             prometheusText || '# 暂无指标输出'
           }}</pre>
         </SettingCard>
+        </template>
       </div>
 
-      <!-- ================= Tab 4: 备份、配置即代码与安全会话 ================= -->
+      <!-- ================= Tab 4: 维护与备份（备份/配置/安全 + 缓存与数据库维护） ================= -->
       <div v-if="activeTab === 'backup'" class="space-y-6">
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              backupSubTab === 'snapshots'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectBackupSubTab('snapshots')"
+          >
+            <Archive class="h-3.5 w-3.5" />
+            备份与安全
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
+            :class="
+              backupSubTab === 'cache'
+                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
+                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            @click="selectBackupSubTab('cache')"
+          >
+            <Database class="h-3.5 w-3.5" />
+            缓存与数据库维护
+          </button>
+        </div>
+
+        <CacheSection v-if="backupSubTab === 'cache'" />
+
+        <template v-else>
         <CredentialsHealthCard :can-write="canWriteUser" />
         <SettingCard title="一键备份与恢复（F-043）" description="打包 SQLite 在线快照、secrets.json 与声明式配置，并附带 SHA256 校验清单" :icon="Archive">
           <div class="flex flex-wrap items-center gap-2.5">
@@ -1457,7 +1561,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </SettingCard>
+        </template>
       </div>
+      </div>
+      </PageFrame>
     </div>
   </div>
 </template>

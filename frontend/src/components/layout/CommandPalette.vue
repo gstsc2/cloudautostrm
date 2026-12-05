@@ -80,7 +80,9 @@ const COMMANDS: CommandEntry[] = [
   { id: 'ops-calendar', group: '运维与日志', label: '调度日历与错峰视图', desc: '查看未来 24 小时全部定时任务触发密度与冲突告警', to: '/logs?tab=calendar', keywords: ['调度', '日历', '定时', '错峰', 'cron', 'scheduler'], icon: CalendarClock, permission: TASK_READ },
   { id: 'ops-quota', group: '运维与日志', label: '全局调度暂停与配额限流', desc: '一键暂停全局调度与调整并发配额上限', to: '/logs?tab=quota', keywords: ['配额', '限流', '暂停调度', 'quota'], icon: Gauge, permission: TASK_READ },
   { id: 'ops-probes', group: '运维与日志', label: '系统健康探针与自检', desc: '检查数据库、dl302、网盘、TMDB、AI 与媒体库连通状态', to: '/logs?tab=probes', keywords: ['探针', '健康检查', '自检', 'probes', 'health'], icon: Activity, permission: TASK_READ },
+  { id: 'ops-diagnostics', group: '运维与日志', label: '诊断模式、一键诊断包与实时写锁', desc: '开启 DEBUG 诊断日志镜像、查看实时写入协调锁并下载脱敏诊断包 ZIP', to: '/logs?tab=diagnostics', keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', '写锁', 'diagnostics'], icon: Activity, permission: TASK_READ },
   { id: 'ops-backup', group: '运维与日志', label: '一键备份恢复与配置导入导出', desc: '创建 SQLite 备份快照、导出声明式配置与会话管理', to: '/logs?tab=backup', keywords: ['备份', '恢复', '导出', '快照', 'backup'], icon: Archive, permission: TASK_READ },
+  { id: 'ops-cache', group: '运维与日志', label: '缓存与数据库维护', desc: '管理代理图片/分享/TMDB 缓存与 SQLite 数据库维护', to: '/logs?tab=cache', keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护'], icon: Database, permission: TASK_READ },
   { id: 'ops-audit', group: '运维与日志', label: '系统审计日志', desc: '追溯用户登录、配置修改与高危操作记录', to: '/logs?tab=audit', keywords: ['审计', 'audit', '操作记录'], icon: ShieldCheck, permission: TASK_READ },
 
   // 系统设置（按使用频率排序）
@@ -95,8 +97,6 @@ const COMMANDS: CommandEntry[] = [
   { id: 'set-proxy', group: '系统设置', label: '设置 · 出站网络代理', desc: '统一管理 TMDB、Telegram、AI、通知的出站代理', to: '/settings?section=outbound_proxy', keywords: ['代理', '出站代理', 'proxy', 'socks5', '科学', '网络'], icon: Network, permission: null },
   { id: 'sync-openlist', group: '网盘同步', label: '跨盘同步 · OpenList 地址配置', desc: '在跨盘/本地同步页配置 OpenList 服务地址与 Token', to: '/sync?openlist=1', keywords: ['openlist', 'alist', '挂载', '跨盘同步'], icon: Network, permission: null },
   { id: 'set-plugins', group: '系统设置', label: '设置 · 插件管理', desc: '查看、启停或上传自定义扩展插件', to: '/settings?section=plugins', keywords: ['插件', 'plugin', '扩展'], icon: Puzzle, permission: null },
-  { id: 'set-cache', group: '系统设置', label: '设置 · 缓存与数据库维护', desc: '管理代理图片/分享/TMDB 缓存与 SQLite 数据库维护', to: '/settings?section=cache', keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护'], icon: Database, permission: null },
-  { id: 'set-diagnostics', group: '系统设置', label: '设置 · 诊断模式与一键诊断包', desc: '开启 DEBUG 诊断日志镜像并一键打包下载脱敏诊断包 ZIP', to: '/settings?section=system&sub=diagnostics', keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', 'diagnostics'], icon: Activity, permission: null },
   { id: 'set-login-bg', group: '系统设置', label: '设置 · 登录页外观', desc: '自定义登录页豆瓣剧照背景、模糊度与轮播', to: '/settings?section=login_background', keywords: ['登录页', '背景', '外观', '壁纸'], icon: ImageIcon, permission: null },
   { id: 'users', group: '系统设置', label: '用户与 RBAC 权限管理', desc: '管理多用户账号、角色与细粒度权限', to: '/users', keywords: ['用户', '权限', 'rbac', '角色', 'users'], icon: Users, permission: USER_READ },
   { id: 'docs', group: '帮助', label: '说明文档与使用手册', desc: '查看正则、TMDB、302、CAS、网盘路径与 AI 助手完整文档', to: '/docs', keywords: ['文档', '帮助', '说明', '教程', 'docs'], icon: BookOpen, permission: null },

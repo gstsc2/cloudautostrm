@@ -28,7 +28,7 @@ from app.core.net_safety import mask_secrets, validate_outbound_url
 from app.models.media_post import ExternalMediaTarget
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
-from app.services.emby_drift import _emby_libraries, _local_strm_paths, _suffix_index, _text
+from app.services.emby_drift import emby_libraries, local_strm_paths, suffix_index, text
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +103,12 @@ def _emby_pick_admin_user_id(url: str, token: str, timeout: int) -> str | None:
         return None
     for u in rows:
         if isinstance(u, dict) and isinstance(u.get("Policy"), dict) and u["Policy"].get("IsAdministrator"):
-            uid = _text(u.get("Id"))
+            uid = text(u.get("Id"))
             if uid:
                 return uid
     for u in rows:
         if isinstance(u, dict):
-            uid = _text(u.get("Id"))
+            uid = text(u.get("Id"))
             if uid:
                 return uid
     return None
@@ -185,7 +185,7 @@ def _extract_emby_mediainfo(
     sanitized_streams: list[dict[str, Any]] = []
 
     for s in streams:
-        st_type = _text(s.get("Type"))
+        st_type = text(s.get("Type"))
         low_type = st_type.lower()
         clean_s: dict[str, Any] = {"Type": st_type}
         for k in ("Codec", "Language", "DisplayTitle", "Title", "IsExternal", "IsDefault", "Index", "Channels", "BitRate"):
@@ -208,7 +208,7 @@ def _extract_emby_mediainfo(
                     bit_rate = v_br
             video_streams.append(
                 {
-                    "codec": _text(s.get("Codec")) or None,
+                    "codec": text(s.get("Codec")) or None,
                     "width": w,
                     "height": h,
                     "bit_rate": _try_float_pos(s.get("BitRate")),
@@ -217,18 +217,18 @@ def _extract_emby_mediainfo(
         elif low_type == "audio":
             audio_streams.append(
                 {
-                    "codec": _text(s.get("Codec")) or None,
-                    "language": _text(s.get("Language")) or None,
+                    "codec": text(s.get("Codec")) or None,
+                    "language": text(s.get("Language")) or None,
                     "channels": _try_int_pos(s.get("Channels")),
-                    "display_title": _text(s.get("DisplayTitle")) or None,
+                    "display_title": text(s.get("DisplayTitle")) or None,
                 }
             )
         elif low_type == "subtitle":
             subtitle_streams.append(
                 {
-                    "codec": _text(s.get("Codec")) or None,
-                    "language": _text(s.get("Language")) or None,
-                    "display_title": _text(s.get("DisplayTitle") or s.get("Title")) or None,
+                    "codec": text(s.get("Codec")) or None,
+                    "language": text(s.get("Language")) or None,
+                    "display_title": text(s.get("DisplayTitle") or s.get("Title")) or None,
                     "is_external": bool(s.get("IsExternal")),
                 }
             )
@@ -245,7 +245,7 @@ def _extract_emby_mediainfo(
         return None
 
     sanitized_ms: dict[str, Any] = {
-        "Container": _text(ms0.get("Container") or item.get("Container")) or None,
+        "Container": text(ms0.get("Container") or item.get("Container")) or None,
         "Size": size_bytes,
         "Bitrate": int(round(bit_rate)) if bit_rate is not None else None,
         "RunTimeTicks": int(round(duration_s * 10_000_000.0)) if duration_s is not None else None,
@@ -313,9 +313,9 @@ def _inspect_existing_sidecar(sidecar_path: Path) -> tuple[dict[str, Any] | None
         logger.debug("inspect existing mediainfo json failed path=%s err=%s", sidecar_path, exc)
         return None, False
     existing_dict = raw if isinstance(raw, dict) else None
-    from app.services.library_health import _parse_mediainfo_file
+    from app.services.library_health import parse_mediainfo_file
 
-    parsed = _parse_mediainfo_file(sidecar_path)
+    parsed = parse_mediainfo_file(sidecar_path)
     has_bitrate = bool(parsed and (parsed.get("bit_rate") or 0) > 0)
     return existing_dict, has_bitrate
 
@@ -392,8 +392,8 @@ def sync_mediainfo_from_emby(
     cfg = load_effective_strm_config(db)
     strm_root = Path(str(strm_root_override or cfg.get("strm_root_dir") or "/strm"))
     strm_root_resolved = strm_root.resolve()
-    local_set = _local_strm_paths(strm_root)
-    suffix_idx = _suffix_index(local_set)
+    local_set = local_strm_paths(strm_root)
+    suffix_idx = suffix_index(local_set)
     parent_name_idx: dict[str, list[str]] = defaultdict(list)
     basename_idx: dict[str, list[str]] = defaultdict(list)
     for rel in local_set:
@@ -417,9 +417,9 @@ def sync_mediainfo_from_emby(
     targets_snap = [
         {
             "id": int(t.id),
-            "name": _text(t.name) or f"Emby-{t.id}",
-            "url": _text(t.url).rstrip("/"),
-            "token": _text(t.token),
+            "name": text(t.name) or f"Emby-{t.id}",
+            "url": text(t.url).rstrip("/"),
+            "token": text(t.token),
         }
         for t in target_rows
     ]
@@ -520,7 +520,7 @@ def sync_mediainfo_from_emby(
 
         try:
             validate_outbound_url(url)
-            libs = _emby_libraries(url, token, timeout)
+            libs = emby_libraries(url, token, timeout)
         except Exception as exc:
             t_entry.update({"ok": False, "message": f"连接 Emby 失败：{mask_secrets(str(exc))[:140]}"})
             target_reports.append(t_entry)
@@ -538,7 +538,7 @@ def sync_mediainfo_from_emby(
                 continue
 
             for item in items:
-                emby_path = _text(item.get("Path"))
+                emby_path = text(item.get("Path"))
                 if not emby_path:
                     continue
                 rel = _match_emby_path_to_local_strm(
@@ -572,7 +572,7 @@ def sync_mediainfo_from_emby(
                 # 只要 Emby 缓存仍缺有效码率，即可在 probe_budget 内低频触发 Emby PlaybackInfo 探测。
                 needs_probe = mi is None or not (_try_float_pos(mi.get("bit_rate")) or 0)
                 if needs_probe and probe_missing and not dry_run and probed_count < probe_budget:
-                    item_id = _text(item.get("Id"))
+                    item_id = text(item.get("Id"))
                     if item_id:
                         if not admin_uid_loaded:
                             admin_uid_loaded = True
@@ -600,7 +600,7 @@ def sync_mediainfo_from_emby(
                     continue
 
                 mi["target_name"] = tgt["name"]
-                mi["item_id"] = _text(item.get("Id")) or None
+                mi["item_id"] = text(item.get("Id")) or None
                 mi["synced_at"] = synced_at
 
                 if sidecar_exists and not overwrite:

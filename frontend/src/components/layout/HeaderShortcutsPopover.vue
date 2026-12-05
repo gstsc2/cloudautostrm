@@ -124,11 +124,11 @@ const shortcuts = [
   },
   {
     key: 'cache',
-    label: '目录缓存',
-    sub: '缓存与系统维护',
+    label: '缓存与维护',
+    sub: '缓存 / 数据库维护',
     icon: Database,
     tone: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
-    action: () => go('/settings?section=system'),
+    action: () => go('/logs?tab=cache'),
   },
   {
     key: 'logs',
@@ -148,11 +148,11 @@ const shortcuts = [
   },
   {
     key: 'probes',
-    label: '系统探针',
-    sub: '健康检查与运维',
+    label: '探针与诊断',
+    sub: '健康检查 / 诊断包',
     icon: Activity,
     tone: 'bg-orange-500/12 text-orange-600 dark:text-orange-400',
-    action: () => go('/logs?tab=ops'),
+    action: () => go('/logs?tab=probes'),
   },
 ]
 

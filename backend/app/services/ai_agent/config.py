@@ -13,7 +13,7 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.monitor_organize.ai_provider import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -117,19 +117,8 @@ class AgentConfig:
 
 
 def _read_raw(db: Session) -> dict[str, Any]:
-    row = (
-        db.execute(select(SystemConfig).where(SystemConfig.config_key == AI_AGENT_CONFIG_KEY).limit(1))
-        .scalars()
-        .first()
-    )
-    if row is None or not row.config_json:
-        return {}
-    try:
-        parsed = json.loads(row.config_json)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception as exc:
-        logger.warning("解析 ai_agent_settings JSON 失败，回落默认配置: %s", exc)
-        return {}
+    parsed = read_config_raw(db, AI_AGENT_CONFIG_KEY)
+    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def load_agent_config(db: Session) -> AgentConfig:
@@ -197,16 +186,6 @@ def load_agent_config(db: Session) -> AgentConfig:
 
 
 def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str | None = None) -> AgentConfig:
-    row = (
-        db.execute(select(SystemConfig).where(SystemConfig.config_key == AI_AGENT_CONFIG_KEY).limit(1))
-        .scalars()
-        .first()
-    )
-    if row is None:
-        row = SystemConfig(config_key=AI_AGENT_CONFIG_KEY, config_json="{}")
-        db.add(row)
-        db.flush()
-
     raw = _read_raw(db)
     if "enabled" in payload and payload["enabled"] is not None:
         raw["enabled"] = bool(payload["enabled"])
@@ -243,8 +222,7 @@ def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str |
     if updated_by:
         raw["updated_by"] = str(updated_by).strip()[:64]
 
-    row.config_json = json.dumps(raw, ensure_ascii=False)
-    db.flush()
+    write_config_raw(db, AI_AGENT_CONFIG_KEY, raw, commit=False)
     return load_agent_config(db)
 
 

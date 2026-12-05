@@ -26,7 +26,7 @@ from app.core.errors import bad_request
 from app.core.net_safety import humanize_adapter_error, validate_outbound_url
 from app.extensions.runtime.plugin_loader import PluginLoader
 from app.extensions.runtime.sync_plugin_loader import SyncPluginLoader
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.custom_plugins import (
     MAX_CUSTOM_PLUGIN_BYTES,
     PluginKind,
@@ -311,16 +311,7 @@ def _apply_proxy_prefix(url: str, proxy_prefix: str) -> str:
 
 
 def list_market_sources(db: Session) -> list[dict[str, Any]]:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == MARKET_SOURCES_CONFIG_KEY)
-    ).scalars().first()
-    if row is None or not row.config_value:
-        return []
-    try:
-        data = json.loads(row.config_value)
-    except Exception as exc:
-        logger.warning("parse plugin_market_sources failed: %s", exc)
-        return []
+    data = read_config_raw(db, MARKET_SOURCES_CONFIG_KEY)
     if not isinstance(data, list):
         return []
     out: list[dict[str, Any]] = []
@@ -339,20 +330,7 @@ def list_market_sources(db: Session) -> list[dict[str, Any]]:
 
 def save_market_sources(db: Session, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = [_normalize_source_item(item, idx) for idx, item in enumerate(sources[:20]) if isinstance(item, dict)]
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == MARKET_SOURCES_CONFIG_KEY)
-    ).scalars().first()
-    payload = json.dumps(normalized, ensure_ascii=False)
-    if row is None:
-        row = SystemConfig(
-            config_key=MARKET_SOURCES_CONFIG_KEY,
-            config_value=payload,
-            description="插件扩展中心自定义 GitHub 插件市场源列表",
-        )
-        db.add(row)
-    else:
-        row.config_value = payload
-    db.flush()
+    write_config_raw(db, MARKET_SOURCES_CONFIG_KEY, normalized, commit=False)
     return normalized
 
 

@@ -45,7 +45,8 @@ def _to_int(val: Any) -> int | None:
         return None
     try:
         return int(float(val))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("subscriptions _to_int skipped value=%r: %s", val, exc)
         return None
 
 
@@ -54,7 +55,8 @@ def _to_float(val: Any) -> float | None:
         return None
     try:
         return float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("subscriptions _to_float skipped value=%r: %s", val, exc)
         return None
 
 
@@ -611,6 +613,6 @@ def pull_moviepilot_subscriptions(
             summary=out["message"],
             detail=out,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("subscriptions write moviepilot_pull oplog skipped: %s", exc)
     return out

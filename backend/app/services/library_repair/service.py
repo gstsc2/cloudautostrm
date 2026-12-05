@@ -76,18 +76,10 @@ def _persist_repair_jobs_snapshot(*, force: bool = False) -> None:
         payload = [_compact_job_for_persist(j) for j in ordered]
     try:
         from app.db.session import SessionLocal
-        from app.models.system_config import SystemConfig
+        from app.services.system_config_store import write_config_raw
 
         with SessionLocal() as db:
-            row = db.execute(
-                select(SystemConfig).where(SystemConfig.config_key == _REPAIR_JOBS_CONFIG_KEY)
-            ).scalars().first()
-            encoded = json.dumps(payload, ensure_ascii=False)
-            if row is None:
-                db.add(SystemConfig(config_key=_REPAIR_JOBS_CONFIG_KEY, config_json=encoded))
-            else:
-                row.config_json = encoded
-            db.commit()
+            write_config_raw(db, _REPAIR_JOBS_CONFIG_KEY, payload, commit=True)
     except Exception as exc:
         logger.debug("persist library_repair_jobs_state skipped: %s", exc)
 
@@ -96,27 +88,19 @@ def recover_library_repair_jobs_on_startup(*, mark_running_interrupted: bool = T
     """启动或首次查询时从 SystemConfig 加载历史作业；把上次进程遗留的 running 标记为 interrupted。"""
     global _REPAIR_JOBS_LOADED_FROM_DB
     recovered = 0
+    parsed: Any = None
     try:
         from app.db.session import SessionLocal
-        from app.models.system_config import SystemConfig
+        from app.services.system_config_store import read_config_raw
 
         with SessionLocal() as db:
-            row = db.execute(
-                select(SystemConfig).where(SystemConfig.config_key == _REPAIR_JOBS_CONFIG_KEY)
-            ).scalars().first()
-            raw_text = str(getattr(row, "config_json", "") or "").strip() if row is not None else ""
+            parsed = read_config_raw(db, _REPAIR_JOBS_CONFIG_KEY)
     except Exception as exc:
         logger.debug("recover_library_repair_jobs_on_startup read skipped: %s", exc)
-        raw_text = ""
 
     items: list[dict[str, Any]] = []
-    if raw_text:
-        try:
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, list):
-                items = [it for it in parsed if isinstance(it, dict) and it.get("job_id")]
-        except Exception as exc:
-            logger.warning("library_repair_jobs_state JSON 解析失败: %s", exc)
+    if isinstance(parsed, list):
+        items = [it for it in parsed if isinstance(it, dict) and it.get("job_id")]
 
     now_iso = datetime.now(timezone.utc).isoformat()
     changed = False

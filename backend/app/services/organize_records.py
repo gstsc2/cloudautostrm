@@ -1162,9 +1162,9 @@ def _collect_cleanup_protected_roots(
 
     if storage_kind == "local":
         from app.core.net_safety import get_allowed_local_roots
-        from app.services.file_manager import _collect_authorized_local_roots
+        from app.services.file_manager import collect_authorized_local_roots
 
-        for item in _collect_authorized_local_roots(db):
+        for item in collect_authorized_local_roots(db):
             _add(item.get("path"))
         for p in get_allowed_local_roots():
             _add(str(p))

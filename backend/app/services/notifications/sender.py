@@ -13,13 +13,12 @@ from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.settings import get_settings
-from app.models.system_config import SystemConfig
 from app.services.notifications import legacy_notify
 from app.services.notifications.settings import get_runtime_notification_config
+from app.services.system_config_store import read_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -156,42 +155,41 @@ def load_notify_templates(db: Session) -> dict[str, Any]:
     """F-042: 读取 SystemConfig(notification_templates) 并与默认事件矩阵合并。"""
     merged = json.loads(json.dumps(DEFAULT_NOTIFY_TEMPLATES, ensure_ascii=False))
     try:
-        row = db.execute(select(SystemConfig).where(SystemConfig.config_key == NOTIFY_TEMPLATES_KEY)).scalars().first()
-    except Exception:
-        row = None
-    if row and row.config_json:
+        saved = read_config_raw(db, NOTIFY_TEMPLATES_KEY)
+    except Exception as exc:
+        logger.debug("读取 notification_templates 配置失败，回退默认模板: %s", exc)
+        saved = None
+    if isinstance(saved, dict):
         try:
-            saved = json.loads(row.config_json)
-            if isinstance(saved, dict):
-                for k in (
-                    "quiet_hours_enabled",
-                    "quiet_start",
-                    "quiet_end",
-                    "aggregate_window_s",
-                    "daily_digest_enabled",
-                    "daily_digest_time",
-                ):
-                    if k in saved:
-                        merged[k] = saved[k]
-                if isinstance(saved.get("events"), dict):
-                    events = dict(merged["events"])
-                    for ek, ev in saved["events"].items():
-                        if isinstance(ev, dict):
-                            default_ev = events.get(ek) or {}
-                            legacy_sig = _LEGACY_DEFAULT_SIGNATURES.get(ek)
-                            if (
-                                legacy_sig is not None
-                                and str(ev.get("title") or "").strip() == legacy_sig[0]
-                                and str(ev.get("body") or "").strip() == legacy_sig[1]
-                            ):
-                                # 存量库中仍是未改过的旧版精简默认模板：平滑升级到新版富文本模板（保留用户开关状态）
-                                upgraded = dict(default_ev)
-                                if "enabled" in ev:
-                                    upgraded["enabled"] = bool(ev.get("enabled"))
-                                events[ek] = upgraded
-                            else:
-                                events[ek] = {**default_ev, **ev}
-                    merged["events"] = events
+            for k in (
+                "quiet_hours_enabled",
+                "quiet_start",
+                "quiet_end",
+                "aggregate_window_s",
+                "daily_digest_enabled",
+                "daily_digest_time",
+            ):
+                if k in saved:
+                    merged[k] = saved[k]
+            if isinstance(saved.get("events"), dict):
+                events = dict(merged["events"])
+                for ek, ev in saved["events"].items():
+                    if isinstance(ev, dict):
+                        default_ev = events.get(ek) or {}
+                        legacy_sig = _LEGACY_DEFAULT_SIGNATURES.get(ek)
+                        if (
+                            legacy_sig is not None
+                            and str(ev.get("title") or "").strip() == legacy_sig[0]
+                            and str(ev.get("body") or "").strip() == legacy_sig[1]
+                        ):
+                            # 存量库中仍是未改过的旧版精简默认模板：平滑升级到新版富文本模板（保留用户开关状态）
+                            upgraded = dict(default_ev)
+                            if "enabled" in ev:
+                                upgraded["enabled"] = bool(ev.get("enabled"))
+                            events[ek] = upgraded
+                        else:
+                            events[ek] = {**default_ev, **ev}
+                merged["events"] = events
         except Exception as exc:
             logger.debug("解析通知模板配置失败，回退默认配置: %s", exc)
     return merged

@@ -133,7 +133,7 @@ const steps: TourStep[] = [
     icon: Settings,
     badge: '系统分组',
     title: '系统：运维与日志 · 用户 · 系统设置',
-    desc: '「运维与日志」统一汇集运行日志、调度日历、配额、探针、备份与审计日志；「系统设置」按 4 大分组组织并支持顶部实时搜索过滤。',
+    desc: '「运维与日志」统一汇集运行日志、播放记录、调度日历、探针诊断与写锁、缓存维护与备份；「系统设置」专注参数配置并支持顶部实时搜索直达。',
     target: 'nav-settings',
     navGroup: 'group-system',
     to: '/settings',

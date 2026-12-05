@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
+  AlertCircle,
   LogIn,
   Eye,
   EyeOff,
@@ -17,6 +18,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useTheme } from '@/composables/useTheme'
 import { fetchPublicLoginBackground, type LoginBackgroundPublic } from '@/api/systemSettings'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import Button from '@/components/ui/button/Button.vue'
 import Input from '@/components/ui/input/Input.vue'
 
@@ -185,8 +187,8 @@ async function handleLogin() {
     <!-- Top-right theme switcher -->
     <button
       type="button"
-      class="fixed right-5 top-5 z-20 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.88)] text-[hsl(var(--muted-foreground))] backdrop-blur-xl transition hover:border-[hsl(var(--cinema-gold)/0.5)] hover:text-[hsl(var(--foreground))] cursor-pointer"
-      :title="theme === 'dark' ? '切换瑞士暖石浅色模式' : '切换影院暗房深色模式'"
+      class="fixed right-5 top-5 z-20 inline-flex h-10 w-10 items-center justify-center rounded-full border border-[hsl(var(--border)/0.9)] bg-[hsl(var(--card)/0.82)] text-[hsl(var(--muted-foreground))] shadow-sm backdrop-blur-xl transition-all duration-200 hover:scale-105 hover:border-[hsl(var(--cinema-gold)/0.55)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+      :title="theme === 'dark' ? '切换清透雪白浅色模式' : '切换深曜石暗房模式'"
       @click="toggleTheme"
     >
       <Sun v-if="theme === 'dark'" :size="17" class="text-[hsl(var(--cinema-gold))]" />
@@ -218,11 +220,11 @@ async function handleLogin() {
       </button>
     </div>
 
-    <div class="relative z-10 w-full max-w-[404px]">
+    <div class="relative z-10 w-full max-w-[408px]">
       <!-- Brand emblem -->
-      <div class="mb-7 text-center">
+      <div class="mb-6 text-center">
         <div
-          class="mx-auto mb-4 flex h-18 w-18 items-center justify-center rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.94)] p-2 shadow-[var(--mp-card-shadow)] backdrop-blur-md"
+          class="mx-auto mb-3.5 flex h-16 w-16 items-center justify-center rounded-2xl border border-[hsl(var(--border)/0.9)] bg-[hsl(var(--card)/0.94)] p-2 shadow-[var(--mp-card-shadow)] backdrop-blur-md"
         >
           <img
             src="/icon-512x512.png"
@@ -237,20 +239,25 @@ async function handleLogin() {
           cloudautostrm
         </h1>
         <p
-          class="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
-          :class="hasBackdropImage ? 'rounded-full bg-black/30 px-3 py-1 text-white/90 backdrop-blur-sm' : 'text-[hsl(var(--muted-foreground))]'"
+          class="mt-2 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors"
+          :class="
+            hasBackdropImage
+              ? 'border-white/15 bg-black/35 text-white/90 backdrop-blur-md'
+              : 'border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.75)] text-[hsl(var(--muted-foreground))] backdrop-blur-sm'
+          "
         >
           <Sparkles :size="13" class="text-[hsl(var(--cinema-gold))]" />
           网盘自动转存与 STRM 私人影院中枢
         </p>
       </div>
 
-      <!-- Studio login card -->
-      <div
-        class="glass-panel overflow-hidden transition-all"
-        :class="hasBackdropImage ? 'bg-[hsl(var(--card)/0.88)] backdrop-blur-xl shadow-2xl' : ''"
+      <!-- Studio login card (aligned with PageFrame 24px + specular top hairline + ambient sheen) -->
+      <PageFrame
+        padding="none"
+        class="overflow-hidden transition-all"
+        :class="hasBackdropImage ? 'login-card--backdrop' : ''"
       >
-        <div class="p-7">
+        <div class="p-6 pb-4 sm:p-7 sm:pb-5">
           <div class="mb-6 text-center">
             <h2 class="text-lg font-semibold tracking-tight text-[hsl(var(--foreground))]">
               欢迎回来
@@ -264,14 +271,15 @@ async function handleLogin() {
             <!-- Error -->
             <div
               v-if="error"
-              class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-medium text-rose-500 dark:text-rose-300"
+              class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-medium text-rose-600 dark:text-rose-300"
             >
-              {{ error }}
+              <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+              <span class="leading-relaxed">{{ error }}</span>
             </div>
 
             <!-- Username -->
             <div class="space-y-1.5">
-              <label class="text-xs font-semibold text-[hsl(var(--foreground)/0.85)]">
+              <label class="field-label mb-0">
                 用户名
               </label>
               <div class="relative">
@@ -288,9 +296,14 @@ async function handleLogin() {
 
             <!-- Password -->
             <div class="space-y-1.5">
-              <label class="text-xs font-semibold text-[hsl(var(--foreground)/0.85)]">
-                密码
-              </label>
+              <div class="flex items-center justify-between">
+                <label class="field-label mb-0">
+                  密码
+                </label>
+                <span class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+                  Enter 登录
+                </span>
+              </div>
               <div class="relative">
                 <Lock class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
                 <Input
@@ -345,12 +358,12 @@ async function handleLogin() {
           </form>
         </div>
 
-        <div class="border-t border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.3)] py-3 text-center">
-          <p class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
-            cloudautostrm &copy; {{ new Date().getFullYear() }} · Self-Hosted Media Automation
+        <div class="px-6 pb-5 pt-0.5 text-center">
+          <p class="text-[11px] font-medium text-[hsl(var(--muted-foreground)/0.85)]">
+            cloudautostrm · Self-Hosted Media Automation
           </p>
         </div>
-      </div>
+      </PageFrame>
     </div>
   </div>
 </template>
@@ -363,5 +376,28 @@ async function handleLogin() {
 .bg-fade-enter-from,
 .bg-fade-leave-to {
   opacity: 0;
+}
+</style>
+
+<style>
+.page-workspace-frame.login-card--backdrop {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(28px) saturate(1.4);
+  -webkit-backdrop-filter: blur(28px) saturate(1.4);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 24px 60px -18px rgba(0, 0, 0, 0.36);
+}
+
+html.dark .page-workspace-frame.login-card--backdrop {
+  background: rgba(19, 21, 27, 0.8);
+  border-color: rgba(255, 255, 255, 0.13);
+  backdrop-filter: blur(28px) saturate(1.4);
+  -webkit-backdrop-filter: blur(28px) saturate(1.4);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 245, 224, 0.1),
+    0 28px 64px -18px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.04);
 }
 </style>

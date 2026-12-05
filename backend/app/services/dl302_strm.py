@@ -69,7 +69,7 @@ _VIDEO_EXTS = {
 }
 _CAS_EXTS = {".cas"}
 
-_DRIVE_TYPE_ROUTE_MAP = {
+DRIVE_TYPE_ROUTE_MAP = {
     "115": "/dl/115",
     "cloud139": "/dl/139",
     "cloud189": "/dl/189",
@@ -77,6 +77,7 @@ _DRIVE_TYPE_ROUTE_MAP = {
     "uc": "/dl/uc",
     "guangya": "/dl/guangya",
 }
+_DRIVE_TYPE_ROUTE_MAP = DRIVE_TYPE_ROUTE_MAP
 
 _DL2_DRIVE_TYPE_ROUTE_MAP = {
     "cloud189": "/dl2/189",
@@ -1081,7 +1082,7 @@ def _normalize_strm_base(raw: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def _iter_safe_strm_files(root: Path):
+def iter_safe_strm_files(root: Path):
     from app.core.net_safety import is_path_within
 
     if not root.exists() or not root.is_dir():
@@ -1098,6 +1099,9 @@ def _iter_safe_strm_files(root: Path):
         if not is_path_within(resolved, resolved_root, strict_child=True):
             continue
         yield resolved, resolved.relative_to(resolved_root).as_posix()
+
+
+_iter_safe_strm_files = iter_safe_strm_files
 
 
 def audit_strm_prefixes(db: Session, *, root_dir: str | None = None) -> dict[str, Any]:

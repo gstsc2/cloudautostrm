@@ -2,6 +2,7 @@
 import { ref, computed, reactive } from 'vue'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
@@ -27,6 +28,10 @@ import { useToast } from '@/composables/useToast'
 import type { PluginItem, ConfigFieldItem } from '@/types/extensions'
 
 const viewMode = ref<'installed' | 'market'>('installed')
+const PLUGIN_VIEW_ITEMS: SettingsSubRailItem[] = [
+  { key: 'installed', label: '已安装', description: '管理内置与自定义扩展插件', icon: Puzzle },
+  { key: 'market', label: '扩展市场', description: '在线浏览并一键安装扩展', icon: Store },
+]
 const activeTab = ref<'cas' | 'sync'>('cas')
 const aiModalOpen = ref(false)
 const sourcesModalOpen = ref(false)
@@ -277,11 +282,11 @@ async function openPluginLogs(plugin: PluginItem) {
 </script>
 
 <template>
-  <div>
-    <div class="mb-5 flex flex-wrap items-center justify-between gap-2">
+  <div class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🧩 插件管理</h2>
-        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">管理内置与自定义转存/同步后置插件（自定义插件持久化于 data/custom_plugins/）</p>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件管理</h2>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">管理内置与自定义转存/同步后置插件（自定义插件持久化于 data/custom_plugins/）</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button
@@ -313,28 +318,13 @@ async function openPluginLogs(plugin: PluginItem) {
       </div>
     </div>
 
-    <!-- 顶层双栏：已安装 / 扩展市场 + 子类型（转存 / 同步） -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-      <div class="flex gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1 shadow-sm">
-        <button
-          class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer"
-          :class="viewMode === 'installed' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="viewMode = 'installed'"
-        >
-          <Puzzle class="h-3.5 w-3.5" />
-          已安装
-        </button>
-        <button
-          class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer"
-          :class="viewMode === 'market' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="viewMode = 'market'"
-        >
-          <Store class="h-3.5 w-3.5" />
-          扩展市场
-        </button>
-      </div>
-
-      <div class="flex gap-1 rounded-lg bg-[hsl(var(--muted))] p-1 w-fit">
+    <SettingsSubRail
+      :items="PLUGIN_VIEW_ITEMS"
+      :model-value="viewMode"
+      aria-label="插件管理子设置"
+      @update:model-value="viewMode = $event as 'installed' | 'market'"
+    >
+      <div class="mb-4 flex gap-1 rounded-lg bg-[hsl(var(--muted))] p-1 w-fit">
         <button
           class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
           :class="activeTab === 'cas' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
@@ -350,8 +340,7 @@ async function openPluginLogs(plugin: PluginItem) {
           同步插件
         </button>
       </div>
-    </div>
-    <p class="-mt-2 text-xs text-[hsl(var(--muted-foreground))]">
+    <p class="mb-4 text-xs text-[hsl(var(--muted-foreground))]">
       「转存插件」在追剧任务转存完成后触发（如自动解压、通知、刷库）；「同步插件」在跨盘/本地同步任务结束后触发，按需启用即可。
     </p>
 
@@ -493,6 +482,7 @@ async function openPluginLogs(plugin: PluginItem) {
       </Card>
     </div>
     </template>
+    </SettingsSubRail>
 
     <!-- Config Sheet (right-side drawer) -->
     <Teleport to="body">

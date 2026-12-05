@@ -23,6 +23,7 @@ from pathlib import Path
 import platform
 import re
 import sys
+import tempfile
 import threading
 from typing import Any
 import zipfile
@@ -30,8 +31,10 @@ import zipfile
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from app.core.crypto import UndecryptableSentinel, is_encrypted
+from app.core.errors import conflict
+from app.core.net_safety import is_secret_key, mask_secrets
 from app.core.settings import settings
-from app.core.net_safety import mask_secrets
 from app.core.version import APP_VERSION
 from app.models.audit_log import AuditLog
 from app.models.drive_account import DriveAccount
@@ -39,6 +42,8 @@ from app.models.operation_log import OperationLog
 from app.models.sync_execution import SyncExecution
 from app.models.system_config import SystemConfig
 from app.models.task_execution import TaskExecution
+from app.services.account_write_coordinator import snapshot_active_writes
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +63,23 @@ _SENSITIVE_KEY_PARTS = (
     "cookie",
     "api_key",
     "apikey",
+    "api_hash",
+    "session_string",
+    "session_key",
+    "qywx_am",
+    "qywx_key",
+    "bark_push",
+    "dd_bot_sign",
+    "dd_bot",
+    "bot_sign",
+    "push_key",
+    "sendkey",
+    "sckey",
+    "fskey",
+    "deer_key",
+    "igot_push",
+    "corpsecret",
+    "smtp_pass",
     "private",
     "webhook",
     "authorization",
@@ -65,20 +87,46 @@ _SENSITIVE_KEY_PARTS = (
     "aes_key",
     "bot_token",
     "passcode",
+    "fernet",
+    "pepper",
+    "sign_key",
+    "signing_key",
 )
 
 _LOCK = threading.Lock()
+_BUNDLE_LOCK = threading.Lock()
+_BUNDLE_LOCK_TIMEOUT_S = 30.0
 _ACTIVE_HANDLER: RotatingFileHandler | None = None
 _DIAGNOSTIC_ENABLED = False
 _DEFAULT_LEVEL_NAME = (os.getenv("LOG_LEVEL") or ("DEBUG" if os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes", "on"} else "INFO")).strip().upper() or "INFO"
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 _DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Fernet 密文（enc:v1:...）统一打码，严禁任何密文进入诊断包
+    (re.compile(r"enc:v1:[A-Za-z0-9_\-=+/]+"), "***ENCRYPTED***"),
     # HTTP Header 形式：Cookie: ... / Set-Cookie: ... / Authorization: ...
     (re.compile(r"(?i)(\b(?:set-cookie|cookie|authorization)\s*:\s*)([^\r\n]+)"), r"\1***"),
-    # key=value 形式：cookie=... / __pus=... / __puus=... / b-user-id=... / uid=...
-    (re.compile(r"(?i)(\b(?:cookie|__pus|__puus|b-user-id|refresh_token|access_token)\s*=\s*)([^\s;,&\"']+)"), r"\1***"),
+    # 脱离 Authorization 头单独打印的 Bearer / Basic 令牌
+    (re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1***"),
+    # key=value 形式：cookie=... / __pus=... / __puus=... / b-user-id=... / api_hash=... / session_string=... / qywx_am=... / bark_push=... / dd_bot_sign=...
+    (
+        re.compile(
+            r"(?i)(\b(?:cookie|__pus|__puus|b-user-id|refresh_token|access_token|api_hash|session_string|qywx_am|bark_push|dd_bot_sign)\s*=\s*)([^\s;,&\"']+)"
+        ),
+        r"\1***",
+    ),
 )
+
+
+def _is_sensitive_key(key: str) -> bool:
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    if is_secret_key(raw):
+        return True
+    k_low = raw.lower()
+    return any(tok in k_low for tok in _SENSITIVE_KEY_PARTS)
 
 
 def _mask_diagnostic_text(text: str) -> str:
@@ -191,7 +239,9 @@ def _apply_runtime_diagnostic_mode(enabled: bool) -> None:
                     if isinstance(existing, logging.StreamHandler) and not isinstance(existing, logging.FileHandler):
                         existing.setLevel(max(existing.level or base_lvl, base_lvl))
                 lg.setLevel(logging.DEBUG)
-                lg.addHandler(handler)
+                # 仅对 root（""）或显式关闭 propagate 的子 logger 挂接 handler，杜绝日志双写
+                if lname == "" or not lg.propagate:
+                    lg.addHandler(handler)
             _ACTIVE_HANDLER = handler
             _DIAGNOSTIC_ENABLED = True
         else:
@@ -202,35 +252,20 @@ def _apply_runtime_diagnostic_mode(enabled: bool) -> None:
 
 
 def _read_persisted_enabled(db: Session) -> bool:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == DIAGNOSTIC_CONFIG_KEY)
-    ).scalar_one_or_none()
-    if row is None or not row.config_json:
-        return False
-    try:
-        parsed = json.loads(str(row.config_json))
-        return bool(parsed.get("enabled")) if isinstance(parsed, dict) else False
-    except (ValueError, TypeError) as exc:
-        logger.debug("diagnostics parse persisted config skipped: %s", exc)
-        return False
+    parsed = read_config_raw(db, DIAGNOSTIC_CONFIG_KEY)
+    return bool(parsed.get("enabled")) if isinstance(parsed, dict) else False
 
 
 def _write_persisted_enabled(db: Session, enabled: bool) -> None:
-    payload = json.dumps(
+    write_config_raw(
+        db,
+        DIAGNOSTIC_CONFIG_KEY,
         {
             "enabled": bool(enabled),
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
-        ensure_ascii=False,
+        commit=False,
     )
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == DIAGNOSTIC_CONFIG_KEY)
-    ).scalar_one_or_none()
-    if row is None:
-        db.add(SystemConfig(config_key=DIAGNOSTIC_CONFIG_KEY, config_json=payload))
-    else:
-        row.config_json = payload
-    db.flush()
 
 
 def restore_diagnostic_mode_on_startup(db: Session) -> bool:
@@ -265,6 +300,7 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
         "disk_cap_bytes": DISK_CAP_BYTES,
         "bundle_logs_cap_bytes": BUNDLE_LOGS_CAP_BYTES,
         "log_sources": sources,
+        "active_writes": snapshot_active_writes(),
     }
 
 
@@ -312,14 +348,15 @@ def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
 
 
 def _sanitize_obj(obj: Any, key_hint: str = "") -> Any:
-    k_low = str(key_hint or "").lower()
-    if any(tok in k_low for tok in _SENSITIVE_KEY_PARTS):
+    if _is_sensitive_key(key_hint):
         return "***REDACTED***" if obj not in (None, "", [], {}) else ""
     if isinstance(obj, dict):
         return {str(k): _sanitize_obj(v, str(k)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_sanitize_obj(x, key_hint) for x in obj[:200]]
     if isinstance(obj, str):
+        if is_encrypted(obj.strip()):
+            return "***ENCRYPTED***"
         return _mask_diagnostic_text(obj)
     return obj
 
@@ -348,6 +385,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
         "diagnostic_enabled": bool(_DIAGNOSTIC_ENABLED),
         "current_log_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
         "logs_dir": str(resolve_logs_dir()),
+        "active_writes": snapshot_active_writes(),
     }
 
 
@@ -450,10 +488,17 @@ def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
     configs: dict[str, Any] = {}
     for row in cfg_rows:
         key = str(row.config_key or "")
-        if any(tok in key.lower() for tok in _SENSITIVE_KEY_PARTS):
+        if _is_sensitive_key(key):
             configs[key] = "***REDACTED***"
             continue
-        raw_val = str(row.config_json or "")
+        raw_obj = row.config_json
+        if isinstance(raw_obj, UndecryptableSentinel):
+            configs[key] = "***UNDECRYPTABLE***"
+            continue
+        raw_val = str(raw_obj or "")
+        if is_encrypted(raw_val.strip()):
+            configs[key] = "***ENCRYPTED***"
+            continue
         try:
             parsed = json.loads(raw_val)
             configs[key] = _sanitize_obj(parsed, key)
@@ -479,68 +524,131 @@ def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
     }
 
 
-def build_diagnostic_bundle_zip(db: Session) -> tuple[bytes, str]:
-    """一键打包脱敏诊断包 ZIP（不清理日志，返回 `(zip_bytes, filename)`）。"""
-    # 若正在采集日志，先 flush 保证最新日志进入压缩包
-    with _LOCK:
-        if _ACTIVE_HANDLER is not None:
-            try:
-                _ACTIVE_HANDLER.flush()
-            except OSError as exc:
-                logger.debug("diagnostics flush active handler skipped: %s", exc)
+def cleanup_temp_bundle_file(path: Path | str | None) -> None:
+    """安全删除诊断包临时文件（供 FastAPI BackgroundTask 回调清理）。"""
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("diagnostics cleanup temp bundle failed path=%s: %s", path, exc)
 
-    now_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    filename = f"cloudautostrm-diagnostic-{now_tag}.zip"
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr(
-            "system_info.json",
-            json.dumps(_collect_system_info(db), ensure_ascii=False, indent=2),
-        )
-        zf.writestr(
-            "recent_failures.json",
-            json.dumps(_collect_recent_failures(db), ensure_ascii=False, indent=2),
-        )
-        zf.writestr(
-            "config_snapshot.json",
-            json.dumps(_collect_sanitized_config_snapshot(db), ensure_ascii=False, indent=2),
-        )
-
-        logs_dir = resolve_logs_dir()
-        sources = _list_log_sources(logs_dir)
-        remaining = BUNDLE_LOGS_CAP_BYTES
-        included_manifest: list[dict[str, Any]] = []
-        for src in sources:
-            if remaining <= 0:
+def _stream_masked_log_into_zip(
+    zf: zipfile.ZipFile,
+    fpath: Path,
+    arcname: str,
+    max_bytes: int,
+) -> tuple[int, bool]:
+    """分块流式脱敏写入日志至 ZIP，避免整文件读入内存触发高水位峰值。"""
+    file_size = int(fpath.stat().st_size)
+    truncated = file_size > max_bytes
+    to_read = min(file_size, max_bytes)
+    written_raw = 0
+    with fpath.open("rb") as src_fp, zf.open(arcname, "w") as dst_fp:
+        if truncated:
+            src_fp.seek(file_size - max_bytes)
+        carry = ""
+        while written_raw < to_read:
+            chunk = src_fp.read(min(_STREAM_CHUNK_BYTES, to_read - written_raw))
+            if not chunk:
                 break
-            fpath = logs_dir / src["name"]
-            if not _is_safe_log_file(fpath, logs_dir):
-                continue
-            try:
-                raw_bytes = fpath.read_bytes()
-            except OSError as exc:
-                logger.warning("diagnostics read log file failed path=%s: %s", fpath, exc)
-                continue
-            truncated = False
-            if len(raw_bytes) > remaining:
-                # 优先保留末尾最新日志
-                raw_bytes = raw_bytes[-remaining:]
-                truncated = True
-            text = raw_bytes.decode("utf-8", errors="replace")
-            safe_text = _mask_diagnostic_text(text)
-            zf.writestr(src["rel_path"], safe_text.encode("utf-8"))
-            remaining -= len(raw_bytes)
-            included_manifest.append(
-                {
-                    "rel_path": src["rel_path"],
-                    "bytes": len(raw_bytes),
-                    "truncated": truncated,
-                }
-            )
-        zf.writestr(
-            "logs_manifest.json",
-            json.dumps({"files": included_manifest}, ensure_ascii=False, indent=2),
-        )
+            written_raw += len(chunk)
+            text_chunk = carry + chunk.decode("utf-8", errors="replace")
+            last_nl = text_chunk.rfind("\n")
+            if last_nl >= 0:
+                emit_part = text_chunk[: last_nl + 1]
+                carry = text_chunk[last_nl + 1 :]
+                dst_fp.write(_mask_diagnostic_text(emit_part).encode("utf-8"))
+            else:
+                carry = text_chunk
+        if carry:
+            dst_fp.write(_mask_diagnostic_text(carry).encode("utf-8"))
+    return written_raw, truncated
 
-    return buf.getvalue(), filename
+
+def build_diagnostic_bundle_file(db: Session, *, lock_timeout_s: float | None = None) -> tuple[Path, str, int]:
+    """一键流式打包脱敏诊断包至临时文件（不清理原日志，返回 `(tmp_path, filename, size_bytes)`）。"""
+    timeout = _BUNDLE_LOCK_TIMEOUT_S if lock_timeout_s is None else max(0.0, float(lock_timeout_s))
+    if not _BUNDLE_LOCK.acquire(timeout=timeout):
+        raise conflict("DIAGNOSTIC_BUNDLE_BUSY", "正在打包另一份诊断包，请稍后重试")
+
+    try:
+        # 若正在采集日志，先 flush 保证最新日志进入压缩包
+        with _LOCK:
+            if _ACTIVE_HANDLER is not None:
+                try:
+                    _ACTIVE_HANDLER.flush()
+                except OSError as exc:
+                    logger.debug("diagnostics flush active handler skipped: %s", exc)
+
+        now_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        filename = f"cloudautostrm-diagnostic-{now_tag}.zip"
+
+        fd, tmp_name = tempfile.mkstemp(prefix="cloudautostrm-diag-", suffix=".zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
+        try:
+            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                zf.writestr(
+                    "system_info.json",
+                    json.dumps(_collect_system_info(db), ensure_ascii=False, indent=2),
+                )
+                zf.writestr(
+                    "recent_failures.json",
+                    json.dumps(_collect_recent_failures(db), ensure_ascii=False, indent=2),
+                )
+                zf.writestr(
+                    "config_snapshot.json",
+                    json.dumps(_collect_sanitized_config_snapshot(db), ensure_ascii=False, indent=2),
+                )
+
+                logs_dir = resolve_logs_dir()
+                sources = _list_log_sources(logs_dir)
+                remaining = BUNDLE_LOGS_CAP_BYTES
+                included_manifest: list[dict[str, Any]] = []
+                for src in sources:
+                    if remaining <= 0:
+                        break
+                    fpath = logs_dir / src["name"]
+                    if not _is_safe_log_file(fpath, logs_dir):
+                        continue
+                    try:
+                        used_bytes, truncated = _stream_masked_log_into_zip(
+                            zf,
+                            fpath,
+                            src["rel_path"],
+                            remaining,
+                        )
+                    except OSError as exc:
+                        logger.warning("diagnostics read log file failed path=%s: %s", fpath, exc)
+                        continue
+                    remaining -= used_bytes
+                    included_manifest.append(
+                        {
+                            "rel_path": src["rel_path"],
+                            "bytes": used_bytes,
+                            "truncated": truncated,
+                        }
+                    )
+                zf.writestr(
+                    "logs_manifest.json",
+                    json.dumps({"files": included_manifest}, ensure_ascii=False, indent=2),
+                )
+            size_bytes = int(tmp_path.stat().st_size)
+            return tmp_path, filename, size_bytes
+        except Exception:
+            cleanup_temp_bundle_file(tmp_path)
+            raise
+    finally:
+        _BUNDLE_LOCK.release()
+
+
+def build_diagnostic_bundle_zip(db: Session) -> tuple[bytes, str]:
+    """一键打包脱敏诊断包 ZIP（兼容返回 `(zip_bytes, filename)`，底层复用流式临时文件）。"""
+    tmp_path, filename, _ = build_diagnostic_bundle_file(db)
+    try:
+        return tmp_path.read_bytes(), filename
+    finally:
+        cleanup_temp_bundle_file(tmp_path)

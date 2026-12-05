@@ -10,7 +10,7 @@ from pydantic import AnyUrl, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def _secrets_file_path() -> Path:
+def secrets_file_path() -> Path:
     backend_dir = Path(__file__).resolve().parents[2]
     raw_dir = str(os.environ.get("APP_DATA_DIR") or "").strip()
     if raw_dir:
@@ -21,8 +21,11 @@ def _secrets_file_path() -> Path:
     return data_dir / "secrets.json"
 
 
+_secrets_file_path = secrets_file_path
+
+
 def _load_or_init_secrets() -> dict[str, str]:
-    path = _secrets_file_path()
+    path = secrets_file_path()
     data: dict[str, str] = {}
 
     if path.exists():

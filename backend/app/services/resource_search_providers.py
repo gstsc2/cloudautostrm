@@ -1409,7 +1409,7 @@ def looks_like_cookie_header(secret: str) -> bool:
     return ("=" in s and ";" in s) or any(k in s.lower() for k in ("cf_clearance=", "session=", "token=", "__secure-"))
 
 
-def _resolve_juying_proxies(server: str) -> dict[str, str] | None:
+def resolve_juying_proxies(server: str) -> dict[str, str] | None:
     try:
         from app.core.outbound import build_proxies
 
@@ -1417,6 +1417,9 @@ def _resolve_juying_proxies(server: str) -> dict[str, str] | None:
     except Exception as exc:
         logger.debug("juying resolve outbound proxy skipped: %s", exc)
         return None
+
+
+_resolve_juying_proxies = resolve_juying_proxies
 
 
 def _resolve_re0_proxies(server: str) -> dict[str, str] | None:

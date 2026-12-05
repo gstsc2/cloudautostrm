@@ -63,7 +63,7 @@ def _is_video_filename(name: str) -> bool:
     return ext in _VIDEO_EXTS_SYNC
 
 
-def _apply_fake_ext(name: str, fake_ext: str) -> str:
+def apply_fake_ext(name: str, fake_ext: str) -> str:
     ext = _normalize_fake_ext(fake_ext)
     if not ext or not _is_video_filename(name):
         return name
@@ -81,7 +81,7 @@ def _wrap_wash_stream(chunks, pad_bytes: bytes):
         yield pad_bytes
 
 
-def _match_only_paths(rel: str, full_dst: str, only_paths: tuple[str, ...]) -> bool:
+def match_only_paths(rel: str, full_dst: str, only_paths: tuple[str, ...]) -> bool:
     if not only_paths:
         return True
     norm_rel = str(rel or "").strip("/")
@@ -93,6 +93,11 @@ def _match_only_paths(rel: str, full_dst: str, only_paths: tuple[str, ...]) -> b
         if cand == norm_rel or cand == norm_dst or norm_dst.endswith("/" + cand) or cand.endswith("/" + norm_rel):
             return True
     return False
+
+
+# 兼容旧私有符号别名
+_apply_fake_ext = apply_fake_ext
+_match_only_paths = match_only_paths
 
 
 @dataclass(frozen=True, slots=True)

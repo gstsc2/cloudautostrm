@@ -20,11 +20,10 @@ from pathlib import PurePosixPath
 import re
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.system_config import SystemConfig
 from app.services import operation_logs
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -111,15 +110,10 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def get_ad_filter_config(db: Session) -> dict[str, Any]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == AD_FILTER_CONFIG_KEY)).scalars().first()
-    if row is None or not row.config_json:
+    loaded = read_config_raw(db, AD_FILTER_CONFIG_KEY)
+    if not isinstance(loaded, dict):
         return default_ad_filter_config()
-    try:
-        loaded = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("offline_ad_filter parse config failed: %s", exc)
-        loaded = {}
-    return _normalize_config(loaded if isinstance(loaded, dict) else {})
+    return _normalize_config(loaded)
 
 
 def save_ad_filter_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -127,13 +121,7 @@ def save_ad_filter_config(db: Session, payload: dict[str, Any]) -> dict[str, Any
     merged = dict(cur)
     merged.update(payload or {})
     normalized = _normalize_config(merged)
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == AD_FILTER_CONFIG_KEY)).scalars().first()
-    raw_json = json.dumps(normalized, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=AD_FILTER_CONFIG_KEY, config_json=raw_json))
-    else:
-        row.config_json = raw_json
-    db.flush()
+    write_config_raw(db, AD_FILTER_CONFIG_KEY, normalized)
     return normalized
 
 
@@ -366,10 +354,10 @@ def run_ad_filter_for_account(
     dry_run: bool = True,
     trigger: str = "manual",
 ) -> dict[str, Any]:
-    from app.services.offline_downloads import _build_offline_adapter, _resolve_offline_account
+    from app.services.offline_downloads import build_offline_adapter, resolve_offline_account
 
-    account = _resolve_offline_account(db, account_name)
-    adapter = _build_offline_adapter(account)
+    account = resolve_offline_account(db, account_name)
+    adapter = build_offline_adapter(account)
     rules = get_ad_filter_config(db)
     res = filter_offline_directory(adapter, save_dir, rules=rules, dry_run=dry_run)
     res["account_name"] = account.name

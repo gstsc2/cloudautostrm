@@ -36,6 +36,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import SubreqSection from '@/components/business/settings/SubreqSection.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -468,7 +469,9 @@ onMounted(loadTab)
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl space-y-4">
+      <div class="mx-auto max-w-7xl">
+      <PageFrame>
+      <div class="space-y-4">
       <!-- 豆瓣订阅（支持：用户想看/在看/看过 + 公开豆列片单 + 分类榜单） -->
       <template v-if="activeTab === 'douban'">
         <div v-if="canWrite" class="space-y-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
@@ -787,6 +790,8 @@ onMounted(loadTab)
         <!-- 复用完整版求片组件（总开关 / 入站通道 / 审批队列），原设置页「订阅请求」已并入此处 -->
         <SubreqSection :key="`subreq-${subreqRefreshKey}`" />
       </template>
+      </div>
+      </PageFrame>
       </div>
     </div>
   </div>

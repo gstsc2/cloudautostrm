@@ -918,13 +918,25 @@ onBeforeUnmount(() => {
             <!-- 5. 分类与联动开关 -->
             <div class="organize-glass-inset rounded-2xl p-3 space-y-2.5 text-xs">
               <div class="grid gap-2 sm:grid-cols-2">
-                <label class="flex items-center gap-2 cursor-pointer">
+                <label
+                  class="flex items-center gap-2 cursor-pointer"
+                  title="在目的路径下自动补一层「电影」或「电视剧」目录（如 /媒体库/电视剧/作品名）；若目的路径已选到具体分类或作品目录可不勾选"
+                >
                   <input v-model="form.classify_by_type" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                  <span>按类型分类（自动加「电影 / 电视剧」子目录）</span>
+                  <span>
+                    按类型分类
+                    <span class="text-[hsl(var(--muted-foreground))]">（自动加「电影 / 电视剧」目录，选总根目录时勾）</span>
+                  </span>
                 </label>
-                <label class="flex items-center gap-2 cursor-pointer">
+                <label
+                  class="flex items-center gap-2 cursor-pointer"
+                  title="套用「设置 → 分类规则」自动归入国产剧、欧美剧、综艺、日番、华语电影等子目录；若目的路径末尾已包含该目录名，系统会自动去重，不会套娃生成 /综艺/综艺"
+                >
                   <input v-model="form.classify_by_category" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                  <span>按类别分类（按二级分类规则自动归类并去套娃）</span>
+                  <span>
+                    按类别分类
+                    <span class="text-[hsl(var(--muted-foreground))]">（按分类规则归入国产剧/综艺/日番等，不重复建同名目录）</span>
+                  </span>
                 </label>
                 <label v-if="isCloud" class="flex items-center gap-2 cursor-pointer">
                   <input v-model="form.sync_strm" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
@@ -934,17 +946,45 @@ onBeforeUnmount(() => {
                   <input v-model="form.scrape_nfo" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
                   <span>整理完成后自动刮削本地 NFO / 海报</span>
                 </label>
-                <label class="flex items-center gap-2 cursor-pointer">
+                <label
+                  class="flex items-center gap-2 cursor-pointer"
+                  title="少量单文件不勾即可秒出结果；整目录、大文件或大批量整理建议勾选，提交后可关闭弹窗并随时在顶栏查看进度或安全停止"
+                >
                   <input v-model="form.async_mode" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-                  <span>后台异步执行（顶栏进度条 + 可安全停止）</span>
+                  <span>
+                    后台异步执行
+                    <span class="text-[hsl(var(--muted-foreground))]">（建议大文件/整目录勾选，顶栏进度条 + 可安全停止）</span>
+                  </span>
                 </label>
               </div>
 
-              <div class="grid gap-2 sm:grid-cols-2 items-center border-t border-[hsl(var(--border)/0.45)] pt-2">
-                <div>
-                  <Input v-model="form.category" placeholder="手动指定分类目录（可选，如：综艺）" class="organize-glass-field h-8 rounded-xl text-xs" />
+              <div class="grid gap-2.5 sm:grid-cols-2 items-end border-t border-[hsl(var(--border)/0.45)] pt-2.5">
+                <div
+                  class="space-y-1"
+                  title="填写后优先归入该分类子目录（若目的路径已包含同名目录会自动去重不套娃）；清空留空则按上方「按类别分类」开关决定"
+                >
+                  <label class="block text-[11px] font-medium text-[hsl(var(--foreground)/0.88)]">
+                    指定分类子目录
+                    <span class="font-normal text-[hsl(var(--muted-foreground))]">（可选，留空按上方规则）</span>
+                  </label>
+                  <div class="relative">
+                    <Input
+                      v-model="form.category"
+                      placeholder="例如：综艺 / 国产剧 / 日番（留空自动）"
+                      class="organize-glass-field h-8 rounded-xl pr-7 text-xs"
+                    />
+                    <button
+                      v-if="form.category"
+                      type="button"
+                      class="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                      title="清空分类子目录"
+                      @click="form.category = ''"
+                    >
+                      <X class="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
-                <label class="flex items-center gap-2 cursor-pointer">
+                <label class="flex items-center gap-2 sm:pb-1.5 cursor-pointer">
                   <input
                     v-model="form.save_as_identify_word"
                     type="checkbox"
@@ -1073,39 +1113,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 背景渐暗遮罩：让背后页面色彩自然透出同时突出悬浮玻璃卡 */
+/* 方案 A · 清透雪白悬浮：零模糊 + 极轻冷灰遮罩，背后文件列表清晰可见 */
 .organize-modal-backdrop {
-  background: linear-gradient(
-    180deg,
-    rgba(12, 14, 20, 0.34) 0%,
-    rgba(10, 12, 18, 0.48) 55%,
-    rgba(8, 10, 15, 0.62) 100%
-  );
-  backdrop-filter: blur(7px) saturate(135%);
-  -webkit-backdrop-filter: blur(7px) saturate(135%);
+  background: rgba(15, 23, 42, 0.14);
 }
 
-/* 统一全站悬浮卡片玻璃材质：半透明磨砂 + 局部渐暗可读性梯度 + 圆角边缘高光 */
+/* 浅色主题：纯净冷白高明度悬浮卡片 + 细腻层次投影（告别灰黄浑浊） */
 .organize-glass-modal {
-  background:
-    radial-gradient(120% 55% at 50% 0%, rgba(255, 255, 255, 0.42) 0%, transparent 65%),
-    linear-gradient(
-      180deg,
-      rgba(255, 253, 249, 0.82) 0%,
-      rgba(250, 247, 241, 0.74) 48%,
-      rgba(240, 236, 228, 0.84) 100%
-    );
-  backdrop-filter: blur(28px) saturate(185%);
-  -webkit-backdrop-filter: blur(28px) saturate(185%);
-  border: 1px solid var(--mobile-glass-border, rgba(29, 29, 31, 0.12));
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(15, 23, 42, 0.1);
   box-shadow:
-    inset 0 1px 0 var(--mobile-glass-top-specular, rgba(255, 255, 255, 0.9)),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.45),
-    0 28px 64px -16px rgba(15, 17, 24, 0.36),
-    0 8px 20px -6px rgba(15, 17, 24, 0.16);
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 24px 60px -12px rgba(15, 23, 42, 0.22),
+    0 4px 16px -4px rgba(15, 23, 42, 0.08);
 }
 
-/* 顶部折射边缘高光线 */
+/* 顶部细腻高光线 */
 .organize-glass-modal::before {
   content: "";
   position: absolute;
@@ -1115,133 +1140,42 @@ onBeforeUnmount(() => {
   z-index: 20;
   background: linear-gradient(
     90deg,
-    transparent 6%,
-    rgba(255, 255, 255, 0.88) 38%,
-    rgba(255, 255, 255, 0.95) 50%,
-    rgba(255, 255, 255, 0.88) 62%,
-    transparent 94%
+    transparent 8%,
+    rgba(255, 255, 255, 0.92) 50%,
+    transparent 92%
   );
 }
 
-/* 局部顶/底轻微暗度渐变衬托，保证背景透色时文字始终清晰可读 */
 .organize-glass-header {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 254, 251, 0.56) 0%,
-    rgba(245, 242, 236, 0.22) 100%
-  );
+  background: rgba(255, 255, 255, 0.98);
 }
 
 .organize-glass-footer {
-  background: linear-gradient(
-    0deg,
-    rgba(232, 227, 219, 0.55) 0%,
-    rgba(248, 245, 240, 0.2) 100%
-  );
+  background: #f8fafc;
 }
 
 .organize-glass-inset {
-  border: 1px solid hsl(var(--border) / 0.6);
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.56) 0%,
-    rgba(246, 243, 237, 0.42) 100%
-  );
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #f8fafc;
 }
 
 .organize-glass-field {
-  border: 1px solid hsl(var(--input) / 0.78);
-  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
   color: hsl(var(--foreground));
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .organize-glass-field:focus {
   outline: none;
   border-color: hsl(var(--primary) / 0.75);
-  background: rgba(255, 255, 255, 0.9);
+  background: #ffffff;
   box-shadow: 0 0 0 2px hsl(var(--primary) / 0.14);
 }
 
 .organize-glass-btn {
-  background: rgba(255, 255, 255, 0.62);
-  border-color: hsl(var(--border) / 0.75);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-
-/* 暗色主题：通透黑曜石磨砂 + 局部暗色可读性渐变 + 香槟金微高光 */
-:global(.dark) .organize-glass-modal {
-  background:
-    radial-gradient(120% 50% at 50% 0%, rgba(255, 245, 224, 0.09) 0%, transparent 62%),
-    linear-gradient(
-      180deg,
-      rgba(26, 28, 36, 0.68) 0%,
-      rgba(17, 19, 25, 0.76) 48%,
-      rgba(10, 11, 16, 0.86) 100%
-    );
-  border-color: rgba(255, 255, 255, 0.14);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 248, 232, 0.22),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08),
-    0 32px 76px -14px rgba(0, 0, 0, 0.82),
-    0 8px 24px -6px rgba(0, 0, 0, 0.55);
-}
-
-:global(.dark) .organize-glass-modal::before {
-  background: linear-gradient(
-    90deg,
-    transparent 6%,
-    rgba(255, 244, 218, 0.34) 36%,
-    rgba(255, 250, 238, 0.48) 50%,
-    rgba(255, 244, 218, 0.34) 64%,
-    transparent 94%
-  );
-}
-
-:global(.dark) .organize-glass-header {
-  background: linear-gradient(
-    180deg,
-    rgba(8, 10, 14, 0.44) 0%,
-    rgba(14, 16, 22, 0.14) 100%
-  );
-}
-
-:global(.dark) .organize-glass-footer {
-  background: linear-gradient(
-    0deg,
-    rgba(6, 7, 11, 0.62) 0%,
-    rgba(12, 14, 20, 0.22) 100%
-  );
-}
-
-:global(.dark) .organize-glass-inset {
-  border-color: rgba(255, 255, 255, 0.1);
-  background: linear-gradient(
-    180deg,
-    rgba(10, 12, 18, 0.42) 0%,
-    rgba(6, 8, 12, 0.54) 100%
-  );
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-}
-
-:global(.dark) .organize-glass-field {
-  border-color: rgba(255, 255, 255, 0.14);
-  background: rgba(8, 10, 15, 0.52);
-  color: hsl(var(--foreground));
-}
-
-:global(.dark) .organize-glass-field:focus {
-  border-color: hsl(var(--primary) / 0.7);
-  background: rgba(12, 14, 20, 0.72);
-}
-
-:global(.dark) .organize-glass-btn {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.15);
+  background: #ffffff;
+  border-color: #cbd5e1;
 }
 
 /* 自然展开 / 收起特效（桌面端居中弹性缩放 + 手机端丝滑上浮回落） */
@@ -1308,5 +1242,61 @@ onBeforeUnmount(() => {
 .organize-fold-leave-to {
   opacity: 0;
   transform: translateY(-6px) scale(0.985);
+}
+</style>
+
+<style>
+/* 非 scoped 暗色覆盖：避免 Vue scoped + Tailwind v4 将 :global(.dark) 裁成裸 .dark */
+html.dark .organize-modal-backdrop {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+html.dark .organize-glass-modal {
+  background: rgba(20, 23, 30, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 28px 68px -12px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+html.dark .organize-glass-modal::before {
+  background: linear-gradient(
+    90deg,
+    transparent 8%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 92%
+  );
+}
+
+html.dark .organize-glass-header {
+  background: rgba(24, 28, 36, 0.96);
+}
+
+html.dark .organize-glass-footer {
+  background: rgba(16, 19, 25, 0.96);
+}
+
+html.dark .organize-glass-inset {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+html.dark .organize-glass-field {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(12, 14, 19, 0.85);
+  color: hsl(var(--foreground));
+}
+
+html.dark .organize-glass-field:focus {
+  border-color: hsl(var(--primary) / 0.75);
+  background: rgba(15, 18, 25, 0.96);
+}
+
+html.dark .organize-glass-btn {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
 }
 </style>

@@ -19,7 +19,6 @@ import time
 from typing import Any
 import uuid
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
@@ -29,7 +28,7 @@ from app.core.net_safety import (
     merge_preserved_secrets,
 )
 from app.db.session import SessionLocal
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.telegram_capture import process_captured_message
 
 logger = logging.getLogger(__name__)
@@ -106,14 +105,7 @@ def _normalize_kw_list(raw: Any) -> list[str]:
 
 def _load_raw_user_monitor_config(db: Session) -> dict[str, Any]:
     base = default_user_monitor_config()
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == USER_MONITOR_CONFIG_KEY)).scalars().first()
-    if row is None or not row.config_json:
-        return base
-    try:
-        loaded = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("telegram_user_monitor parse config failed: %s", exc)
-        return base
+    loaded = read_config_raw(db, USER_MONITOR_CONFIG_KEY)
     if not isinstance(loaded, dict):
         return base
     base.update(loaded)
@@ -124,13 +116,7 @@ def _load_raw_user_monitor_config(db: Session) -> dict[str, Any]:
 
 
 def _save_raw_user_monitor_config(db: Session, cfg: dict[str, Any]) -> None:
-    raw_json = json.dumps(cfg, ensure_ascii=False)
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == USER_MONITOR_CONFIG_KEY)).scalars().first()
-    if row is None:
-        db.add(SystemConfig(config_key=USER_MONITOR_CONFIG_KEY, config_json=raw_json))
-    else:
-        row.config_json = raw_json
-    db.flush()
+    write_config_raw(db, USER_MONITOR_CONFIG_KEY, cfg)
 
 
 def mask_user_monitor_config(cfg: dict[str, Any]) -> dict[str, Any]:

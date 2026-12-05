@@ -52,6 +52,14 @@ export type DramaFailureItem = {
   message?: string | null
 }
 
+export type ActiveWriteLease = {
+  account_key: string
+  paths: string[]
+  owner: string
+  thread_id: number
+  held_seconds: number
+}
+
 export type DramaOverview = {
   scheduler: {
     enabled: boolean

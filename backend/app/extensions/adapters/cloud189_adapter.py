@@ -2250,7 +2250,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             idx += 1
             try:
                 items = self._list_share_dir_by_code_v2(share_meta, cur, access_code)
-            except Exception:
+            except Exception as exc:
+                logger.debug("[cloud189] list share dir skipped cur=%s: %s", cur, exc)
                 continue
             for it in items:
                 try:
@@ -2263,7 +2264,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     parent[cid] = parent_id
                     name[cid] = str(it.get("name") or "")
                     q.append(cid)
-                except Exception:
+                except Exception as exc:
+                    logger.debug("[cloud189] parse share folder item skipped: %s", exc)
                     continue
 
         if target_id not in parent:
@@ -2879,8 +2881,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 if self._debug:
                     try:
                         logger.info(f"[cloud189] delete poll: taskId={task_id} try={tries} status={status}")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("[cloud189] log delete poll skipped: %s", exc)
                 if status in (4, "4"):
                     break
                 if status in (5, "5", -1, "-1"):
@@ -2919,8 +2921,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     msg = str(last_j)
                 try:
                     logger.info(f"[cloud189] delete verify remaining={remaining[:20]} task={msg[:800]}")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("[cloud189] log delete verify skipped: %s", exc)
             return {"code": 0, "message": "success", "data": {}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
@@ -3022,7 +3024,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     def _get_file_info(self, file_id: str) -> Optional[Dict[str, Any]]:
         try:
             self._ensure_login()
-        except Exception:
+        except Exception as exc:
+            logger.debug("[cloud189] _get_file_info ensure_login failed: %s", exc)
             return None
         url = f"{self.HOST_URL}/v2/getFileInfo.action"
         resp = self._session.get(url, params={"fileId": str(file_id)}, timeout=15)
@@ -3030,7 +3033,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
         try:
             j = resp.json()
-        except Exception:
+        except ValueError as exc:
+            logger.debug("[cloud189] _get_file_info parse json failed: %s", exc)
             return None
         if not isinstance(j, dict):
             return None
@@ -3046,7 +3050,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:
             self._ensure_login()
-        except Exception:
+        except Exception as exc:
+            logger.debug("[cloud189] get_fids ensure_login failed: %s", exc)
             return []
         result: List[Dict[str, str]] = []
         for p in file_paths:
@@ -3265,8 +3270,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     f"[cloud189] createBatchTask ok: type={task_type} taskId={task_id} "
                     f"items={len(task_infos)} target={target_folder_id} shareId={share_id}"
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[cloud189] log createBatchTask skipped: %s", exc)
         return task_id
 
     def _check_batch_task(self, task_type: str, task_id: str) -> Dict[str, Any]:
@@ -3290,8 +3295,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             try:
                 t = (resp.text or "").replace("\r", " ").replace("\n", " ").strip()
                 logger.info(f"[cloud189] openBatchCreate: type={task_type} http={resp.status_code} body={t[:800]}")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[cloud189] log openBatchCreate skipped: %s", exc)
         resp.raise_for_status()
         try:
             j = resp.json()
@@ -3316,8 +3321,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             try:
                 t = (resp.text or "").replace("\r", " ").replace("\n", " ").strip()
                 logger.info(f"[cloud189] openBatchCheck: type={task_type} taskId={task_id} http={resp.status_code} body={t[:800]}")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[cloud189] log openBatchCheck skipped: %s", exc)
         resp.raise_for_status()
         j = resp.json()
         if not isinstance(j, dict):
@@ -3477,8 +3482,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 if self._debug and tries % 10 == 0:
                     try:
                         logger.info(f"[cloud189] checkBatchTask: taskId={task_id} try={tries} status={status} body={_snip_obj(j)}")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("[cloud189] log checkBatchTask skipped: %s", exc)
                 if status in (4, "4"):
                     break
                 if status in (5, "5", -1, "-1"):

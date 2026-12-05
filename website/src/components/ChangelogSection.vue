@@ -6,6 +6,70 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.44.2',
+    tag: '系统设置 7 分区升级「左侧轻竖栏 SettingsSubRail」三级导航',
+    title: '新增通用三级子导航组件 SettingsSubRail.vue，系统设置 7 大分区全面接入（零新迁移）',
+    highlights: [
+      '桌面宽屏（lg+）：PageFrame 内部左侧提供 196px 无底色轻竖栏（1px 右分隔线 + 暖金 2.5px 选中竖条 + 标题与短说明 + 状态点），与顶部实心胶囊二级 Tab 拉开视觉层级',
+      '平板与手机端自动退化为单行横向可滑动底线 Tab，完整适配浅色与深色主题（MediaLibrary/Dl302/TransferAndRename/NotifyAndChannels/SearchAndAiEngines/Plugins/SystemMaintenance 全接入）',
+    ],
+  },
+  {
+    version: 'v2.44.1',
+    tag: '登录页 PageFrame 样式提升 · 海报磨砂卡片热修 · 恢复页眉副标题',
+    title: '修复 /login 登录卡丢圆角与边框（Vite 异步分包 CSS 漏载热修）+ 海报磨砂玻璃样式 + 恢复系统设置页眉副标题（零新迁移）',
+    highlights: [
+      '将 PageFrame .page-workspace-frame* 与 .page-pane-* 样式提升至全局 globals.css，确保 /login、/setup 等懒加载入口首屏即命中 24px 圆角与顶部镜面高光线',
+      'LoginPage.vue 切换 <PageFrame padding="none"> 并新增海报背景磨砂卡 .login-card--backdrop（深曜石/清透雪白 + blur(28px)）',
+    ],
+  },
+  {
+    version: 'v2.44.0',
+    tag: '缓存并发一致性 · 302 默认全开与随机 Token · 一键更新存量 STRM · 全站 PageFrame 收官',
+    title: '文件管理缓存并发一致性专项 + 302 默认全开与新装防盗链 Token + 一键后台更新存量 STRM + 全站 PageFrame 补齐（零新迁移）',
+    highlights: [
+      '写代际防 ABA 脏覆写 + 定向刷新等写锁（15s）+ 文件管理 mkdir/rename/delete 互斥写锁与 Write-Through 写穿缓存 + 前台占锁提示横幅自动探活刷新',
+      'file_manager 分区差异化软 TTL（hot 120s / cold 1800s / 默认 600s）与顶部「实时浏览」开关；手动整理云盘文件夹有界实时展开（最多 12 次 ls_dir 并回写缓存）',
+      '302 默认启用全部 8 大网盘，全新安装自动生成 24 位随机 Dl2UrlToken，变更后弹窗一键后台更新存量 STRM；补齐剩余 7 个运维页接入 PageFrame',
+    ],
+  },
+  {
+    version: 'v2.43.4',
+    tag: '全站 PageFrame 主工作舱边框柔光 · 暗黑模式全仓根治',
+    title: '全站统一「纯净纸面主工作舱」边框与 3 项克制视觉特效 + 暗黑模式 :global(.dark) 编译失效全仓根治（零新迁移）',
+    highlights: [
+      '新增 PageFrame.vue 统一覆盖 12 个核心功能页（顶部 1px 镜面折射丝线 + 指针漫游 1.5px 暖金柔光跟随 + 分区微浮入场）',
+      '定位并根治 Vue <style scoped> + Tailwind v4 裁切 :global(.dark) 的问题，将 AgentFloatingDrawer/ManualOrganizeDrawer/HomePage 暗色规则迁入非 scoped html.dark 块',
+    ],
+  },
+  {
+    version: 'v2.43.3',
+    tag: '清透雪白悬浮 · AI 跨页悬浮气泡岛 · 运维/设置职责理顺',
+    title: '手动整理清透雪白悬浮 + AI 智能体右下角独立悬浮气泡岛（跨页常驻/拖拽/宽屏切换）+ 系统设置与运维中心职责理顺（零新迁移）',
+    highlights: [
+      'ManualOrganizeDrawer 落地高明度清透雪白悬浮面板并优化 3 项核心勾选提示；AgentFloatingDrawer 升级为指针不遮挡的右下角独立悬浮气泡岛，支持跨页保留对话、自由拖拽与 440/720 宽屏切换',
+      '系统设置第 8 分区更名为「网络与外观」，探针与诊断/维护与备份统一迁入「运维与日志」Tab 4/5，全链路旧书签自动平滑重定向',
+    ],
+  },
+  {
+    version: 'v2.43.2',
+    tag: '吞错基线压降至 54 · 私有符号公开化 · 实时写协调锁前端可视化',
+    title: '后端轻量收口与 2 项审计 Minor 闭环 + 吞错基线永久下锁至 54 + 实时写协调锁（active_writes）前端可视化（零新迁移）',
+    highlights: [
+      '全仓剩余 8 个跨模块私有符号公开化（保留兼容别名）+ 12 个单键 SystemConfig 模块收敛至 system_config_store + 清理 36 处静默 except，swallow_baseline 下锁至 54/54',
+      '闭环 auto_unarchive move_files -> delete -> rename 顺序与诊断包 Bearer/Basic 脱敏及 _BUNDLE_LOCK 409 防并发；HomePage 与诊断页实时展示写协调锁占锁明细',
+    ],
+  },
+  {
+    version: 'v2.43.1',
+    tag: '吞错基线压降至 90 · 审计 2 Blocker 闭环 · 两大 3400+ 行组件拆薄',
+    title: '静默吞错下锁至 90 + 跨模块私有函数公开化 + 写锁观测 + 审计 2 Blocker/1 Major 加固 + CreateTaskSheet/Dl302Section 拆薄（零新迁移）',
+    highlights: [
+      '清理头部 6 文件 66 处静默 except（baseline=90）；6 组 17 个跨模块符号公开化；5 模块迁入 system_config_store；overview/diagnostics 接入 active_writes 观测',
+      '修复 mediainfo_sync 读写回归并加固 auto_unarchive（ls_dir 非空校验/退避上限/返回码校验）与 diagnostics 流式打包防双写；CreateTaskSheet/Dl302Section 由 3,400+ 行拆薄至 ~200 行',
+    ],
+  },
+  {
     version: 'v2.43.0',
     tag: 'TMDB 全季匹配 · 追剧自动云解压 · 一键脱敏诊断包 · 手动整理毛玻璃重构',
     title: 'TMDB 全季与特别篇绝对集号智能匹配 + 追剧压缩包识别与原生自动云解压 + 诊断模式与一键脱敏诊断包 + 手动整理毛玻璃悬浮重构（零新迁移 · OpenAPI 442 路由）',
@@ -553,7 +617,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.43.0）
+                更新记录（最新 v2.44.2）
               </h2>
             </div>
             <button

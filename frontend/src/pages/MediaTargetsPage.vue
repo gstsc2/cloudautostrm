@@ -6,6 +6,7 @@ import { Activity, Database, FileSearch, RefreshCw } from 'lucide-vue-next'
 import LibraryHealthSection from '@/components/business/mediaTargets/LibraryHealthSection.vue'
 import MediaTargetsSection from '@/components/business/mediaTargets/MediaTargetsSection.vue'
 import StrmScrapeSection from '@/components/business/scrape/StrmScrapeSection.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 
@@ -86,9 +87,11 @@ const refreshKey = ref(0)
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <StrmScrapeSection v-if="activeTab === 'scrape'" :key="`scrape-${refreshKey}`" />
-        <LibraryHealthSection v-else-if="activeTab === 'health'" :key="`health-${refreshKey}`" />
-        <MediaTargetsSection v-else :key="`targets-${refreshKey}`" />
+        <PageFrame>
+          <StrmScrapeSection v-if="activeTab === 'scrape'" :key="`scrape-${refreshKey}`" />
+          <LibraryHealthSection v-else-if="activeTab === 'health'" :key="`health-${refreshKey}`" />
+          <MediaTargetsSection v-else :key="`targets-${refreshKey}`" />
+        </PageFrame>
       </div>
     </div>
   </div>

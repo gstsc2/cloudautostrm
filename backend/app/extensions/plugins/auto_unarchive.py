@@ -14,6 +14,21 @@ _VIDEO_EXTS = frozenset(
     }
 )
 _MAX_UNARCHIVE_POLLS = 60
+_MAX_CONCURRENT_RETRIES = 12
+
+
+def _is_adapter_ok(res) -> bool:
+    """严格判定网盘适配器写/删/列目录响应是否成功，避免非空失败 dict（如 {"code": 1}）被误判为真。"""
+    if isinstance(res, bool):
+        return res
+    if isinstance(res, dict):
+        code = res.get("code")
+        if code is not None:
+            return code in (0, "0")
+        if "ok" in res:
+            return bool(res.get("ok"))
+        return False
+    return False
 
 
 class Auto_unarchive:
@@ -112,14 +127,15 @@ class Auto_unarchive:
                 return task
 
         task["_auto_unarchive_ran"] = True
-        self.auto_clean = bool(task_config.get("auto_clean", True))
-        self.auto_clean_zipdir = bool(task_config.get("auto_clean_zipdir", True))
+        # 严格使用局部变量，避免共享插件实例在并发任务间互相污染 auto_clean / auto_clean_zipdir
+        auto_clean = bool(task_config.get("auto_clean", True))
+        auto_clean_zipdir = bool(task_config.get("auto_clean_zipdir", True))
         logger.info(
             "📦 [%s] auto_unarchive 启动: enable=%s auto_clean=%s auto_clean_zipdir=%s global_enable=%s",
             task.get("taskname", ""),
             task_config.get("enable"),
-            self.auto_clean,
-            self.auto_clean_zipdir,
+            auto_clean,
+            auto_clean_zipdir,
             getattr(self, "global_enable", None),
         )
 
@@ -163,18 +179,23 @@ class Auto_unarchive:
 
             self._emit(
                 emit_line,
-                f"发现 {len(all_zip_nodes)} 个压缩包，开始提交 {drive_type} 网盘云解压（删原包={self.auto_clean}，删占位目录={self.auto_clean_zipdir}）",
+                f"发现 {len(all_zip_nodes)} 个压缩包，开始提交 {drive_type} 网盘云解压（删原包={auto_clean}，删占位目录={auto_clean_zipdir}）",
             )
 
             wait_list = list(all_zip_nodes)
             active_tasks = []
+            # 按目录隔离移动与清理：只有当该目录解压产物确认移出成功后，才允许删除对应压缩包/占位目录
             moves_by_dir: dict[str, list[str]] = {}
-            all_cleanup_fids: list[str] = []
+            cleanup_by_dir: dict[str, list[str]] = {}
+            placeholder_renames_by_dir: dict[str, list[tuple[str, str]]] = {}
+            direct_ready_cleanup_fids: list[str] = []
             extracted_rel_dirs: set[str] = set()
             extracted_ok_count = 0
+            concurrent_retries = 0
 
             max_conc = max(1, int(getattr(self, "max_concurrent", 3) or 3))
             while wait_list or active_tasks:
+                hit_concurrent_limit = False
                 while len(active_tasks) < max_conc and wait_list:
                     node = wait_list.pop(0)
                     ndata = node.data
@@ -192,7 +213,8 @@ class Auto_unarchive:
 
                     res = account.unarchive(zip_fid, node_pdir_fid)
                     logger.info("  📮 提交解压响应: zip_name=%s response=%s", zip_name, res)
-                    if isinstance(res, dict) and res.get("code") == 0:
+                    if _is_adapter_ok(res):
+                        concurrent_retries = 0
                         task_id = str((res.get("data") or {}).get("task_id") or "").strip()
                         active_tasks.append(
                             {
@@ -210,8 +232,19 @@ class Auto_unarchive:
                         err_msg = str((res or {}).get("message") or "提交失败")
                         logger.warning("  ❌ 提交失败: %s (%s)", zip_name, err_msg)
                         if "concurrent" in err_msg.lower():
-                            wait_list.insert(0, node)
-                            break
+                            concurrent_retries += 1
+                            if concurrent_retries <= _MAX_CONCURRENT_RETRIES:
+                                wait_list.insert(0, node)
+                                hit_concurrent_limit = True
+                                break
+                            warn_msg = (
+                                f"云解压并发繁忙重试已达上限（{_MAX_CONCURRENT_RETRIES} 次），"
+                                f"跳过 {zip_name} 并保留原压缩包（{err_msg}）"
+                            )
+                            logger.warning("  ⚠️ [%s] %s", task.get("taskname", ""), warn_msg)
+                            self._emit(emit_line, f"WARN: {warn_msg}")
+                            concurrent_retries = 0
+                            continue
                         self._emit(emit_line, f"WARN: 云解压提交失败 {zip_name}（{err_msg}）")
                     time.sleep(1)
 
@@ -222,19 +255,27 @@ class Auto_unarchive:
                     if q_code == 0:
                         logger.info("  ✅ 解压完成: %s", p_task["zip_name"])
                         self._emit(emit_line, f"OK: 云解压完成 {p_task['zip_name']}")
-                        dir_move_list = moves_by_dir.setdefault(p_task["target_pdir_fid"], [])
-                        self._process_files(
+                        dst_dir_fid = p_task["target_pdir_fid"]
+                        dir_move_list = moves_by_dir.setdefault(dst_dir_fid, [])
+                        dir_cleanup_list = cleanup_by_dir.setdefault(dst_dir_fid, [])
+                        dir_rename_list = placeholder_renames_by_dir.setdefault(dst_dir_fid, [])
+                        processed_ok = self._process_files(
                             task,
                             account,
                             p_task,
                             q_res,
-                            p_task["target_pdir_fid"],
+                            dst_dir_fid,
                             dir_move_list,
-                            all_cleanup_fids,
+                            dir_cleanup_list,
+                            dir_rename_list,
+                            direct_ready_cleanup_fids,
+                            auto_clean=auto_clean,
+                            auto_clean_zipdir=auto_clean_zipdir,
                             emit_line=emit_line,
                         )
-                        extracted_ok_count += 1
-                        extracted_rel_dirs.add(p_task["relative_dir"])
+                        if processed_ok:
+                            extracted_ok_count += 1
+                            extracted_rel_dirs.add(p_task["relative_dir"])
                         active_tasks.remove(p_task)
                     elif q_code == 1 and p_task["polls"] < _MAX_UNARCHIVE_POLLS:
                         continue
@@ -250,24 +291,52 @@ class Auto_unarchive:
 
                 if active_tasks:
                     time.sleep(5)
+                elif hit_concurrent_limit and wait_list:
+                    # 无本进程进行中任务但上游报 concurrent（他处占并发）：退避等待，严禁 100% CPU 空转
+                    time.sleep(3)
 
-            move_ok = True
+            ready_cleanup_fids: list[str] = list(direct_ready_cleanup_fids)
+            ready_placeholder_renames: list[tuple[str, str]] = []
             for dst_dir_fid, fid_list in moves_by_dir.items():
                 if not fid_list:
                     continue
                 logger.info("🚀 解压完成，移动 %s 个文件至目录 fid=%s", len(fid_list), dst_dir_fid)
                 mres = account.move_files(fid_list, dst_dir_fid)
-                if not (isinstance(mres, dict) and mres.get("code") == 0):
-                    move_ok = False
+                if _is_adapter_ok(mres):
+                    ready_placeholder_renames.extend(placeholder_renames_by_dir.get(dst_dir_fid, []))
+                    ready_cleanup_fids.extend(cleanup_by_dir.get(dst_dir_fid, []))
+                else:
+                    logger.warning(
+                        "🟨 [%s] 移动解压产物失败 dst=%s res=%s，已保留原压缩包与解压子目录",
+                        task.get("taskname", ""),
+                        dst_dir_fid,
+                        mres,
+                    )
                     self._emit(emit_line, f"WARN: 移动解压产物失败（{mres}），为防丢失已跳过清理原始压缩包")
 
-            if move_ok and all_cleanup_fids:
-                logger.info("🧹 开始批量清理 %s 个原始压缩包/占位目录...", len(all_cleanup_fids))
-                if account.delete(all_cleanup_fids):
-                    self._emit(emit_line, f"清理完成：已移除 {len(all_cleanup_fids)} 个原始压缩包/占位目录")
+            # 去重保持顺序
+            dedup_cleanup_fids = list(dict.fromkeys(fid for fid in ready_cleanup_fids if str(fid or "").strip()))
+            delete_succeeded = True
+            if dedup_cleanup_fids:
+                logger.info("🧹 开始批量清理 %s 个原始压缩包/占位目录...", len(dedup_cleanup_fids))
+                del_res = account.delete(dedup_cleanup_fids)
+                if _is_adapter_ok(del_res):
+                    self._emit(emit_line, f"清理完成：已移除 {len(dedup_cleanup_fids)} 个原始压缩包/占位目录")
                 else:
-                    logger.warning("🟨 批量清理失败（delete 返回 False）: %s", all_cleanup_fids)
-                    self._emit(emit_line, "WARN: 清理原始压缩包/占位目录未成功，请稍后手动检查")
+                    delete_succeeded = False
+                    logger.warning("🟨 批量清理失败（delete 返回非成功）: fids=%s res=%s", dedup_cleanup_fids, del_res)
+                    self._emit(emit_line, f"WARN: 清理原始压缩包/占位目录未成功（{del_res}），请稍后手动检查")
+
+            if delete_succeeded and ready_placeholder_renames:
+                for sub_fid, new_placeholder_name in ready_placeholder_renames:
+                    rres = account.rename(sub_fid, new_placeholder_name)
+                    if not _is_adapter_ok(rres):
+                        logger.warning(
+                            "🟨 占位目录重命名未成功: fid=%s name=%s res=%s",
+                            sub_fid,
+                            new_placeholder_name,
+                            rres,
+                        )
 
             if extracted_ok_count > 0 and tree is not None:
                 prev_dirs = set(getattr(tree, "_changed_relative_dirs", None) or [])
@@ -279,8 +348,23 @@ class Auto_unarchive:
             self._emit(emit_line, f"WARN: 自动云解压异常：{e}")
         return task
 
-    def _process_files(self, task, account, p_task, q_res, target_fid, move_list, clean_list, *, emit_line=None):
-        """处理解压结果：移动解压出的文件至目标目录、按需重命名单视频文件、清理原压缩包与占位目录。"""
+    def _process_files(
+        self,
+        task,
+        account,
+        p_task,
+        q_res,
+        target_fid,
+        move_list,
+        dir_cleanup_list,
+        dir_rename_list,
+        direct_ready_cleanup_fids,
+        *,
+        auto_clean: bool,
+        auto_clean_zipdir: bool,
+        emit_line=None,
+    ) -> bool:
+        """处理解压结果：仅在确认读取到实际解压文件后才登记移动与清理，严禁空目录/失败列目录误删原包。"""
         un_list = (q_res.get("data") or {}).get("unarchive_result", {}).get("list", [])
         if not isinstance(un_list, list):
             un_list = []
@@ -301,16 +385,22 @@ class Auto_unarchive:
                     p_task["zip_name"],
                     p_task["main_name"],
                 )
-                return
+                return False
 
-            if self.auto_clean:
-                clean_list.append(p_task["zip_fid"])
-
+            need_move_fids: list[str] = []
             for item in direct_files:
                 item_fid = str(item.get("fid") or "").strip()
                 item_pdir_fid = str(item.get("pdir_fid") or "").strip()
                 if item_fid and item_pdir_fid and target_fid and item_pdir_fid != str(target_fid):
-                    move_list.append(item_fid)
+                    need_move_fids.append(item_fid)
+
+            if need_move_fids:
+                move_list.extend(need_move_fids)
+                if auto_clean:
+                    dir_cleanup_list.append(p_task["zip_fid"])
+            elif auto_clean:
+                # 已直接解压在目标目录中，无需 move_files，可直接登记清理原压缩包
+                direct_ready_cleanup_fids.append(p_task["zip_fid"])
 
             if len(direct_files) == 1:
                 item = direct_files[0]
@@ -319,27 +409,42 @@ class Auto_unarchive:
                 if new_name and new_name != old_name:
                     account.rename(item["fid"], new_name)
                     self._emit(emit_line, f"重命名解压产物: {old_name} -> {new_name}")
-            return
+            return True
 
-        if self.auto_clean:
-            clean_list.append(p_task["zip_fid"])
-            if self.auto_clean_zipdir:
-                clean_list.append(sub_dir_fid)
-            else:
-                account.rename(sub_dir_fid, p_task["zip_name"])
-        else:
-            clean_list.append(sub_dir_fid)
-
+        # 先列出解压子目录内容并严格校验成功且非空；失败或为空时绝不删除原包或子目录
         ls_res = account.ls_dir(sub_dir_fid)
-        items = (ls_res.get("data") or {}).get("list", []) if isinstance(ls_res, dict) else []
-        for item in items:
-            if isinstance(item, dict) and item.get("fid"):
-                move_list.append(item["fid"])
+        if not _is_adapter_ok(ls_res):
+            warn_msg = f"读取解压子目录失败（{ls_res}），为防丢失已保留原压缩包与解压目录：{p_task['zip_name']}"
+            logger.warning("  ⚠️ [%s] %s", task.get("taskname", ""), warn_msg)
+            self._emit(emit_line, f"WARN: {warn_msg}")
+            return False
 
-        if len(items) == 1 and isinstance(items[0], dict):
+        raw_items = (ls_res.get("data") or {}).get("list", []) if isinstance(ls_res, dict) else []
+        items = [it for it in (raw_items if isinstance(raw_items, list) else []) if isinstance(it, dict) and str(it.get("fid") or "").strip()]
+        if not items:
+            warn_msg = f"解压子目录为空（可能云端仍在落盘），为防丢失已保留原压缩包与解压目录：{p_task['zip_name']}"
+            logger.warning("  ⚠️ [%s] %s", task.get("taskname", ""), warn_msg)
+            self._emit(emit_line, f"WARN: {warn_msg}")
+            return False
+
+        for item in items:
+            move_list.append(str(item["fid"]).strip())
+
+        if len(items) == 1:
             item = items[0]
             old_name = str(item.get("file_name") or "")
             new_name = self._maybe_tmdb_rename_extracted(task, old_name, p_task["main_name"])
             if new_name and new_name != old_name:
                 account.rename(item["fid"], new_name)
                 self._emit(emit_line, f"重命名解压产物: {old_name} -> {new_name}")
+
+        # 清理与占位目录改名严格绑定到当前目录 move_files 成功后执行
+        if auto_clean:
+            dir_cleanup_list.append(p_task["zip_fid"])
+            if auto_clean_zipdir:
+                dir_cleanup_list.append(sub_dir_fid)
+            else:
+                dir_rename_list.append((sub_dir_fid, p_task["zip_name"]))
+        else:
+            dir_cleanup_list.append(sub_dir_fid)
+        return True

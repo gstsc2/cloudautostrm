@@ -36,7 +36,7 @@ from app.models.operation_log import OperationLog
 from app.services import cloud115_upload, cloud139_upload, cloud189_upload
 from app.services.account_resolver import resolve_write_adapter
 from app.services.dl302_settings import extract_dl302_cache_base_paths
-from app.services.dl302_strm import _DRIVE_TYPE_ROUTE_MAP, _iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
+from app.services.dl302_strm import DRIVE_TYPE_ROUTE_MAP, iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.library_delete import detect_scope, delete_work
 from app.services.media_post import refresh as media_refresh
@@ -366,7 +366,7 @@ def _normalize_backend(raw: str | None) -> str:
 def _build_source_dl_urls(src_row: DriveAccount, full_path: str) -> list[str]:
     """按账号 302_path 构造本机 `/dl/<drive>/...` 候选读取地址（优先相对路径，次选完整路径）。"""
     drive_type = str(getattr(src_row, "drive_type", "") or "").strip()
-    route = _DRIVE_TYPE_ROUTE_MAP.get(drive_type)
+    route = DRIVE_TYPE_ROUTE_MAP.get(drive_type)
     if not route:
         return []
     base_url = str(getattr(settings, "migrate_dl_base_url", "http://127.0.0.1:8000") or "http://127.0.0.1:8000").rstrip("/")
@@ -1058,7 +1058,7 @@ def _rewrite_dl2_prefix(
         if not target.exists():
             continue
         matched_roots.append(str(target))
-        for fpath, _rel in _iter_safe_strm_files(target):
+        for fpath, _rel in iter_safe_strm_files(target):
             scanned += 1
             try:
                 text = fpath.read_text(encoding="utf-8", errors="replace")

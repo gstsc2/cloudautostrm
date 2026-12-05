@@ -21,12 +21,11 @@ import time
 from typing import Any
 
 import requests
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import validate_outbound_url
 from app.core.settings import settings
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -419,21 +418,10 @@ def _read_db_raw(db: Session) -> dict[str, Any] | None:
     keys = (MONITOR_AI_CONFIG_KEY, *_LEGACY_AI_CONFIG_KEYS)
     for key in keys:
         try:
-            row = (
-                db.execute(select(SystemConfig).where(SystemConfig.config_key == key).limit(1))
-                .scalars()
-                .first()
-            )
+            data = read_config_raw(db, key)
         except Exception as exc:
             logger.debug("读取数据库 AI 配置失败（降级为环境变量）：%s", exc)
             return None
-        if row is None or not row.config_json:
-            continue
-        try:
-            data = json.loads(row.config_json)
-        except Exception as exc:
-            logger.debug("ai_provider config json parse skipped: %s", exc)
-            continue
         if isinstance(data, dict) and data:
             return data
     return None
@@ -494,29 +482,13 @@ def load_ai_config(db: Session | None = None) -> AIConfig:
 
 def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | None = None) -> AIConfig:
     """将 Web 页面提交的 AI 兜底配置持久化到 system_configs['ai_provider']（自动 Fernet 加密落库）。"""
-    row = (
-        db.execute(select(SystemConfig).where(SystemConfig.config_key == MONITOR_AI_CONFIG_KEY).limit(1))
-        .scalars()
-        .first()
-    )
-    if row is None:
+    parsed = read_config_raw(db, MONITOR_AI_CONFIG_KEY)
+    if isinstance(parsed, dict):
+        raw: dict[str, Any] = dict(parsed)
+    else:
         # 兼容旧 key 迁移
         legacy_raw = _read_db_raw(db)
-        row = SystemConfig(
-            config_key=MONITOR_AI_CONFIG_KEY,
-            config_json=json.dumps(legacy_raw or {}, ensure_ascii=False),
-        )
-        db.add(row)
-        db.flush()
-
-    raw: dict[str, Any] = {}
-    if row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict):
-                raw = parsed
-        except Exception:
-            raw = {}
+        raw = dict(legacy_raw) if isinstance(legacy_raw, dict) else {}
 
     if not raw:
         base = _load_env_ai_config()
@@ -571,8 +543,7 @@ def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | No
     if updated_by:
         raw["updated_by"] = str(updated_by).strip()
 
-    row.config_json = json.dumps(raw, ensure_ascii=False)
-    db.flush()
+    write_config_raw(db, MONITOR_AI_CONFIG_KEY, raw)
     return load_ai_config(db)
 
 

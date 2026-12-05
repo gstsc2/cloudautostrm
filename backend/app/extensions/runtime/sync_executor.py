@@ -1173,7 +1173,7 @@ class SyncExecutor:
         source_map: dict[str, FileMeta],
         target_map: dict[str, FileMeta],
     ) -> list[dict[str, Any]]:
-        from app.extensions.runtime.sync_executor_dl302 import _apply_fake_ext, _match_only_paths
+        from app.extensions.runtime.sync_executor_dl302 import apply_fake_ext, match_only_paths
 
         actions: list[dict[str, Any]] = []
         only_paths = tuple(getattr(strategy, "only_paths", ()) or ())
@@ -1181,8 +1181,8 @@ class SyncExecutor:
         for rel, meta in source_map.items():
             if meta.is_dir:
                 continue
-            dst_rel = _apply_fake_ext(rel, fake_ext) if fake_ext else rel
-            if only_paths and not _match_only_paths(rel, _join_openlist(target.path, dst_rel), only_paths):
+            dst_rel = apply_fake_ext(rel, fake_ext) if fake_ext else rel
+            if only_paths and not match_only_paths(rel, _join_openlist(target.path, dst_rel), only_paths):
                 continue
             tmeta = target_map.get(dst_rel)
             if tmeta is None or tmeta.is_dir:

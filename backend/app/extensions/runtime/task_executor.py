@@ -64,7 +64,8 @@ def _safe_json_list(payload: str | None) -> list[Any]:
         return []
     try:
         data = json.loads(payload)
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.debug("task_executor parse json list failed: %s", exc)
         return []
     return data if isinstance(data, list) else []
 
@@ -299,8 +300,8 @@ class TaskExecutor:
         tree = executor.execute()
         try:
             setattr(tree, "_transfer_count", int(getattr(executor, "transfer_count", 0) or 0))
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("task_executor set _transfer_count skipped: %s", exc)
         return tree
 
     def _execute_drama_all_links(
@@ -647,8 +648,8 @@ class TaskExecutor:
         if not defer_plugins:
             try:
                 self._write_with_session(lambda pdb: sync_plugin_definitions(pdb))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("task_executor sync_plugin_definitions skipped: %s", exc)
         external_manager = account_manager is not None
         if account_manager is None:
             account_manager = self._read_with_session(lambda db: DatabaseAccountManager(db))

@@ -28,6 +28,7 @@ import {
 } from '@/api/magnetTelegram'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useToast } from '@/composables/useToast'
@@ -504,7 +505,8 @@ onMounted(() => void loadAll())
     </div>
 
     <div :class="props.embedded ? 'space-y-4' : 'flex-1 overflow-y-auto px-4 py-6 sm:px-6'">
-      <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl space-y-5'">
+      <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl'">
+        <component :is="!props.embedded ? PageFrame : 'div'" :class="props.embedded ? 'space-y-4' : 'space-y-5'">
     <!-- 统一网络出口提示栏（Bot / MTProto / 通知统一复用设置 → 出站代理） -->
     <div
       class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
@@ -976,6 +978,7 @@ onMounted(() => void loadAll())
         </div>
       </div>
     </div>
+        </component>
       </div>
     </div>
   </div>

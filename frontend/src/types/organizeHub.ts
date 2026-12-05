@@ -339,6 +339,13 @@ export interface StorageEntryItem {
   from_cache: boolean
 }
 
+export interface StorageActiveWriteLease {
+  account_key: string
+  paths: string[]
+  owner: string
+  held_seconds: number
+}
+
 export interface StorageBrowseResponse {
   storage_kind: OrganizeStorageKind
   account_id?: number
@@ -347,7 +354,13 @@ export interface StorageBrowseResponse {
   path: string
   breadcrumbs: Array<{ name: string; path: string }>
   from_cache: boolean
+  data_source?: 'live' | 'cache'
   cached_at: string | null
+  cache_age_seconds?: number | null
+  cache_zone?: 'hot' | 'cold' | 'normal' | 'local'
+  cache_soft_ttl_seconds?: number
+  cache_stale?: boolean
+  active_writes?: StorageActiveWriteLease[]
   items: StorageEntryItem[]
 }
 

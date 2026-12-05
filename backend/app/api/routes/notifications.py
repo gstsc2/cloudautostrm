@@ -17,10 +17,10 @@ from app.core.errors import unauthorized
 from app.core.settings import settings
 from app.core.permissions import NOTIFY_READ, NOTIFY_WRITE
 from app.db.session import get_db
-from app.models.system_config import SystemConfig
 from app.schemas.notification import NotificationConfigOut, NotificationConfigUpdateIn, NotificationRuntimeIn, NotificationTestIn, NotificationTestOut
 from app.core.net_safety import get_client_ip
 from app.services import audit
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.notifications import legacy_notify
 from app.services.notifications.sender import (
     DEFAULT_NOTIFY_TEMPLATES,
@@ -96,8 +96,7 @@ def patch_notification_config(
 
     auto_enabled_events: list[str] = []
     if before_enabled == 0 and after_enabled > 0:
-        tpl_row = db.execute(select(SystemConfig).where(SystemConfig.config_key == _NOTIFY_TEMPLATES_KEY)).scalars().first()
-        if tpl_row is None or not str(tpl_row.config_json or "").strip():
+        if read_config_raw(db, _NOTIFY_TEMPLATES_KEY) is None:
             tpl_data = load_notify_templates(db)
             events_map = dict(tpl_data.get("events") or {})
             for ek in _AUTO_ENABLE_EVENTS_ON_FIRST_CHANNEL:
@@ -105,11 +104,7 @@ def patch_notification_config(
                     events_map[ek] = {**events_map[ek], "enabled": True}
                     auto_enabled_events.append(ek)
             tpl_data["events"] = events_map
-            serialized = json.dumps(tpl_data, ensure_ascii=False)
-            if tpl_row is None:
-                db.add(SystemConfig(config_key=_NOTIFY_TEMPLATES_KEY, config_json=serialized))
-            else:
-                tpl_row.config_json = serialized
+            write_config_raw(db, _NOTIFY_TEMPLATES_KEY, tpl_data)
 
     audit.write_audit_log(
         db,
@@ -385,13 +380,7 @@ def put_notification_templates(
             unknown_vars = find_unknown_template_vars(tpl_str)
             if unknown_vars:
                 warnings.append(f"事件 {ev_key}.{field_name} 包含未知模板变量：{', '.join(unknown_vars)}")
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == _NOTIFY_TEMPLATES_KEY)).scalars().first()
-    serialized = json.dumps(data, ensure_ascii=False)
-    if row is None:
-        row = SystemConfig(config_key=_NOTIFY_TEMPLATES_KEY, config_json=serialized)
-        db.add(row)
-    else:
-        row.config_json = serialized
+    write_config_raw(db, _NOTIFY_TEMPLATES_KEY, data)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -431,13 +420,7 @@ def post_reset_notification_templates(
     ):
         if k in current_cfg:
             reset_data[k] = current_cfg[k]
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == _NOTIFY_TEMPLATES_KEY)).scalars().first()
-    serialized = json.dumps(reset_data, ensure_ascii=False)
-    if row is None:
-        row = SystemConfig(config_key=_NOTIFY_TEMPLATES_KEY, config_json=serialized)
-        db.add(row)
-    else:
-        row.config_json = serialized
+    write_config_raw(db, _NOTIFY_TEMPLATES_KEY, reset_data)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,

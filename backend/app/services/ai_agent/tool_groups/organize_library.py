@@ -19,18 +19,13 @@ logger = logging.getLogger(__name__)
 
 
 def _tool_list_monitor_organize(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
-    from app.models.system_config import SystemConfig
     from app.services.monitor_organize.episode_seq import normalize_variety_mode
+    from app.services.system_config_store import read_config_raw
 
     sources = db.execute(select(MonitorSource).order_by(MonitorSource.id.asc())).scalars().all()
     tasks = db.execute(select(MonitorOrganizeTask).order_by(MonitorOrganizeTask.id.asc())).scalars().all()
-    cfg_row = db.execute(select(SystemConfig).where(SystemConfig.config_key == "monitor_organize")).scalars().first()
-    raw_mode = None
-    if cfg_row is not None and cfg_row.config_json:
-        try:
-            raw_mode = (json.loads(cfg_row.config_json) or {}).get("variety_episode_mode")
-        except Exception as exc:
-            logger.debug("parse monitor_organize config_json failed: %s", exc)
+    cfg_data = read_config_raw(db, "monitor_organize")
+    raw_mode = cfg_data.get("variety_episode_mode") if isinstance(cfg_data, dict) else None
     mode = normalize_variety_mode(raw_mode)
     return {
         "global_variety_episode_mode": mode,

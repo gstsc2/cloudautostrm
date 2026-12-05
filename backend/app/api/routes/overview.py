@@ -30,6 +30,7 @@ from app.models.operation_log import OperationLog
 from app.models.playback_record import PlaybackRecord
 from app.models.strm_sync_state import StrmSyncState
 from app.models.task import Task
+from app.services.account_write_coordinator import snapshot_active_writes
 from app.services.background_jobs import background_job_manager
 from app.services.dl302_strm import audit_strm_prefixes, get_dl302_strm_summary
 from app.services.drive_accounts import list_drive_accounts, serialize_drive_account
@@ -350,6 +351,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "active_tasks": hb_snap["tasks"],
             "longest_unbeaten_task": hb_snap["longest_unbeaten_task"],
             "writer_holder": hb_snap.get("writer_holder"),
+            "active_writes": snapshot_active_writes(),
             "background_jobs": background_job_manager.stats(),
             "db": {
                 "writer_holder": hb_snap.get("writer_holder"),
@@ -369,7 +371,9 @@ def get_system_overview(
         with _OVERVIEW_LOCK:
             hit = _OVERVIEW_CACHE.get(hours)
         if hit is not None:
-            return {**hit, "cached": True}
+            queue = dict(hit.get("queue") or {})
+            queue["active_writes"] = snapshot_active_writes()
+            return {**hit, "queue": queue, "cached": True}
     payload = _build_overview_payload(db, hours=hours)
     with _OVERVIEW_LOCK:
         _OVERVIEW_CACHE[hours] = payload

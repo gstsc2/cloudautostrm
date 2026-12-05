@@ -2,6 +2,7 @@
 import { HardDrive } from 'lucide-vue-next'
 import DriveAccountsSection from '@/components/business/settings/DriveAccountsSection.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 </script>
 
 <template>
@@ -13,7 +14,9 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
     />
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <DriveAccountsSection />
+        <PageFrame>
+          <DriveAccountsSection />
+        </PageFrame>
       </div>
     </div>
   </div>

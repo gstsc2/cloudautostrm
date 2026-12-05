@@ -1,4 +1,5 @@
 import { http } from '@/api/http'
+import type { ActiveWriteLease } from '@/types/dashboard'
 
 export interface DiagnosticLogSource {
   name: string
@@ -21,6 +22,7 @@ export interface DiagnosticStatus {
   disk_cap_bytes: number
   bundle_logs_cap_bytes: number
   log_sources: DiagnosticLogSource[]
+  active_writes?: ActiveWriteLease[]
 }
 
 export async function fetchDiagnosticStatus(): Promise<DiagnosticStatus> {

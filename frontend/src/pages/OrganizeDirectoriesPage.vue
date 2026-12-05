@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { FolderCog } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import MonitorTasksSettingsSection from '@/components/business/settings/system/MonitorTasksSettingsSection.vue'
 </script>
 
@@ -12,7 +13,9 @@ import MonitorTasksSettingsSection from '@/components/business/settings/system/M
       :icon="FolderCog"
     />
     <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
-      <MonitorTasksSettingsSection />
+      <PageFrame>
+        <MonitorTasksSettingsSection />
+      </PageFrame>
     </div>
   </div>
 </template>

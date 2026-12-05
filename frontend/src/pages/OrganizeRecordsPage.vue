@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { Button } from '@/components/ui/button'
 import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
 import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
@@ -362,7 +363,9 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
-    <div class="mx-auto w-full max-w-[1360px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6 space-y-4">
+    <div class="mx-auto w-full max-w-[1360px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
+      <PageFrame>
+      <div class="space-y-4">
       <!-- 顶部筛选与工具栏 -->
       <div class="glass-card p-3.5 sm:p-4 space-y-3">
         <div class="flex flex-wrap items-center gap-2.5">
@@ -859,6 +862,8 @@ onBeforeUnmount(() => {
           </Button>
         </div>
       </div>
+      </div>
+      </PageFrame>
     </div>
 
     <!-- 底部悬浮批量操作栏 -->

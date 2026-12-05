@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
 from app.models.push_subscription import PushSubscription
-from app.models.system_config import SystemConfig
 from app.services import operation_logs
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -47,25 +47,15 @@ def _generate_vapid_keypair() -> dict[str, str]:
 
 
 def get_or_create_vapid_config(db: Session) -> dict[str, str]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == VAPID_CONFIG_KEY)).scalars().first()
-    if row and row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict) and parsed.get("public_key") and parsed.get("private_key_pem"):
-                return {
-                    "public_key": str(parsed["public_key"]),
-                    "private_key_pem": str(parsed["private_key_pem"]),
-                    "subject": str(parsed.get("subject") or DEFAULT_VAPID_SUBJECT),
-                }
-        except Exception as exc:
-            logger.warning("解析 VAPID 配置失败，将重新生成: %s", exc)
+    parsed = read_config_raw(db, VAPID_CONFIG_KEY)
+    if isinstance(parsed, dict) and parsed.get("public_key") and parsed.get("private_key_pem"):
+        return {
+            "public_key": str(parsed["public_key"]),
+            "private_key_pem": str(parsed["private_key_pem"]),
+            "subject": str(parsed.get("subject") or DEFAULT_VAPID_SUBJECT),
+        }
     cfg = _generate_vapid_keypair()
-    if row is None:
-        row = SystemConfig(config_key=VAPID_CONFIG_KEY, config_json=json.dumps(cfg, ensure_ascii=False))
-        db.add(row)
-    else:
-        row.config_json = json.dumps(cfg, ensure_ascii=False)
-    db.flush()
+    write_config_raw(db, VAPID_CONFIG_KEY, cfg)
     return cfg
 
 

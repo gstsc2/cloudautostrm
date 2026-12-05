@@ -184,8 +184,17 @@ def test_dl2_multidrive_specs_ua_bucket_and_strm_routing():
     assert dl2_redirect.DL2_DRIVE_SPECS["189"].follow_cdn_hop is True
     assert dl2_redirect.DL2_DRIVE_SPECS["quark"].mode == "proxy"
 
-    # 验证 parse_dl2_strm_drives 与 _drive_route_for 路由切换
-    assert parse_dl2_strm_drives(None) == ["cloud189"]
+    # 验证 parse_dl2_strm_drives 与 _drive_route_for 路由切换（第十区 D-9：未配置默认全 8 盘）
+    assert parse_dl2_strm_drives(None) == [
+        "cloud189",
+        "115",
+        "cloud139",
+        "123pan",
+        "aliyun",
+        "quark",
+        "uc",
+        "guangya",
+    ]
     assert parse_dl2_strm_drives(["189", "115", "139", "123", "aliyun"]) == [
         "cloud189",
         "115",

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { FileSearch } from 'lucide-vue-next'
 import StrmScrapeSection from '@/components/business/scrape/StrmScrapeSection.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 </script>
 
@@ -14,7 +15,9 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-        <StrmScrapeSection />
+        <PageFrame>
+          <StrmScrapeSection />
+        </PageFrame>
       </div>
     </div>
   </div>

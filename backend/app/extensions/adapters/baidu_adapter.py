@@ -262,8 +262,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 if c.name == "BDCLND":
                     try:
                         sess.cookies.clear(c.domain, c.path, c.name)
-                    except Exception:
-                        pass
+                    except KeyError as exc:
+                        logger.debug("[Baidu] clear BDCLND cookie skipped: %s", exc)
             sess.cookies.set("BDCLND", randsk, domain=".baidu.com", path="/")
         except Exception as e:
             logger.debug(f"[Baidu] 设置 BDCLND 失败: {e}")
@@ -453,7 +453,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             v = payload.get("points")
             try:
                 return int(v) if v is not None else 0
-            except Exception:
+            except (TypeError, ValueError) as exc:
+                logger.debug("[Baidu] parse points failed value=%r: %s", v, exc)
                 return 0
 
         signin_url = f"{PAN_BAIDU_COM}/rest/2.0/membership/level"
@@ -1369,8 +1370,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                     if item_path.split("/")[-1] == target_name:
                         results.append({"file_path": path, "fid": path})
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[Baidu] resolve path skipped path=%s: %s", path, exc)
 
         return results
 

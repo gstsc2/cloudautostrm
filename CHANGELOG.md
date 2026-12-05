@@ -5,6 +5,122 @@
 
 ---
 
+## [v2.44.2] - 2026-12-05（系统设置 7 分区统一升级「左侧轻竖栏 SettingsSubRail」三级导航，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **新增通用三级子导航组件 [SettingsSubRail.vue](./frontend/src/components/business/settings/SettingsSubRail.vue)（方案 2 · 主工作舱内左侧轻竖栏）**：
+>    - **桌面宽屏（`lg:` 及以上）**：在 `PageFrame` 内部左侧提供 `196px` 无底色轻竖栏（`1px` 右分隔线 + 暖金/香槟金 `2.5px` 选中竖条 + 标题 + 一句短说明 + 状态点 + 可选底部插槽），与上方 8 个实心胶囊二级 Tab 彻底拉开视觉层级；
+>    - **平板与手机端（`< lg`）**：自动退化为单行横向可滑动底线 Tab（隐藏副标题，省出竖屏空间），完整适配浅色与暗色主题（非 `scoped` `html.dark` 规则）。
+> 2. **7 大设置分区全面接入**：[MediaLibrarySettingsSection.vue](./frontend/src/components/business/settings/system/MediaLibrarySettingsSection.vue)、[Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue)（`policy` 模式）、[TransferAndRenameSection.vue](./frontend/src/components/business/settings/system/TransferAndRenameSection.vue)、[NotifyAndChannelsSection.vue](./frontend/src/components/business/settings/system/NotifyAndChannelsSection.vue)、[SearchAndAiEnginesSection.vue](./frontend/src/components/business/settings/system/SearchAndAiEnginesSection.vue)、[PluginsSection.vue](./frontend/src/components/business/settings/PluginsSection.vue)、[SystemMaintenanceSection.vue](./frontend/src/components/business/settings/system/SystemMaintenanceSection.vue)。
+
+---
+
+## [v2.44.1] - 2026-12-05（登录页 PageFrame 样式漏载与海报磨砂卡片热修复，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **修复 `/login` 登录卡丢圆角与边框（Vite 异步分包 CSS 漏载热修）**：
+>    - 将 [PageFrame.vue](./frontend/src/components/ui/page-frame/PageFrame.vue) 的 `.page-workspace-frame*` 与 `.page-pane-*` 样式提升至全局 [globals.css](./frontend/src/styles/globals.css)，确保 `/login`、`/setup` 等任意未登录懒加载入口页首屏即命中 `24px` 圆角、1px 描边、顶部镜面高光线与暗色主题规则；
+>    - [LoginPage.vue](./frontend/src/pages/LoginPage.vue) 改用 `<PageFrame padding="none">` 替换裸 `class="page-workspace-frame"`，同步为海报背景状态新增专用磨砂玻璃样式 `.login-card--backdrop`（非 `scoped` `html.dark` 覆盖，深曜石 `rgba(19,21,27,0.80)` / 清透雪白 `rgba(255,255,255,0.86)` + `blur(28px)`），并移除底部品牌尾注多余 `border-t` 横线以对齐视觉规范；
+> 2. **恢复「系统设置」页眉副标题**：[SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 恢复页眉副标题说明，保持顶栏视觉均衡。
+
+---
+
+## [v2.44.0] - 2026-12-05（文件管理缓存并发一致性专项 + 302 默认全开与新装防盗链 Token + 一键后台更新存量 STRM + 全站 PageFrame 补齐与登录页美化，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **A 组 · 消除后台监控 / 追剧与文件缓存并发撞车**：
+>    - **写代际防 ABA 脏覆写 + 定向刷新等写锁**：[account_write_coordinator.py](./backend/app/services/account_write_coordinator.py) 新增单调写代际 `get_write_epoch / mark_account_write_epoch`、`wait_until_writes_clear` 与 `find_overlapping_active_writes`；[drive_account_lsdir_scan.py](./backend/app/services/drive_account_lsdir_scan.py) 定向扫描开始前等待重叠写锁释放（15s），扫描每层落库前检测写代际变化或活跃写锁，命中 ABA 时跳过 `T0` 旧快照脏覆写并自动入队 `_pending_targeted_scans` 补刷；
+>    - **文件管理写锁互斥 + Write-Through 写穿缓存**：[file_manager.py](./backend/app/services/file_manager.py) 的 `mkdir` / `rename` / `delete` 全部包入 `acquire_account_write(..., wait_seconds=5.0)`（冲突返 `409 ACCOUNT_WRITE_BUSY`），`mkdir` 与 `rename` 成功后原地 Write-Through 写入/迁移节点及全部子孙缓存路径；
+>    - **前台防撞横幅与自动释放刷新**：`browse_storage_dir` 返回重叠 `active_writes`；[FileManagerPage.vue](./frontend/src/pages/FileManagerPage.vue) 顶栏展示温和占锁横幅、临时防呆禁用写按钮并每 4 秒探活，写锁释放后自动刷新列表；
+>    - **手动整理云盘文件夹有界实时展开**：[manual_organize_ops.py](./backend/app/services/manual_organize_ops.py) 新增 `_expand_cloud_dir_live_with_cache`（最多 12 次 `ls_dir` 请求的有界实时展开并顺手回写 `lsdir_cache`），超阈值或网络异常时平滑回退缓存。
+> 2. **B 组 · 文件管理新鲜度与分区差异化软 TTL**：
+>    - [file_manager.py](./backend/app/services/file_manager.py) 新增 `classify_cache_zone()`：将 `default_transfer_dir` / 监控源 / `/离线下载` / `/转存` 归为高频变动区（`hot`，软 TTL 120s），`default_library_root` / `static_lsdir_cache_path` / `/媒体库` / `/影视` 归为冷存储区（`cold`，软 TTL 1800s），常规区 600s；
+>    - [FileManagerPage.vue](./frontend/src/pages/FileManagerPage.vue) 新增新鲜度与分区徽标、顶部「实时浏览：开/关」切换钮（默认关零风控）、超软 TTL 自动后台静默单层刷新（同目录 60s 冷却）及空输入搜索自动聚焦轻提示引导。
+> 3. **D 组 · 播放与 302 新手体验优化**：
+>    - [dl302_settings.py](./backend/app/services/dl302_settings.py)：`parse_dl2_strm_drives(None / "")` 默认启用全部 8 大网盘（保留老用户已有自定义配置与 `"none"` 语义）；仅全新初始化首次创建 `DL302Setting` 时自动生成 24 位 URL 安全随机 `Dl2UrlToken`（老用户升级绝不强开，随时可清空关闭）；
+>    - [useDl302State.ts](./frontend/src/components/business/settings/dl302/useDl302State.ts) & [Dl302RoutingPanel.vue](./frontend/src/components/business/settings/dl302/Dl302RoutingPanel.vue)：保存 302 路由网盘或播放 Token 变更后自动弹出提示卡，一键触发后台零风控更新存量 `.strm`（复用 `POST /api/dl302/strm/sync/jobs`，`mode="full", refresh_first=false, prune_orphans=false`，内置实时进度条、安全暂停、刷新续接与完成摘要）。
+> 4. **前端界面统一收官**：
+>    - 补齐剩余 6+1 个管理/运维页统一接入 `PageFrame`（`Dl302Page`、`StrmScrapePage`、`MediaTargetsPage`、`MonitorOrganizePage`、`SchedulerPage`、`TelegramPage` 及 `UsersPage` 样式语义化清理），同步升级 [LoginPage.vue](./frontend/src/pages/LoginPage.vue) 与 [SetupPage.vue](./frontend/src/pages/SetupPage.vue) 视觉质感；
+>    - 新增专项回归单测 [test_v2440_section10_cache_and_dl2.py](./backend/tests/test_v2440_section10_cache_and_dl2.py) 覆盖 ABA 防脏覆写、Write-Through 写穿、分区软 TTL、实时展开回退与 302 默认全开/新装随机 Token。
+
+---
+
+## [v2.43.4] - 2026-12-05（全站统一页面主工作舱边框与柔光特效 + 暗黑模式全仓根治 + 手动整理与设置细节打磨，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **全站统一「纯净纸面主工作舱」边框系统 + 3 项克制细节特效（[PageFrame.vue](./frontend/src/components/ui/page-frame/PageFrame.vue)）**：
+>    - 新增通用容器组件 `PageFrame.vue`（`24px` 大圆角纯净纸面/深曜石主工作舱 + 细腻发丝边与轻漫反射阴影，内嵌 `glass-tile` 自动降噪为浅冷灰内框并在 hover 时轻浮 `1px` 提亮）；
+>    - 内置 3 项低开销视觉特效：**顶部 `1px` 镜面折射高光丝线**、**指针漫游 `1.5px` 外边框暖金/香槟金柔光跟随**（`rAF` + CSS `mask-composite: exclude` 仅作用于边沿，零重排）及 **分区切换微浮入场过渡**（`page-pane` `180ms`，尊重 `prefers-reduced-motion`）；
+>    - 统一覆盖全站 12 个核心功能页（`SettingsPage`、`OperationLogsPage`、`TasksPage`、`DiscoverPage`、`OrganizeRecordsPage`、`OrganizeDirectoriesPage`、`FileManagerPage`、`DrivesPage`、`StrmSyncPage`、`SyncPage`、`SubscriptionsHubPage`、`UsersPage`），并顺手将 [MediaLibrarySettingsSection.vue](./frontend/src/components/business/settings/system/MediaLibrarySettingsSection.vue) 的二级胶囊收紧为紧贴内容宽并与标题同行对齐。
+> 2. **暗黑模式 `:global(.dark)` 编译失效全仓根治**：
+>    - 定位并修复 Vue `<style scoped>` 搭配 Tailwind v4 将 `:global(.dark) .xxx` 裁成裸 `.dark` 导致暗色下出现白底白字的根因；
+>    - 全仓同步将 [AgentFloatingDrawer.vue](./frontend/src/components/business/agent/AgentFloatingDrawer.vue)、[ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 与 [HomePage.vue](./frontend/src/pages/HomePage.vue) 三处暗色覆盖迁入独立非 scoped `<style>` 块（`html.dark .xxx`），并实测编译后 CSS 产物完整生效。
+> 3. **交互细节打磨**：
+>    - 移除 [SettingsPage.vue](./frontend/src/pages/SettingsPage.vue) 「系统设置」标题下方冗余副标题；
+>    - [ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue) 为 `form.category` 补齐明确标题 **`指定分类子目录（可选，留空按上方规则）`**、快捷清空按钮 `×` 与去套娃悬浮说明，消除重整回填原分类后仅见孤立文字的困惑。
+
+---
+
+## [v2.43.3] - 2026-12-05（交互体验与信息架构打磨：手动整理清透雪白悬浮 + AI 跨页悬浮气泡岛 + 运维/设置职责理顺，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线保持 **`54/54`**）。
+>
+> 1. **手动整理弹窗视觉与选项文案升级（[ManualOrganizeDrawer.vue](./frontend/src/components/business/organize/ManualOrganizeDrawer.vue)）**：
+>    - 落地 **方案 A · 清透雪白悬浮** 配色：移除高强度背景模糊，改为极轻零模糊透明遮罩（浅色 `rgba(15,23,42,0.14)` / 深色 `rgba(0,0,0,0.36)`）确保背后整理记录与文件列表字字清晰可见；卡片切为高明度纯净雪白（浅色 `rgba(255,255,255,0.96)`）+ 浅冷灰内框（`#f8fafc`）+ 纯白输入框（深色同步高对比深曜石卡），彻底消除旧版灰黄泥感；
+>    - 优化 3 项核心勾选说明与悬浮提示：「按类型分类（自动加「电影 / 电视剧」目录，选总根目录时勾）」、「按类别分类（按分类规则归入国产剧/综艺/日番等，不重复建同名目录）」、「后台异步执行（建议大文件/整目录勾选，顶栏进度条 + 可安全停止）」。
+> 2. **AI 智能体快捷窗升级为「右下角独立悬浮气泡岛」（[AgentFloatingDrawer.vue](./frontend/src/components/business/agent/AgentFloatingDrawer.vue)）**：
+>    - 告别传统右侧贴边直角抽屉，升级为四边悬空大圆角（`rounded-[24px]`、`440px × min(76vh, 640px)`）独立悬浮气泡岛，对齐清透雪白 / 深曜石悬浮质感并点缀 1.5px 蓝紫 AI 微光丝线；
+>    - **零遮罩 + 跨页常驻不关闭**：外层 `pointer-events-none` 不阻挡背后页面任何点击与滚动，采用懒挂载 + `v-show` 并移除切路由自动关闭逻辑，切换文件管理/整理记录/追剧/设置时当前对话、流式输出与输入草稿全程保留（仅进 `/agent` 全屏页时自动隐藏防重影）；
+>    - 支持按住标题栏自由拖拽到任意位置（`localStorage` 持久化 + 视口防出界 + 双击复位右下角）、一键切换 `440px 标准 ⇄ 720px 宽屏`、`Esc` 与最小化收起。
+> 3. **彻底理顺「系统设置」与「运维与日志」职责边界（配参数 vs 看运维）**：
+>    - **系统设置**第 8 分区由「系统与维护」更名为 **「网络与外观」**（[SettingsPage.vue](./frontend/src/pages/SettingsPage.vue)、[SystemMaintenanceSection.vue](./frontend/src/components/business/settings/system/SystemMaintenanceSection.vue)），仅保留纯配置项「网络代理与连接」与「登录页外观」；
+>    - **运维与日志**（[OperationLogsPage.vue](./frontend/src/pages/OperationLogsPage.vue)）升级为统一排障与运维中心：Tab 4 升级为 **「探针与诊断」**（二级切换 `系统自检与探针 | 诊断模式与写锁`，支持 `/logs?tab=diagnostics` 直达），Tab 5 升级为 **「维护与备份」**（二级切换 `备份与安全 | 缓存与数据库维护`，支持 `/logs?tab=cache` 直达）；
+>    - 全链路链接与旧书签平滑兼容：`/settings?section=system&sub=diagnostics`、`/settings?section=diagnostics` 自动重定向至 `/logs?tab=diagnostics`；`/settings?section=system&sub=cache`、`/settings?section=cache` 自动重定向至 `/logs?tab=cache`；同步更新设置页直达搜索、命令面板（`Cmd/Ctrl+K`）、首页活跃写锁胶囊、高频工具箱、顶栏捷径（顺手修复原「系统探针」误指 `/logs?tab=ops`）、新手引导与后端 `error_catalog.py` `ACCOUNT_WRITE_BUSY` 提示路径。
+
+---
+
+## [v2.43.2] - 2026-12-05（后端收口清零 + 审计 Minor 闭环 + 实时写协调锁前端可视化，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线由 `90` 永久下锁至 **`54`**）。
+>
+> 1. **Batch A · 后端轻量收口与 2 项审计 Minor 闭环**：
+>    - **全仓剩余 8 个跨模块私有符号公开化（11 处调用方切换，100% 保留旧 `_xxx` 兼容别名）**：`dl302_cas.resolve_account`、`settings.secrets_file_path`、`crypto.UndecryptableSentinel`、`dl2_reverse_proxy.RESERVED_PORTS`、`dl302_settings.normalize_account_posix_paths`（同步切换 `drive_accounts.py` 与 `drive_account_lsdir_scan.py`）、`library_health.parse_mediainfo_file`、`file_manager.collect_authorized_local_roots`、`resource_search_providers.resolve_juying_proxies`；
+>    - **剩余 12 个单键 `SystemConfig` 模块统一收敛至 `system_config_store`**：`api/routes/notifications.py`、`core/outbound.py`（函数内延迟导入避免循环依赖）、`services/ai_agent/tool_groups/organize_library.py`、`services/backup_scheduler.py`、`services/im_agent_bridge.py`、`services/library_repair/service.py`、`services/magnet_subscriptions.py`、`services/monitor_organize/ai_provider.py`、`services/notifications/sender.py`、`services/offline_ad_filter.py`、`services/telegram_user_monitor.py`、`services/webpush.py` 全部改用 `read_config_raw / write_config_raw`（`backup_restore.py` 与 `system_settings.py` 基础设施原样保留），100% 保持原 `config_key`、JSON 结构与事务边界；
+>    - **闭环 `v2.43.1` 复核留下的 2 项 Minor 加固**：
+>      * [auto_unarchive.py](./backend/app/extensions/plugins/auto_unarchive.py)：将 `placeholder_renames_by_dir` 的 `account.rename(...)` 后置至 `account.delete(...)` 确认成功（或无需删除）之后执行，避免 `auto_unzip_clean=True, auto_unzip_clean_dir=False` 下占位目录与尚未删除的同名原压缩包冲突；
+>      * [diagnostics.py](./backend/app/services/diagnostics.py)：`_DIAG_EXTRA_MASK_PATTERNS` 增补独立 `Bearer`/`Basic` 令牌脱敏正则；`build_diagnostic_bundle_file()` 增补进程内 `_BUNDLE_LOCK`（30s 超时返回受控 `409 DIAGNOSTIC_BUNDLE_BUSY` 并登记至 [error_catalog.py](./backend/app/core/error_catalog.py)）防连点并发打包大 ZIP；`get_diagnostic_status()` 增补返回 `active_writes: snapshot_active_writes()`；
+>    - **核心尾部静默吞错削减并下锁基线至 `54`**：清理 `core/net_safety.py`(6)、`services/media_discovery.py`(5)、`services/media_post/nfo.py`(4)、`api/routes/setup.py`(3)、`extensions/adapters/baidu_adapter.py`(3)、`extensions/adapters/xunlei_adapter.py`(3)、`extensions/runtime/retry_utils.py`(3)、`extensions/runtime/task_executor.py`(3)、`services/subscriptions.py`(3)、`thirdparty/tmdb_client.py`(3) 共计 **36 处**静默 `except`，全部改为精准异常类型 + `logger.debug(...)` 且不改既有降级返回值，[swallow_baseline.json](./backend/scripts/swallow_baseline.json) 永久下锁至 **`54/54`**。
+> 2. **Batch B · 实时写协调锁（`active_writes`）前端可视化与排障体验**：
+>    - [dashboard.ts](./frontend/src/types/dashboard.ts) 新增强类型 `ActiveWriteLease`；[HomePage.vue](./frontend/src/pages/HomePage.vue) 顶栏仅在 `queue.active_writes.length > 0` 时渲染实时写入胶囊（显示锁定目录数、首条 `owner`/`account_key` 与已持有秒数，点击直达 `/settings?section=system&sub=diagnostics`），空闲时零噪音；
+>    - [DiagnosticsSection.vue](./frontend/src/components/business/settings/system/DiagnosticsSection.vue) 新增「实时写入协调锁」卡片（零新路由，复用 `GET /api/diagnostics/status`），有持锁时逐行展示 `owner`、`account_key`、`paths` 与 `held_seconds`，空闲时单行紧凑提示；[error_catalog.py](./backend/app/core/error_catalog.py) `ACCOUNT_WRITE_BUSY` 提示引导用户直达诊断页定位占锁明细。
+>    - 补齐回归单测：[test_drama_auto_unarchive.py](./backend/tests/test_drama_auto_unarchive.py)（`move_files -> delete -> rename` 顺序）、[test_diagnostics.py](./backend/tests/test_diagnostics.py)（独立 Bearer/Basic 脱敏、`_BUNDLE_LOCK` 409 防重入、`get_diagnostic_status` 返回 `active_writes`）、[test_system_config_store.py](./backend/tests/test_system_config_store.py)（A-1 公开符号+别名与 A-2 读写闭环）。
+
+---
+
+## [v2.43.1] - 2026-12-05（结构优化与工程收紧：静默吞错下锁至 90 + 跨模块私有函数公开化 + 5 模块 SystemConfig 收敛 + 写锁观测接入 + 两大 3,400+ 行前端巨石组件拆薄，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI 保持 **`442`** 路由向后兼容；静默吞错基线由 `159` 永久下锁至 **`90`**）。
+>
+> 1. **Batch 1 · 后端工程快赢收紧与写锁可观测性**：
+>    - **静默吞错大幅削减并下锁基线**：清理头部 6 个高频文件共计 **66 处**静默 `except`（`cloud189_adapter.py` 23 处、`cloud139_adapter.py` 11 处、`drive_account_lsdir_cache.py` 8 处、`proxy_image_cache.py` 8 处、`telegram_bot/actions.py` 8 处、`tmdb_cache.py` 8 处），全部改为精准异常类型 + `logger.debug(...)` 且保持既有降级返回值不变，[swallow_baseline.json](./backend/scripts/swallow_baseline.json) 永久下锁至 **`90`**；
+>    - **跨模块私有 helper 公开化**：将 6 组共 **17 个**跨模块复用函数/常量提升为公开符号并保留旧 `_xxx` 兼容别名（`drama_executor.py` `is_dir`/`get_name`/`get_fid`/`get_updated_at`、`emby_drift.py` `text`/`suffix_index`/`local_strm_paths`/`emby_libraries`、`offline_downloads.py` `resolve_offline_account`/`build_offline_adapter`/`extract_info_hash`、`dl302_strm.py` `DRIVE_TYPE_ROUTE_MAP`/`iter_safe_strm_files`、`sync_executor_dl302.py` `apply_fake_ext`/`match_only_paths`、`monitor_organize/identify.py` `tokenize`/`clean_tokens`），全仓 9 个调用方文件完成切换并通过 `check_cross_module_calls.py`（0 问题）；
+>    - **`SystemConfig` 碎片收敛（第一批 5 模块）**：[diagnostics.py](./backend/app/services/diagnostics.py)、[plugin_hub.py](./backend/app/services/plugin_hub.py)、[wecom_agent.py](./backend/app/services/wecom_agent.py)、[telegram_capture.py](./backend/app/services/telegram_capture.py) 与 [ai_agent/config.py](./backend/app/services/ai_agent/config.py) 统一迁入 `system_config_store.read_config_raw / write_config_raw`（100% 兼容原 `config_key` 与数据结构，并顺带修复 `plugin_hub.py` 误用不存在列 `config_value`/`description` 的隐患）；
+>    - **写协调锁实时观测**：将 `account_write_coordinator.snapshot_active_writes()` 接入 [overview.py](./backend/app/api/routes/overview.py)（`/api/system/overview` `queue.active_writes`，缓存命中亦返回实时快照）与 [diagnostics.py](./backend/app/services/diagnostics.py)（诊断包 `system_info.json`），便于偶发 `409 ACCOUNT_WRITE_BUSY` 时秒级定位占锁任务与目录。
+> 2. **审计复核 2 Blocker + 1 Major 全闭环加固**：
+>    - **[Blocker-1] 修复 `mediainfo_sync.py` `read_text`/`write_text` 误替换回归**：恢复 `Path.read_text()` 与 `Path.write_text()` 并补齐真实读写闭环回归断言；
+>    - **[Blocker-2] 加固 `auto_unarchive.py` 4 项安全与并发缺陷**：先校验 `ls_dir` 成功且解压产物非空并按目录绑定 `move_files` 成功后才允许清理原包/占位目录（杜绝空目录/失败列目录误删原包）；`concurrent` 并发繁忙引入有界退避重试上限（12 次，每次 3s 退避，彻底消除 100% CPU 死循环占锁）；统一用 `_is_adapter_ok()` 判定 `unarchive`/`ls_dir`/`move_files`/`delete` 返回码（不再把失败字典 `{"code": 1}` 误判为成功）；移除共享实例属性 `self.auto_clean`/`self.auto_clean_zipdir` 消除并发任务串态；
+>    - **[Major-1] 加固 `diagnostics` 脱敏、鉴权、流式打包与防双写**：联动 `net_safety.is_secret_key` 与 `crypto.is_encrypted`，补全 `api_hash` / `session_string` / `qywx_am` / `bark_push` / `dd_bot_sign` 及任意 `enc:v1:` Fernet 密文全量脱敏；`GET /api/diagnostics/bundle` 权限升格为 `USER_WRITE` 并改为 64 KiB 分块流式写入临时文件 + `FileResponse` + `BackgroundTask` 自动清理（消除 128 MB 内存峰值）；仅对 root 或 `propagate=False` 的子 logger 挂载诊断 handler，彻底消除日志双写。
+> 3. **Batch 2 · 前端 2 个 3,400+ 行巨石组件纯拆薄（零样式/交互变更）**：
+>    - [CreateTaskSheet.vue](./frontend/src/components/business/drama/CreateTaskSheet.vue) 由 **3,469 行收敛至 162 行**，拆出 `createTask/` 目录下的 `useCreateTaskForm.ts`、`ShareAndAccountSection.vue`、`TmdbAndNamingSection.vue`、`PluginsAndAdvancedSection.vue`、`CreateTaskPickers.vue`；
+>    - [Dl302Section.vue](./frontend/src/components/business/settings/Dl302Section.vue) 由 **3,443 行收敛至 216 行**，拆出 `dl302/` 目录下的 `useDl302State.ts`、`Dl302RoutingPanel.vue`、`Dl302QuarkPanel.vue`、`Dl302CasPanel.vue`、`Dl302ReverseProxyPanel.vue`、`Dl302StrmOpsPanel.vue`；
+>    - 全部 props / emits / `localStorage` key / 路由查询参数 / 防抖定时器清理 / 提取码隔离与视觉样式 100% 保持不变。
+
+---
+
 ## [v2.43.0] - 2026-12-05（TMDB 全季与特别篇绝对集号智能匹配 + 追剧压缩包识别与原生自动云解压 + 诊断模式与一键脱敏诊断包 + 手动整理毛玻璃悬浮重构与多项交互精简，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20260914_strm_scrape_source_fid`；OpenAPI **`442`** 路由，新增 4 个 `/api/diagnostics/*` 接口；静默吞错基线进一步降至 **`156/159`**）。

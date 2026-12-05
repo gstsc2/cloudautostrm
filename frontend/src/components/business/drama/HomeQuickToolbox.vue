@@ -105,11 +105,11 @@ const tiles = [
   },
   {
     key: 'cache',
-    label: '目录缓存',
-    sub: '缓存与系统维护',
+    label: '缓存与维护',
+    sub: '目录缓存 / 数据库维护',
     icon: Database,
     tone: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
-    action: () => void router.push('/settings?section=system'),
+    action: () => void router.push('/logs?tab=cache'),
   },
   {
     key: 'logs',

@@ -265,6 +265,99 @@ def get_manual_organize_options(db: Session) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 2. 文件夹递归展开（云盘优先 0 风控缓存 + 本地安全 os.walk）与体积过滤
 # ---------------------------------------------------------------------------
+_MAX_LIVE_EXPAND_DIR_REQUESTS = 12
+
+
+def _expand_cloud_dir_live_with_cache(
+    db: Session,
+    acc: DriveAccount,
+    adapter: Any,
+    dir_path: str,
+    *,
+    dir_fid: str = "",
+    cap: int = MAX_EXPAND_ITEMS,
+    max_dir_requests: int = _MAX_LIVE_EXPAND_DIR_REQUESTS,
+) -> tuple[list[dict[str, Any]], bool, str]:
+    """第十区 A-4：点云盘文件夹「整理」时默认有界实时拉取（1~12 次请求）并顺手回写 lsdir_cache；
+    超出目录请求阈值或接口异常时返回 (hits, False, reason) 交由上层平滑回退缓存。"""
+    from app.services.drive_accounts import utc_naive_now
+    from app.services.drive_account_lsdir_cache import upsert_drive_account_lsdir_items
+
+    start_fid = str(dir_fid or "").strip() or applier.resolve_fid_with_fallback(adapter, dir_path)
+    if not start_fid:
+        return [], False, "resolve_fid_failed"
+    found: list[dict[str, Any]] = []
+    queue: deque[tuple[str, str, int]] = deque([(start_fid, _norm_path(dir_path), 0)])
+    visited: set[str] = {start_fid}
+    dir_requests = 0
+    now = utc_naive_now()
+    while queue and len(found) < cap:
+        if dir_requests >= max_dir_requests:
+            return found, False, f"exceeded_dir_cap:{max_dir_requests}"
+        cur_fid, cur_path, depth = queue.popleft()
+        dir_requests += 1
+        try:
+            raw_resp = adapter.ls_dir(cur_fid, max_items=500)
+        except Exception as exc:
+            logger.warning("expand_cloud_dir_live ls_dir failed path=%s err=%s", cur_path, exc)
+            return found, False, f"ls_dir_error:{type(exc).__name__}"
+        if isinstance(raw_resp, list):
+            entries = raw_resp
+        elif isinstance(raw_resp, dict):
+            data_obj = raw_resp.get("data")
+            if isinstance(data_obj, dict):
+                entries = data_obj.get("list") or data_obj.get("items") or []
+            elif isinstance(data_obj, list):
+                entries = data_obj
+            else:
+                entries = raw_resp.get("list") or raw_resp.get("items") or []
+        else:
+            entries = []
+        # 顺手将本层实时列表回写 lsdir_cache（Write-Through）
+        try:
+            upsert_drive_account_lsdir_items(
+                db,
+                account_id=int(acc.id),
+                drive_type=str(acc.drive_type or ""),
+                parent_fid=str(cur_fid),
+                parent_path=cur_path,
+                items=[e for e in entries if isinstance(e, dict)],
+                scanned_at=now,
+            )
+            db.flush()
+        except Exception as cache_exc:
+            logger.debug("expand_cloud_dir_live cache write-back skipped path=%s: %s", cur_path, cache_exc)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ename = str(entry.get("file_name") or entry.get("name") or "").strip()
+            efid = str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id") or "").strip()
+            if not ename:
+                continue
+            is_dir = bool(entry.get("dir") or entry.get("is_dir"))
+            child_path = _join_path(cur_path, ename)
+            if is_dir:
+                if depth < 4 and efid and efid not in visited:
+                    visited.add(efid)
+                    queue.append((efid, child_path, depth + 1))
+                continue
+            ext = os.path.splitext(ename)[1].lower()
+            if ext not in VIDEO_EXTS:
+                continue
+            found.append(
+                {
+                    "path": child_path,
+                    "name": ename,
+                    "fid": efid,
+                    "size": int(entry.get("size") or 0),
+                    "is_dir": False,
+                }
+            )
+            if len(found) >= cap:
+                break
+    return found, True, ""
+
+
 def _expand_cloud_dir_live(adapter: Any, dir_path: str, *, dir_fid: str = "", cap: int = MAX_EXPAND_ITEMS) -> list[dict[str, Any]]:
     """缓存未命中时的有界实时遍历（最多 4 层、最多 cap 个视频），防风控爆扫。"""
     start_fid = str(dir_fid or "").strip() or applier.resolve_fid_with_fallback(adapter, dir_path)
@@ -337,6 +430,8 @@ def expand_manual_items(
     expanded: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     expanded_dir_count = 0
+    live_expanded_dirs = 0
+    live_fallback_reasons: list[str] = []
     truncated = False
 
     acc = _resolve_drive_account(db, account_id, account_name) if storage_kind == "cloud" else None
@@ -415,50 +510,68 @@ def expand_manual_items(
         else:
             if acc is None:
                 raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "未找到对应的云盘账号，无法展开云端目录")
-            prefix = raw_path.rstrip("/") + "/"
-            escaped = _escape_like(prefix)
-            cache_rows = (
-                db.execute(
-                    select(DriveAccountLsdirCache)
-                    .where(
-                        DriveAccountLsdirCache.account_id == int(acc.id),
-                        DriveAccountLsdirCache.is_dir.is_(False),
-                        DriveAccountLsdirCache.full_path.like(escaped + "%", escape="\\"),
-                    )
-                    .order_by(DriveAccountLsdirCache.full_path.asc())
-                    .limit(MAX_EXPAND_ITEMS + 50)
-                )
-                .scalars()
-                .all()
-            )
             cloud_hits: list[dict[str, Any]] = []
-            for crow in cache_rows:
-                cname = str(crow.name or "").strip()
-                ext = os.path.splitext(cname)[1].lower()
-                if ext not in VIDEO_EXTS:
-                    continue
-                cloud_hits.append(
-                    {
-                        "path": _norm_path(crow.full_path),
-                        "name": cname,
-                        "fid": str(crow.fid or ""),
-                        "size": int(crow.size or 0),
-                        "is_dir": False,
-                    }
-                )
-            if not cloud_hits:
+            live_ok = False
+            live_fallback_reason = ""
+            # 第十区 A-4：默认先走有界实时展开并回写缓存（1~12 次请求），避免旧缓存漏掉刚转存/刚上传的新文件
+            try:
                 if live_adapter is None:
                     live_adapter, _ = resolve_write_adapter(
                         db,
                         str(acc.name or ""),
                         prefer_drive_type=str(acc.drive_type or ""),
                     )
-                cloud_hits = _expand_cloud_dir_live(
+                cloud_hits, live_ok, live_fallback_reason = _expand_cloud_dir_live_with_cache(
+                    db,
+                    acc,
                     live_adapter,
                     raw_path,
                     dir_fid=str(raw.get("fid") or ""),
                     cap=MAX_EXPAND_ITEMS,
                 )
+            except Exception as live_exc:
+                live_ok = False
+                live_fallback_reason = f"adapter_unavailable:{type(live_exc).__name__}"
+                logger.warning("expand_manual_items live expand fallback to cache path=%s err=%s", raw_path, live_exc)
+
+            if not live_ok:
+                prefix = raw_path.rstrip("/") + "/"
+                escaped = _escape_like(prefix)
+                cache_rows = (
+                    db.execute(
+                        select(DriveAccountLsdirCache)
+                        .where(
+                            DriveAccountLsdirCache.account_id == int(acc.id),
+                            DriveAccountLsdirCache.is_dir.is_(False),
+                            DriveAccountLsdirCache.full_path.like(escaped + "%", escape="\\"),
+                        )
+                        .order_by(DriveAccountLsdirCache.full_path.asc())
+                        .limit(MAX_EXPAND_ITEMS + 50)
+                    )
+                    .scalars()
+                    .all()
+                )
+                cache_hits: list[dict[str, Any]] = []
+                for crow in cache_rows:
+                    cname = str(crow.name or "").strip()
+                    ext = os.path.splitext(cname)[1].lower()
+                    if ext not in VIDEO_EXTS:
+                        continue
+                    cache_hits.append(
+                        {
+                            "path": _norm_path(crow.full_path),
+                            "name": cname,
+                            "fid": str(crow.fid or ""),
+                            "size": int(crow.size or 0),
+                            "is_dir": False,
+                        }
+                    )
+                if cache_hits:
+                    cloud_hits = cache_hits
+                    if live_fallback_reason:
+                        live_fallback_reasons.append(live_fallback_reason)
+            else:
+                live_expanded_dirs += 1
             for hit in cloud_hits:
                 _add_file_item(hit)
 
@@ -485,6 +598,8 @@ def expand_manual_items(
 
     return expanded, {
         "expanded_dir_count": expanded_dir_count,
+        "live_expanded_dirs": live_expanded_dirs,
+        "live_fallback_reasons": live_fallback_reasons,
         "filtered_small_count": filtered_small_count,
         "truncated": truncated,
     }

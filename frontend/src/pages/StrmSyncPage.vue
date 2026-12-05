@@ -2,6 +2,7 @@
 import { FileCode2 } from 'lucide-vue-next'
 import Dl302Section from '@/components/business/settings/Dl302Section.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 </script>
 
 <template>
@@ -13,7 +14,9 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
     />
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-6xl">
-        <Dl302Section mode="strm" />
+        <PageFrame>
+          <Dl302Section mode="strm" />
+        </PageFrame>
       </div>
     </div>
   </div>

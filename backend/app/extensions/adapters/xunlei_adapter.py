@@ -413,8 +413,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             try:
                 dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
                 updated_at = int(dt.timestamp() * 1000)
-            except Exception:
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("[Xunlei] parse item timestamp failed value=%r: %s", time_str, exc)
 
         return {
             "fid": file_id,
@@ -828,8 +828,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                                 save_as_top_fids = list(trace_data.values())
                             elif isinstance(trace_data, list):
                                 save_as_top_fids = trace_data
-                        except Exception:
-                            pass
+                        except (TypeError, ValueError) as exc:
+                            logger.debug("[Xunlei] parse trace_file_ids failed: %s", exc)
 
                     ctx = self._save_task_contexts.pop(str(task_id), None)
                     if ctx:
@@ -946,7 +946,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     if kind is None or item.get("kind") == kind:
                         return item
             return None
-        except Exception:
+        except Exception as exc:
+            logger.debug("[Xunlei] find item by name failed parent_id=%s name=%s: %s", parent_id, name, exc)
             return None
 
     def rename(self, fid: str, file_name: str) -> Dict:

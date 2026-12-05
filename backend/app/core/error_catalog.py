@@ -320,7 +320,12 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
     ),
     "ACCOUNT_WRITE_BUSY": _entry(
         "同网盘账号与重叠目录正有其他整理/转存任务写入中",
-        "为防止并发改名或移动互相踩踏，系统已自动隔离冲突写操作，请稍候重试。",
+        "为防止并发改名或移动互相踩踏，系统已自动隔离冲突写操作，请稍候重试；可在「运维与日志 → 探针与诊断 → 诊断模式与写锁」查看当前实时占锁任务与目录。",
+        retryable=True,
+    ),
+    "DIAGNOSTIC_BUNDLE_BUSY": _entry(
+        "正在打包另一份诊断包，请稍后重试",
+        "同一时刻仅允许执行一次诊断包流式压缩，避免并发重复打包占用过高磁盘或 CPU，等待前一次完成后再下载即可。",
         retryable=True,
     ),
     "AI_AGENT_UPLOAD_NOT_FOUND": _entry(

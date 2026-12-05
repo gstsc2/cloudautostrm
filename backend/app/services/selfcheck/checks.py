@@ -807,12 +807,12 @@ def find_naming_conflicts(entries: list[tuple[str, str]]) -> list[dict[str, Any]
 def check_data_naming_conflicts(db: Session) -> dict[str, Any]:
     """F-150：扫本地 .strm 树，统计同目录内 SxxEyy 重复（Emby 会合并成「一集多版本」）。"""
     t0 = time.monotonic()
-    from app.services.dl302_strm import _iter_safe_strm_files, load_effective_strm_config
+    from app.services.dl302_strm import iter_safe_strm_files, load_effective_strm_config
 
     config = load_effective_strm_config(db)
     root = Path(str(config.get("strm_root_dir") or "/strm").strip() or "/strm")
     entries: list[tuple[str, str]] = []
-    for fpath, rel in _iter_safe_strm_files(root):
+    for fpath, rel in iter_safe_strm_files(root):
         parent = str(rel).rsplit("/", 1)[0] if "/" in str(rel) else ""
         entries.append((parent, fpath.stem))
     conflicts = find_naming_conflicts(entries)

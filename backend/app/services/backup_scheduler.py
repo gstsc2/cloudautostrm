@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.core.settings import settings
 from app.models.operation_log import OperationLog
-from app.models.system_config import SystemConfig
 from app.services import backup_restore, operation_logs, task_heartbeat
+from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
 
@@ -40,20 +40,12 @@ def migrate_legacy_backup_schedule_secrets(db: Session) -> bool:
 
     仅处理未标记 `_include_secrets_explicit=true` 的历史记录；用户显式通过 PUT 开启的保留原值但打警告。
     """
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == BACKUP_SCHEDULE_CONFIG_KEY)).scalars().first()
-    if row is None or not row.config_json:
-        return False
-    try:
-        saved = json.loads(row.config_json)
-    except Exception as exc:
-        logger.debug("解析历史 backup_schedule JSON 失败，跳过迁移: %s", exc)
-        return False
+    saved = read_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY)
     if not isinstance(saved, dict):
         return False
     if bool(saved.get("include_secrets")) and not bool(saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)):
         saved["include_secrets"] = False
-        row.config_json = json.dumps(saved, ensure_ascii=False)
-        db.flush()
+        write_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY, saved)
         logger.warning(
             "R2-135: 历史备份计划仍包含凭据（include_secrets=true），已自动收敛为 false；如确需包含凭据请手动重新开启"
         )
@@ -69,49 +61,39 @@ def load_backup_schedule_config(db: Session) -> dict[str, Any]:
         "keep": max(1, min(60, int(settings.backup_keep))),
         "include_secrets": bool(settings.backup_include_secrets),
     }
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == BACKUP_SCHEDULE_CONFIG_KEY)).scalars().first()
-    if row and row.config_json:
+    saved = read_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY)
+    if isinstance(saved, dict):
         try:
-            saved = json.loads(row.config_json)
-            if isinstance(saved, dict):
-                if "enabled" in saved:
-                    cfg["enabled"] = bool(saved["enabled"])
-                if "hour" in saved:
-                    cfg["hour"] = max(0, min(23, int(saved["hour"])))
-                if "minute" in saved:
-                    cfg["minute"] = max(0, min(59, int(saved["minute"])))
-                if "keep" in saved:
-                    cfg["keep"] = max(1, min(60, int(saved["keep"])))
-                if "include_secrets" in saved:
-                    raw_inc = bool(saved["include_secrets"])
-                    if raw_inc and not bool(saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)):
-                        # R2-135: 旧版默认写入的历史记录自动收敛为 false 并记录警告
-                        saved["include_secrets"] = False
-                        row.config_json = json.dumps(saved, ensure_ascii=False)
-                        db.flush()
-                        cfg["include_secrets"] = False
-                        logger.warning(
-                            "R2-135: 历史备份计划仍包含凭据（include_secrets=true），已自动收敛为 false；如确需包含凭据请手动重新开启"
-                        )
-                    else:
-                        cfg["include_secrets"] = raw_inc
-                        if raw_inc:
-                            logger.warning("R2-135: 历史备份任务仍包含凭据（include_secrets=true），建议改为 false")
+            if "enabled" in saved:
+                cfg["enabled"] = bool(saved["enabled"])
+            if "hour" in saved:
+                cfg["hour"] = max(0, min(23, int(saved["hour"])))
+            if "minute" in saved:
+                cfg["minute"] = max(0, min(59, int(saved["minute"])))
+            if "keep" in saved:
+                cfg["keep"] = max(1, min(60, int(saved["keep"])))
+            if "include_secrets" in saved:
+                raw_inc = bool(saved["include_secrets"])
+                if raw_inc and not bool(saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)):
+                    # R2-135: 旧版默认写入的历史记录自动收敛为 false 并记录警告
+                    saved["include_secrets"] = False
+                    write_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY, saved)
+                    cfg["include_secrets"] = False
+                    logger.warning(
+                        "R2-135: 历史备份计划仍包含凭据（include_secrets=true），已自动收敛为 false；如确需包含凭据请手动重新开启"
+                    )
+                else:
+                    cfg["include_secrets"] = raw_inc
+                    if raw_inc:
+                        logger.warning("R2-135: 历史备份任务仍包含凭据（include_secrets=true），建议改为 false")
         except Exception as exc:
             logger.debug("解析 backup_schedule 配置失败，回退默认值: %s", exc)
     return cfg
 
 
 def save_backup_schedule_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == BACKUP_SCHEDULE_CONFIG_KEY)).scalars().first()
-    prev_explicit = False
-    if row and row.config_json:
-        try:
-            prev_saved = json.loads(row.config_json)
-            if isinstance(prev_saved, dict):
-                prev_explicit = bool(prev_saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY))
-        except Exception as exc:
-            logger.debug("解析既有 backup_schedule 显式标记失败: %s", exc)
+    prev_saved = read_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY)
+    prev_explicit = bool(prev_saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)) if isinstance(prev_saved, dict) else False
 
     cfg = load_backup_schedule_config(db)
     for k in ("enabled", "hour", "minute", "keep", "include_secrets"):
@@ -129,12 +111,7 @@ def save_backup_schedule_config(db: Session, patch: dict[str, Any]) -> dict[str,
     elif prev_explicit:
         stored[_INCLUDE_SECRETS_EXPLICIT_KEY] = True
 
-    serialized = json.dumps(stored, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=BACKUP_SCHEDULE_CONFIG_KEY, config_json=serialized))
-    else:
-        row.config_json = serialized
-    db.flush()
+    write_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY, stored)
     return cfg
 
 

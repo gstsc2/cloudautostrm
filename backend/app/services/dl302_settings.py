@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import re
+import secrets
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
@@ -72,12 +73,21 @@ DL302_DEFAULT_INTRANET_CIDRS = (
 )
 
 
+def generate_default_dl2_url_token() -> str:
+    """生成 24 位 URL 安全随机防盗链 Token（仅在全新初始化创建 dl302_settings 记录时调用）。"""
+    return secrets.token_urlsafe(18)[:24]
+
+
 def get_or_create_dl302_setting(db: Session) -> DL302Setting:
     item = db.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
     if item is None:
         item = DL302Setting(
             config_kv=serialize_dl302_config_kv(
-                {DL302_INTRANET_CIDRS_KEY: ",".join(DL302_DEFAULT_INTRANET_CIDRS)}
+                {
+                    DL302_INTRANET_CIDRS_KEY: ",".join(DL302_DEFAULT_INTRANET_CIDRS),
+                    DL302_DL2_STRM_DRIVES_KEY: ",".join(DL2_STRM_ALLOWED_DRIVE_TYPES),
+                    DL302_DL2_URL_TOKEN_KEY: generate_default_dl2_url_token(),
+                }
             )
         )
         db.add(item)
@@ -236,20 +246,20 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
 
 
 def parse_dl2_strm_drives(raw: object) -> list[str]:
-    """解析启用自研 /dl2/ 真 302 生成 STRM 的网盘类型列表；未配置时默认 ['cloud189']。"""
+    """解析启用自研 /dl2/ 真 302 生成 STRM 的网盘类型列表；未配置时默认勾选全部 8 大网盘。"""
     if raw is None:
-        return ["cloud189"]
+        return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
     if isinstance(raw, str):
         text = raw.strip()
         if text == "":
-            return ["cloud189"]
+            return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
         if text.lower() in {"none", "off", "false", "-"}:
             return []
         items = [part.strip() for part in text.split(",")]
     elif isinstance(raw, (list, tuple, set)):
         items = [str(part or "").strip() for part in raw]
     else:
-        return ["cloud189"]
+        return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
     alias_map = {"189": "cloud189", "139": "cloud139", "123": "123pan", "ali": "aliyun"}
     out: list[str] = []
     for item in items:
@@ -510,7 +520,7 @@ def _coerce_list_literal(value: object) -> object:
     return value
 
 
-def _normalize_account_posix_paths(value: object) -> list[str]:
+def normalize_account_posix_paths(value: object) -> list[str]:
     value = _coerce_list_literal(value)
     if isinstance(value, (list, tuple, set)):
         raw_values: list[str] = []
@@ -529,9 +539,12 @@ def _normalize_account_posix_paths(value: object) -> list[str]:
     return paths
 
 
+_normalize_account_posix_paths = normalize_account_posix_paths
+
+
 def validate_non_overlapping_sync_roots(paths: list[str]) -> list[str]:
     """F-110 死线①：多同步根目录不得互相包含（如 /媒体库 与 /媒体库/电影 同时配 → 拒绝）。"""
-    normalized = _normalize_account_posix_paths(paths)
+    normalized = normalize_account_posix_paths(paths)
     for i, a in enumerate(normalized):
         for b in normalized[i + 1 :]:
             a_is_parent = a == "/" or b.startswith(f"{a.rstrip('/')}/")
@@ -1039,7 +1052,7 @@ def _normalize_proxy_listen_addr(raw_addr: object, raw_port: object = None) -> s
 
 def _validate_proxy_target_listen_addr(listen_addr: str) -> None:
     """保存阶段即拦截非法端口（非 1024-65535）与保留端口（5115/8000），避免推迟到 reload 才跳过。"""
-    from app.services.dl2_reverse_proxy import _RESERVED_PORTS, parse_proxy_target_listen_addr
+    from app.services.dl2_reverse_proxy import RESERVED_PORTS, parse_proxy_target_listen_addr
 
     _host, port = parse_proxy_target_listen_addr({"listen_addr": listen_addr, "enabled": True})
     if port < 1024 or port > 65535:
@@ -1047,7 +1060,7 @@ def _validate_proxy_target_listen_addr(listen_addr: str) -> None:
             "DL302_PROXY_TARGET_LISTEN_ADDR_INVALID",
             f"反代目标监听端口不合法（需为 1024-65535）: {listen_addr}",
         )
-    if port in _RESERVED_PORTS:
+    if port in RESERVED_PORTS:
         raise bad_request(
             "DL302_PROXY_TARGET_LISTEN_ADDR_INVALID",
             f"反代目标监听端口与内置服务保留端口冲突（5115/8000）: {listen_addr}",

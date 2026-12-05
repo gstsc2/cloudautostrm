@@ -19,6 +19,7 @@ import Button from '@/components/ui/button/Button.vue'
 import Badge from '@/components/ui/badge/Badge.vue'
 import Input from '@/components/ui/input/Input.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { USER_WRITE } from '@/constants/permissions'
@@ -270,7 +271,9 @@ function getUserInitial(name: string) {
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl space-y-6">
+      <div class="mx-auto max-w-7xl">
+      <PageFrame>
+      <div class="space-y-6">
         <!-- Stat tiles -->
         <div class="grid grid-cols-3 gap-3.5">
           <div class="glass-tile">
@@ -305,27 +308,25 @@ function getUserInitial(name: string) {
     <!-- Search -->
     <div class="relative max-w-sm">
       <Search
-        class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2"
-        style="color: hsl(var(--muted-foreground))"
+        class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
       />
       <Input
         v-model="searchQuery"
         placeholder="搜索用户..."
-        class="pl-9"
+        class="pl-10"
       />
     </div>
 
     <!-- Batch Action Bar -->
     <div
       v-if="canWrite && selectedCount > 0"
-      class="flex items-center gap-3 rounded-lg border px-4 py-3"
-      style="border-color: hsl(var(--primary) / 0.3); background: hsl(var(--primary) / 0.05)"
+      class="flex flex-wrap items-center gap-3 rounded-2xl border border-[hsl(var(--cinema-gold)/0.35)] bg-[hsl(var(--cinema-gold)/0.08)] px-4 py-3"
     >
-      <CheckSquare class="h-4 w-4" style="color: hsl(var(--primary))" />
-      <span class="text-sm font-medium" style="color: hsl(var(--foreground))">
+      <CheckSquare class="h-4 w-4 text-[hsl(var(--cinema-gold))]" />
+      <span class="text-sm font-medium text-[hsl(var(--foreground))]">
         已选择 {{ selectedCount }} 个用户
       </span>
-      <div class="ml-auto flex items-center gap-2">
+      <div class="ml-auto flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" @click="handleBatchStatus(true)">
           批量启用
         </Button>
@@ -340,7 +341,7 @@ function getUserInitial(name: string) {
 
     <!-- Loading -->
     <div v-if="isLoading" class="flex items-center justify-center py-20">
-      <svg class="h-8 w-8 animate-spin" style="color: hsl(var(--primary))" viewBox="0 0 24 24" fill="none">
+      <svg class="h-8 w-8 animate-spin text-[hsl(var(--primary))]" viewBox="0 0 24 24" fill="none">
         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
       </svg>
@@ -349,11 +350,10 @@ function getUserInitial(name: string) {
     <!-- Empty State -->
     <div
       v-else-if="users.length === 0"
-      class="flex flex-col items-center justify-center rounded-lg border py-16"
-      style="border-color: hsl(var(--border)); border-style: dashed"
+      class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[hsl(var(--border))] py-16"
     >
-      <Users class="mb-4 h-12 w-12" style="color: hsl(var(--muted-foreground))" />
-      <p class="text-sm font-medium" style="color: hsl(var(--muted-foreground))">
+      <Users class="mb-4 h-12 w-12 text-[hsl(var(--muted-foreground))]" />
+      <p class="text-sm font-medium text-[hsl(var(--muted-foreground))]">
         {{ searchQuery ? '未找到匹配的用户' : '暂无用户' }}
       </p>
       <Button v-if="!searchQuery && canWrite" variant="outline" class="mt-4" @click="showCreateDialog = true">
@@ -363,37 +363,36 @@ function getUserInitial(name: string) {
     </div>
 
     <!-- User Table -->
-    <div v-else class="overflow-x-auto overflow-hidden rounded-lg border" style="border-color: hsl(var(--border))">
+    <div v-else class="overflow-x-auto overflow-hidden rounded-2xl border border-[hsl(var(--border))]">
       <table class="mp-table w-full text-sm">
         <thead>
-          <tr style="background: hsl(var(--muted) / 0.5); border-bottom: 1px solid hsl(var(--border))">
+          <tr class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.5)]">
             <th v-if="canWrite" class="w-12 px-4 py-3 text-left">
               <input
                 type="checkbox"
-                class="h-4 w-4 rounded border-[hsl(var(--border))]"
+                class="h-4 w-4 rounded border-[hsl(var(--border))] accent-[hsl(var(--primary))]"
                 :checked="allSelected"
                 @change="toggleSelectAll"
               />
             </th>
-            <th class="px-4 py-3 text-left font-medium" style="color: hsl(var(--muted-foreground))">用户</th>
-            <th class="px-4 py-3 text-left font-medium" style="color: hsl(var(--muted-foreground))">邮箱</th>
-            <th class="px-4 py-3 text-left font-medium" style="color: hsl(var(--muted-foreground))">角色</th>
-            <th class="px-4 py-3 text-left font-medium" style="color: hsl(var(--muted-foreground))">状态</th>
-            <th v-if="canWrite" class="px-4 py-3 text-right font-medium" style="color: hsl(var(--muted-foreground))">操作</th>
+            <th class="px-4 py-3 text-left font-medium text-[hsl(var(--muted-foreground))]">用户</th>
+            <th class="px-4 py-3 text-left font-medium text-[hsl(var(--muted-foreground))]">邮箱</th>
+            <th class="px-4 py-3 text-left font-medium text-[hsl(var(--muted-foreground))]">角色</th>
+            <th class="px-4 py-3 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
+            <th v-if="canWrite" class="px-4 py-3 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr
             v-for="user in users"
             :key="user.id"
-            class="border-t transition-colors hover:bg-[hsl(var(--muted)/0.3)]"
-            style="border-color: hsl(var(--border))"
+            class="border-t border-[hsl(var(--border)/0.75)] transition-colors hover:bg-[hsl(var(--muted)/0.32)]"
           >
             <!-- Checkbox -->
             <td v-if="canWrite" class="px-4 py-3">
               <input
                 type="checkbox"
-                class="h-4 w-4 rounded border-[hsl(var(--border))]"
+                class="h-4 w-4 rounded border-[hsl(var(--border))] accent-[hsl(var(--primary))]"
                 :checked="selectedIds.has(user.id)"
                 @change="toggleSelect(user.id)"
               />
@@ -404,19 +403,20 @@ function getUserInitial(name: string) {
               <div class="flex items-center gap-3">
                 <div
                   class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
-                  :style="{
-                    background: user.is_active ? 'hsl(var(--primary) / 0.1)' : 'hsl(var(--muted))',
-                    color: user.is_active ? 'hsl(var(--primary))' : 'hsl(var(--muted-foreground))',
-                  }"
+                  :class="
+                    user.is_active
+                      ? 'bg-[hsl(var(--cinema-gold)/0.14)] text-[hsl(var(--cinema-gold))]'
+                      : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                  "
                 >
                   {{ getUserInitial(user.username) }}
                 </div>
-                <span class="font-medium" style="color: hsl(var(--foreground))">{{ user.username }}</span>
+                <span class="font-medium text-[hsl(var(--foreground))]">{{ user.username }}</span>
               </div>
             </td>
 
             <!-- Email -->
-            <td class="px-4 py-3" style="color: hsl(var(--muted-foreground))">
+            <td class="px-4 py-3 text-[hsl(var(--muted-foreground))]">
               {{ user.email }}
             </td>
 
@@ -435,8 +435,7 @@ function getUserInitial(name: string) {
                 </Badge>
                 <span
                   v-if="!user.roles.length"
-                  class="text-xs"
-                  style="color: hsl(var(--muted-foreground))"
+                  class="text-xs text-[hsl(var(--muted-foreground))]"
                 >
                   无角色
                 </span>
@@ -488,15 +487,16 @@ function getUserInitial(name: string) {
     <!-- Pagination -->
     <div
       v-if="total > pageSize"
-      class="flex items-center justify-between pt-2 text-sm"
-      style="color: hsl(var(--muted-foreground))"
+      class="flex items-center justify-between pt-2 text-sm text-[hsl(var(--muted-foreground))]"
     >
-      <span>共 {{ total }} 个用户</span>
+      <span class="tabular-nums">共 {{ total }} 个用户</span>
       <div class="flex gap-2">
         <Button variant="outline" size="sm" :disabled="page <= 1" @click="page--">上一页</Button>
         <Button variant="outline" size="sm" :disabled="page * pageSize >= total" @click="page++">下一页</Button>
       </div>
     </div>
+      </div>
+      </PageFrame>
       </div>
     </div>
 
@@ -508,34 +508,33 @@ function getUserInitial(name: string) {
         @click.self="closeCreateDialog"
       >
         <div
-          class="absolute inset-0 bg-black/50"
+          class="absolute inset-0 bg-black/55 backdrop-blur-sm"
           @click="closeCreateDialog"
         />
-        <Card class="relative z-10 w-full max-w-md">
+        <Card class="modal-surface relative z-10 w-full max-w-md">
           <CardHeader>
             <div class="flex items-center gap-2">
-              <UserCircle class="h-5 w-5" style="color: hsl(var(--primary))" />
-              <h2 class="text-lg font-semibold" style="color: hsl(var(--foreground))">添加用户</h2>
+              <UserCircle class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
+              <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">添加用户</h2>
             </div>
           </CardHeader>
           <CardContent class="space-y-4">
             <div
               v-if="createError"
-              class="rounded-md px-3 py-2 text-sm"
-              style="background: hsl(var(--destructive) / 0.1); color: hsl(var(--destructive))"
+              class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-600 dark:text-rose-300"
             >
               {{ createError }}
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium" style="color: hsl(var(--foreground))">用户名</label>
+              <label class="field-label">用户名</label>
               <Input v-model="newUsername" placeholder="请输入用户名" :disabled="createLoading" />
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium" style="color: hsl(var(--foreground))">邮箱（可选）</label>
+              <label class="field-label">邮箱（可选）</label>
               <Input v-model="newEmail" placeholder="user@example.com" :disabled="createLoading" />
             </div>
             <div class="space-y-2">
-              <label class="text-sm font-medium" style="color: hsl(var(--foreground))">密码</label>
+              <label class="field-label">密码</label>
               <Input v-model="newPassword" type="password" placeholder="至少 6 位" :disabled="createLoading" />
             </div>
             <div class="flex justify-end gap-3 pt-2">
@@ -564,22 +563,22 @@ function getUserInitial(name: string) {
         @click.self="closeRoleDialog"
       >
         <div
-          class="absolute inset-0 bg-black/50"
+          class="absolute inset-0 bg-black/55 backdrop-blur-sm"
           @click="closeRoleDialog"
         />
-        <Card class="relative z-10 w-full max-w-md">
+        <Card class="modal-surface relative z-10 w-full max-w-md">
           <CardHeader>
             <div class="flex items-center gap-2">
-              <Shield class="h-5 w-5" style="color: hsl(var(--primary))" />
-              <h2 class="text-lg font-semibold" style="color: hsl(var(--foreground))">{{ roleDialogTitle }}</h2>
+              <Shield class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
+              <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">{{ roleDialogTitle }}</h2>
             </div>
           </CardHeader>
           <CardContent class="space-y-4">
-            <p class="text-sm" style="color: hsl(var(--muted-foreground))">
+            <p class="text-sm text-[hsl(var(--muted-foreground))]">
               选择要分配的角色：
             </p>
 
-            <div v-if="roles.length === 0" class="py-4 text-center text-sm" style="color: hsl(var(--muted-foreground))">
+            <div v-if="roles.length === 0" class="py-4 text-center text-sm text-[hsl(var(--muted-foreground))]">
               暂无可用角色
             </div>
 
@@ -587,25 +586,26 @@ function getUserInitial(name: string) {
               <label
                 v-for="role in roles"
                 :key="role.id"
-                class="flex cursor-pointer items-center gap-3 rounded-md border px-3 py-2.5 transition-colors"
-                :style="{
-                  borderColor: roleDialogSelectedIds.has(role.id) ? 'hsl(var(--primary))' : 'hsl(var(--border))',
-                  background: roleDialogSelectedIds.has(role.id) ? 'hsl(var(--primary) / 0.05)' : 'transparent',
-                }"
+                class="flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 transition-colors"
+                :class="
+                  roleDialogSelectedIds.has(role.id)
+                    ? 'border-[hsl(var(--cinema-gold))] bg-[hsl(var(--cinema-gold)/0.08)]'
+                    : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'
+                "
               >
                 <input
                   type="checkbox"
-                  class="h-4 w-4 rounded border-[hsl(var(--border))]"
+                  class="h-4 w-4 rounded border-[hsl(var(--border))] accent-[hsl(var(--primary))]"
                   :checked="roleDialogSelectedIds.has(role.id)"
                   @change="toggleRoleSelection(role.id)"
                 />
                 <div class="flex-1">
                   <div class="flex items-center gap-2">
-                    <ShieldCheck v-if="role.name === 'admin'" class="h-4 w-4" style="color: hsl(var(--primary))" />
-                    <Shield v-else class="h-4 w-4" style="color: hsl(var(--muted-foreground))" />
-                    <span class="text-sm font-medium" style="color: hsl(var(--foreground))">{{ role.name }}</span>
+                    <ShieldCheck v-if="role.name === 'admin'" class="h-4 w-4 text-[hsl(var(--cinema-gold))]" />
+                    <Shield v-else class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+                    <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ role.name }}</span>
                   </div>
-                  <p v-if="role.description" class="mt-0.5 text-xs" style="color: hsl(var(--muted-foreground))">
+                  <p v-if="role.description" class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
                     {{ role.description }}
                   </p>
                 </div>

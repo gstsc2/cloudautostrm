@@ -86,8 +86,8 @@ def _extract_status(payload: Any) -> int | None:
         try:
             if v is not None:
                 return int(v)
-        except Exception:
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("retry_utils parse status key=%s value=%r failed: %s", key, v, exc)
     return None
 
 
@@ -99,8 +99,8 @@ def _extract_code(payload: Any) -> int | None:
         try:
             if v is not None:
                 return int(v)
-        except Exception:
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("retry_utils parse code key=%s value=%r failed: %s", key, v, exc)
     return None
 
 
@@ -186,8 +186,8 @@ def retry_call(
             if log is not None:
                 try:
                     log.warning("retry failed action=%s attempt=%s/%s err=%s payload=%s", action, attempt, attempts, err_text, summarize_payload(payload))
-                except Exception:
-                    pass
+                except Exception as log_exc:
+                    logger.debug("retry_utils warning log failed action=%s: %s", action, log_exc)
             if attempt >= attempts:
                 break
             if not is_transient_error(e, payload):

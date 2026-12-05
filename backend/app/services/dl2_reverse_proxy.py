@@ -45,7 +45,8 @@ _REQ_HOP_BY_HOP = frozenset({
 # 未压缩的 HEAD / 206 透传响应则保留 Content-Length（仅剥离 _RESP_UNCOMPRESSED_HOP_BY_HOP）。
 _HOP_BY_HOP = _REQ_HOP_BY_HOP | frozenset({"content-encoding"})
 _RESP_UNCOMPRESSED_HOP_BY_HOP = _HOP_BY_HOP - frozenset({"content-length"})
-_RESERVED_PORTS = frozenset({5115, 8000})
+RESERVED_PORTS = frozenset({5115, 8000})
+_RESERVED_PORTS = RESERVED_PORTS
 MAX_REVERSE_PROXY_BODY_BYTES = 50 * 1024 * 1024  # 50 MiB 请求体上限，防止大 POST OOM
 
 _STATE_LOCK = threading.RLock()

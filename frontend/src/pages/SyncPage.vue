@@ -29,6 +29,7 @@ import {
   Server,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { useToast } from '@/composables/useToast'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useOpenListConfigQuery } from '@/hooks/queries/settings'
@@ -341,7 +342,9 @@ function execStatusClass(status: string): string {
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl space-y-6">
+      <div class="mx-auto max-w-7xl">
+      <PageFrame>
+      <div class="space-y-6">
         <!-- Stat tiles -->
         <div class="grid grid-cols-3 gap-3.5">
           <div class="glass-tile">
@@ -555,6 +558,8 @@ function execStatusClass(status: string): string {
         </table>
       </div>
     </div>
+      </div>
+      </PageFrame>
       </div>
     </div>
 

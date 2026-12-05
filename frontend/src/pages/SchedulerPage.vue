@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 import { AlertTriangle, CalendarClock, Clock, RefreshCw, ShieldCheck } from 'lucide-vue-next'
 import { fetchSchedulerCalendar, type SchedulerCalendarResult } from '@/api/v218Ops'
 import { Button } from '@/components/ui/button'
+import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { useToast } from '@/composables/useToast'
 import { formatTime } from '@/lib/monitorOrganize'
@@ -59,7 +60,9 @@ onMounted(() => void loadCalendar())
     </PageHeader>
 
     <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl space-y-6">
+      <div class="mx-auto max-w-7xl">
+        <PageFrame>
+          <div class="space-y-6">
         <!-- 汇总指标 -->
         <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div class="glass-tile">
@@ -180,6 +183,8 @@ onMounted(() => void loadCalendar())
             </table>
           </div>
         </div>
+          </div>
+        </PageFrame>
       </div>
     </div>
   </div>

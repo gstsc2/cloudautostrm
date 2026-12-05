@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.core.net_safety import is_masked_secret_placeholder, mask_secrets, validate_outbound_url
 from app.db.session import SessionLocal
-from app.models.system_config import SystemConfig
+from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services import operation_logs, telegram_capture
 from app.services.im_agent_bridge import (
     decide_im_agent_approval,
@@ -229,17 +229,8 @@ def _parse_qywx_am(db: Session) -> dict[str, str]:
 
 
 def load_wecom_agent_config(db: Session) -> dict[str, Any]:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
-    ).scalars().first()
-    raw: dict[str, Any] = {}
-    if row and row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict):
-                raw = parsed
-        except Exception as exc:
-            logger.debug("parse wecom_agent_config failed: %s", exc)
+    parsed = read_config_raw(db, WECOM_AGENT_CONFIG_KEY)
+    raw: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
 
     qywx = _parse_qywx_am(db)
 
@@ -302,17 +293,8 @@ def mask_wecom_agent_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
-    ).scalars().first()
-    stored: dict[str, Any] = {}
-    if row and row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict):
-                stored = parsed
-        except Exception as exc:
-            logger.debug("parse existing wecom_agent_config failed: %s", exc)
+    parsed = read_config_raw(db, WECOM_AGENT_CONFIG_KEY)
+    stored: dict[str, Any] = dict(parsed) if isinstance(parsed, dict) else {}
 
     if "enabled" in payload and payload["enabled"] is not None:
         stored["enabled"] = bool(payload["enabled"])
@@ -351,12 +333,7 @@ def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, A
                     raise ValueError("EncodingAESKey 必须为 43 位字符")
                 stored[enc_k] = encrypt_secret(val)
 
-    data_json = json.dumps(stored, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=WECOM_AGENT_CONFIG_KEY, config_json=data_json))
-    else:
-        row.config_json = data_json
-    db.flush()
+    write_config_raw(db, WECOM_AGENT_CONFIG_KEY, stored, commit=False)
     merged = load_wecom_agent_config(db)
 
     # 统一企微应用配置：按需同步凭据到通知设置 QYWX_AM / QYWX_ORIGIN 及 wecom_app 推送开关，消除两处重复填写
@@ -801,36 +778,19 @@ def _require_wecom_menu_creds(cfg: dict[str, Any]) -> tuple[str, str, str, str]:
 
 
 def _load_wecom_menu_snapshot(db: Session) -> tuple[list[dict[str, Any]] | None, str | None]:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
-    ).scalars().first()
-    if not row or not row.config_json:
+    parsed = read_config_raw(db, WECOM_AGENT_CONFIG_KEY)
+    if not isinstance(parsed, dict):
         return None, None
-    try:
-        parsed = json.loads(row.config_json)
-        if not isinstance(parsed, dict):
-            return None, None
-        buttons = parsed.get("last_synced_menu_buttons")
-        synced_at = str(parsed.get("last_synced_menu_at") or "").strip() or None
-        if isinstance(buttons, list) and buttons:
-            return buttons, synced_at
-    except Exception as exc:
-        logger.debug("parse wecom menu snapshot failed: %s", exc)
+    buttons = parsed.get("last_synced_menu_buttons")
+    synced_at = str(parsed.get("last_synced_menu_at") or "").strip() or None
+    if isinstance(buttons, list) and buttons:
+        return buttons, synced_at
     return None, None
 
 
 def _save_wecom_menu_snapshot(db: Session, buttons: list[dict[str, Any]] | None) -> str | None:
-    row = db.execute(
-        select(SystemConfig).where(SystemConfig.config_key == WECOM_AGENT_CONFIG_KEY)
-    ).scalars().first()
-    stored: dict[str, Any] = {}
-    if row and row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict):
-                stored = parsed
-        except Exception as exc:
-            logger.debug("parse existing wecom_agent_config for menu snapshot failed: %s", exc)
+    parsed = read_config_raw(db, WECOM_AGENT_CONFIG_KEY)
+    stored: dict[str, Any] = dict(parsed) if isinstance(parsed, dict) else {}
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z") if buttons else None
     if buttons:
         stored["last_synced_menu_buttons"] = buttons
@@ -838,12 +798,7 @@ def _save_wecom_menu_snapshot(db: Session, buttons: list[dict[str, Any]] | None)
     else:
         stored.pop("last_synced_menu_buttons", None)
         stored.pop("last_synced_menu_at", None)
-    data_json = json.dumps(stored, ensure_ascii=False)
-    if row is None:
-        db.add(SystemConfig(config_key=WECOM_AGENT_CONFIG_KEY, config_json=data_json))
-    else:
-        row.config_json = data_json
-    db.commit()
+    write_config_raw(db, WECOM_AGENT_CONFIG_KEY, stored, commit=True)
     return now_iso
 
 

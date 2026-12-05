@@ -176,7 +176,7 @@ def validate_offline_url(db: Session, raw_url: str, *, account_name: str | None 
     return clean
 
 
-def _resolve_offline_account(db: Session, account_name: str | None) -> DriveAccount:
+def resolve_offline_account(db: Session, account_name: str | None) -> DriveAccount:
     clean_name = str(account_name or "").strip()
     accounts = list_drive_accounts(db)
     if clean_name:
@@ -199,7 +199,7 @@ def _resolve_offline_account(db: Session, account_name: str | None) -> DriveAcco
     raise bad_request("OFFLINE_ACCOUNT_REQUIRED", "当前没有已启用且支持磁力离线下载的网盘账号（如 115 网盘）")
 
 
-def _build_offline_adapter(account: DriveAccount) -> Any:
+def build_offline_adapter(account: DriveAccount) -> Any:
     cfg = resolve_drive_account_config(account)
     cookie = AdapterRegistry.serialize_config(account.drive_type, cfg)
     adapter = AdapterFactory.create_adapter(
@@ -214,9 +214,15 @@ def _build_offline_adapter(account: DriveAccount) -> Any:
     return adapter
 
 
-def _extract_info_hash(magnet_url: str) -> str:
+def extract_info_hash(magnet_url: str) -> str:
     m = _BTIH_RE.search(str(magnet_url or ""))
     return m.group(1).lower() if m else ""
+
+
+# 兼容旧私有符号别名
+_resolve_offline_account = resolve_offline_account
+_build_offline_adapter = build_offline_adapter
+_extract_info_hash = extract_info_hash
 
 
 def _trigger_linked_organize_for_offline(db: Session, task: Task, account_name: str) -> dict[str, Any]:

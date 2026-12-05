@@ -23,6 +23,7 @@ import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import IdentifyWordsSection from '@/components/business/settings/system/IdentifyWordsSection.vue'
 import MagicRegexSection from '@/components/business/settings/system/MagicRegexSection.vue'
+import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import {
   fetchEpisodeMode,
   fetchNamingCenterAdvanced,
@@ -40,6 +41,12 @@ const router = useRouter()
 const { toast } = useToast()
 
 type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy'
+
+const CENTER_TABS: SettingsSubRailItem[] = [
+  { key: 'identify_words', label: '1. 片名纠正 & 试认', description: '自定义识别词表与实时试认', icon: Sparkles },
+  { key: 'naming_style', label: '2. 输出命名风格', description: '电影 / 剧集与多版本命名模板', icon: Wand2 },
+  { key: 'specials_policy', label: '3. 分版与特别篇', description: '综艺槽位、S00 与高级正则', icon: SlidersHorizontal },
+]
 
 function resolveInitialTab(): CenterTab {
   const s = String(route.query.sub || '')
@@ -452,67 +459,43 @@ onMounted(() => void loadPolicies())
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="space-y-5">
     <div>
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">识别与命名中心</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
         全站统一配置片名纠正词表、电影/剧集输出命名模板，以及综艺槽位与特别篇（Season 00）归类策略；追剧转存、监控整理与手动整理共用本套规则。
       </p>
     </div>
-    <!-- 统一 3 步顶栏 -->
-    <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.7)] px-4 py-2.5 text-xs">
-      <div class="inline-flex flex-wrap items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-1">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="activeTab === 'identify_words' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="switchTab('identify_words')"
-        >
-          <Sparkles class="h-3.5 w-3.5" />
-          <span>1. 片名纠正 & 试认</span>
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="activeTab === 'naming_style' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="switchTab('naming_style')"
-        >
-          <Wand2 class="h-3.5 w-3.5" />
-          <span>2. 输出命名风格</span>
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-          :class="activeTab === 'specials_policy' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="switchTab('specials_policy')"
-        >
-          <SlidersHorizontal class="h-3.5 w-3.5" />
-          <span>3. 分版与特别篇</span>
-        </button>
-      </div>
 
-      <div class="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-          @click="router.replace({ path: '/settings', query: { section: 'tmdb' } })"
-        >
-          <Clapperboard class="h-3.5 w-3.5" />
-          <span>TMDB 密钥</span>
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-          @click="router.push('/tasks/monitor-organize?tab=rules')"
-        >
-          <FolderTree class="h-3.5 w-3.5" />
-          <span>二级分类规则</span>
-        </button>
-      </div>
-    </div>
+    <SettingsSubRail
+      :items="CENTER_TABS"
+      :model-value="activeTab"
+      aria-label="识别与命名中心子设置"
+      @update:model-value="switchTab($event as CenterTab)"
+    >
+      <template #rail-footer>
+        <div class="flex items-center gap-3 lg:flex-col lg:items-start lg:gap-1.5 text-xs">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
+            @click="router.replace({ path: '/settings', query: { section: 'tmdb' } })"
+          >
+            <Clapperboard class="h-3.5 w-3.5" />
+            <span>TMDB 密钥</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
+            @click="router.push('/tasks/monitor-organize?tab=rules')"
+          >
+            <FolderTree class="h-3.5 w-3.5" />
+            <span>二级分类规则</span>
+          </button>
+        </div>
+      </template>
 
-    <!-- Step 1: 片名纠正 + 试认沙盒 -->
-    <IdentifyWordsSection v-if="activeTab === 'identify_words'" />
+      <!-- Step 1: 片名纠正 + 试认沙盒 -->
+      <IdentifyWordsSection v-if="activeTab === 'identify_words'" />
 
     <!-- Step 2: 输出命名风格（3 张人话卡片 + 3 条实时中文预览） -->
     <div v-else-if="activeTab === 'naming_style'" class="space-y-4">
@@ -890,5 +873,6 @@ onMounted(() => void loadPolicies())
         </div>
       </div>
     </div>
+    </SettingsSubRail>
   </div>
 </template>

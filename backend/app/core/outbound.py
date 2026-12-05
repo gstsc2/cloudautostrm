@@ -12,11 +12,9 @@ from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
 import requests
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_masked_secret_placeholder, mask_secret_value, validate_outbound_url
-from app.models.system_config import SystemConfig
 
 logger = logging.getLogger(__name__)
 
@@ -100,15 +98,10 @@ def load_outbound_proxy_config(db: Session | None = None) -> dict[str, Any]:
                 return dict(_cached_config)
         return dict(DEFAULT_OUTBOUND_PROXY_CONFIG)
 
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == OUTBOUND_PROXY_CONFIG_KEY)).scalars().first()
-    raw: dict[str, Any] | None = None
-    if row and row.config_json:
-        try:
-            parsed = json.loads(row.config_json)
-            if isinstance(parsed, dict):
-                raw = parsed
-        except Exception:
-            logger.warning("解析 outbound_proxy 配置失败", exc_info=True)
+    from app.services.system_config_store import read_config_raw
+
+    parsed = read_config_raw(db, OUTBOUND_PROXY_CONFIG_KEY)
+    raw: dict[str, Any] | None = parsed if isinstance(parsed, dict) else None
     cfg = _normalize_config(raw)
     with _cache_lock:
         _cached_config = dict(cfg)
@@ -165,14 +158,9 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
     if merged["url"]:
         merged["url"] = _normalize_proxy_url(merged["url"])
 
-    row = db.execute(select(SystemConfig).where(SystemConfig.config_key == OUTBOUND_PROXY_CONFIG_KEY)).scalars().first()
-    serialized = json.dumps(merged, ensure_ascii=False)
-    if row is None:
-        row = SystemConfig(config_key=OUTBOUND_PROXY_CONFIG_KEY, config_json=serialized)
-        db.add(row)
-    else:
-        row.config_json = serialized
-    db.flush()
+    from app.services.system_config_store import write_config_raw
+
+    write_config_raw(db, OUTBOUND_PROXY_CONFIG_KEY, merged)
 
     with _cache_lock:
         _cached_config = dict(merged)

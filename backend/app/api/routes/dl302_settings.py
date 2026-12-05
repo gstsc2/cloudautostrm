@@ -790,9 +790,9 @@ def post_dl302_cas_rapid_dry_run(
 ) -> DL302CASRapidDryRunOut:
     """v2.36.2: 单文件只读秒传试算（绝不建任务、绝不写 .cas、绝不在目标网盘创建任何文件）。"""
     from app.services import native_cas
-    from app.services.dl302_cas import _resolve_account
+    from app.services.dl302_cas import resolve_account
 
-    account = _resolve_account(int(account_id), db)
+    account = resolve_account(int(account_id), db)
     result = native_cas.dry_run_native_cas_rapid_probe(
         db,
         account=account,
