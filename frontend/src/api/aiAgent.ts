@@ -30,6 +30,9 @@ export interface AgentSettings {
   max_tool_steps: number
   auto_execute_medium: boolean
   system_prompt_extra: string
+  mascot_skin?: string
+  mascot_size?: number | null
+  mascot_mobile_size?: number | null
   presets: AgentProviderPreset[]
   updated_at: string | null
   updated_by: string | null
@@ -49,6 +52,9 @@ export interface AgentSettingsUpdatePayload {
   max_tool_steps?: number
   auto_execute_medium?: boolean
   system_prompt_extra?: string
+  mascot_skin?: string
+  mascot_size?: number
+  mascot_mobile_size?: number
 }
 
 export interface AgentTestResult {

@@ -170,7 +170,7 @@ const {
             class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
           />
           <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-            若 Emby 挂载的 STRM 路径与本容器（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>）一致可留空；不同则按前缀映射，避免找不到 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code>。
+            大多数情况可留空（Emby 返回已展开的 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 链接，或路径包含 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/</code> 时均会自动识别）；仅当外网播放未命中 302 劫持且 Emby 挂载目录名不含 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/</code> 时再按前缀映射。
           </p>
         </div>
       </div>

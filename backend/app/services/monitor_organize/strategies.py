@@ -67,7 +67,7 @@ _STRATEGY_META: dict[str, tuple[str, str]] = {
 }
 
 
-_CLOUD115_OFFLINE_DIR_ROOTS: tuple[str, ...] = ("/云下载", "/离线下载", "/lixian")
+_CLOUD115_OFFLINE_DIR_ROOTS: tuple[str, ...] = ("/云下载", "/离线下载", "/离线磁力", "/lixian")
 
 
 def _is_115_offline_dir(dir_path: str | None) -> bool:

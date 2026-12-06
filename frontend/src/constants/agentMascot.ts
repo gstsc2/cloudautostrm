@@ -153,8 +153,13 @@ export const MASCOT_SIZE_MIN = 72
 export const MASCOT_SIZE_MAX = 156
 export const MASCOT_SIZE_STEP = 4
 
+export const DEFAULT_MASCOT_MOBILE_SIZE = 64
+export const MASCOT_MOBILE_SIZE_MIN = 44
+export const MASCOT_MOBILE_SIZE_MAX = 120
+
 export const MASCOT_SKIN_STORAGE_KEY = 'cloudautostrm_agent_mascot_skin_v1'
 export const MASCOT_SIZE_STORAGE_KEY = 'cloudautostrm_agent_mascot_size_v1'
+export const MASCOT_MOBILE_SIZE_STORAGE_KEY = 'cloudautostrm_agent_mascot_mobile_size_v1'
 
 export function resolveMascotSkin(skinId: string | null | undefined): MascotSkinItem {
   return MASCOT_SKINS.find((item) => item.id === skinId) ?? MASCOT_SKINS[0]
@@ -163,4 +168,9 @@ export function resolveMascotSkin(skinId: string | null | undefined): MascotSkin
 export function clampMascotSize(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_MASCOT_SIZE
   return Math.min(MASCOT_SIZE_MAX, Math.max(MASCOT_SIZE_MIN, Math.round(val)))
+}
+
+export function clampMascotMobileSize(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_MASCOT_MOBILE_SIZE
+  return Math.min(MASCOT_MOBILE_SIZE_MAX, Math.max(MASCOT_MOBILE_SIZE_MIN, Math.round(val)))
 }

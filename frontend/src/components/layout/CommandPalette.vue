@@ -64,8 +64,8 @@ const COMMANDS: CommandEntry[] = [
   // 整理中心
   { id: 'org-records', group: '整理中心', label: '整理记录（云盘 + 本地总账）', desc: '查看所有追剧转存与监控整理历史，一键重新整理、AI 辅助或三档防复活清理', to: '/organize/records', keywords: ['整理记录', '历史', '重新整理', '彻底删除', '防复活', 'records'], icon: ListChecks, permission: TASK_READ },
   { id: 'org-files', group: '整理中心', label: '文件管理（8 大网盘 + 本地目录）', desc: '统一浏览网盘与本地媒体目录，零风控两层搜索、手动整理、批量重整与综艺重编', to: '/organize/files', keywords: ['文件管理', '网盘浏览', '搜索', '本地目录', 'files'], icon: FolderTree, permission: TASK_READ },
-  { id: 'org-repair', group: '整理中心', label: '文件管理 · 批量重整 / 库内重整', desc: '指定文件夹三开关自由组合重整、自定义移动与定向重刮削', to: '/organize/files?tab=repair', keywords: ['重整', '库内重整', '重命名', '移动', '指定文件夹', '重刮削', 'repair'], icon: FolderSync, permission: TASK_READ },
-  { id: 'org-variety', group: '整理中心', label: '文件管理 · 存量综艺一键重编号', desc: 'Emby 槽位重编与加更版归入 Season 00 / 排除', to: '/organize/files?tab=repair&sub=variety', keywords: ['综艺重编', '重编号', '槽位', '加更版', 'season 00', 'renumber'], icon: Sparkles, permission: TASK_READ },
+  { id: 'org-repair', group: '整理中心', label: '文件管理 · 存量目录手动整理', desc: '进入文件管理选中目录点「整理」，按需执行重命名、移动或定向刮削', to: '/organize/files', keywords: ['重整', '库内重整', '手动整理', '重命名', '移动', '指定文件夹', '重刮削', 'repair'], icon: FolderSync, permission: TASK_READ },
+  { id: 'org-variety', group: '整理中心', label: '文件管理 · 存量综艺编集重命名', desc: '进入文件管理选中综艺目录点「整理」，支持按发布时间顺延或 Emby 槽位重编', to: '/organize/files', keywords: ['综艺重编', '重编号', '槽位', '加更版', 'season 00', 'renumber'], icon: Sparkles, permission: TASK_READ },
   { id: 'org-redundant', group: '整理中心', label: '文件管理 · 整理冗余区', desc: '查看和清理重复/洗版移入的冗余文件', to: '/organize/files?tab=redundant', keywords: ['冗余', '重复', '洗版', 'redundant'], icon: Archive, permission: TASK_READ },
   { id: 'org-directories', group: '整理中心', label: '监控与整理目录', desc: '管理存储网盘浏览与自动监控整理目录卡、源目录与入库目标库', to: '/organize/directories', keywords: ['监控', '目录监控', '整理目录', '整理任务', '监控目录'], icon: Radar, permission: TASK_READ },
 

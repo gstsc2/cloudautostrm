@@ -12,7 +12,7 @@ type EngineTab = 'tmdb' | 'ai' | 'search'
 const ENGINE_TABS: SettingsSubRailItem[] = [
   { key: 'tmdb', label: 'TMDB 元数据', description: 'API Key、语言与刮削参数', icon: Clapperboard },
   { key: 'ai', label: 'AI 识别与大模型', description: '兜底识别、看图识片与模型', icon: Bot },
-  { key: 'search', label: '资源搜索与 HDHive', description: '聚影、RE0 与 HDHive 搜索源', icon: Search },
+  { key: 'search', label: '资源搜索与 HDHive', description: '聚影、RE0、盘搜、TG 与 HDHive', icon: Search },
 ]
 
 const route = useRoute()
@@ -52,16 +52,16 @@ function selectSub(tab: EngineTab) {
 <template>
   <div class="space-y-5">
     <div>
-      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">搜索与 AI 引擎</h2>
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">TMDB、搜源与 AI</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-        统一管理 TMDB 元数据刮削、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / HDHive）
+        统一管理 TMDB 元数据与重命名模板、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / 盘搜 / TG / HDHive）
       </p>
     </div>
 
     <SettingsSubRail
       :items="ENGINE_TABS"
       :model-value="activeSub"
-      aria-label="搜索与 AI 引擎子设置"
+      aria-label="TMDB、搜源与 AI 子设置"
       @update:model-value="selectSub($event as EngineTab)"
     >
       <TmdbSection v-if="activeSub === 'tmdb'" />

@@ -230,7 +230,7 @@ onMounted(() => {
             <Badge variant="outline" class="text-[11px]">支持磁力与 HTTP(S)/ed2k/FTP 直链 · 每 5 分钟自动轮询</Badge>
           </div>
           <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-            提交至 115 云端离线后每 5 分钟自动查询进度；若保存目录已配置监控整理任务，下载完成将自动唤醒识别入库并清理广告小文件。
+            提交至 115 云端离线后每 5 分钟自动查询进度；下载完成将先按规则清理广告小文件（若开启），若保存目录已配置监控整理任务，则自动唤醒即时扫描、识别改名入库并联动 STRM 刷库。
           </p>
         </div>
         <Button size="sm" variant="outline" :disabled="polling || loading" @click="handlePollAll">
@@ -332,9 +332,16 @@ onMounted(() => {
 
     <div
       v-else-if="!items.length"
-      class="rounded-2xl border border-dashed border-[hsl(var(--border))] py-12 text-center text-xs text-[hsl(var(--muted-foreground))]"
+      class="rounded-2xl border border-dashed border-[hsl(var(--border))] px-4 py-12 text-center text-xs leading-relaxed text-[hsl(var(--muted-foreground))]"
     >
-      暂无离线下载任务；在上方粘贴 <code class="font-mono">magnet:?</code> 或 115 支持的 <code class="font-mono">http(s)://</code> / <code class="font-mono">ed2k://</code> / <code class="font-mono">ftp://</code> 链接即可提交，下载完成后将自动唤醒同目录离线监控源整理入库。
+      暂无离线下载任务；在上方粘贴 <code class="font-mono">magnet:?</code> 或 115 支持的 <code class="font-mono">http(s)://</code> / <code class="font-mono">ed2k://</code> / <code class="font-mono">ftp://</code> 链接即可提交。若需下载完成后自动整理入库，请先在
+      <RouterLink
+        to="/organize/directories"
+        class="mx-0.5 font-medium text-[hsl(var(--foreground))] underline decoration-[hsl(var(--border))] underline-offset-4 transition hover:text-[hsl(var(--primary))]"
+      >
+        「整理 → 监控与整理目录」
+      </RouterLink>
+      为同账号对应保存目录配置监控整理任务（支持普通网盘源或离线目录源，下载完成后自动唤醒即时扫描，不依赖 115 生活事件）。
     </div>
 
     <div v-else class="grid grid-cols-1 gap-3 lg:grid-cols-2">

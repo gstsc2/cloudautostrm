@@ -19,6 +19,9 @@ class AgentSettingsUpdateIn(BaseModel):
     max_tool_steps: int | None = Field(default=None, ge=1, le=15)
     auto_execute_medium: bool | None = None
     system_prompt_extra: str | None = Field(default=None, max_length=2000)
+    mascot_skin: str | None = Field(default=None, max_length=32)
+    mascot_size: int | None = Field(default=None, ge=48, le=160)
+    mascot_mobile_size: int | None = Field(default=None, ge=40, le=120)
 
 
 class AgentSettingsTestIn(BaseModel):

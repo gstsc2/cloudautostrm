@@ -39,8 +39,8 @@ function openInLibraryRepair(targetPath: string) {
   const clean = (targetPath || '/').trim() || '/'
   emit('close')
   void router.push({
-    path: '/tasks/monitor-organize',
-    query: { tab: 'repair', account_id: String(props.accountId), path: clean },
+    path: '/organize/files',
+    query: { account_id: String(props.accountId), path: clean },
   })
 }
 
@@ -449,10 +449,10 @@ watch(forcePermanent, () => {
                 v-if="accountId"
                 type="button"
                 class="inline-flex items-center gap-1 font-medium text-emerald-600 hover:underline dark:text-emerald-400 cursor-pointer"
-                title="携带当前账号与目录路径，直达「监控整理 → 库内重整」执行重命名 / 移动 / 重刮削"
+                title="携带当前账号与目录路径，直达「整理 → 文件管理」执行手动整理 / 移动 / 刮削"
                 @click="openInLibraryRepair(currentPath)"
               >
-                <FolderSync class="h-3.5 w-3.5" /> 重整此目录
+                <FolderSync class="h-3.5 w-3.5" /> 在文件管理中整理
               </button>
               <button
                 type="button"
@@ -584,8 +584,8 @@ watch(forcePermanent, () => {
                   size="sm"
                   variant="ghost"
                   class="h-7 px-2 text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
-                  title="在「监控整理 → 库内重整」中打开此目录（支持重命名 / 移动 / 重刮削）"
-                  :aria-label="`库内重整 ${item.name}`"
+                  title="在「整理 → 文件管理」中打开此目录（支持手动整理 / 移动 / 刮削）"
+                  :aria-label="`在文件管理中打开 ${item.name}`"
                   @click.stop="openInLibraryRepair(item.path || `${currentPath.replace(/\/+$/, '')}/${item.name}`)"
                 >
                   <FolderSync class="h-3.5 w-3.5" />

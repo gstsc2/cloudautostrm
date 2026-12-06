@@ -302,7 +302,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   const DRAMA_VARIETY_MODE_DESC: Record<string, { title: string; example: string; desc: string }> = {
     '': {
       title: '跟随全局策略（与监控整理实时同步）',
-      example: '在「监控整理 → 综艺命名策略」修改一次，追剧任务与监控整理同时生效。',
+      example: '在「系统设置 → 识别与命名 → 3. 分版与特别篇」修改一次，追剧任务与监控整理同时生效。',
       desc: '留空自动读取全局综艺集号与加更策略；普通电视剧完全不受影响。',
     },
     slot: {

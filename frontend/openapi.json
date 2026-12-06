@@ -26516,6 +26516,44 @@
               }
             ],
             "title": "System Prompt Extra"
+          },
+          "mascot_skin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mascot Skin"
+          },
+          "mascot_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 160.0,
+                "minimum": 48.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mascot Size"
+          },
+          "mascot_mobile_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 120.0,
+                "minimum": 40.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mascot Mobile Size"
           }
         },
         "type": "object",

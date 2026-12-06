@@ -170,7 +170,7 @@ const TABS: SettingsTab[] = [
   },
   {
     key: 'engines',
-    label: '搜索与 AI 引擎',
+    label: 'TMDB、搜源与 AI',
     icon: markRaw(Sparkles),
     component: markRaw(SearchAndAiEnginesSection),
   },
@@ -268,7 +268,7 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
     id: 'engine_tmdb',
     label: 'TMDB API Key 与元数据设置',
-    tabLabel: '搜索与 AI 引擎',
+    tabLabel: 'TMDB、搜源与 AI',
     section: 'engines',
     sub: 'tmdb',
     keywords: ['tmdb', 'api', 'key', '语言', '刮削'],
@@ -276,7 +276,7 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
     id: 'engine_ai',
     label: 'AI 识别大模型与看图识片',
-    tabLabel: '搜索与 AI 引擎',
+    tabLabel: 'TMDB、搜源与 AI',
     section: 'engines',
     sub: 'ai',
     keywords: ['ai', 'llm', 'deepseek', 'openai', 'gemini', '模型', '兜底', '看图'],
@@ -284,7 +284,7 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
   {
     id: 'engine_search',
     label: '资源搜索源与 HDHive 签到',
-    tabLabel: '搜索与 AI 引擎',
+    tabLabel: 'TMDB、搜源与 AI',
     section: 'engines',
     sub: 'search',
     keywords: ['搜索', '聚影', 're0', 'hdhive', '盘搜', '签到', 'search'],
@@ -445,7 +445,7 @@ const matchedShortcuts = computed(() => {
   <div class="flex h-full flex-col">
     <PageHeader
       title="系统设置"
-      subtitle="集中管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知交互、AI 引擎、插件扩展与网络外观"
+      subtitle="集中管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知交互、TMDB/搜源与 AI、插件扩展与网络外观"
       :icon="Settings"
     />
 

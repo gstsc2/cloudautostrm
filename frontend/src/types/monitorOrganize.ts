@@ -93,7 +93,7 @@ export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
 export function isCloud115OfflineDir(dirPath?: string | null): boolean {
   const norm = '/' + String(dirPath || '').trim().replace(/^\/+|\/+$/g, '')
   const low = norm.toLowerCase()
-  return ['/云下载', '/离线下载', '/lixian'].some((root) => low === root || low.startsWith(`${root}/`))
+  return ['/云下载', '/离线下载', '/离线磁力', '/lixian'].some((root) => low === root || low.startsWith(`${root}/`))
 }
 
 export function getMonitorModeMeta(mode?: string | null): MonitorModeOptionMeta {

@@ -8642,6 +8642,12 @@ export interface components {
             clear_api_key: boolean;
             /** Enabled */
             enabled?: boolean | null;
+            /** Mascot Mobile Size */
+            mascot_mobile_size?: number | null;
+            /** Mascot Size */
+            mascot_size?: number | null;
+            /** Mascot Skin */
+            mascot_skin?: string | null;
             /** Max Tool Steps */
             max_tool_steps?: number | null;
             /** Model */

@@ -2,16 +2,21 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { Check, Palette, RotateCcw, Sparkles, X } from 'lucide-vue-next'
-import { fetchAgentSettings } from '@/api/aiAgent'
+import { fetchAgentSettings, updateAgentSettings } from '@/api/aiAgent'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import { useAuthStore } from '@/stores/auth'
-import { TASK_READ } from '@/constants/permissions'
+import { TASK_READ, TASK_WRITE } from '@/constants/permissions'
 import { hasPermission } from '@/lib/permission'
 import {
+  clampMascotMobileSize,
   clampMascotSize,
+  DEFAULT_MASCOT_MOBILE_SIZE,
   DEFAULT_MASCOT_SIZE,
   DEFAULT_MASCOT_SKIN_ID,
   MASCOT_CATEGORIES,
+  MASCOT_MOBILE_SIZE_MAX,
+  MASCOT_MOBILE_SIZE_MIN,
+  MASCOT_MOBILE_SIZE_STORAGE_KEY,
   MASCOT_SIZE_MAX,
   MASCOT_SIZE_MIN,
   MASCOT_SIZE_STEP,
@@ -26,11 +31,18 @@ const STORAGE_KEY = 'cloudautostrm_agent_mascot_pos_v1'
 const EDGE_PADDING = 12
 const DRAG_THRESHOLD_PX = 6
 
-const SIZE_PRESETS = [
+const DESKTOP_SIZE_PRESETS = [
   { label: '精致小', value: 84 },
   { label: '标准中', value: 112 },
   { label: '醒目大', value: 132 },
   { label: '超大', value: 152 },
+]
+
+const MOBILE_SIZE_PRESETS = [
+  { label: '迷你', value: 48 },
+  { label: '小巧', value: 64 },
+  { label: '标准', value: 84 },
+  { label: '醒目', value: 104 },
 ]
 
 const route = useRoute()
@@ -66,14 +78,40 @@ function loadSavedSize(): number {
   return DEFAULT_MASCOT_SIZE
 }
 
+function loadSavedMobileSize(): number {
+  try {
+    const raw = window.localStorage.getItem(MASCOT_MOBILE_SIZE_STORAGE_KEY)
+    if (raw !== null) {
+      return clampMascotMobileSize(Number(raw))
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return DEFAULT_MASCOT_MOBILE_SIZE
+}
+
 const activeSkinId = ref<string>(loadSavedSkinId())
 const mascotSize = ref<number>(loadSavedSize())
+const mascotMobileSize = ref<number>(loadSavedMobileSize())
 const selectedCategory = ref<'all' | MascotCategory>('all')
 const isMobileViewport = ref<boolean>(typeof window !== 'undefined' ? window.innerWidth < 768 : false)
 
 const activeSkin = computed(() => resolveMascotSkin(activeSkinId.value))
-const mascotHeight = computed(() => (isMobileViewport.value ? Math.min(mascotSize.value, 60) : mascotSize.value))
-const mascotWidth = computed(() => Math.max(40, Math.round(mascotHeight.value * activeSkin.value.aspectRatio)))
+const activeSizePresets = computed(() => (isMobileViewport.value ? MOBILE_SIZE_PRESETS : DESKTOP_SIZE_PRESETS))
+const activeSizeMin = computed(() => (isMobileViewport.value ? MASCOT_MOBILE_SIZE_MIN : MASCOT_SIZE_MIN))
+const activeSizeMax = computed(() => (isMobileViewport.value ? MASCOT_MOBILE_SIZE_MAX : MASCOT_SIZE_MAX))
+const activeSize = computed<number>({
+  get: () => (isMobileViewport.value ? mascotMobileSize.value : mascotSize.value),
+  set: (val: number) => {
+    if (isMobileViewport.value) {
+      mascotMobileSize.value = clampMascotMobileSize(val)
+    } else {
+      mascotSize.value = clampMascotSize(val)
+    }
+  },
+})
+const mascotHeight = computed(() => (isMobileViewport.value ? mascotMobileSize.value : mascotSize.value))
+const mascotWidth = computed(() => Math.max(36, Math.round(mascotHeight.value * activeSkin.value.aspectRatio)))
 
 const categoryCounts = computed<Record<'all' | MascotCategory, number>>(() => {
   const counts: Record<'all' | MascotCategory, number> = {
@@ -98,6 +136,10 @@ const canShowMascotControl = computed(() => {
   if (!authStore.user) return false
   return hasPermission(TASK_READ, authStore.permissions)
 })
+const canPersistMascotToServer = computed(() => {
+  if (!authStore.user) return false
+  return hasPermission(TASK_WRITE, authStore.permissions)
+})
 
 const visible = computed(() => {
   if (!canShowMascotControl.value) return false
@@ -115,6 +157,25 @@ const dragging = ref(false)
 const aiAvailability = ref<'unknown' | 'ready' | 'unconfigured'>('unknown')
 const aiModelName = ref('')
 let aiStatusFetching = false
+let applyingRemote = false
+let syncTimer: number | null = null
+
+function scheduleServerAppearanceSync() {
+  if (applyingRemote || !canPersistMascotToServer.value) return
+  if (syncTimer !== null) {
+    window.clearTimeout(syncTimer)
+  }
+  syncTimer = window.setTimeout(() => {
+    syncTimer = null
+    void updateAgentSettings({
+      mascot_skin: activeSkinId.value,
+      mascot_size: mascotSize.value,
+      mascot_mobile_size: mascotMobileSize.value,
+    }).catch(() => {
+      // 本地 localStorage 已落盘，网络波动静默忽略避免干扰操作
+    })
+  }, 350)
+}
 
 async function refreshAiAvailability() {
   if (aiStatusFetching) return
@@ -124,6 +185,66 @@ async function refreshAiAvailability() {
     const cfg = await fetchAgentSettings()
     aiAvailability.value = cfg.enabled && cfg.available ? 'ready' : 'unconfigured'
     aiModelName.value = cfg.effective_model || ''
+
+    // v2.50.1: 跨端同步看板娘形象与桌面/手机双尺寸；若服务端首次为空且本机曾自定义过，自动回填服务端一次
+    const remoteSkin = String(cfg.mascot_skin || '').trim()
+    const hasValidRemoteSkin = Boolean(remoteSkin && MASCOT_SKINS.some((item) => item.id === remoteSkin))
+    const remoteDesktopSize =
+      typeof cfg.mascot_size === 'number' && Number.isFinite(cfg.mascot_size) ? clampMascotSize(cfg.mascot_size) : null
+    const remoteMobileSize =
+      typeof cfg.mascot_mobile_size === 'number' && Number.isFinite(cfg.mascot_mobile_size)
+        ? clampMascotMobileSize(cfg.mascot_mobile_size)
+        : null
+
+    let shouldSeedServer = false
+    applyingRemote = true
+    try {
+      if (hasValidRemoteSkin) {
+        if (activeSkinId.value !== remoteSkin) {
+          activeSkinId.value = remoteSkin
+          try {
+            window.localStorage.setItem(MASCOT_SKIN_STORAGE_KEY, remoteSkin)
+          } catch {
+            // ignore
+          }
+        }
+      } else if (activeSkinId.value !== DEFAULT_MASCOT_SKIN_ID) {
+        shouldSeedServer = true
+      }
+
+      if (remoteDesktopSize !== null) {
+        if (mascotSize.value !== remoteDesktopSize) {
+          mascotSize.value = remoteDesktopSize
+          try {
+            window.localStorage.setItem(MASCOT_SIZE_STORAGE_KEY, String(remoteDesktopSize))
+          } catch {
+            // ignore
+          }
+        }
+      } else if (mascotSize.value !== DEFAULT_MASCOT_SIZE) {
+        shouldSeedServer = true
+      }
+
+      if (remoteMobileSize !== null) {
+        if (mascotMobileSize.value !== remoteMobileSize) {
+          mascotMobileSize.value = remoteMobileSize
+          try {
+            window.localStorage.setItem(MASCOT_MOBILE_SIZE_STORAGE_KEY, String(remoteMobileSize))
+          } catch {
+            // ignore
+          }
+        }
+      } else if (mascotMobileSize.value !== DEFAULT_MASCOT_MOBILE_SIZE) {
+        shouldSeedServer = true
+      }
+      handleResize()
+    } finally {
+      applyingRemote = false
+    }
+
+    if (shouldSeedServer) {
+      scheduleServerAppearanceSync()
+    }
   } catch {
     // 静默忽略网络探测异常，避免全局悬浮控件产生干扰弹窗
   } finally {
@@ -185,6 +306,7 @@ watch(activeSkinId, (id) => {
     // ignore storage write error
   }
   handleResize()
+  scheduleServerAppearanceSync()
 })
 
 watch(mascotSize, (val) => {
@@ -199,6 +321,28 @@ watch(mascotSize, (val) => {
     // ignore storage write error
   }
   handleResize()
+  scheduleServerAppearanceSync()
+})
+
+watch(mascotMobileSize, (val) => {
+  const clamped = clampMascotMobileSize(val)
+  if (clamped !== val) {
+    mascotMobileSize.value = clamped
+    return
+  }
+  try {
+    window.localStorage.setItem(MASCOT_MOBILE_SIZE_STORAGE_KEY, String(clamped))
+  } catch {
+    // ignore storage write error
+  }
+  handleResize()
+  scheduleServerAppearanceSync()
+})
+
+watch(mascotCustomizerOpen, (isOpen) => {
+  if (isOpen) {
+    void refreshAiAvailability()
+  }
 })
 
 let pointerId: number | null = null
@@ -262,10 +406,12 @@ function selectSkin(id: string) {
 function resetAppearance() {
   activeSkinId.value = DEFAULT_MASCOT_SKIN_ID
   mascotSize.value = DEFAULT_MASCOT_SIZE
+  mascotMobileSize.value = DEFAULT_MASCOT_MOBILE_SIZE
   const def = defaultPos()
   pos.x = def.x
   pos.y = def.y
   savePos()
+  scheduleServerAppearanceSync()
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -330,15 +476,27 @@ function onWindowKeydown(e: KeyboardEvent) {
   }
 }
 
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible' && canShowMascotControl.value) {
+    void refreshAiAvailability()
+  }
+}
+
 onMounted(() => {
   loadSavedPos()
   window.addEventListener('resize', handleResize)
   window.addEventListener('keydown', onWindowKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
+  if (syncTimer !== null) {
+    window.clearTimeout(syncTimer)
+    syncTimer = null
+  }
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('keydown', onWindowKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 
@@ -423,7 +581,7 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                无底座纯立绘悬浮展示 · 14 套本地素材涵盖热门动漫、动画经典、卡片人物与萌宠，右键小人可随时呼出此面板
+                无底座纯立绘悬浮展示 · 14 套本地素材，形象自动云端跨端同步（电脑/手机显示尺寸独立调节与记忆）
               </p>
             </div>
 
@@ -441,19 +599,21 @@ onBeforeUnmount(() => {
           <div class="space-y-3 border-b border-[hsl(var(--border)/0.55)] px-5 py-3.5">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-medium text-[hsl(var(--foreground))]">显示尺寸</span>
+                <span class="text-xs font-medium text-[hsl(var(--foreground))]">
+                  {{ isMobileViewport ? '手机端显示尺寸' : '桌面端显示尺寸' }}
+                </span>
                 <div class="flex items-center gap-1">
                   <button
-                    v-for="preset in SIZE_PRESETS"
+                    v-for="preset in activeSizePresets"
                     :key="preset.value"
                     type="button"
                     class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition"
                     :class="
-                      mascotSize === preset.value
+                      activeSize === preset.value
                         ? 'border-[hsl(var(--primary)/0.55)] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
                         : 'border-[hsl(var(--border)/0.7)] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
                     "
-                    @click="mascotSize = preset.value"
+                    @click="activeSize = preset.value"
                   >
                     {{ preset.label }}
                   </button>
@@ -462,16 +622,16 @@ onBeforeUnmount(() => {
 
               <div class="flex flex-1 items-center justify-end gap-2.5 sm:max-w-[280px]">
                 <input
-                  v-model.number="mascotSize"
+                  v-model.number="activeSize"
                   type="range"
-                  :min="MASCOT_SIZE_MIN"
-                  :max="MASCOT_SIZE_MAX"
+                  :min="activeSizeMin"
+                  :max="activeSizeMax"
                   :step="MASCOT_SIZE_STEP"
                   aria-label="看板娘尺寸滑块"
                   class="h-1.5 flex-1 cursor-pointer accent-[hsl(var(--primary))]"
                 />
                 <span class="w-12 text-right font-mono text-xs font-semibold tabular-nums text-[hsl(var(--primary))]">
-                  {{ mascotSize }}px
+                  {{ activeSize }}px
                 </span>
               </div>
             </div>
@@ -558,7 +718,7 @@ onBeforeUnmount(() => {
           <!-- 底部提示 -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.6)] px-5 py-3 text-xs text-[hsl(var(--muted-foreground))]">
             <span>
-              当前：<strong class="font-semibold text-[hsl(var(--foreground))]">{{ activeSkin.name }}</strong>（{{ activeSkin.styleLabel }} · {{ mascotSize }}px）
+              当前：<strong class="font-semibold text-[hsl(var(--foreground))]">{{ activeSkin.name }}</strong>（{{ activeSkin.styleLabel }} · {{ isMobileViewport ? '手机' : '桌面' }} {{ activeSize }}px）
             </span>
             <button
               type="button"

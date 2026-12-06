@@ -222,7 +222,6 @@ const activeScenarioPreset = ref<TaskScenarioPresetId | ''>('')
 function applyScenarioPreset(presetId: TaskScenarioPresetId) {
   activeScenarioPreset.value = presetId
   if (presetId === 'drama_ingest') {
-    taskDialog.sourceMode = 'inline'
     taskDialog.sourceForm.source_type = 'account'
     taskDialog.sourceForm.recursive = true
     taskDialog.sourceForm.poll_seconds = 600
@@ -250,7 +249,6 @@ function applyScenarioPreset(presetId: TaskScenarioPresetId) {
     return
   }
   if (presetId === 'offline_archive') {
-    taskDialog.sourceMode = 'inline'
     selectInlineSourceType('offline')
     taskDialog.sourceForm.recursive = true
     if (!taskDialog.sourceForm.account_name && offlineCapableDriveAccounts.value[0]?.name) {
@@ -383,7 +381,6 @@ const taskDialogError = ref<{ message: string; fixLabel?: string; fixPath?: stri
 
 function serializeTaskDialog(): string {
   return JSON.stringify({
-    sourceMode: taskDialog.sourceMode,
     sourceForm: taskDialog.sourceForm,
     form: taskDialog.form,
   })
@@ -540,8 +537,6 @@ const taskDialog = reactive({
   submitting: false,
   isEdit: false,
   id: 0,
-  /** inline: 一体化直接配置/同步编辑监控源目录；existing: 复用已有监控源 */
-  sourceMode: 'inline' as 'inline' | 'existing',
   sourceForm: {
     source_type: 'account' as MonitorSourceType,
     account_name: '',
@@ -781,7 +776,6 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.isEdit = Boolean(row)
   taskDialog.id = row?.id || 0
   const boundSource = row ? sourceById(row.source_id) : undefined
-  taskDialog.sourceMode = 'inline'
   taskDialog.sourceForm.source_type =
     boundSource?.source_type === 'local'
       ? 'local'
@@ -801,7 +795,7 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.sourceForm.exclude_keywords = boundSource?.exclude_keywords || ''
 
   taskDialog.form.name = row?.name || ''
-  taskDialog.form.source_id = row?.source_id ?? (sources.value[0]?.id ?? null)
+  taskDialog.form.source_id = row?.source_id ?? null
   taskDialog.form.target_root = row?.target_root || accDefaults.libraryRoot || ''
   taskDialog.form.mode = row?.mode === 'apply' ? 'apply' : 'dry_run'
   taskDialog.form.conflict_policy = (row?.conflict_policy as 'skip' | 'replace' | 'coexist' | 'redundant') || 'skip'
@@ -854,54 +848,47 @@ async function submitTask() {
   let resolvedSourceId = form.source_id ? Number(form.source_id) : 0
   let createdInlineSourceId = 0
 
-  if (taskDialog.sourceMode === 'inline') {
-    if (!isLocalSourceForm.value && !sform.account_name.trim()) {
-      toast.error('请选择或填写监控来源的网盘账号')
-      return
-    }
-    if (!sform.dir_path.trim()) {
-      toast.error(isLocalSourceForm.value ? '请填写本地监控绝对路径' : '请填写要监控的源目录')
-      return
-    }
-    if (isLocalSourceForm.value && !sform.dir_path.trim().startsWith('/')) {
-      toast.error('本地监控目录必须是容器内绝对路径（以 / 开头）')
-      return
-    }
-  } else if (!resolvedSourceId) {
-    toast.error('请选择一个已有监控源，或切到「直接配置监控目录」')
+  if (!isLocalSourceForm.value && !sform.account_name.trim()) {
+    toast.error('请选择或填写监控来源的网盘账号')
+    return
+  }
+  if (!sform.dir_path.trim()) {
+    toast.error(isLocalSourceForm.value ? '请填写本地监控绝对路径' : '请填写要监控的源目录')
+    return
+  }
+  if (isLocalSourceForm.value && !sform.dir_path.trim().startsWith('/')) {
+    toast.error('本地监控目录必须是容器内绝对路径（以 / 开头）')
     return
   }
 
   taskDialog.submitting = true
   taskDialogError.value = null
   try {
-    if (taskDialog.sourceMode === 'inline') {
-      const sourcePayload: MonitorSourcePayload = {
-        name: (taskDialog.isEdit && resolvedSourceId && sourceById(resolvedSourceId)?.name)
-          ? String(sourceById(resolvedSourceId)?.name)
-          : `${form.name.trim()}（监控源）`,
-        source_type: sform.source_type,
-        dir_path: sform.dir_path.trim(),
-        recursive: Boolean(sform.recursive),
-        poll_seconds: Number(sform.poll_seconds) || 0,
-        monitor_mode: (sform.monitor_mode || 'auto') as MonitorMode,
-        settle_scans: Math.max(0, Number(sform.settle_scans) || 0),
-        video_exts: (taskDialog.isEdit && resolvedSourceId)
-          ? (sourceById(resolvedSourceId)?.video_exts ?? null)
-          : null,
-        exclude_keywords: sform.exclude_keywords.trim() || null,
-        enabled: Boolean(form.enabled),
-      }
-      if (!isLocalSourceForm.value) {
-        sourcePayload.account_name = sform.account_name.trim()
-      }
-      if (taskDialog.isEdit && resolvedSourceId > 0) {
-        await updateMonitorSource(resolvedSourceId, sourcePayload)
-      } else {
-        const createdSource = await createMonitorSource(sourcePayload)
-        resolvedSourceId = createdSource.id
-        createdInlineSourceId = createdSource.id
-      }
+    const sourcePayload: MonitorSourcePayload = {
+      name: (taskDialog.isEdit && resolvedSourceId && sourceById(resolvedSourceId)?.name)
+        ? String(sourceById(resolvedSourceId)?.name)
+        : `${form.name.trim()}（监控源）`,
+      source_type: sform.source_type,
+      dir_path: sform.dir_path.trim(),
+      recursive: Boolean(sform.recursive),
+      poll_seconds: Number(sform.poll_seconds) || 0,
+      monitor_mode: (sform.monitor_mode || 'auto') as MonitorMode,
+      settle_scans: Math.max(0, Number(sform.settle_scans) || 0),
+      video_exts: (taskDialog.isEdit && resolvedSourceId)
+        ? (sourceById(resolvedSourceId)?.video_exts ?? null)
+        : null,
+      exclude_keywords: sform.exclude_keywords.trim() || null,
+      enabled: Boolean(form.enabled),
+    }
+    if (!isLocalSourceForm.value) {
+      sourcePayload.account_name = sform.account_name.trim()
+    }
+    if (taskDialog.isEdit && resolvedSourceId > 0) {
+      await updateMonitorSource(resolvedSourceId, sourcePayload)
+    } else {
+      const createdSource = await createMonitorSource(sourcePayload)
+      resolvedSourceId = createdSource.id
+      createdInlineSourceId = createdSource.id
     }
 
     // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
@@ -1090,15 +1077,6 @@ const taskDirPickerBreadcrumbs = computed(() => {
 })
 
 function resolveTaskPickerContext(): { storageKind: 'cloud' | 'local'; accountName: string } {
-  if (taskDialog.sourceMode === 'existing' && taskDialog.form.source_id != null) {
-    const src = sources.value.find((s) => s.id === taskDialog.form.source_id)
-    if (src) {
-      return {
-        storageKind: src.source_type === 'local' ? 'local' : 'cloud',
-        accountName: String(src.account_name || '').trim(),
-      }
-    }
-  }
   return {
     storageKind: taskDialog.sourceForm.source_type === 'local' ? 'local' : 'cloud',
     accountName: String(taskDialog.sourceForm.account_name || '').trim(),
@@ -1617,7 +1595,7 @@ defineExpose({
         </div>
 
         <div
-          v-if="taskDialog.sourceMode === 'inline' && !isLocalSourceForm && availableDriveAccounts.length === 0"
+          v-if="!isLocalSourceForm && availableDriveAccounts.length === 0"
           class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
         >
           <span>当前还没有可用的已启用网盘账号，请先绑定网盘或切换为「本地目录」。</span>
@@ -1643,43 +1621,21 @@ defineExpose({
           </div>
         </div>
 
-        <!-- 一体化监控来源配置区：默认直接填账号/源目录/轮询，也可切到「复用已有监控源」 -->
+        <!-- 一体化监控来源配置区：直接填写账号 / 源目录 / 轮询与监控策略 -->
         <div class="modal-inset rounded-2xl p-3.5 space-y-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--foreground))]">
-              <Radar class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-              <span>监控来源目录</span>
-            </div>
-            <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.7)] p-0.5 text-[11px]">
-              <button
-                type="button"
-                class="rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer"
-                :class="taskDialog.sourceMode === 'inline' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-                @click="taskDialog.sourceMode = 'inline'"
-              >
-                {{ taskDialog.isEdit ? '直接编辑关联监控源' : '直接配置监控目录' }}
-              </button>
-              <button
-                v-if="sources.length > 0"
-                type="button"
-                class="rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer"
-                :class="taskDialog.sourceMode === 'existing' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-                @click="taskDialog.sourceMode = 'existing'"
-              >
-                复用已有监控源 ({{ sources.length }})
-              </button>
-            </div>
+          <div class="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--foreground))]">
+            <Radar class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+            <span>监控来源目录</span>
           </div>
 
           <div
-            v-if="taskDialog.sourceMode === 'inline' && boundSourceSharedCount > 1"
+            v-if="boundSourceSharedCount > 1"
             class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
           >
             提示：当前监控源同时被 {{ boundSourceSharedCount }} 个整理任务共用，修改来源目录或轮询间隔会同步生效于关联任务。
           </div>
 
-          <template v-if="taskDialog.sourceMode === 'inline'">
-            <div class="flex flex-wrap items-center gap-3">
+          <div class="flex flex-wrap items-center gap-3">
               <div class="inline-flex flex-wrap gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-1">
                 <button
                   v-for="option in SOURCE_TYPE_OPTIONS"
@@ -1835,17 +1791,6 @@ defineExpose({
                 提示：{{ inferInlineDriveMismatchWarning(taskDialog.sourceForm.source_type, taskDialog.sourceForm.account_name, taskDialog.sourceForm.monitor_mode) }}
               </p>
             </div>
-          </template>
-
-          <label v-else class="block">
-            <span class="field-label">选择已有监控源</span>
-            <select v-model="taskDialog.form.source_id" :class="selectClass">
-              <option :value="null" disabled>选择监控源</option>
-              <option v-for="item in sources" :key="item.id" :value="item.id">
-                {{ item.name }}（{{ item.source_type === 'local' ? '本地' : item.account_name }} · {{ item.dir_path }}）
-              </option>
-            </select>
-          </label>
         </div>
 
         <div>

@@ -67,6 +67,9 @@ class AgentConfig:
     max_tool_steps: int = 8
     auto_execute_medium: bool = False
     system_prompt_extra: str = ""
+    mascot_skin: str = ""
+    mascot_size: int | None = None
+    mascot_mobile_size: int | None = None
     # 有效解析值（复用共享 AI 配置时回填）
     effective_base_url: str = ""
     effective_model: str = ""
@@ -111,6 +114,9 @@ class AgentConfig:
             "max_tool_steps": self.max_tool_steps,
             "auto_execute_medium": self.auto_execute_medium,
             "system_prompt_extra": self.system_prompt_extra,
+            "mascot_skin": self.mascot_skin,
+            "mascot_size": self.mascot_size,
+            "mascot_mobile_size": self.mascot_mobile_size,
             "presets": AGENT_PROVIDER_PRESETS,
             "updated_at": self.updated_at,
             "updated_by": self.updated_by,
@@ -149,6 +155,19 @@ def load_agent_config(db: Session) -> AgentConfig:
 
     auto_execute_medium = bool(raw.get("auto_execute_medium", False))
     system_prompt_extra = str(raw.get("system_prompt_extra") or "").strip()
+    mascot_skin = str(raw.get("mascot_skin") or "").strip()[:32]
+    mascot_size: int | None = None
+    if raw.get("mascot_size") is not None:
+        try:
+            mascot_size = max(72, min(156, int(raw["mascot_size"])))
+        except (TypeError, ValueError):
+            mascot_size = None
+    mascot_mobile_size: int | None = None
+    if raw.get("mascot_mobile_size") is not None:
+        try:
+            mascot_mobile_size = max(44, min(120, int(raw["mascot_mobile_size"])))
+        except (TypeError, ValueError):
+            mascot_mobile_size = None
 
     if use_shared:
         eff_base = normalize_base_url(shared.base_url) if shared.base_url else ""
@@ -174,6 +193,9 @@ def load_agent_config(db: Session) -> AgentConfig:
         max_tool_steps=max_tool_steps,
         auto_execute_medium=auto_execute_medium,
         system_prompt_extra=system_prompt_extra,
+        mascot_skin=mascot_skin,
+        mascot_size=mascot_size,
+        mascot_mobile_size=mascot_mobile_size,
         effective_base_url=eff_base,
         effective_model=eff_model,
         effective_api_key=eff_key,
@@ -219,6 +241,13 @@ def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str |
         raw["auto_execute_medium"] = bool(payload["auto_execute_medium"])
     if "system_prompt_extra" in payload and payload["system_prompt_extra"] is not None:
         raw["system_prompt_extra"] = str(payload["system_prompt_extra"]).strip()[:2000]
+    if "mascot_skin" in payload and payload["mascot_skin"] is not None:
+        skin_val = "".join(ch for ch in str(payload["mascot_skin"]).strip()[:32] if ch.isalnum() or ch in ("_", "-"))
+        raw["mascot_skin"] = skin_val
+    if "mascot_size" in payload and payload["mascot_size"] is not None:
+        raw["mascot_size"] = max(72, min(156, int(payload["mascot_size"])))
+    if "mascot_mobile_size" in payload and payload["mascot_mobile_size"] is not None:
+        raw["mascot_mobile_size"] = max(44, min(120, int(payload["mascot_mobile_size"])))
 
     if payload.get("clear_api_key"):
         raw.pop("api_key", None)
