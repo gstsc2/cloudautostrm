@@ -59,6 +59,7 @@ const activeWrites = computed(() => status.value?.active_writes ?? [])
 const bgJobs = computed(() => status.value?.background_jobs ?? null)
 const postIngest = computed(() => status.value?.post_ingest ?? null)
 const outboundProbes = computed(() => status.value?.outbound_probes ?? null)
+const dl2Playback = computed(() => status.value?.dl2_playback ?? null)
 
 const bgNamespaceEntries = computed(() => {
   const nsMap = bgJobs.value?.namespaces ?? {}
@@ -510,6 +511,59 @@ onMounted(() => {
           class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-[hsl(var(--muted-foreground))]"
         >
           暂无外部源探测记录（触发搜索、TMDB 查询或分享预览后将实时展示各源状态）
+        </div>
+      </div>
+    </SettingCard>
+
+    <!-- 卡片 2.8：播放与 302 运行时指标（支持双进程 :8001 回环实时聚合） -->
+    <SettingCard
+      v-if="dl2Playback"
+      title="播放与 302 运行时指标"
+      description="实时汇总播放进程的直链缓存命中率、短期负缓存、流式反代上游错误与 302 反代劫持计数（双进程模式下自动从 :8001 播放进程回环拉取）。"
+      :icon="Stethoscope"
+    >
+      <template #actions>
+        <Badge
+          :variant="dl2Playback.source === 'unreachable' ? 'destructive' : 'outline'"
+          class="text-[10px] font-mono"
+        >
+          {{
+            dl2Playback.source === 'playback_process'
+              ? ':8001 独立播放进程'
+              : dl2Playback.source === 'local'
+                ? '单进程本地'
+                : '播放进程不可达'
+          }}
+        </Badge>
+      </template>
+
+      <div v-if="dl2Playback.source === 'unreachable'" class="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400">
+        无法连接独立播放进程 :8001 获取运行指标：{{ dl2Playback.error || '回环超时' }}
+      </div>
+      <div v-else class="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+        <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">直链缓存 / 命中率</div>
+          <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+            {{ dl2Playback.cache_size ?? 0 }} · {{ ((dl2Playback.hit_rate ?? 0) * 100).toFixed(1) }}%
+          </div>
+        </div>
+        <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">负缓存 / 拦 404</div>
+          <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+            {{ dl2Playback.negative_cache?.size ?? 0 }} / {{ dl2Playback.negative_cache?.hits ?? 0 }}
+          </div>
+        </div>
+        <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">总异常 / HEAD 回退</div>
+          <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+            {{ dl2Playback.errors_total ?? 0 }} / {{ dl2Playback.proxy_cache?.head_fallbacks ?? 0 }}
+          </div>
+        </div>
+        <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">反代 302 劫持 / 改写</div>
+          <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+            {{ dl2Playback.reverse_proxy?.metrics?.hijack_302_hits ?? 0 }} / {{ dl2Playback.reverse_proxy?.metrics?.playbackinfo_rewrites ?? 0 }}
+          </div>
         </div>
       </div>
     </SettingCard>

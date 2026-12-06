@@ -511,10 +511,9 @@ def maybe_auto_delete_completed_drama_task(
     )
     delete_task(db, int(task_id))
     try:
-        from app.services.notifications.sender import send_runtime
+        from app.services.notifications.sender import send_runtime_async
 
-        send_runtime(
-            db,
+        send_runtime_async(
             f"✅ {task_name} 已完结",
             f"追剧任务《{task_name}》已完结并集齐（{reason}），已自动清理任务（保留网盘文件与 STRM）。",
             event_key="sub_completed",
@@ -524,6 +523,8 @@ def maybe_auto_delete_completed_drama_task(
                 "reason": reason,
                 "save_path": savepath,
             },
+            bind=db.get_bind(),
+            job_name=f"完结通知:{task_name[:24]}",
         )
     except Exception as notify_exc:
         logger.debug("追剧完结通知跳过 task_id=%s err=%s", task_id, notify_exc)

@@ -14,15 +14,6 @@ function storageKey(userKey: string): string {
   return `${STORAGE_PREFIX}${userKey}`
 }
 
-function hasSeen(userKey: string): boolean {
-  try {
-    return localStorage.getItem(storageKey(userKey)) === '1'
-  } catch {
-    // Storage unavailable (private mode / SSR) — don't nag the user.
-    return true
-  }
-}
-
 function markSeen(userKey: string): void {
   try {
     localStorage.setItem(storageKey(userKey), '1')
@@ -46,11 +37,12 @@ export function useOnboarding() {
     state.open = true
   }
 
-  /** Auto-open the tour on first visit for the given user (no-op if already seen). */
+  /**
+   * Batch 5: 默认不再在首次登录自动弹出全屏强遮罩导览（改由首页 5 步开播引导卡承接），
+   * 仅记录 userId；用户仍可随时通过右上角用户菜单手动触发 start() 完整导览。
+   */
   function maybeAutoStart(userId?: number | string | null): void {
     if (userId !== undefined) setUser(userId)
-    if (state.open) return
-    if (!hasSeen(state.userKey)) start()
   }
 
   function next(total: number): void {

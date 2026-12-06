@@ -171,13 +171,20 @@ export function createHttpClient(): AxiosInstance {
       })
 
       if (status === 403) {
+        const reqPath = getRequestPath(originalConfig)
+        const method = String(originalConfig?.method || 'get').toLowerCase()
+        const isSetupFlow =
+          router.currentRoute.value.path === '/setup' ||
+          reqPath.includes('/setup/') ||
+          data?.code === 'SETUP_TOKEN_INVALID'
+        const isActionRequest = method !== 'get' && method !== 'head'
         if (!silentToast) {
           toast.error(data?.message || catEntry?.message || '权限不足', {
             description: hintText,
             diagnostic: diagText,
           })
         }
-        if (router.currentRoute.value.path !== '/403') {
+        if (!isSetupFlow && !isActionRequest && router.currentRoute.value.path !== '/403') {
           router.replace('/403')
         }
         return Promise.reject(error)

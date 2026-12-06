@@ -442,7 +442,7 @@ const matchedShortcuts = computed(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="flex min-h-full flex-col">
     <PageHeader
       title="系统设置"
       subtitle="集中管理媒体库与刮削补全、播放与 302、分类规则、识别命名、通知交互、TMDB/搜源与 AI、插件扩展与网络外观"
@@ -527,8 +527,8 @@ const matchedShortcuts = computed(() => {
       </div>
     </div>
 
-    <!-- 100% 全宽设置内容区（统一主工作舱边框 + 分区切换微浮过渡） -->
-    <main class="min-w-0 flex-1 overflow-y-auto">
+    <!-- 100% 全宽设置内容区（统一随 AppLayout <main> 单层滚动，避免移动端双层滚动与顶部挤压） -->
+    <div class="min-w-0 flex-1">
       <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-8 sm:px-6">
         <PageFrame>
           <Transition name="page-pane" mode="out-in">
@@ -536,6 +536,6 @@ const matchedShortcuts = computed(() => {
           </Transition>
         </PageFrame>
       </div>
-    </main>
+    </div>
   </div>
 </template>

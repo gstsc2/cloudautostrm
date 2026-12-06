@@ -14,6 +14,7 @@ import {
 import { Save, Play, Pause, XCircle, RefreshCw, Zap, ListChecks, Database, HardDrive, BookOpen } from 'lucide-vue-next'
 import Dl302CasTaskDialog from '../Dl302CasTaskDialog.vue'
 import Dl302CasAutoCard from './Dl302CasAutoCard.vue'
+import Dl302CasAssetsCard from './Dl302CasAssetsCard.vue'
 import { useDl302Context } from './useDl302State'
 
 const {
@@ -76,9 +77,12 @@ const {
           </div>
         </div>
         <div>
-          「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：通过单遍流式计算 MD5 / SHA1 / SHA256 / 115 pre_sha1 / 天翼 slice_md5（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute</code> 复用哈希缓存），向其余启用网盘零流量探测秒传并写入 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 多源清单（供 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 多源自动故障转移播放）。
+          「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：优先复用网盘原生 <code class="rounded bg-[hsl(var(--muted))] px-1">content_hash</code>（含 115 仅拉 128 KiB 算 <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>）免整片下载，缺哈希时再单遍流式计算全量指纹，零流量向其余启用网盘秒传备源并即时写回目录缓存；不仅 `/dl2/cas/...` 支持多源切换，存量普通 `/dl2/{drive}/...` STRM 主盘异常时亦会自动透明查本地 `.cas` 故障转移。
         </div>
       </div>
+
+      <!-- Batch 4: CAS 多源灾备资产与覆盖率看板 -->
+      <Dl302CasAssetsCard :can-write="canWrite" />
 
       <!-- v2.45.0: CAS 自动化增量任务（模式 A 入库防抖 + 模式 B 夜间补漏 + 4 道防风控护栏） -->
       <Dl302CasAutoCard />
@@ -101,40 +105,16 @@ const {
             参数说明
           </a>
         </template>
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 文件生成目录</label>
             <Input v-model="form.cas_root_dir" placeholder="/cas" :disabled="!canWrite" />
-            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">上传到网盘的统一目录，所有驱动共用。</p>
+            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">跨盘秒传副本与云端 .cas 清单的统一目录，所有驱动共用。</p>
           </div>
           <div>
-            <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 并发 Worker</label>
-            <Input v-model="form.cas_workers" type="number" placeholder="4" :disabled="!canWrite" />
-            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">并发数（1-32），与复制任务独立，默认 4。</p>
-          </div>
-          <div>
-            <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 复制下载模式</label>
-            <div class="mp-tabs flex w-full">
-              <button
-                type="button"
-                class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                :class="form.copy_download_mode === '0' ? 'mp-tab--active' : ''"
-                :disabled="!canWrite"
-                @click="form.copy_download_mode = '0'"
-              >
-                流式（边下边传）
-              </button>
-              <button
-                type="button"
-                class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                :class="form.copy_download_mode === '1' ? 'mp-tab--active' : ''"
-                :disabled="!canWrite"
-                @click="form.copy_download_mode = '1'"
-              >
-                下载（先下后传）
-              </button>
-            </div>
-            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">CAS 跨盘复制任务的下载传输方式（0=流式 / 1=先下载再上传）。</p>
+            <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 并发任务数</label>
+            <Input v-model="form.cas_workers" type="number" min="1" max="8" placeholder="2" :disabled="!canWrite" />
+            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">纯 Python 自研 CAS 引擎实际执行并发上限（1–8，默认 2，低配 NAS 建议 1–2）。</p>
           </div>
         </div>
         <div v-if="legacyCasResult" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-3 text-xs space-y-1">

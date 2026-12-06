@@ -9,7 +9,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 
 RunMode = Literal["dry_run", "apply"]
-ConflictPolicy = Literal["skip", "replace", "coexist", "redundant"]
+ConflictPolicy = Literal["skip", "replace", "coexist", "redundant", "upgrade"]
 TaskMediaType = Literal["auto", "movie", "tv"]
 TaskActionType = Literal["move", "rename"]
 TaskDirLayout = Literal["auto", "flat", "source", "keep_category"]
@@ -182,6 +182,8 @@ class OrganizeTaskBase(BaseModel):
     post_actions: list[PostActionName] | None = Field(default_factory=lambda: ["strm", "nfo"])
     # F-059: 冗余区配置（可选）
     redundant_config: dict[str, Any] | None = None
+    # v2.51.0: 可视化自定义洗版规则（零迁移，序列化在 redundant_config._wash_rules）
+    wash_rules: dict[str, Any] | None = None
     enabled: bool = True
 
 
@@ -219,6 +221,7 @@ class OrganizeTaskUpdateIn(BaseModel):
     refresh_config: str | None = None
     post_actions: list[PostActionName] | None = None
     redundant_config: dict[str, Any] | None = None
+    wash_rules: dict[str, Any] | None = None
     enabled: bool | None = None
 
 
@@ -254,6 +257,7 @@ class OrganizeTaskOut(_Out):
     # 列表形态（存库列是 post_actions_json，由路由层序列化/反序列化）
     post_actions: list[str] | None = None
     redundant_config: dict[str, Any] | None = None
+    wash_rules: dict[str, Any] | None = None
     enabled: bool
     last_run_at: datetime | None = None
     last_error: str | None = None

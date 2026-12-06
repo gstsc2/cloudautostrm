@@ -16,6 +16,7 @@ from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.routes import dl2_edge
 from app.core.deps import require_permissions
 from app.core.errors import ApiError
 from app.core.net_safety import get_client_ip
@@ -368,7 +369,13 @@ async def dl2_redirect_endpoint(
         return RedirectResponse(url=link.url, status_code=307, headers=headers)
     except Dl2Error as exc:
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-        dl2_stats.record_error(drive=drive_key, code=exc.code, elapsed_ms=elapsed_ms)
+        dl2_stats.record_error(
+            drive=drive_key,
+            code=exc.code,
+            elapsed_ms=elapsed_ms,
+            http_status=exc.http_status,
+            detail=(exc.detail or exc.message),
+        )
         raise ApiError(
             code=exc.code,
             message=exc.message,
@@ -400,10 +407,12 @@ def get_dl2_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
     else:
         snap["routing"] = dl2_account_router.snapshot()
     from app.extensions.runtime.drive_op import playback_probe_shield
+    from app.services.edge_gateway import snapshot_edge_gateway_telemetry
     from app.services.playback_sync import get_app_role
 
     snap["probe_shield"] = playback_probe_shield.stats()
     snap["app_role"] = get_app_role()
+    snap["edge_gateway"] = snapshot_edge_gateway_telemetry()
     return snap
 
 
@@ -428,6 +437,7 @@ def get_dl2_internal_health(request: Request) -> dict[str, Any]:
     """v2.46.1: 供控制面 /api/health/probes 回环探测独立播放进程 :8001 真实健康态（Nginx 已封锁外网访问）。"""
     _ensure_loopback_request(request)
     from app.extensions.runtime.drive_op import playback_probe_shield
+    from app.services.edge_gateway import snapshot_edge_gateway_telemetry
     from app.services.playback_sync import get_app_role, playback_state_watcher
 
     rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
@@ -444,6 +454,7 @@ def get_dl2_internal_health(request: Request) -> dict[str, Any]:
         "reverse_proxy": rp_status,
         "probe_shield": playback_probe_shield.stats(),
         "watcher": playback_state_watcher.status(),
+        "edge_gateway": snapshot_edge_gateway_telemetry(),
     }
 
 
@@ -566,3 +577,6 @@ async def post_dl2_resolve(
             http_status=exc.http_status,
             detail=exc.detail,
         ) from exc
+
+
+stats_router.include_router(dl2_edge.router, prefix="/edge", tags=["dl2-edge"])

@@ -318,6 +318,46 @@ def _check_ip_allowed(
         raise ValueError("当前策略禁止访问内网私有地址")
 
 
+def _parse_nonstandard_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """解析十进制整数/八进制/十六进制变形 IPv4 字面量（如 2130706433 / 0x7f000001 / 0177.0.0.1），防 SSRF 绕过。"""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4) or any(not p for p in parts):
+        return None
+    vals: list[int] = []
+    for p in parts:
+        if p.startswith("0x"):
+            hex_part = p[2:]
+            if not hex_part or any(ch not in "0123456789abcdef" for ch in hex_part):
+                return None
+            vals.append(int(hex_part, 16))
+        elif len(p) > 1 and p.startswith("0"):
+            if any(ch not in "01234567" for ch in p):
+                return None
+            vals.append(int(p, 8))
+        elif all(ch in "0123456789" for ch in p):
+            vals.append(int(p, 10))
+        else:
+            return None
+
+    if len(vals) == 1:
+        if vals[0] > 0xFFFFFFFF:
+            return None
+        packed = vals[0]
+    elif len(vals) == 2:
+        if vals[0] > 0xFF or vals[1] > 0xFFFFFF:
+            return None
+        packed = (vals[0] << 24) | vals[1]
+    elif len(vals) == 3:
+        if vals[0] > 0xFF or vals[1] > 0xFF or vals[2] > 0xFFFF:
+            return None
+        packed = (vals[0] << 24) | (vals[1] << 16) | vals[2]
+    else:
+        if any(v > 0xFF for v in vals):
+            return None
+        packed = (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+    return ipaddress.IPv4Address(packed)
+
+
 def validate_outbound_url(
     raw: str | None,
     *,
@@ -369,7 +409,7 @@ def validate_outbound_url(
     try:
         ip_obj = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
-        ip_obj = None
+        ip_obj = _parse_nonstandard_ipv4(host)
 
     # P0-R4: 默认始终执行 DNS 解析以拦截解析到云元数据（169.254.169.254/100.100.100.200）与回环（127.0.0.1/::1）的恶意域名；
     # 仅在 allow_priv=True 且调用方未显式要求 resolve_dns=True 且目标为无点号容器短主机名（如 emby/jellyfin）时容忍 DNS 解析失败。
@@ -389,7 +429,17 @@ def validate_outbound_url(
         except ValueError:
             raise
         except OSError as exc:
-            is_short_container_host = ("." not in host) and (":" not in host)
+            is_hex_literal = (
+                host.startswith("0x")
+                and len(host) > 2
+                and all(ch in "0123456789abcdef" for ch in host[2:])
+            )
+            is_short_container_host = (
+                ("." not in host)
+                and (":" not in host)
+                and any(ch.isalpha() for ch in host)
+                and (not is_hex_literal)
+            )
             if allow_priv and resolve_dns is None and is_short_container_host:
                 logger.warning("DNS 解析容器短主机名失败（内网模式放行交由下游处理）host=%s err=%s", host, exc)
             else:

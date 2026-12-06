@@ -725,6 +725,7 @@ _DOMAIN_LABELS: tuple[tuple[str, str], ...] = (
     ("RESOURCE_SEARCH", "资源搜索"),
     ("OPERATION_LOG", "运行日志"),
     ("ADAPTER", "网盘适配器"),
+    ("EDGE", "外部边缘网关"),
 )
 
 
@@ -1107,6 +1108,56 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "WEBDAV_ACCOUNT_NOT_FOUND": _entry(
         "WebDAV 子账号不存在",
         "该子账号可能已被删除，请刷新列表后重试。",
+        retryable=False,
+    ),
+    "EDGE_INVALID_SCOPE": _entry(
+        "边缘网关授权作用域不合法",
+        "仅支持 redirect_only（仅 302 直链）或 stream_headers（授权上游拉流头）。",
+        retryable=False,
+    ),
+    "EDGE_INVALID_ORIGIN_URL": _entry(
+        "边缘网关回源基址格式无效",
+        "请填写合法的 http:// 或 https:// 访问地址，且不能包含控制字符。",
+        retryable=False,
+    ),
+    "EDGE_INVALID_WEBHOOK_URL": _entry(
+        "边缘网关失效通知 Webhook 地址不合法或被安全策略拦截",
+        "请填写合法的 http:// 或 https:// 地址，系统已拦截元数据、回环及高危端口目标。",
+        retryable=False,
+    ),
+    "EDGE_INVALID_CIDRS": _entry(
+        "边缘网关允许的来源 CIDR 列表格式无效",
+        "请使用逗号分隔的合法 IP 或 CIDR 网段（如 192.168.1.0/24, 10.0.0.5）。",
+        retryable=False,
+    ),
+    "EDGE_PAIR_CODE_INVALID": _entry(
+        "边缘网关配对码无效、已过期或已被使用",
+        "配对码仅 10 分钟内一次性有效，请重新生成配对码后再试。",
+        retryable=False,
+    ),
+    "EDGE_NODE_NOT_FOUND": _entry(
+        "指定的边缘网关节点不存在或已被吊销",
+        "请刷新边缘网关节点列表确认。",
+        retryable=False,
+    ),
+    "EDGE_AUTH_INVALID": _entry(
+        "边缘网关 HMAC 签名校验失败、时间戳超时或 Nonce 重放",
+        "请核对节点 ID、密钥、系统时钟误差（需在 ±60 秒内）及请求签名规范。",
+        retryable=False,
+    ),
+    "EDGE_NODE_DISABLED": _entry(
+        "该边缘网关节点已被停用",
+        "如需恢复访问，请在「系统设置 → 播放与 302 → 外部边缘网关」中启用该节点。",
+        retryable=False,
+    ),
+    "EDGE_IP_FORBIDDEN": _entry(
+        "请求来源 IP 不在边缘网关节点的允许 CIDR 白名单内",
+        "请核对节点配置的 allowed_cidrs 或代理透传配置。",
+        retryable=False,
+    ),
+    "EDGE_SECRET_UNAVAILABLE": _entry(
+        "边缘网关节点密钥不可用或解密失败",
+        "为防止静默降级绕过鉴权，已按安全失败策略拒绝请求；请轮换该节点密钥或核对主加密密钥。",
         retryable=False,
     ),
 }

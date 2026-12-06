@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   AlertCircle,
   CheckCircle2,
@@ -42,6 +42,7 @@ import type {
 } from '@/types/organizeHub'
 
 const route = useRoute()
+const router = useRouter()
 const { toast } = useToast()
 const { openDrawer: openAgentDrawer } = useAgentDrawer()
 
@@ -510,13 +511,17 @@ onBeforeUnmount(() => {
       <!-- Empty -->
       <div
         v-else-if="(filters.group_by === 'item' && !items.length) || (filters.group_by === 'work' && !works.length)"
-        class="glass-card py-20 text-center space-y-2.5"
+        class="glass-card py-20 px-4 text-center space-y-2.5"
       >
         <CheckCircle2 class="mx-auto h-9 w-9 text-[hsl(var(--muted-foreground)/0.45)]" />
         <div class="text-sm font-medium text-[hsl(var(--foreground))]">当前筛选下暂无整理记录</div>
         <p class="mx-auto max-w-md text-xs text-[hsl(var(--muted-foreground))]">
           追剧转存与目录监控整理的新记录会自动汇总到此总账；您也可以前往「文件管理」手动整理任意文件。
         </p>
+        <div class="pt-1 flex flex-wrap items-center justify-center gap-2">
+          <Button size="sm" @click="router.push('/organize/files')">前往文件管理整理</Button>
+          <Button size="sm" variant="outline" @click="router.push('/organize/directories')">配置监控与整理目录</Button>
+        </div>
       </div>
 
       <!-- 模式 A：按作品分组视图（呼吸感独立卡片） -->
@@ -757,7 +762,7 @@ onBeforeUnmount(() => {
                 <div class="relative shrink-0 md:hidden" data-record-menu>
                   <button
                     type="button"
-                    class="rounded-lg border border-transparent p-1 text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))]"
+                    class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))]"
                     @click.stop="openMenuId = openMenuId === rec.record_id ? null : rec.record_id"
                   >
                     <MoreVertical class="h-4 w-4" />

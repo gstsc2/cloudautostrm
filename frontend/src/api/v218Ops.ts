@@ -36,6 +36,8 @@ export interface SelfcheckRecommendation {
   title: string
   status: string
   action: string
+  fix_route?: string | null
+  fix_label?: string | null
 }
 
 export interface SelfcheckJobState {

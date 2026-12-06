@@ -846,3 +846,84 @@ def send_runtime(
     except Exception:
         logger.warning("通知发送异常：%s", eff_title[:60], exc_info=True)
         return []
+
+
+MAX_ASYNC_NOTIFY_QUEUE = 64
+
+
+def send_runtime_async(
+    title: str,
+    content: str,
+    *,
+    channels: list[str] | None = None,
+    event_key: str | None = None,
+    ctx: dict[str, Any] | None = None,
+    bypass_dedup: bool = False,
+    bypass_quiet_hours: bool = False,
+    bind: Any = None,
+    job_name: str | None = None,
+) -> bool:
+    """将非交互式后台任务结果通知投入有界异步派发队列（BackgroundJobManager `notify_dispatch`）。
+
+    仅接收纯标量/可序列化参数，严禁跨线程传递 ORM 实例或调用方 DB Session；
+    工作线程内部开启独立短会话调用 `send_runtime()`，主任务毫秒级返回，避免慢通道拖垮 SQLite 写锁或任务收尾。
+    """
+    from sqlalchemy.orm import Session as _SASession
+    from app.db.session import SessionLocal
+    from app.services.background_jobs import background_job_manager
+
+    title_str = str(title or "")
+    content_str = str(content or "")
+    channels_copy = list(channels) if channels is not None else None
+    ctx_copy = dict(ctx) if isinstance(ctx, dict) else None
+    ev_key = str(event_key or "").strip() or None
+    label = str(job_name or f"通知:{ev_key or title_str[:32]}")[:120]
+
+    def _worker(_ctx: Any) -> dict[str, Any]:
+        sess = _SASession(bind=bind) if bind is not None else SessionLocal()
+        try:
+            res = send_runtime(
+                sess,
+                title_str,
+                content_str,
+                channels=channels_copy,
+                event_key=ev_key,
+                ctx=ctx_copy,
+                bypass_dedup=bool(bypass_dedup),
+                bypass_quiet_hours=bool(bypass_quiet_hours),
+            )
+            sess.commit()
+            return {"ok": True, "count": len(res or [])}
+        except Exception as exc:
+            try:
+                sess.rollback()
+            except Exception as rb_exc:
+                logger.debug("async notify rollback skipped: %s", rb_exc)
+            logger.warning("异步通知派发异常 title=%s err=%s", title_str[:60], exc)
+            return {"ok": False, "error": str(exc)[:200]}
+        finally:
+            sess.close()
+
+    try:
+        snap = background_job_manager.submit(
+            "notify_dispatch",
+            _worker,
+            name=label,
+            max_concurrency=1,
+            max_pending=MAX_ASYNC_NOTIFY_QUEUE,
+            timeout_seconds=180.0,
+            stoppable=False,
+            persist_oplog=False,
+        )
+        if snap.get("dropped"):
+            logger.warning(
+                "异步通知队列已满（>=%s），已丢弃通知 title=%s event_key=%s",
+                MAX_ASYNC_NOTIFY_QUEUE,
+                title_str[:60],
+                ev_key or "-",
+            )
+            return False
+        return True
+    except RuntimeError as exc:
+        logger.debug("异步通知派发跳过（作业引擎关闭中）title=%s err=%s", title_str[:60], exc)
+        return False

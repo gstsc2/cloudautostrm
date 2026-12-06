@@ -57,6 +57,22 @@ export function lsdirRefreshBadge(status?: DriveAccountLsdirCacheStatus | null):
     }
   }
   if (status.status === 'running') {
+    const curPath = String(status.current_path || '')
+    const flatMatch = /115 扁平第\s*(\d+)\s*页\s*·\s*已拉取\s*([\d/]+)/.exec(curPath)
+    if (flatMatch) {
+      return {
+        label: `扁平快扫第 ${flatMatch[1]} 页（已拉取 ${flatMatch[2]} 项）`,
+        className: 'border-transparent bg-blue-500/10 text-blue-600 dark:text-blue-400',
+        title,
+      }
+    }
+    if (curPath.includes('115 扁平反查目录')) {
+      return {
+        label: `扁平快扫反查目录（${scanned} 目录/${cached} 项）`,
+        className: 'border-transparent bg-blue-500/10 text-blue-600 dark:text-blue-400',
+        title,
+      }
+    }
     const progress = status.pending_dirs ? `，待扫 ${status.pending_dirs}` : ''
     const queued = status.pending_count ? `，另有 ${status.pending_count} 个刷新排队` : ''
     return {

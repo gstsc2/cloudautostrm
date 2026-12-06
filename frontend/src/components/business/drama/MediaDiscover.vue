@@ -151,7 +151,7 @@ const tmdbDiscoverEnabled = computed(() => viewMode.value === 'tmdb' && !isTmdbS
 
 // Queries
 const { data: categoriesData, isLoading: categoriesLoading } = useMediaDiscoverQuery()
-const { data: doubanData, isLoading: doubanLoading, isFetching: doubanFetching } = useDoubanListQuery(
+const { data: doubanData, isLoading: doubanLoading, isFetching: doubanFetching, isError: doubanError, refetch: refetchDouban } = useDoubanListQuery(
   mainCategory,
   subCategory,
   doubanStart,
@@ -610,6 +610,24 @@ function tmdbTracked(item: TMDBBrief): boolean {
         </div>
       </div>
 
+      <!-- Douban empty / error fallback -->
+      <div
+        v-else-if="!visibleDoubanItems.length"
+        class="glass-card flex flex-col items-center justify-center gap-2.5 py-14 px-4 text-center"
+      >
+        <Film class="h-10 w-10 text-[hsl(var(--muted-foreground)/0.5)]" />
+        <p class="text-sm font-medium text-[hsl(var(--foreground))]">
+          {{ doubanError ? '豆瓣片单请求失败或网络受限' : '当前分类暂无片单数据' }}
+        </p>
+        <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
+          若所在网络访问豆瓣受限，可点击重试，或切换至「TMDB 探索」按热门/高分榜发现与搜片。
+        </p>
+        <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
+          <Button size="sm" variant="outline" @click="refetchDouban()">重新加载</Button>
+          <Button size="sm" @click="viewMode = 'tmdb'">切换至 TMDB 探索</Button>
+        </div>
+      </div>
+
       <!-- Douban item poster wall -->
       <div v-else class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         <div
@@ -859,10 +877,15 @@ function tmdbTracked(item: TMDBBrief): boolean {
       </div>
 
       <!-- Not configured -->
-      <div v-else-if="!tmdbConfigured" class="glass-card flex flex-col items-center justify-center py-14 text-center">
-        <Film class="mb-3 h-10 w-10 text-[hsl(var(--muted-foreground)/0.5)]" />
+      <div v-else-if="!tmdbConfigured" class="glass-card flex flex-col items-center justify-center gap-2.5 py-14 px-4 text-center">
+        <Film class="h-10 w-10 text-[hsl(var(--muted-foreground)/0.5)]" />
         <p class="text-sm font-medium text-[hsl(var(--foreground))]">尚未配置 TMDB API Key</p>
-        <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">请前往「系统设置 → TMDB 设置」填写 API Key，即可浏览热门电影 / 剧集 / 高分榜与实时搜索。</p>
+        <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
+          请前往「系统设置 → 搜源与 AI 引擎 → TMDB」填写 API Key，即可浏览热门电影 / 剧集 / 高分榜与实时搜索。
+        </p>
+        <Button size="sm" class="mt-1" @click="router.push('/settings?section=engines&sub=tmdb')">
+          前往配置 TMDB
+        </Button>
       </div>
 
       <!-- Empty -->

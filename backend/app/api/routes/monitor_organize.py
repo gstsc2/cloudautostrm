@@ -155,8 +155,21 @@ def _encode_redundant_config(cfg: dict[str, Any] | None) -> str | None:
     return json.dumps(cfg, ensure_ascii=False)
 
 
+def _split_redundant_and_wash(raw: str | dict[str, Any] | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """拆分 ORM redundant_config 中的冗余区配置与零迁移 `_wash_rules` 自定义洗版规则。"""
+    from app.services.monitor_organize.wash_rules import normalize_wash_rules
+
+    parsed = _decode_redundant_config(raw) if isinstance(raw, str) else (dict(raw) if isinstance(raw, dict) else None)
+    if not parsed:
+        return None, None
+    rc_clean = {k: v for k, v in parsed.items() if k != "_wash_rules"}
+    raw_wr = parsed.get("_wash_rules")
+    wr_clean = normalize_wash_rules(raw_wr) if isinstance(raw_wr, dict) and raw_wr else None
+    return (rc_clean or None), wr_clean
+
+
 def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeTaskOut:
-    """ORM → 响应模型：把 post_actions_json / redundant_config 及零迁移综艺加更版覆盖还原成结构化字段。"""
+    """ORM → 响应模型：把 post_actions_json / redundant_config / wash_rules 及零迁移综艺加更版覆盖还原成结构化字段。"""
     # Avoid Pydantic failing validation when ORM redundant_config is a raw JSON str
     raw_rc = getattr(task, "redundant_config", None)
     data = {
@@ -165,7 +178,9 @@ def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeT
         if col.name not in ("post_actions_json", "redundant_config")
     }
     data["post_actions"] = _decode_post_actions(getattr(task, "post_actions_json", None))
-    data["redundant_config"] = _decode_redundant_config(raw_rc) if isinstance(raw_rc, str) else raw_rc
+    rc_clean, wr_clean = _split_redundant_and_wash(raw_rc)
+    data["redundant_config"] = rc_clean
+    data["wash_rules"] = wr_clean
     if db is not None and getattr(task, "id", None) is not None:
         t_pol, t_kws = system_settings.get_task_variety_extra_override(db, int(task.id))
         data["variety_extra_policy"] = t_pol
@@ -472,9 +487,13 @@ def create_task(
                 except ValueError as exc:
                     raise bad_request("MONITOR_WORDS_REPLACE_INVALID", str(exc)) from exc
     data["target_root"] = target_root
-    # F-059 安全红线 1：冗余根不得与源扫描根或目标根重叠/嵌套
+    # F-059 安全红线 1：冗余根不得与源扫描根或目标根重叠/嵌套；v2.51.0 同步持久化 _wash_rules
+    from app.services.monitor_organize.wash_rules import normalize_wash_rules
+
     rc_in = data.pop("redundant_config", None)
-    if (data.get("conflict_policy") or "skip") == "redundant" or rc_in:
+    wr_in = data.pop("wash_rules", None)
+    merged_rc: dict[str, Any] = {}
+    if (data.get("conflict_policy") or "skip") in ("redundant", "upgrade") or rc_in:
         red_root = str((rc_in or {}).get("root") or applier.default_redundant_root(target_root)).strip()
         try:
             validated_root = applier.validate_redundant_root(
@@ -485,11 +504,11 @@ def create_task(
             )
         except ValueError as exc:
             raise bad_request("MONITOR_REDUNDANT_PATH_INVALID", str(exc)) from exc
-        merged_rc = dict(rc_in or {})
+        merged_rc = {k: v for k, v in dict(rc_in or {}).items() if k != "_wash_rules"}
         merged_rc["root"] = validated_root
-        data["redundant_config"] = _encode_redundant_config(merged_rc)
-    else:
-        data["redundant_config"] = None
+    if isinstance(wr_in, dict) and wr_in:
+        merged_rc["_wash_rules"] = normalize_wash_rules(wr_in)
+    data["redundant_config"] = _encode_redundant_config(merged_rc)
     # post_actions 是列表形态，落库进 post_actions_json 列
     data["post_actions_json"] = _encode_post_actions(data.pop("post_actions", None))
     v_extra_pol = data.pop("variety_extra_policy", None)
@@ -623,14 +642,24 @@ def update_task(
     if "post_actions" in data:
         # 显式传 null 或空列表都表示清空后处理；列表则序列化进 post_actions_json
         data["post_actions_json"] = _encode_post_actions(data.pop("post_actions"))
+    from app.services.monitor_organize.wash_rules import normalize_wash_rules
+
     eff_policy = str(data.get("conflict_policy") or task.conflict_policy or "skip")
     eff_target_root = str(data.get("target_root") or task.target_root or (effective_source.dir_path if effective_source else ""))
-    if "redundant_config" in data or eff_policy == "redundant":
-        raw_rc = data.pop("redundant_config", None)
-        if raw_rc is None:
-            raw_rc = _decode_redundant_config(getattr(task, "redundant_config", None)) or {}
-        if eff_policy == "redundant" or raw_rc:
-            red_root = str((raw_rc or {}).get("root") or applier.default_redundant_root(eff_target_root)).strip()
+    has_rc_in = "redundant_config" in data
+    has_wr_in = "wash_rules" in data
+    rc_in = data.pop("redundant_config", None)
+    wr_in = data.pop("wash_rules", None)
+    if has_rc_in or has_wr_in or eff_policy in ("redundant", "upgrade"):
+        existing_rc, existing_wr = _split_redundant_and_wash(getattr(task, "redundant_config", None))
+        next_rc_base = (
+            {k: v for k, v in dict(rc_in or {}).items() if k != "_wash_rules"}
+            if has_rc_in
+            else dict(existing_rc or {})
+        )
+        merged_rc: dict[str, Any] = {}
+        if eff_policy in ("redundant", "upgrade") or next_rc_base:
+            red_root = str(next_rc_base.get("root") or applier.default_redundant_root(eff_target_root)).strip()
             try:
                 validated_root = applier.validate_redundant_root(
                     red_root,
@@ -640,11 +669,16 @@ def update_task(
                 )
             except ValueError as exc:
                 raise bad_request("MONITOR_REDUNDANT_PATH_INVALID", str(exc)) from exc
-            merged_rc = dict(raw_rc or {})
+            merged_rc = dict(next_rc_base)
             merged_rc["root"] = validated_root
-            data["redundant_config"] = _encode_redundant_config(merged_rc)
-        else:
-            data["redundant_config"] = None
+        next_wr = (
+            (normalize_wash_rules(wr_in) if isinstance(wr_in, dict) and wr_in else None)
+            if has_wr_in
+            else existing_wr
+        )
+        if next_wr:
+            merged_rc["_wash_rules"] = next_wr
+        data["redundant_config"] = _encode_redundant_config(merged_rc)
     has_extra_pol = "variety_extra_policy" in data
     has_extra_kws = "variety_extra_keywords" in data
     v_extra_pol = data.pop("variety_extra_policy", None)

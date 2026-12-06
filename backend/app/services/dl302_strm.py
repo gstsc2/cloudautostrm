@@ -1821,16 +1821,22 @@ def run_strm_sync(
             )
 
             if refresh_first and accounts:
+                from app.services.drive_account_lsdir_cache import get_drive_account_lsdir_cache_subtree_stats
                 from app.services.drive_account_lsdir_scan import (
                     extract_dl302_cache_base_paths,
                     extract_dl302_static_cache_base_path,
+                    extract_dl302_strm_scan_base_paths,
+                    is_account_scan_running,
                     refresh_drive_account_lsdir_paths,
                 )
 
-                # v2.46.2: 预提取纯值账号快照并立即释放当前 DB 事务，杜绝多线程扫盘期间跨线程访问 ORM 或长持 SQLite/MySQL 读快照
+                # v2.46.2 / v2.51.0: 预提取纯值账号快照（含 strm_roots 与对应子树缓存计数）并立即释放当前 DB 事务
                 acc_snapshots: list[dict[str, Any]] = []
                 for acc in accounts:
                     aid = int(acc.id)
+                    strm_roots = list(extract_dl302_strm_scan_base_paths(acc))
+                    static_root = extract_dl302_static_cache_base_path(acc)
+                    dynamic_roots = list(extract_dl302_cache_base_paths(acc))
                     cnt = int(
                         db.execute(
                             select(func.count()).select_from(DriveAccountLsdirCache).where(
@@ -1839,14 +1845,20 @@ def run_strm_sync(
                         ).scalar()
                         or 0
                     )
+                    static_cache_files = 0
+                    if static_root:
+                        st_stats = get_drive_account_lsdir_cache_subtree_stats(db, account_id=aid, full_path=static_root)
+                        static_cache_files = int(st_stats.get("entry_total") or 0)
                     acc_snapshots.append(
                         {
                             "id": aid,
                             "name": str(acc.name or f"#{aid}"),
                             "drive_type": str(acc.drive_type or ""),
-                            "dynamic_roots": list(extract_dl302_cache_base_paths(acc)),
-                            "static_root": extract_dl302_static_cache_base_path(acc),
+                            "strm_roots": strm_roots,
+                            "dynamic_roots": dynamic_roots,
+                            "static_root": static_root,
                             "cache_count": cnt,
+                            "static_cache_count": static_cache_files,
                         }
                     )
                 try:
@@ -1911,22 +1923,68 @@ def run_strm_sync(
                         res_local["paused"] = True
                         return res_local
 
+                    strm_roots = list(acc_snap.get("strm_roots") or [])
                     dynamic_roots = list(acc_snap["dynamic_roots"])
                     static_root = acc_snap["static_root"]
+                    static_cache_count = int(acc_snap.get("static_cache_count") or 0)
                     cp_summary = get_lsdir_checkpoint_summary(acc_id, acc_dtype)
                     has_unfinished_cp = cp_summary is not None
 
+                    # v2.51.0: 若该账号正在网盘页执行独立后台缓存刷新，立即明确提示而非卡满 60s 后报「候选 0」
+                    if is_account_scan_running(acc_id):
+                        res_local["incomplete"] = True
+                        res_local["errors"].append(
+                            f"{acc_name}: 该账号当前正在后台刷新目录缓存，请等待现有扫盘完成后再执行 STRM 同步"
+                        )
+                        with progress_lock:
+                            accounts_done_count += 1
+                        return res_local
+
                     refresh_roots: list[str] = []
                     allow_static_here = sync_mode == "full" and not effective_skip_static
-                    include_static_here = sync_mode == "full" and not effective_skip_static
-                    if dynamic_roots:
+                    include_static_here = False
+                    # v2.51.0: STRM 同步严格优先按 strm_scan_path（如 /Emby）开扫，不再错拿动态转存目录当主入口和断点标签
+                    if strm_roots:
+                        is_pure_static_strm = bool(static_root and strm_roots == [static_root])
+                        if is_pure_static_strm:
+                            static_st = load_static_scan_state(acc_id, acc_dtype) or {}
+                            static_done = (
+                                str(static_st.get("status") or "").strip().lower() == "completed"
+                                and str(static_st.get("static_path") or "").strip() == static_root
+                                and static_cache_count > 0
+                                and not has_unfinished_cp
+                            )
+                            if effective_skip_static and static_done:
+                                res_local["skipped_static"] = True
+                                with progress_lock:
+                                    accounts_done_count += 1
+                                _emit_progress(
+                                    {
+                                        "stage": "refresh_cache",
+                                        "accounts_total": len(acc_snapshots),
+                                        "accounts_done": accounts_done_count,
+                                        "current_account": acc_name,
+                                        "message": f"[{acc_name}] 静态归档库（{static_root}）已完成首扫，增量模式跳过重扫直接复用缓存",
+                                    }
+                                )
+                                return res_local
+                            # 首次缓存为空或全量同步时放行重扫静态归档库
+                            allow_static_here = True
+                        else:
+                            # 多路径或包含静态子树时，若静态库尚未首扫也一并放行
+                            if static_root and static_cache_count == 0:
+                                allow_static_here = True
+                        refresh_roots = list(strm_roots)
+                    elif dynamic_roots:
                         refresh_roots = list(dynamic_roots)
+                        include_static_here = bool(static_root and (allow_static_here or static_cache_count == 0))
+                        allow_static_here = bool(allow_static_here or (static_root and static_cache_count == 0))
                     elif static_root:
                         static_st = load_static_scan_state(acc_id, acc_dtype) or {}
                         static_done = (
                             str(static_st.get("status") or "").strip().lower() == "completed"
                             and str(static_st.get("static_path") or "").strip() == static_root
-                            and int(acc_snap["cache_count"]) > 0
+                            and static_cache_count > 0
                             and not has_unfinished_cp
                         )
                         if effective_skip_static and static_done:
@@ -1945,23 +2003,46 @@ def run_strm_sync(
                             return res_local
                         refresh_roots = [static_root]
                         allow_static_here = True
-                        include_static_here = True
+                        include_static_here = False
                     else:
                         refresh_roots = ["/"]
 
-                    def _on_acc_progress(st_obj: Any, cur_path: str, pending_q: int) -> None:
+                    def _on_acc_progress(*p_args: Any) -> None:
+                        if len(p_args) == 1 and isinstance(p_args[0], dict):
+                            p_dict = p_args[0]
+                            s_dirs = int(p_dict.get("scanned_dirs") or 0)
+                            p_q = int(p_dict.get("pending_dirs") or 0)
+                            c_items = int(p_dict.get("cached_items") or 0)
+                            cur_path = str(p_dict.get("current_path") or "")
+                            rps_v = 0.0
+                            rl_v = 0
+                            resumed_v = False
+                        elif len(p_args) >= 3:
+                            st_obj, cur_path_raw, pending_q_raw = p_args[0], p_args[1], p_args[2]
+                            s_dirs = int(getattr(st_obj, "scanned_dirs", 0) or 0)
+                            c_items = int(getattr(st_obj, "cached_items", 0) or 0)
+                            cur_path = str(cur_path_raw or "")
+                            try:
+                                p_q = int(pending_q_raw or 0)
+                            except (TypeError, ValueError):
+                                p_q = 0
+                            rps_v = float(getattr(st_obj, "final_rps", 0.0) or 0.0)
+                            rl_v = int(getattr(st_obj, "rate_limited_events", 0) or 0)
+                            resumed_v = bool(getattr(st_obj, "resumed_from_checkpoint", False))
+                        else:
+                            return
                         with progress_lock:
                             per_acc_progress[acc_id] = {
-                                "scanned_dirs": int(getattr(st_obj, "scanned_dirs", 0) or 0),
-                                "pending_dirs": int(pending_q or 0),
-                                "cached_items": int(getattr(st_obj, "cached_items", 0) or 0),
-                                "rps": float(getattr(st_obj, "final_rps", 0.0) or 0.0),
-                                "rate_limited_events": int(getattr(st_obj, "rate_limited_events", 0) or 0),
-                                "resumed": bool(getattr(st_obj, "resumed_from_checkpoint", False)),
+                                "scanned_dirs": s_dirs,
+                                "pending_dirs": p_q,
+                                "cached_items": c_items,
+                                "rps": rps_v,
+                                "rate_limited_events": rl_v,
+                                "resumed": resumed_v,
                             }
                         hb.beat(
                             f"refresh:{acc_name}",
-                            progress=f"已扫 {getattr(st_obj, 'scanned_dirs', 0)} / 队列 {pending_q}",
+                            progress=f"已扫 {s_dirs} / 队列 {p_q}",
                         )
                         _aggregate_progress(acc_name, cur_path)
 

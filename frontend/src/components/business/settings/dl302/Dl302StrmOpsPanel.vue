@@ -78,7 +78,7 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
   {
     key: 'ops_group',
     label: '同步与巡检',
-    description: '同页直达：同步、死链、预览与对账',
+    description: '同页直达：同步、目录预览与维护对账',
     icon: RefreshCw,
   },
   {
@@ -95,14 +95,23 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
   },
 ])
 
-// v2.49.1 方案 A：单页三层工作台（取消「同步与巡检」二级分栏，重型预览/对账按需折叠懒加载）
+// v2.49.1 / v2.51.0 方案 A：单页三层工作台：顶部主同步卡（含高级扫盘+伴随字幕折叠条）→ 紧贴目录预览与缓存对照 → 底部死链/孤儿维护与三方对账
 const advancedSyncParamsOpen = ref(false)
+const sidecarDrawerOpen = ref(false)
 const sidecarErrorsOpen = ref(false)
 const previewCardOpen = ref(strmSubTab.value === 'preview')
 const reconcileCardOpen = ref(strmSubTab.value === 'reconcile')
 const previewSectionRef = ref<HTMLElement | null>(null)
 const reconcileSectionRef = ref<HTMLElement | null>(null)
 const healthSectionRef = ref<HTMLElement | null>(null)
+
+watch(
+  () => [Boolean(sidecarMirrorStatus.value?.running), Boolean(lastSidecarMirrorResult.value)] as const,
+  ([running, hasResult]) => {
+    if (running || hasResult) sidecarDrawerOpen.value = true
+  },
+  { immediate: true },
+)
 
 function openAndScrollTo(target: 'preview' | 'reconcile' | 'health') {
   if (target === 'preview') previewCardOpen.value = true
@@ -224,7 +233,7 @@ watch(
       @update:model-value="selectStrmGroup($event as 'ops_group' | 'config_group')"
     >
       <div class="space-y-4">
-        <!-- v2.49.1 方案 A：彻底移除二级子分栏，同页三层呈现：同步主卡 → 死链/孤儿并排 → 预览/三方对账按需折叠懒加载 -->
+        <!-- v2.51.0 方案 A：主同步卡（含高级参数+伴随字幕抽屉）→ 紧贴目录预览与缓存对照 → 底部死链/孤儿回收与三方对账 -->
 
     <!-- 第一层（常驻主工作区）：全量 / 增量同步 -->
     <SettingCard
@@ -479,6 +488,149 @@ watch(
             <p class="sm:col-span-3 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
               防风控说明：单账号内部严格串行扫描（115 不建议并发，建议间隔 ≥ 1.5~2.0s，遇限流自动降速并每 20 目录保存断点）；跨账号并发仅在同时同步多个不同网盘时生效。
             </p>
+          </div>
+        </div>
+
+        <!-- v2.51.0：伴随外挂字幕 / NFO / 海报补全（收纳进主同步卡折叠条，随需展开不占首屏） -->
+        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+            @click="sidecarDrawerOpen = !sidecarDrawerOpen"
+          >
+            <span class="inline-flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--foreground))]">
+              <FileCode2 class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+              伴随外挂字幕 / NFO / 海报补全（限速 · 后台异步）
+              <span
+                v-if="sidecarMirrorStatus?.running || mirroringSidecars"
+                class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+              >
+                <RefreshCw class="h-2.5 w-2.5 animate-spin" />
+                镜像中…
+              </span>
+              <span
+                v-else
+                class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-normal text-[hsl(var(--muted-foreground))]"
+              >
+                同步后自动镜像：{{ form.strm_mirror_sidecars ? '已开' : '未开' }} · 单批 {{ sidecarMirrorMaxFiles }}
+              </span>
+            </span>
+            <ChevronDown v-if="sidecarDrawerOpen" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+            <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+          </button>
+
+          <div v-if="sidecarDrawerOpen" class="space-y-3 border-t border-[hsl(var(--border)/0.7)] p-3 text-xs">
+            <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              从网盘目录缓存中挑选同目录 <code>.ass/.srt/.vtt/.sup</code> 字幕、<code>.nfo</code> 与 <code>poster/fanart</code> 海报镜像到本地 <code>.strm</code> 旁，已有同名同大小自动跳过。
+            </p>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <label class="block">
+                <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">目标账号范围</span>
+                <select
+                  v-model="sidecarMirrorAccountId"
+                  class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                  :disabled="!canWrite || mirroringSidecars"
+                >
+                  <option value="">全部启用网盘账号</option>
+                  <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="acc.id">
+                    {{ acc.name }}（{{ acc.drive_type }}）
+                  </option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单批最多镜像文件数（10–2000）</span>
+                <Input
+                  v-model.number="sidecarMirrorMaxFiles"
+                  type="number"
+                  min="10"
+                  max="2000"
+                  step="50"
+                  class="h-8 text-xs"
+                  :disabled="!canWrite || mirroringSidecars"
+                />
+              </label>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(true)">
+                <Eye class="mr-1 h-3.5 w-3.5" />
+                {{ mirroringSidecars ? '预演中...' : 'Dry-Run 预演' }}
+              </Button>
+              <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(false)">
+                <RefreshCw class="mr-1 h-3.5 w-3.5" :class="mirroringSidecars ? 'animate-spin' : ''" />
+                {{ mirroringSidecars ? '后台镜像中...' : '立即异步镜像字幕/NFO' }}
+              </Button>
+            </div>
+
+            <div
+              v-if="sidecarMirrorStatus?.running"
+              class="flex items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-sky-700 dark:text-sky-300"
+            >
+              <RefreshCw class="h-3.5 w-3.5 animate-spin shrink-0" />
+              <span>后台正在限速镜像伴随字幕与元数据（待处理目录：{{ sidecarMirrorStatus.pending_dirs ?? 0 }}），完成后将自动刷新结果…</span>
+            </div>
+
+            <div
+              v-if="lastSidecarMirrorResult"
+              class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] p-3 space-y-2"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2 font-medium text-[hsl(var(--foreground))]">
+                  <span>{{ lastSidecarMirrorResult.dry_run ? '伴随元数据预演结果（未落盘）' : '最近一次伴随元数据镜像结果' }}</span>
+                  <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+                    候选 {{ lastSidecarMirrorResult.candidates ?? 0 }}
+                  </span>
+                  <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                    {{ lastSidecarMirrorResult.dry_run ? '将镜像' : '已镜像' }} {{ lastSidecarMirrorResult.mirrored_files ?? 0 }}
+                  </span>
+                  <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                    已存在跳过 {{ lastSidecarMirrorResult.skipped_existing ?? 0 }}
+                  </span>
+                  <span
+                    v-if="(lastSidecarMirrorResult.failed_files ?? 0) > 0"
+                    class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-700 dark:text-rose-300"
+                  >
+                    失败 {{ lastSidecarMirrorResult.failed_files }}
+                  </span>
+                  <span class="text-[10px] text-[hsl(var(--muted-foreground))]">
+                    {{ lastSidecarMirrorResult.duration_ms ?? 0 }}ms
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                  @click="clearSidecarMirrorResult"
+                >
+                  收起
+                </button>
+              </div>
+              <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ lastSidecarMirrorResult.message }}</p>
+              <div v-if="(lastSidecarMirrorResult.samples || []).length" class="space-y-1 border-t border-[hsl(var(--border))]/60 pt-2">
+                <div class="text-[10px] font-medium text-[hsl(var(--muted-foreground))]">命中示例（前 {{ Math.min(8, (lastSidecarMirrorResult.samples || []).length) }} 项）：</div>
+                <div
+                  v-for="(item, idx) in (lastSidecarMirrorResult.samples || []).slice(0, 8)"
+                  :key="idx"
+                  class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--foreground))]/85"
+                >
+                  <span class="truncate">{{ item.rel_path }}</span>
+                  <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">{{ item.drive }}</span>
+                </div>
+              </div>
+              <div v-if="(lastSidecarMirrorResult.errors || []).length" class="space-y-1 border-t border-rose-500/30 pt-2">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-300 hover:underline cursor-pointer"
+                  @click="sidecarErrorsOpen = !sidecarErrorsOpen"
+                >
+                  <ChevronDown v-if="sidecarErrorsOpen" class="h-3 w-3" />
+                  <ChevronRight v-else class="h-3 w-3" />
+                  查看 {{ lastSidecarMirrorResult.errors?.length }} 条失败详情
+                </button>
+                <div v-if="sidecarErrorsOpen" class="max-h-36 overflow-auto rounded-lg bg-rose-500/8 p-2 font-mono text-[10px] text-rose-700 dark:text-rose-200 space-y-1">
+                  <div v-for="(errLine, eIdx) in lastSidecarMirrorResult.errors" :key="eIdx" class="break-all">{{ errLine }}</div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -842,7 +994,48 @@ watch(
       </template>
     </SettingCard>
 
-    <!-- 第二层（左右双栏并排）：死链巡检与一键自愈 | 孤儿 STRM 安全回收 -->
+    <!-- 第二层（紧贴主同步卡下方，零阻挡直达）：STRM 生成目录预览与各网盘缓存状态 -->
+    <div
+      v-show="activeStrmGroup === 'ops_group'"
+      ref="previewSectionRef"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xs overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="previewCardOpen = !previewCardOpen"
+      >
+        <div class="flex min-w-0 items-center gap-3">
+          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--muted)/0.65)] text-[hsl(var(--foreground))]">
+            <FolderOpen class="h-4 w-4" />
+          </span>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+              <span>目录预览与各网盘缓存状态</span>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                按需展开 · 同步前核对缓存
+              </span>
+            </div>
+            <p class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
+              核对各网盘目录缓存是否就绪，并浏览本地已生成的 .strm 目录树与直链内容
+            </p>
+          </div>
+        </div>
+        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-xs font-medium text-[hsl(var(--foreground))]">
+          <span>{{ previewCardOpen ? '收起' : '展开查看' }}</span>
+          <ChevronDown v-if="previewCardOpen" class="h-3.5 w-3.5" />
+          <ChevronRight v-else class="h-3.5 w-3.5" />
+        </span>
+      </button>
+      <div v-if="previewCardOpen" class="border-t border-[hsl(var(--border)/0.75)] p-3 sm:p-4">
+        <StrmDirectoryPreviewCard
+          @jump-sync="selectStrmSubTab('sync')"
+          @jump-config="selectStrmSubTab('config')"
+        />
+      </div>
+    </div>
+
+    <!-- 第三层（底部维护区 · 左右双栏并排）：死链巡检与一键自愈 | 孤儿 STRM 安全回收 -->
     <div
       v-show="activeStrmGroup === 'ops_group'"
       ref="healthSectionRef"
@@ -936,165 +1129,6 @@ watch(
           </Button>
         </template>
       </SettingCard>
-    </div>
-
-    <!-- 第二层 B（UX-01）：伴随外挂字幕 / NFO / 海报一键镜像工作卡（同页直达，无需切去配置页） -->
-    <SettingCard
-      v-show="activeStrmGroup === 'ops_group'"
-      title="伴随外挂字幕 / NFO / 海报镜像（限速 · 后台异步）"
-      description="从网盘目录缓存中挑选同目录 .ass/.srt/.vtt/.sup 字幕、.nfo 与 poster/fanart 海报镜像到本地 .strm 旁，已有同名同大小自动跳过"
-      :icon="FileCode2"
-    >
-      <div class="space-y-3 text-xs">
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label class="block">
-            <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">目标账号范围</span>
-            <select
-              v-model="sidecarMirrorAccountId"
-              class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
-              :disabled="!canWrite || mirroringSidecars"
-            >
-              <option value="">全部启用网盘账号</option>
-              <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="acc.id">
-                {{ acc.name }}（{{ acc.drive_type }}）
-              </option>
-            </select>
-          </label>
-          <label class="block">
-            <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单批最多镜像文件数（10–2000）</span>
-            <Input
-              v-model.number="sidecarMirrorMaxFiles"
-              type="number"
-              min="10"
-              max="2000"
-              step="50"
-              class="h-9 text-xs"
-              :disabled="!canWrite || mirroringSidecars"
-            />
-          </label>
-        </div>
-
-        <div
-          v-if="sidecarMirrorStatus?.running"
-          class="flex items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-sky-700 dark:text-sky-300"
-        >
-          <RefreshCw class="h-3.5 w-3.5 animate-spin shrink-0" />
-          <span>后台正在限速镜像伴随字幕与元数据（待处理目录：{{ sidecarMirrorStatus.pending_dirs ?? 0 }}），完成后将自动刷新结果…</span>
-        </div>
-
-        <div
-          v-if="lastSidecarMirrorResult"
-          class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 p-3 space-y-2"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2 font-medium text-[hsl(var(--foreground))]">
-              <span>{{ lastSidecarMirrorResult.dry_run ? '伴随元数据预演结果（未落盘）' : '最近一次伴随元数据镜像结果' }}</span>
-              <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
-                候选 {{ lastSidecarMirrorResult.candidates ?? 0 }}
-              </span>
-              <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
-                {{ lastSidecarMirrorResult.dry_run ? '将镜像' : '已镜像' }} {{ lastSidecarMirrorResult.mirrored_files ?? 0 }}
-              </span>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                已存在跳过 {{ lastSidecarMirrorResult.skipped_existing ?? 0 }}
-              </span>
-              <span
-                v-if="(lastSidecarMirrorResult.failed_files ?? 0) > 0"
-                class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-700 dark:text-rose-300"
-              >
-                失败 {{ lastSidecarMirrorResult.failed_files }}
-              </span>
-              <span class="text-[10px] text-[hsl(var(--muted-foreground))]">
-                {{ lastSidecarMirrorResult.duration_ms ?? 0 }}ms
-              </span>
-            </div>
-            <button
-              type="button"
-              class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-              @click="clearSidecarMirrorResult"
-            >
-              收起
-            </button>
-          </div>
-          <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ lastSidecarMirrorResult.message }}</p>
-          <div v-if="(lastSidecarMirrorResult.samples || []).length" class="space-y-1 border-t border-[hsl(var(--border))]/60 pt-2">
-            <div class="text-[10px] font-medium text-[hsl(var(--muted-foreground))]">命中示例（前 {{ Math.min(8, (lastSidecarMirrorResult.samples || []).length) }} 项）：</div>
-            <div
-              v-for="(item, idx) in (lastSidecarMirrorResult.samples || []).slice(0, 8)"
-              :key="idx"
-              class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--foreground))]/85"
-            >
-              <span class="truncate">{{ item.rel_path }}</span>
-              <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">{{ item.drive }}</span>
-            </div>
-          </div>
-          <div v-if="(lastSidecarMirrorResult.errors || []).length" class="space-y-1 border-t border-rose-500/30 pt-2">
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-300 hover:underline cursor-pointer"
-              @click="sidecarErrorsOpen = !sidecarErrorsOpen"
-            >
-              <ChevronDown v-if="sidecarErrorsOpen" class="h-3 w-3" />
-              <ChevronRight v-else class="h-3 w-3" />
-              查看 {{ lastSidecarMirrorResult.errors?.length }} 条失败详情
-            </button>
-            <div v-if="sidecarErrorsOpen" class="max-h-36 overflow-auto rounded-lg bg-rose-500/8 p-2 font-mono text-[10px] text-rose-700 dark:text-rose-200 space-y-1">
-              <div v-for="(errLine, eIdx) in lastSidecarMirrorResult.errors" :key="eIdx" class="break-all">{{ errLine }}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-      <template #footer>
-        <Button size="sm" variant="outline" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(true)">
-          <Eye class="mr-1 h-4 w-4" />
-          {{ mirroringSidecars ? '预演中...' : 'Dry-Run 预演' }}
-        </Button>
-        <Button size="sm" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(false)">
-          <RefreshCw class="mr-1 h-4 w-4" :class="mirroringSidecars ? 'animate-spin' : ''" />
-          {{ mirroringSidecars ? '后台镜像中...' : '立即异步镜像字幕/NFO' }}
-        </Button>
-      </template>
-    </SettingCard>
-
-    <!-- 第三层 A（默认折叠、点开懒加载）：STRM 生成目录预览与缓存刷新对照 -->
-    <div
-      v-show="activeStrmGroup === 'ops_group'"
-      ref="previewSectionRef"
-      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xs overflow-hidden"
-    >
-      <button
-        type="button"
-        class="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
-        @click="previewCardOpen = !previewCardOpen"
-      >
-        <div class="flex min-w-0 items-center gap-3">
-          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--muted)/0.65)] text-[hsl(var(--foreground))]">
-            <FolderOpen class="h-4 w-4" />
-          </span>
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
-              <span>目录预览与缓存对照</span>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
-                按需展开 · 0 首屏负担
-              </span>
-            </div>
-            <p class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
-              实时浏览本地已生成的 .strm 目录树、预览播放直链内容，并对照各网盘账号缓存刷新进度
-            </p>
-          </div>
-        </div>
-        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-xs font-medium text-[hsl(var(--foreground))]">
-          <span>{{ previewCardOpen ? '收起' : '展开查看' }}</span>
-          <ChevronDown v-if="previewCardOpen" class="h-3.5 w-3.5" />
-          <ChevronRight v-else class="h-3.5 w-3.5" />
-        </span>
-      </button>
-      <div v-if="previewCardOpen" class="border-t border-[hsl(var(--border)/0.75)] p-3 sm:p-4">
-        <StrmDirectoryPreviewCard
-          @jump-sync="selectStrmSubTab('sync')"
-          @jump-config="selectStrmSubTab('config')"
-        />
-      </div>
     </div>
 
     <!-- 第三层 B（默认折叠、点开懒加载）：三方差集对账（网盘缓存 ↔ STRM ↔ 外部媒体库） -->

@@ -126,7 +126,7 @@ class Settings(BaseSettings):
         validation_alias="DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND",
     )
     drive_account_lsdir_scan_max_concurrency: int = Field(
-        default=6,
+        default=2,
         validation_alias="DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY",
     )
     app_role: str = Field(

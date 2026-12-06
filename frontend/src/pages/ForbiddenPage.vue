@@ -5,7 +5,7 @@ const router = useRouter()
 </script>
 
 <template>
-  <div class="flex min-h-screen flex-col items-center justify-center gap-4 p-4"
+  <div class="flex min-h-[100dvh] flex-col items-center justify-center gap-4 p-4"
     style="background: linear-gradient(135deg, hsl(var(--destructive) / 0.08) 0%, hsl(var(--background)) 50%, hsl(var(--primary) / 0.05) 100%)"
   >
     <div class="glass-card flex flex-col items-center gap-3 px-10 py-10 text-center">

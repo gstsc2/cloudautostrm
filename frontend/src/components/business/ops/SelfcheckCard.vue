@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { CheckCircle2, Download, Loader2, PlayCircle, ShieldAlert, Stethoscope, XCircle } from 'lucide-vue-next'
 import {
   downloadSelfcheckReport,
@@ -19,6 +20,7 @@ const props = defineProps<{
   canWrite?: boolean
 }>()
 
+const router = useRouter()
 const { toast } = useToast()
 const includeDriveScan = ref(false)
 const latestJob = ref<SelfcheckJobState | null>(null)
@@ -191,9 +193,17 @@ onMounted(async () => {
           class="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs space-y-1.5"
         >
           <div class="font-semibold text-amber-600 dark:text-amber-400">建议修复项</div>
-          <ul class="space-y-1 text-[11px] text-foreground/90">
-            <li v-for="(rec, idx) in latestJob.recommendations" :key="idx">
-              ▶ P{{ rec.priority }} [{{ rec.title }}] {{ rec.action }}
+          <ul class="space-y-1.5 text-[11px] text-foreground/90">
+            <li v-for="(rec, idx) in latestJob.recommendations" :key="idx" class="flex flex-wrap items-center justify-between gap-2">
+              <span>▶ P{{ rec.priority }} [{{ rec.title }}] {{ rec.action }}</span>
+              <button
+                v-if="rec.fix_route"
+                type="button"
+                class="shrink-0 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push(rec.fix_route)"
+              >
+                {{ rec.fix_label || '去修复' }} →
+              </button>
             </li>
           </ul>
         </div>

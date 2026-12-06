@@ -700,6 +700,7 @@ def upsert_drive_account_lsdir_items(
     parent_path: str,
     items: list[dict[str, Any]] | None,
     scanned_at: datetime | None = None,
+    prune_missing: bool = True,
 ) -> list[dict[str, Any]]:
     now = scanned_at or _utcnow()
     deduped_items: dict[str, dict[str, Any]] = {}
@@ -726,7 +727,7 @@ def upsert_drive_account_lsdir_items(
                 )
             ).all()
         ]
-        if parent_fid_str.strip()
+        if (prune_missing and parent_fid_str.strip())
         else []
     )
 
@@ -762,7 +763,8 @@ def upsert_drive_account_lsdir_items(
             existing_map[str(item["full_path"])] = row
         row.account_id = int(account_id)
         row.drive_type = str(drive_type or "").strip() or None
-        row.parent_fid = parent_fid_str
+        if parent_fid_str or prune_missing or not getattr(row, "parent_fid", None):
+            row.parent_fid = parent_fid_str
         row.fid = str(item["fid"])
         if item.get("pick_code"):
             row.pick_code = str(item["pick_code"])[:128]
@@ -791,21 +793,22 @@ def upsert_drive_account_lsdir_items(
         fid_to_full_path=current_paths_by_fid,
     )
 
-    normalized_parent = _normalize_parent_path(parent_path)
-    active_direct_paths = {_normalize_parent_path(p) for p in current_paths}
-    active_dir_paths = {
-        _normalize_parent_path(item["full_path"])
-        for item in normalized_items
-        if bool(item.get("is_dir"))
-    }
-    _reclaim_stale_children_in_lsdir_cache(
-        db,
-        account_id=int(account_id),
-        normalized_parent=normalized_parent,
-        active_direct_paths=active_direct_paths,
-        active_dir_paths=active_dir_paths,
-        pre_parent_rows=pre_parent_rows,
-    )
+    if prune_missing:
+        normalized_parent = _normalize_parent_path(parent_path)
+        active_direct_paths = {_normalize_parent_path(p) for p in current_paths}
+        active_dir_paths = {
+            _normalize_parent_path(item["full_path"])
+            for item in normalized_items
+            if bool(item.get("is_dir"))
+        }
+        _reclaim_stale_children_in_lsdir_cache(
+            db,
+            account_id=int(account_id),
+            normalized_parent=normalized_parent,
+            active_direct_paths=active_direct_paths,
+            active_dir_paths=active_dir_paths,
+            pre_parent_rows=pre_parent_rows,
+        )
 
     db.flush()
     return normalized_items

@@ -761,70 +761,72 @@ def one() -> str:
     return res["hitokoto"] + "    ----" + res["from"]
 
 
-def add_notify_function():
+def add_notify_function(cfg: dict[str, object] | None = None):
+    src = push_config if cfg is None else cfg
     notify_function = []
-    if push_config.get("BARK_PUSH"):
+    if src.get("BARK_PUSH"):
         notify_function.append(bark)
-    if push_config.get("DD_BOT_TOKEN") and push_config.get("DD_BOT_SECRET"):
+    if src.get("DD_BOT_TOKEN") and src.get("DD_BOT_SECRET"):
         notify_function.append(dingding_bot)
-    if push_config.get("FSKEY"):
+    if src.get("FSKEY"):
         notify_function.append(feishu_bot)
-    if push_config.get("GOBOT_URL") and push_config.get("GOBOT_QQ"):
+    if src.get("GOBOT_URL") and src.get("GOBOT_QQ"):
         notify_function.append(go_cqhttp)
-    if push_config.get("GOTIFY_URL") and push_config.get("GOTIFY_TOKEN"):
+    if src.get("GOTIFY_URL") and src.get("GOTIFY_TOKEN"):
         notify_function.append(gotify)
-    if push_config.get("IGOT_PUSH_KEY"):
+    if src.get("IGOT_PUSH_KEY"):
         notify_function.append(iGot)
-    if push_config.get("PUSH_KEY"):
+    if src.get("PUSH_KEY"):
         notify_function.append(serverJ)
-    if push_config.get("DEER_KEY"):
+    if src.get("DEER_KEY"):
         notify_function.append(pushdeer)
-    if push_config.get("CHAT_URL") and push_config.get("CHAT_TOKEN"):
+    if src.get("CHAT_URL") and src.get("CHAT_TOKEN"):
         notify_function.append(chat)
-    if push_config.get("PUSH_PLUS_TOKEN"):
+    if src.get("PUSH_PLUS_TOKEN"):
         notify_function.append(pushplus_bot)
-    if push_config.get("WE_PLUS_BOT_TOKEN"):
+    if src.get("WE_PLUS_BOT_TOKEN"):
         notify_function.append(weplus_bot)
-    if push_config.get("QMSG_KEY") and push_config.get("QMSG_TYPE"):
+    if src.get("QMSG_KEY") and src.get("QMSG_TYPE"):
         notify_function.append(qmsg_bot)
-    if push_config.get("QYWX_AM"):
+    if src.get("QYWX_AM"):
         notify_function.append(wecom_app)
-    if push_config.get("QYWX_KEY"):
+    if src.get("QYWX_KEY"):
         notify_function.append(wecom_bot)
-    if push_config.get("TG_BOT_TOKEN") and push_config.get("TG_USER_ID"):
+    if src.get("TG_BOT_TOKEN") and src.get("TG_USER_ID"):
         notify_function.append(telegram_bot)
-    if push_config.get("AIBOTK_KEY") and push_config.get("AIBOTK_TYPE") and push_config.get("AIBOTK_NAME"):
+    if src.get("AIBOTK_KEY") and src.get("AIBOTK_TYPE") and src.get("AIBOTK_NAME"):
         notify_function.append(aibotk)
     if (
-        push_config.get("SMTP_SERVER")
-        and push_config.get("SMTP_SSL")
-        and push_config.get("SMTP_EMAIL")
-        and push_config.get("SMTP_PASSWORD")
-        and push_config.get("SMTP_NAME")
+        src.get("SMTP_SERVER")
+        and src.get("SMTP_SSL")
+        and src.get("SMTP_EMAIL")
+        and src.get("SMTP_PASSWORD")
+        and src.get("SMTP_NAME")
     ):
         notify_function.append(smtp)
-    if push_config.get("PUSHME_KEY"):
+    if src.get("PUSHME_KEY"):
         notify_function.append(pushme)
-    if push_config.get("CHRONOCAT_URL") and push_config.get("CHRONOCAT_QQ") and push_config.get("CHRONOCAT_TOKEN"):
+    if src.get("CHRONOCAT_URL") and src.get("CHRONOCAT_QQ") and src.get("CHRONOCAT_TOKEN"):
         notify_function.append(chronocat)
     if (
-        push_config.get("DODO_BOTTOKEN")
-        and push_config.get("DODO_BOTID")
-        and push_config.get("DODO_LANDSOURCEID")
-        and push_config.get("DODO_SOURCEID")
+        src.get("DODO_BOTTOKEN")
+        and src.get("DODO_BOTID")
+        and src.get("DODO_LANDSOURCEID")
+        and src.get("DODO_SOURCEID")
     ):
         notify_function.append(dodo_bot)
-    if push_config.get("WEBHOOK_URL") and push_config.get("WEBHOOK_METHOD"):
+    if src.get("WEBHOOK_URL") and src.get("WEBHOOK_METHOD"):
         notify_function.append(custom_notify)
-    if push_config.get("NTFY_TOPIC"):
+    if src.get("NTFY_TOPIC"):
         notify_function.append(ntfy)
-    if push_config.get("WXPUSHER_APP_TOKEN") and (push_config.get("WXPUSHER_TOPIC_IDS") or push_config.get("WXPUSHER_UIDS")):
+    if src.get("WXPUSHER_APP_TOKEN") and (src.get("WXPUSHER_TOPIC_IDS") or src.get("WXPUSHER_UIDS")):
         notify_function.append(wxpusher_bot)
     return notify_function
 
 
-def _get_channel_enabled_map() -> dict[str, bool]:
-    raw = push_config.get("__channel_enabled")
+def _get_channel_enabled_map(cfg: dict[str, object] | None = None) -> dict[str, bool]:
+    src = push_config if cfg is None else cfg
+    raw = src.get("__channel_enabled")
     if not isinstance(raw, dict):
         return {}
     result: dict[str, bool] = {}
@@ -884,45 +886,31 @@ def normalize_channel_id(raw: str | None) -> str:
 
 
 def list_configured_channel_ids(config: dict[str, object] | None) -> list[str]:
-    """返回给定配置下已填写凭据的内部 channel_id 列表（不受 __channel_enabled 开关限制，用于单渠道显式测试）。"""
-    with _send_lock:
-        global push_config
-        snapshot = dict(push_config)
-        try:
-            merged = dict(DEFAULT_PUSH_CONFIG)
-            merged.update(config or {})
-            push_config = merged
-            out: list[str] = []
-            for mode in add_notify_function():
-                cid = _func_channel_id(mode.__name__)
-                if cid not in out:
-                    out.append(cid)
-            return out
-        finally:
-            push_config = snapshot
+    """无锁返回给定配置下已填写凭据的内部 channel_id 列表（避免阻塞首页 /overview 等读路径）。"""
+    merged = dict(DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    out: list[str] = []
+    for mode in add_notify_function(merged):
+        cid = _func_channel_id(mode.__name__)
+        if cid not in out:
+            out.append(cid)
+    return out
 
 
 def list_enabled_channel_ids(config: dict[str, object] | None) -> list[str]:
-    """返回给定配置下实际可派发的内部 channel_id 列表（已结合 __channel_enabled 过滤）。"""
-    with _send_lock:
-        global push_config
-        snapshot = dict(push_config)
-        try:
-            merged = dict(DEFAULT_PUSH_CONFIG)
-            merged.update(config or {})
-            push_config = merged
-            raw_map = _get_channel_enabled_map()
-            norm_enabled_map = {normalize_channel_id(k): bool(v) for k, v in raw_map.items() if normalize_channel_id(k)}
-            out: list[str] = []
-            for mode in add_notify_function():
-                cid = _func_channel_id(mode.__name__)
-                if cid in norm_enabled_map and not norm_enabled_map[cid]:
-                    continue
-                if cid not in out:
-                    out.append(cid)
-            return out
-        finally:
-            push_config = snapshot
+    """无锁返回给定配置下实际可派发的内部 channel_id 列表（已结合 __channel_enabled 过滤）。"""
+    merged = dict(DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    raw_map = _get_channel_enabled_map(merged)
+    norm_enabled_map = {normalize_channel_id(k): bool(v) for k, v in raw_map.items() if normalize_channel_id(k)}
+    out: list[str] = []
+    for mode in add_notify_function(merged):
+        cid = _func_channel_id(mode.__name__)
+        if cid in norm_enabled_map and not norm_enabled_map[cid]:
+            continue
+        if cid not in out:
+            out.append(cid)
+    return out
 
 
 def _func_channel_id(name: str) -> str:

@@ -156,7 +156,7 @@ async function handleLogin() {
 </script>
 
 <template>
-  <div class="mp-app-bg relative flex min-h-screen items-center justify-center overflow-hidden p-4">
+  <div class="mp-app-bg relative flex min-h-[100dvh] items-center justify-center overflow-hidden p-4">
     <!-- Dynamic Douban / Custom cinematic backdrop -->
     <div v-if="activeBgItem" class="pointer-events-none fixed inset-0 z-0 overflow-hidden">
       <transition name="bg-fade" mode="out-in">

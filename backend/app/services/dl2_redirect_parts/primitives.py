@@ -408,11 +408,17 @@ class _MemoryTTLCache:
             for k in to_remove:
                 self._store.pop(k, None)
                 removed += 1
+        on_evict = getattr(self, "_on_evict_path", None)
+        if callable(on_evict):
+            on_evict(aid, clean_path)
         return removed
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+        on_clear = getattr(self, "_on_clear", None)
+        if callable(on_clear):
+            on_clear()
 
     def size(self) -> int:
         now = time.monotonic()
@@ -421,6 +427,98 @@ class _MemoryTTLCache:
             for k in expired:
                 self._store.pop(k, None)
             return len(self._store)
+
+
+class _NegativeTTLCache:
+    """进程内有界短期负缓存（仅缓存确定性 404/无账号，默认 TTL 20s，抑制 Emby/ffprobe 重复打穿 DB 与上游）。"""
+
+    CACHEABLE_CODES = frozenset({"DL2_PATH_NOT_FOUND", "DL2_NO_ACCOUNT"})
+
+    def __init__(self, maxsize: int = 1024, ttl_seconds: float = 20.0):
+        self._maxsize = max(16, int(maxsize))
+        self._ttl_seconds = max(1.0, float(ttl_seconds))
+        self._lock = threading.Lock()
+        # key -> (expires_at, code, message, http_status)
+        self._store: OrderedDict[tuple[Any, ...], tuple[float, str, str, int]] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: tuple[Any, ...]) -> tuple[str, str, int] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            expires_at, code, message, http_status = entry
+            if now >= expires_at:
+                self._store.pop(key, None)
+                self._misses += 1
+                return None
+            self._store.move_to_end(key)
+            self._hits += 1
+            return code, message, http_status
+
+    def set(
+        self,
+        key: tuple[Any, ...],
+        *,
+        code: str,
+        message: str,
+        http_status: int,
+        ttl_seconds: float | None = None,
+    ) -> None:
+        if code not in self.CACHEABLE_CODES:
+            return
+        ttl = max(1.0, float(ttl_seconds if ttl_seconds is not None else self._ttl_seconds))
+        expires_at = time.monotonic() + ttl
+        with self._lock:
+            self._store[key] = (expires_at, str(code), str(message)[:240], int(http_status))
+            self._store.move_to_end(key)
+            while len(self._store) > self._maxsize:
+                self._store.popitem(last=False)
+
+    def evict_account_path(self, account_id: int, clean_path: str) -> int:
+        aid = int(account_id or 0)
+        removed = 0
+        with self._lock:
+            to_remove = [
+                k
+                for k in self._store
+                if (len(k) >= 2 and k[1] == clean_path and (aid <= 0 or k[0] == aid or len(k) < 3 or k[2] in (0, aid)))
+            ]
+            for k in to_remove:
+                self._store.pop(k, None)
+                removed += 1
+        return removed
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def reset_stats(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, v in self._store.items() if now >= v[0]]
+            for k in expired:
+                self._store.pop(k, None)
+            by_code: dict[str, int] = {}
+            for _k, v in self._store.items():
+                by_code[v[1]] = int(by_code.get(v[1], 0)) + 1
+            return {
+                "enabled": True,
+                "ttl_sec": int(self._ttl_seconds),
+                "size": len(self._store),
+                "hits": self._hits,
+                "misses": self._misses,
+                "entries_by_code": by_code,
+            }
 
 
 class _AdapterTTLCache:
@@ -553,6 +651,7 @@ class _Dl2StatsCollector:
         self._resolve_ms_samples: deque[float] = deque(maxlen=max_samples)
         self._hop_ms_samples: deque[float] = deque(maxlen=max_samples)
         self._cold_miss_samples: deque[dict[str, Any]] = deque(maxlen=20)
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=20)
         self._failover_switches = 0
         self._auth_alerts_sent = 0
         self._quark_link_method: dict[str, int] = {"tv": 0, "web": 0, "other": 0}
@@ -639,13 +738,36 @@ class _Dl2StatsCollector:
         with self._lock:
             self._quark_window_bytes += int(nbytes)
 
-    def record_error(self, *, drive: str, code: str, elapsed_ms: float) -> None:
+    def record_error(
+        self,
+        *,
+        drive: str,
+        code: str,
+        elapsed_ms: float,
+        http_status: int | None = None,
+        detail: str = "",
+    ) -> None:
+        from datetime import datetime, timezone
+
         _ = elapsed_ms
+        clean_detail = re.sub(
+            r"(?i)(token|cookie|password|secret|authorization|access_token|refresh_token)=[^&\s;]+",
+            r"\1=***",
+            str(detail or "").strip(),
+        )[:160]
+        entry = {
+            "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "drive": str(drive or "").strip(),
+            "code": str(code or "ERROR").strip(),
+            "http_status": int(http_status) if http_status is not None else None,
+            "detail": clean_detail,
+        }
         with self._lock:
             self._errors_by_code[code] = int(self._errors_by_code.get(code, 0)) + 1
             if drive:
                 bucket = self._by_drive.setdefault(drive, {"hits": 0, "misses": 0, "errors": 0})
                 bucket["errors"] += 1
+            self._recent_errors.append(entry)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -660,6 +782,7 @@ class _Dl2StatsCollector:
             errors_by_code = dict(self._errors_by_code)
             by_drive = {k: dict(v) for k, v in self._by_drive.items()}
             cold_miss_samples = list(self._cold_miss_samples)
+            recent_errors = list(self._recent_errors)
             failover_switches = self._failover_switches
             auth_alerts_sent = self._auth_alerts_sent
             quark_metrics = {
@@ -679,6 +802,9 @@ class _Dl2StatsCollector:
 
         first_play_total = prewarm_hits + misses
         warm_hit_ratio = round(prewarm_hits / first_play_total, 4) if first_play_total > 0 else 0.0
+        total_lookups = hits + misses
+        hit_rate = round(hits / total_lookups, 4) if total_lookups > 0 else 0.0
+        errors_total = sum(int(v or 0) for v in errors_by_code.values())
         from app.services import dl2_redirect as _dl2
 
         proxy_cache_snap = _dl2._get_proxy_cache_snapshot()
@@ -687,6 +813,7 @@ class _Dl2StatsCollector:
             "enabled": is_dl2_enabled(),
             "cache_ttl": get_dl2_cache_ttl(),
             "cache_size": dl2_link_cache.size(),
+            "negative_cache": dl2_negative_cache.snapshot(),
             "supported_drives": sorted(DL2_SUPPORTED.keys()),
             "drive_specs": [
                 {
@@ -707,11 +834,14 @@ class _Dl2StatsCollector:
             "non_redirectable": sorted(DL2_NON_REDIRECTABLE.keys()),
             "hits": hits,
             "misses": misses,
+            "hit_rate": hit_rate,
             "prewarm_hits": prewarm_hits,
             "prewarm_populated": prewarm_populated,
             "resolve_count": resolve_count,
             "warm_hit_ratio": warm_hit_ratio,
+            "errors_total": errors_total,
             "errors_by_code": errors_by_code,
+            "recent_errors": recent_errors,
             "by_drive": by_drive,
             "failover_switches": failover_switches,
             "auth_alerts_sent": auth_alerts_sent,
@@ -743,9 +873,14 @@ class _Dl2StatsCollector:
             self._resolve_ms_samples.clear()
             self._hop_ms_samples.clear()
             self._cold_miss_samples.clear()
+            self._recent_errors.clear()
+        dl2_negative_cache.reset_stats()
 
 
 dl2_link_cache = _MemoryTTLCache(maxsize=4096)
+dl2_negative_cache = _NegativeTTLCache(maxsize=1024, ttl_seconds=20.0)
+dl2_link_cache._on_clear = dl2_negative_cache.clear  # type: ignore[attr-defined]
+dl2_link_cache._on_evict_path = dl2_negative_cache.evict_account_path  # type: ignore[attr-defined]
 dl2_adapter_cache = _AdapterTTLCache(maxsize=8, ttl_seconds=300.0)
 dl2_single_flight = _SingleFlight()
 dl2_stats = _Dl2StatsCollector(max_samples=200)

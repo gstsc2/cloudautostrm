@@ -69,6 +69,8 @@ declare global {
   const useAgentDrawer: typeof import('./composables/useAgentDrawer')['useAgentDrawer']
   const useAttrs: typeof import('vue')['useAttrs']
   const useConfirm: typeof import('./composables/useConfirm')['useConfirm']
+  const useConfirmDialog: typeof import('./composables/useConfirmDialog')['useConfirmDialog']
+  const useConfirmDialogState: typeof import('./composables/useConfirmDialog')['useConfirmDialogState']
   const useCssModule: typeof import('vue')['useCssModule']
   const useCssVars: typeof import('vue')['useCssVars']
   const useDramaTaskLauncher: typeof import('./composables/useDramaTaskLauncher')['useDramaTaskLauncher']
@@ -99,6 +101,9 @@ declare global {
   // @ts-ignore
   export type { ConfirmTone, ConfirmOptions, ConfirmState } from './composables/useConfirm'
   import('./composables/useConfirm')
+  // @ts-ignore
+  export type { ConfirmDialogOptions, PromptDialogOptions } from './composables/useConfirmDialog'
+  import('./composables/useConfirmDialog')
   // @ts-ignore
   export type { HomeWidgetId, HomeWidgetSize, HomeCanvasWidth, HomeLayoutState } from './composables/useHomeLayout'
   import('./composables/useHomeLayout')
@@ -181,6 +186,8 @@ declare module 'vue' {
     readonly useAgentDrawer: UnwrapRef<typeof import('./composables/useAgentDrawer')['useAgentDrawer']>
     readonly useAttrs: UnwrapRef<typeof import('vue')['useAttrs']>
     readonly useConfirm: UnwrapRef<typeof import('./composables/useConfirm')['useConfirm']>
+    readonly useConfirmDialog: UnwrapRef<typeof import('./composables/useConfirmDialog')['useConfirmDialog']>
+    readonly useConfirmDialogState: UnwrapRef<typeof import('./composables/useConfirmDialog')['useConfirmDialogState']>
     readonly useCssModule: UnwrapRef<typeof import('vue')['useCssModule']>
     readonly useCssVars: UnwrapRef<typeof import('vue')['useCssVars']>
     readonly useDramaTaskLauncher: UnwrapRef<typeof import('./composables/useDramaTaskLauncher')['useDramaTaskLauncher']>

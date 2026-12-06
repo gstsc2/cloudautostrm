@@ -466,14 +466,13 @@ def run_three_way_drive_scan_sync(
             duration_ms=duration_ms,
         )
         sess.commit()
-        # F-042: 三方对账存在跳过账号或未覆盖任何账号时，按 reconcile_partial 模板发告警
+        # F-042: 三方对账存在跳过账号或未覆盖任何账号时，按 reconcile_partial 模板异步发告警
         if op_status in ("partial", "failed") and warnings:
             try:
-                from app.services.notifications.sender import send_runtime as _send_reconcile_notify
+                from app.services.notifications.sender import send_runtime_async as _send_reconcile_notify_async
 
                 warn_body = "；".join(warnings)
-                _send_reconcile_notify(
-                    sess,
+                _send_reconcile_notify_async(
                     "三方对账异常告警",
                     warn_body,
                     event_key="reconcile_partial",
@@ -483,10 +482,10 @@ def run_three_way_drive_scan_sync(
                         "status": op_status,
                         "reason": warn_body,
                     },
+                    bind=sess.get_bind(),
+                    job_name="三方对账告警",
                 )
-                sess.commit()
             except Exception:
-                sess.rollback()
                 logger.debug("发送 reconcile_partial 通知失败", exc_info=True)
         return base_report, full_copy
 

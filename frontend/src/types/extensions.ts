@@ -106,6 +106,8 @@ export type DriveAccountItem = {
   last_error?: string | null
   has_302_path?: boolean
   lsdir_cache_base_path?: string | null
+  lsdir_cache_static_base_path?: string | null
+  strm_scan_base_path?: string | null
   lsdir_cache_file_total?: number
   lsdir_cache_updated_at?: string | null
   lsdir_cache_refresh?: DriveAccountLsdirCacheStatus | null

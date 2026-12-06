@@ -15,7 +15,7 @@ from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.schemas.task_browse import SharePreviewBatchIn
 from app.services import audit
-from app.services.notifications.sender import send_runtime
+from app.services.notifications.sender import send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
 from app.services.invalid_share_links import list_invalid_shareurls
 from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
@@ -592,7 +592,12 @@ def repair_banned_drama_tasks(
         lines.append(f"✅《{item.get('taskname')}》 {se}{size_text}{backup_text}\n{item.get('new_shareurl')}")
     content = "🔧自动修复封禁分享链接：\n\n" + "\n\n".join(lines)
     try:
-        send_runtime(db, DRAMA_NOTIFY_TITLE, content)
+        send_runtime_async(
+            DRAMA_NOTIFY_TITLE,
+            content,
+            bind=db.get_bind(),
+            job_name="自动换链修复通知",
+        )
     except Exception as _exc:
         logger.warning("handled exception at services/drama_share_repair.py:595: %s", _exc)
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)

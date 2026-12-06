@@ -16,7 +16,7 @@ from app.core.settings import settings
 from app.db.session import SessionLocal, is_lock_error
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
-from app.services.notifications.sender import send_runtime
+from app.services.notifications.sender import send_runtime, send_runtime_async
 from app.services import audit
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
@@ -695,24 +695,22 @@ def _run_drama_tasks_body() -> None:
                 break
 
     if sections:
-        with SessionLocal() as db:
-            try:
-                joined = "\n\n".join(sections)
-                send_runtime(
-                    db,
-                    DRAMA_NOTIFY_TITLE,
-                    joined,
-                    event_key="task_done",
-                    ctx={
-                        "task_name": f"追剧定时任务（{len(sections)} 项更新）",
-                        "count": len(sections),
-                        "status": "success",
-                        "reason": joined,
-                    },
-                )
-                db.commit()
-            except Exception:
-                db.rollback()
+        try:
+            joined = "\n\n".join(sections)
+            send_runtime_async(
+                DRAMA_NOTIFY_TITLE,
+                joined,
+                event_key="task_done",
+                ctx={
+                    "task_name": f"追剧定时任务（{len(sections)} 项更新）",
+                    "count": len(sections),
+                    "status": "success",
+                    "reason": joined,
+                },
+                job_name="追剧定时汇总通知",
+            )
+        except Exception as notify_exc:
+            logger.debug("追剧定时汇总通知入队跳过: %s", notify_exc)
     with SessionLocal() as db:
         try:
             logger.info("追剧任务调度阶段: 封禁修复")
@@ -939,9 +937,11 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                         notify_content = "\n".join(lines)
                     if notify_content:
                         db.commit()
-                        with SessionLocal() as ndb:
-                            send_runtime(ndb, DRAMA_NOTIFY_TITLE, notify_content)
-                            ndb.commit()
+                        send_runtime_async(
+                            DRAMA_NOTIFY_TITLE,
+                            notify_content,
+                            job_name=f"账号探测告警:{account_id}",
+                        )
                     probed_status = str(new_status or "").strip() or None
                     ok += 1
                     break
@@ -978,8 +978,11 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                                     f"启用: {prev_enabled} -> {bool(getattr(account, 'enabled', True))}",
                                     f"错误: {str(exc)}",
                                 ]
-                                send_runtime(db, DRAMA_NOTIFY_TITLE, "\n".join(lines))
-                                db.commit()
+                                send_runtime_async(
+                                    DRAMA_NOTIFY_TITLE,
+                                    "\n".join(lines),
+                                    job_name=f"账号探测失败:{account_id}",
+                                )
                 except Exception:
                     logger.exception("驱动账号自动探测失败后的状态回写异常 account_id=%s", account_id)
                 logger.warning("驱动账号自动探测失败 account_id=%s err=%s", account_id, str(exc))

@@ -358,6 +358,33 @@ function getCacheStatusMeta(account: DriveAccountItem) {
   return lsdirRefreshBadge(getCacheStatus(account))
 }
 
+function getCardPathMeta(account: DriveAccountItem): {
+  dynamicPath: string
+  staticPath: string
+  strmPath: string
+  showSplit: boolean
+  showExtraStrm: boolean
+  fullTitle: string
+} {
+  const dynamicPath = String(account.lsdir_cache_base_path || account.config?.['302_path'] || '').trim()
+  const staticPath = String(account.lsdir_cache_static_base_path || '').trim()
+  const strmPath = String(account.strm_scan_base_path || '').trim()
+  const showSplit = Boolean(staticPath && staticPath !== dynamicPath)
+  const showExtraStrm = Boolean(strmPath && strmPath !== staticPath && strmPath !== dynamicPath)
+  const parts: string[] = []
+  if (dynamicPath) parts.push(`${showSplit ? '动态缓存' : '缓存路径'}：${dynamicPath}`)
+  if (showSplit) parts.push(`静态媒体库：${staticPath}`)
+  if (showExtraStrm) parts.push(`STRM 扫描：${strmPath}`)
+  return {
+    dynamicPath,
+    staticPath,
+    strmPath,
+    showSplit,
+    showExtraStrm,
+    fullTitle: parts.join(' ｜ ') || '-',
+  }
+}
+
 function invalidateCacheStatus() {
   queryClient.invalidateQueries({ queryKey: ['drive-account-lsdir-cache-status'] })
 }
@@ -1221,11 +1248,35 @@ async function saveScheduler() {
           </div>
 
           <!-- lsdir cache (always reserve the line to keep cards aligned) -->
-          <div class="mt-2 flex min-h-[16px] flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+          <div class="mt-2 flex min-h-[16px] flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
             <template v-if="account.has_302_path">
-              <span class="truncate" :title="account.lsdir_cache_base_path || account.config?.['302_path'] || '-'">
-                缓存路径：{{ account.lsdir_cache_base_path || account.config?.['302_path'] || '-' }}
-              </span>
+              <template v-if="getCardPathMeta(account).showSplit">
+                <span class="truncate" :title="getCardPathMeta(account).fullTitle">
+                  动态：{{ getCardPathMeta(account).dynamicPath || '-' }}
+                </span>
+                <span class="truncate text-[hsl(var(--foreground))]/80" :title="getCardPathMeta(account).fullTitle">
+                  媒体库：{{ getCardPathMeta(account).staticPath }}
+                </span>
+                <span
+                  v-if="getCardPathMeta(account).showExtraStrm"
+                  class="truncate"
+                  :title="getCardPathMeta(account).fullTitle"
+                >
+                  STRM：{{ getCardPathMeta(account).strmPath }}
+                </span>
+              </template>
+              <template v-else>
+                <span class="truncate" :title="getCardPathMeta(account).fullTitle">
+                  缓存路径：{{ getCardPathMeta(account).dynamicPath || getCardPathMeta(account).strmPath || '-' }}
+                </span>
+                <span
+                  v-if="getCardPathMeta(account).showExtraStrm"
+                  class="truncate text-[hsl(var(--foreground))]/80"
+                  :title="getCardPathMeta(account).fullTitle"
+                >
+                  STRM：{{ getCardPathMeta(account).strmPath }}
+                </span>
+              </template>
               <span>缓存文件：{{ account.lsdir_cache_file_total ?? 0 }}</span>
             </template>
             <span v-else aria-hidden="true">&nbsp;</span>
@@ -1673,13 +1724,19 @@ async function saveScheduler() {
             刷新 lsdir 缓存
           </AlertDialogTitle>
           <AlertDialogDescription>
-            是否同时重扫静态 lsdir 目录？默认只刷新普通缓存；只有确认后才会强制重新扫描静态目录。
+            是否同时重扫静态媒体库目录？默认只刷新动态目录；只有确认后才会强制重新扫描静态大库。
+            <span v-if="cacheDialogAccount" class="mt-1.5 block text-[11px] font-mono text-[hsl(var(--foreground))]/85">
+              动态目录：{{ cacheDialogAccount.lsdir_cache_base_path || '-' }}
+              <template v-if="cacheDialogAccount.lsdir_cache_static_base_path">
+                ｜ 静态媒体库：{{ cacheDialogAccount.lsdir_cache_static_base_path }}
+              </template>
+            </span>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel @click="cacheDialogOpen = false; cacheDialogAccount = null">取消</AlertDialogCancel>
-          <Button variant="outline" size="sm" @click="confirmCacheRefresh(false)">仅刷新普通缓存</Button>
-          <Button size="sm" @click="confirmCacheRefresh(true)">重扫静态目录</Button>
+          <Button variant="outline" size="sm" @click="confirmCacheRefresh(false)">仅刷新动态缓存</Button>
+          <Button size="sm" @click="confirmCacheRefresh(true)">含静态媒体库重扫</Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

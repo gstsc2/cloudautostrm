@@ -63,6 +63,9 @@ def apply_local_playback_invalidation(
         dl2_redirect.dl2_adapter_cache.clear()
     if clear_dl2_cache:
         dl2_redirect.dl2_link_cache.clear()
+        dl2_redirect.dl2_negative_cache.clear()
+    elif account_id is not None or drive_type or account_name:
+        dl2_redirect.dl2_negative_cache.clear()
     if drive_type or account_name or account_id is not None or clear_dl2_cache:
         AdapterFactory.clear_cache(
             drive_type=str(drive_type or "").strip() or None,
@@ -87,6 +90,20 @@ def notify_playback_sync(
     account_name: str | None = None,
 ) -> bool:
     """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走回环推送）。"""
+    if clear_dl2_cache or reload_reverse_proxy:
+        try:
+            from app.services.edge_gateway import schedule_edge_invalidation
+
+            schedule_edge_invalidation(
+                event=("account_changed" if (account_id or drive_type) else "policy_changed"),
+                drive_type=drive_type or "",
+                account_id=int(account_id or 0),
+                paths=[],
+                clear_all=True,
+            )
+        except Exception as edge_exc:
+            logger.debug("edge webhook notify_playback_sync skipped err=%s", edge_exc)
+
     if not is_control_with_split_playback():
         apply_local_playback_invalidation(
             reload_reverse_proxy=reload_reverse_proxy,
@@ -143,6 +160,27 @@ def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
             "latency_ms": int((time.monotonic() - t0) * 1000),
             "error": str(exc)[:140],
         }
+
+
+def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
+    """聚合当前播放进程的 302/流式反代/负缓存运行时指标（双进程模式自动从 :8001 回环拉取，拒绝伪绿）。"""
+    if not is_control_with_split_playback():
+        from app.services.dl2_playback_probe import build_internal_playback_stats_snapshot
+
+        snap = build_internal_playback_stats_snapshot()
+        return {**snap, "source": "local"}
+
+    url = f"{get_playback_internal_url()}/api/dl2/internal/stats"
+    try:
+        resp = requests.get(url, timeout=(min(0.8, timeout), timeout))
+        if resp.status_code != 200:
+            return {"source": "unreachable", "error": f"HTTP {resp.status_code}"}
+        data = resp.json() if resp.content else {}
+        if isinstance(data, dict):
+            return {**data, "source": "playback_process"}
+        return {"source": "unreachable", "error": "invalid_json_payload"}
+    except Exception as exc:
+        return {"source": "unreachable", "error": str(exc)[:140]}
 
 
 class PlaybackStateWatcher:

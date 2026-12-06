@@ -46,6 +46,7 @@ import {
   MONITOR_MODE_META,
   getMonitorModeMeta,
   isCloud115OfflineDir,
+  type MonitorConflictPolicy,
   type MonitorDirLayout,
   type MonitorDedupePolicy,
   type MonitorMode,
@@ -53,6 +54,7 @@ import {
   type MonitorSourceItem,
   type MonitorSourcePayload,
   type MonitorSourceType,
+  type MonitorWashRules,
   type OrganizeTaskItem,
   type OrganizeTaskPayload,
   type ScanPreviewResult,
@@ -552,11 +554,20 @@ const taskDialog = reactive({
     source_id: null as number | null,
     target_root: '',
     mode: 'dry_run' as 'dry_run' | 'apply',
-    conflict_policy: 'skip' as 'skip' | 'replace' | 'coexist' | 'redundant',
+    conflict_policy: 'skip' as MonitorConflictPolicy,
     redundant_root: '/冗余',
     redundant_layout: 'month' as 'month' | 'task' | 'flat',
     redundant_keep_days: 0,
     redundant_on_dedupe: false,
+    wash_resolution_order: ['2160p', '1080p', '720p', '480p'] as string[],
+    wash_source_order: ['remux', 'bluray', 'webdl', 'webrip', 'hdtv'] as string[],
+    wash_prefer_tags: ['dv', 'hdr', 'hevc'] as string[],
+    wash_prefer_keywords_text: '',
+    wash_exclude_keywords_text: 'tc,ts,cam,hdcam,抢先版,枪版',
+    wash_reject_excluded: false,
+    wash_size_preference: 'larger' as 'larger' | 'smaller',
+    wash_min_size_mb: 0,
+    wash_max_size_mb: 0,
     action_type: 'move' as 'move' | 'rename',
     media_type: 'auto' as 'auto' | 'movie' | 'tv',
     dir_layout: 'auto' as MonitorDirLayout,
@@ -585,6 +596,103 @@ const taskDialog = reactive({
 
 const isLocalSourceForm = computed(() => taskDialog.sourceForm.source_type === 'local')
 const isOfflineSourceForm = computed(() => taskDialog.sourceForm.source_type === 'offline')
+const isInline115NormalDrive = computed(() => {
+  if (taskDialog.sourceForm.source_type !== 'account') return false
+  const acc = (driveAccounts.value || []).find((a) => a.name === taskDialog.sourceForm.account_name)
+  if (!acc || String(acc.drive_type || '').toLowerCase() !== '115') return false
+  return !isCloud115OfflineDir(taskDialog.sourceForm.dir_path)
+})
+const showRedundantPanel = computed(
+  () => taskDialog.form.conflict_policy === 'redundant' || taskDialog.form.conflict_policy === 'upgrade',
+)
+const showWashRulesPanel = computed(
+  () => taskDialog.form.dedupe_policy === 'keep_best' || taskDialog.form.conflict_policy === 'upgrade',
+)
+
+const WASH_RESOLUTION_LABELS: Record<string, string> = {
+  '2160p': '2160p / 4K',
+  '1080p': '1080p',
+  '720p': '720p',
+  '480p': '480p',
+}
+const WASH_SOURCE_LABELS: Record<string, string> = {
+  remux: 'Remux',
+  bluray: 'BluRay',
+  webdl: 'WEB-DL',
+  webrip: 'WEBRip',
+  hdtv: 'HDTV',
+}
+const WASH_PREFER_TAG_OPTIONS: Array<{ key: string; label: string }> = [
+  { key: 'dv', label: '杜比视界 DV' },
+  { key: 'hdr', label: 'HDR / HDR10+' },
+  { key: 'hevc', label: 'HEVC / H.265' },
+  { key: '60fps', label: '60fps 高帧' },
+  { key: 'atmos', label: '全景声 Atmos' },
+  { key: 'cn_sub', label: '中字 / 特效字幕' },
+]
+
+function moveWashOrderItem(listKey: 'wash_resolution_order' | 'wash_source_order', index: number, delta: -1 | 1) {
+  const arr = [...taskDialog.form[listKey]]
+  const target = index + delta
+  if (target < 0 || target >= arr.length) return
+  const [item] = arr.splice(index, 1)
+  arr.splice(target, 0, item)
+  taskDialog.form[listKey] = arr
+}
+
+function toggleWashPreferTag(tagKey: string) {
+  const cur = new Set(taskDialog.form.wash_prefer_tags)
+  if (cur.has(tagKey)) cur.delete(tagKey)
+  else cur.add(tagKey)
+  taskDialog.form.wash_prefer_tags = WASH_PREFER_TAG_OPTIONS.map((o) => o.key).filter((k) => cur.has(k))
+}
+
+function applyWashPreset(preset: '4k_quality' | 'balanced' | 'compact_1080p') {
+  if (preset === '4k_quality') {
+    taskDialog.form.wash_resolution_order = ['2160p', '1080p', '720p', '480p']
+    taskDialog.form.wash_source_order = ['remux', 'bluray', 'webdl', 'webrip', 'hdtv']
+    taskDialog.form.wash_prefer_tags = ['dv', 'hdr', 'atmos', 'hevc', '60fps']
+    taskDialog.form.wash_size_preference = 'larger'
+    taskDialog.form.wash_min_size_mb = 0
+    taskDialog.form.wash_max_size_mb = 0
+    taskDialog.form.wash_reject_excluded = true
+  } else if (preset === 'compact_1080p') {
+    taskDialog.form.wash_resolution_order = ['1080p', '2160p', '720p', '480p']
+    taskDialog.form.wash_source_order = ['webdl', 'webrip', 'bluray', 'hdtv', 'remux']
+    taskDialog.form.wash_prefer_tags = ['hevc', 'cn_sub']
+    taskDialog.form.wash_size_preference = 'smaller'
+    taskDialog.form.wash_min_size_mb = 100
+    taskDialog.form.wash_max_size_mb = 8192
+    taskDialog.form.wash_reject_excluded = true
+  } else {
+    taskDialog.form.wash_resolution_order = ['2160p', '1080p', '720p', '480p']
+    taskDialog.form.wash_source_order = ['remux', 'bluray', 'webdl', 'webrip', 'hdtv']
+    taskDialog.form.wash_prefer_tags = ['dv', 'hdr', 'hevc']
+    taskDialog.form.wash_size_preference = 'larger'
+    taskDialog.form.wash_min_size_mb = 0
+    taskDialog.form.wash_max_size_mb = 0
+    taskDialog.form.wash_reject_excluded = false
+  }
+}
+
+function buildWashRulesPayload(): MonitorWashRules {
+  const splitCsv = (raw: string) =>
+    String(raw || '')
+      .split(/[\r\n,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  return {
+    resolution_order: [...taskDialog.form.wash_resolution_order],
+    source_order: [...taskDialog.form.wash_source_order],
+    prefer_tags: [...taskDialog.form.wash_prefer_tags],
+    prefer_keywords: splitCsv(taskDialog.form.wash_prefer_keywords_text),
+    exclude_keywords: splitCsv(taskDialog.form.wash_exclude_keywords_text),
+    reject_excluded: Boolean(taskDialog.form.wash_reject_excluded),
+    size_preference: taskDialog.form.wash_size_preference,
+    min_size_mb: Math.max(0, Math.round(Number(taskDialog.form.wash_min_size_mb) || 0)),
+    max_size_mb: Math.max(0, Math.round(Number(taskDialog.form.wash_max_size_mb) || 0)),
+  }
+}
 const boundSourceSharedCount = computed(() => {
   if (!taskDialog.isEdit || !taskDialog.form.source_id) return 0
   return tasks.value.filter((t) => t.source_id === taskDialog.form.source_id).length
@@ -798,12 +906,32 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.source_id = row?.source_id ?? null
   taskDialog.form.target_root = row?.target_root || accDefaults.libraryRoot || ''
   taskDialog.form.mode = row?.mode === 'apply' ? 'apply' : 'dry_run'
-  taskDialog.form.conflict_policy = (row?.conflict_policy as 'skip' | 'replace' | 'coexist' | 'redundant') || 'skip'
+  taskDialog.form.conflict_policy = (row?.conflict_policy as MonitorConflictPolicy) || 'skip'
   const rc = row?.redundant_config || {}
   taskDialog.form.redundant_root = String(rc.root || '/冗余')
   taskDialog.form.redundant_layout = (rc.layout as 'month' | 'task' | 'flat') || 'month'
   taskDialog.form.redundant_keep_days = Number(rc.keep_days || 0)
   taskDialog.form.redundant_on_dedupe = Boolean(rc.redundant_on_dedupe)
+  const wr = row?.wash_rules
+  taskDialog.form.wash_resolution_order = Array.isArray(wr?.resolution_order) && wr.resolution_order.length
+    ? [...wr.resolution_order]
+    : ['2160p', '1080p', '720p', '480p']
+  taskDialog.form.wash_source_order = Array.isArray(wr?.source_order) && wr.source_order.length
+    ? [...wr.source_order]
+    : ['remux', 'bluray', 'webdl', 'webrip', 'hdtv']
+  taskDialog.form.wash_prefer_tags = Array.isArray(wr?.prefer_tags)
+    ? [...wr.prefer_tags]
+    : ['dv', 'hdr', 'hevc']
+  taskDialog.form.wash_prefer_keywords_text = Array.isArray(wr?.prefer_keywords)
+    ? wr.prefer_keywords.join(',')
+    : ''
+  taskDialog.form.wash_exclude_keywords_text = Array.isArray(wr?.exclude_keywords)
+    ? wr.exclude_keywords.join(',')
+    : 'tc,ts,cam,hdcam,抢先版,枪版'
+  taskDialog.form.wash_reject_excluded = Boolean(wr?.reject_excluded)
+  taskDialog.form.wash_size_preference = wr?.size_preference === 'smaller' ? 'smaller' : 'larger'
+  taskDialog.form.wash_min_size_mb = Number(wr?.min_size_mb || 0)
+  taskDialog.form.wash_max_size_mb = Number(wr?.max_size_mb || 0)
   taskDialog.form.action_type = row?.action_type === 'rename' ? 'rename' : 'move'
   taskDialog.form.media_type = (row?.media_type as 'auto' | 'movie' | 'tv') || 'auto'
   taskDialog.form.dir_layout = normalizeDirLayout(row?.dir_layout)
@@ -899,14 +1027,18 @@ async function submitTask() {
       mode: form.mode,
       conflict_policy: form.conflict_policy,
       redundant_config:
-        form.conflict_policy === 'redundant'
+        form.conflict_policy === 'redundant' || form.conflict_policy === 'upgrade'
           ? {
               root: form.redundant_root.trim() || '/冗余',
               layout: form.redundant_layout,
               keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
               dedupe_by: ['target_name', 'size'],
-              redundant_on_dedupe: Boolean(form.redundant_on_dedupe),
+              redundant_on_dedupe: form.conflict_policy === 'upgrade' ? true : Boolean(form.redundant_on_dedupe),
             }
+          : null,
+      wash_rules:
+        form.dedupe_policy === 'keep_best' || form.conflict_policy === 'upgrade'
+          ? buildWashRulesPayload()
           : null,
       action_type: form.action_type,
       media_type: form.media_type,
@@ -1778,6 +1910,18 @@ defineExpose({
                     : getMonitorModeMeta(taskDialog.sourceForm.monitor_mode).plainHint
                 }}
               </p>
+              <p class="text-[10.5px] leading-relaxed text-[hsl(var(--muted-foreground))] border-t border-[hsl(var(--border)/0.55)] pt-1.5">
+                <span class="font-medium text-[hsl(var(--foreground))]">两项关系：</span>
+                <template v-if="isLocalSourceForm">
+                  本地目录靠系统实时监听（inotify）落盘即触发，上方「轮询间隔」仅作 SMB/NFS 网络挂载盘的低频兜底。
+                </template>
+                <template v-else>
+                  上方「轮询间隔」管<b>多久定时检查一次</b>（0 仅手动），此处「分网盘策略」管<b>每次检查怎么省 API 找新文件</b>；本系统内转存/离线完成后 8 秒内会自动直推唤醒，不受轮询限制。
+                  <template v-if="isInline115NormalDrive">
+                    若 115 账号页已开「生活事件监听」，网盘外部变动也会自动唤醒，此处轮询仅作 6 小时防漏兜底。
+                  </template>
+                </template>
+              </p>
               <p
                 v-if="taskDialog.sourceForm.monitor_mode !== 'auto'"
                 class="text-[10px] leading-relaxed text-[hsl(var(--muted-foreground))]"
@@ -1859,6 +2003,7 @@ defineExpose({
             <select v-model="taskDialog.form.conflict_policy" :class="selectClass">
               <option value="skip">跳过</option>
               <option value="redundant">移入冗余区（推荐）</option>
+              <option value="upgrade">智能洗版（高优替换，旧版移入冗余区）</option>
               <option value="replace">覆盖</option>
               <option value="coexist">共存</option>
             </select>
@@ -1873,11 +2018,15 @@ defineExpose({
         </div>
 
         <div
-          v-if="taskDialog.form.conflict_policy === 'redundant'"
+          v-if="showRedundantPanel"
           class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--primary)/0.06)] p-3.5 space-y-3"
         >
           <div class="text-xs font-semibold text-[hsl(var(--foreground))]">
-            冗余区设置（F-059：与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）
+            {{
+              taskDialog.form.conflict_policy === 'upgrade'
+                ? '智能洗版冗余区设置（被替换的旧低画质版与洗版淘汰副本将安全移入此目录，绝不硬删，支持一键还原）'
+                : '冗余区设置（F-059：与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）'
+            }}
           </div>
           <div class="grid gap-3 sm:grid-cols-3">
             <label class="block">
@@ -1897,9 +2046,182 @@ defineExpose({
               <Input v-model.number="taskDialog.form.redundant_keep_days" type="number" min="0" max="3650" />
             </label>
           </div>
-          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+          <label v-if="taskDialog.form.conflict_policy === 'redundant'" class="inline-flex items-center gap-2 text-xs cursor-pointer">
             <input v-model="taskDialog.form.redundant_on_dedupe" type="checkbox" class="rounded" />
             洗版择优淘汰的低清晰度副本也同步移入冗余区
+          </label>
+        </div>
+
+        <!-- v2.51.0: 可视化自定义洗版规则（同批洗版择优 + 跨时间智能洗版共用） -->
+        <div
+          v-if="showWashRulesPanel"
+          class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3.5 space-y-3.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-1.5 text-xs font-semibold text-[hsl(var(--foreground))]">
+                <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                <span>可视化自定义洗版规则</span>
+              </div>
+              <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                按「排除黑名单 → 体积合规 → 清晰度顺序 → 片源顺序 → 加分标签/关键词 → 体积偏好」依次判优（同批去重与跨时间智能洗版共用）。
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] transition hover:border-[hsl(var(--primary)/0.6)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                @click="applyWashPreset('4k_quality')"
+              >
+                4K 极致影音
+              </button>
+              <button
+                type="button"
+                class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] transition hover:border-[hsl(var(--primary)/0.6)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                @click="applyWashPreset('balanced')"
+              >
+                均衡推荐
+              </button>
+              <button
+                type="button"
+                class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] transition hover:border-[hsl(var(--primary)/0.6)] hover:text-[hsl(var(--primary))] cursor-pointer"
+                @click="applyWashPreset('compact_1080p')"
+              >
+                省空间 1080p
+              </button>
+            </div>
+          </div>
+
+          <!-- 清晰度优先级（左高右低，点击箭头调序） -->
+          <div class="space-y-1.5">
+            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">清晰度优先级（从左到右由高到低）</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div
+                v-for="(code, idx) in taskDialog.form.wash_resolution_order"
+                :key="code"
+                class="inline-flex items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-xs"
+              >
+                <span class="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[hsl(var(--primary)/0.14)] text-[10px] font-bold text-[hsl(var(--primary))]">
+                  {{ idx + 1 }}
+                </span>
+                <span class="font-medium text-[hsl(var(--foreground))]">{{ WASH_RESOLUTION_LABELS[code] || code }}</span>
+                <button
+                  type="button"
+                  class="rounded px-0.5 text-[11px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] disabled:opacity-30 cursor-pointer"
+                  :disabled="idx === 0"
+                  title="提高优先级"
+                  @click="moveWashOrderItem('wash_resolution_order', idx, -1)"
+                >
+                  ←
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-0.5 text-[11px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] disabled:opacity-30 cursor-pointer"
+                  :disabled="idx === taskDialog.form.wash_resolution_order.length - 1"
+                  title="降低优先级"
+                  @click="moveWashOrderItem('wash_resolution_order', idx, 1)"
+                >
+                  →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 片源优先级（左高右低，点击箭头调序） -->
+          <div class="space-y-1.5">
+            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">片源质量优先级（从左到右由高到低）</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div
+                v-for="(code, idx) in taskDialog.form.wash_source_order"
+                :key="code"
+                class="inline-flex items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-xs"
+              >
+                <span class="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[hsl(var(--muted))] text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                  {{ idx + 1 }}
+                </span>
+                <span class="font-medium text-[hsl(var(--foreground))]">{{ WASH_SOURCE_LABELS[code] || code }}</span>
+                <button
+                  type="button"
+                  class="rounded px-0.5 text-[11px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] disabled:opacity-30 cursor-pointer"
+                  :disabled="idx === 0"
+                  title="提高优先级"
+                  @click="moveWashOrderItem('wash_source_order', idx, -1)"
+                >
+                  ←
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-0.5 text-[11px] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] disabled:opacity-30 cursor-pointer"
+                  :disabled="idx === taskDialog.form.wash_source_order.length - 1"
+                  title="降低优先级"
+                  @click="moveWashOrderItem('wash_source_order', idx, 1)"
+                >
+                  →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 加分特性快选胶囊 -->
+          <div class="space-y-1.5">
+            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">优先加分特性（点击多选）</span>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="tag in WASH_PREFER_TAG_OPTIONS"
+                :key="tag.key"
+                type="button"
+                class="rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer"
+                :class="
+                  taskDialog.form.wash_prefer_tags.includes(tag.key)
+                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                    : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                "
+                @click="toggleWashPreferTag(tag.key)"
+              >
+                {{ taskDialog.form.wash_prefer_tags.includes(tag.key) ? '✓ ' : '' }}{{ tag.label }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 体积偏好与合规区间 -->
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="block">
+              <span class="field-label">同画质体积偏好</span>
+              <select v-model="taskDialog.form.wash_size_preference" :class="selectClass">
+                <option value="larger">大体积优先（高码率）</option>
+                <option value="smaller">小体积优先（省空间）</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="field-label">单文件最小体积（MB，0=不限）</span>
+              <Input v-model.number="taskDialog.form.wash_min_size_mb" type="number" min="0" step="100" placeholder="0" />
+            </label>
+            <label class="block">
+              <span class="field-label">单文件最大体积（MB，0=不限）</span>
+              <Input v-model.number="taskDialog.form.wash_max_size_mb" type="number" min="0" step="512" placeholder="0" />
+            </label>
+          </div>
+
+          <!-- 自定义加分关键词 & 黑名单 -->
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="block">
+              <span class="field-label">自定义加分关键词（压制组/偏好词，逗号分隔）</span>
+              <Input
+                v-model="taskDialog.form.wash_prefer_keywords_text"
+                placeholder="例如：FRDS,CHD,WiKi,高码版"
+              />
+            </label>
+            <label class="block">
+              <span class="field-label">洗版黑名单关键词（低质/枪版降权或淘汰）</span>
+              <Input
+                v-model="taskDialog.form.wash_exclude_keywords_text"
+                placeholder="tc,ts,cam,hdcam,抢先版,枪版"
+              />
+            </label>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer text-[hsl(var(--foreground))]">
+            <input v-model="taskDialog.form.wash_reject_excluded" type="checkbox" class="rounded" />
+            命中黑名单关键词（如枪版 TC/TS/CAM）直接淘汰不入库（若配了冗余区则自动移入冗余区）
           </label>
         </div>
 

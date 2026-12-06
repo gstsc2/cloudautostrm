@@ -110,6 +110,12 @@ class _RangeBlockCache:
         self._windowed_requests = 0
         self._parallel_windows = 0
         self._prefetch_bytes = 0
+        self._upstream_connect_errors = 0
+        self._upstream_4xx = 0
+        self._upstream_5xx = 0
+        self._refresh_retries = 0
+        self._refresh_failures = 0
+        self._head_fallbacks = 0
 
     def get(self, key: tuple[Any, ...]) -> _CachedRangeChunk | None:
         now = time.monotonic()
@@ -155,6 +161,30 @@ class _RangeBlockCache:
             self._parallel_windows += 1
             self._prefetch_bytes += max(0, int(nbytes))
 
+    def record_upstream_connect_error(self) -> None:
+        with self._lock:
+            self._upstream_connect_errors += 1
+
+    def record_upstream_status(self, status_code: int) -> None:
+        code = int(status_code or 0)
+        if code < 400:
+            return
+        with self._lock:
+            if code >= 500:
+                self._upstream_5xx += 1
+            else:
+                self._upstream_4xx += 1
+
+    def record_refresh_retry(self, *, failed: bool = False) -> None:
+        with self._lock:
+            self._refresh_retries += 1
+            if failed:
+                self._refresh_failures += 1
+
+    def record_head_fallback(self) -> None:
+        with self._lock:
+            self._head_fallbacks += 1
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
@@ -168,6 +198,7 @@ class _RangeBlockCache:
                 ev = self._store.pop(k, None)
                 if ev is not None:
                     self._total_bytes = max(0, self._total_bytes - len(ev.body))
+            total_range = self._hits + self._misses
             return {
                 "enabled": _max_cache_bytes() > 0,
                 "max_bytes": _max_cache_bytes(),
@@ -175,6 +206,7 @@ class _RangeBlockCache:
                 "entries": len(self._store),
                 "hits": self._hits,
                 "misses": self._misses,
+                "hit_rate": round(self._hits / total_range, 4) if total_range > 0 else 0.0,
                 "proxied_requests": self._proxied_requests,
                 "proxied_bytes": self._proxied_bytes,
                 "windowed_requests": self._windowed_requests,
@@ -182,6 +214,12 @@ class _RangeBlockCache:
                 "proxy_parallel": get_proxy_parallel(),
                 "parallel_windows": self._parallel_windows,
                 "prefetch_bytes": self._prefetch_bytes,
+                "upstream_connect_errors": self._upstream_connect_errors,
+                "upstream_4xx": self._upstream_4xx,
+                "upstream_5xx": self._upstream_5xx,
+                "refresh_retries": self._refresh_retries,
+                "refresh_failures": self._refresh_failures,
+                "head_fallbacks": self._head_fallbacks,
             }
 
 
@@ -556,6 +594,7 @@ async def _proxy_windowed_stream_response(
                                     last_refresh_ok = False
                             refreshed_ok = bool(last_refresh_ok and refresh_attempt_epoch > seen_attempt)
                         if refreshed_ok:
+                            range_block_cache.record_refresh_retry(failed=False)
                             retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
                             retry_resp = await client.send(retry_req, stream=True)
                             # v2.38.2 P1-3 + P2-2 (M-19): 新流建立后安全关闭旧流；关闭旧流异常绝不影响返回新流
@@ -607,6 +646,7 @@ async def _proxy_windowed_stream_response(
     try:
         first_resp = await _open_segment(start, first_end, allow_refresh=True)
     except Exception as exc:
+        range_block_cache.record_upstream_connect_error()
         logger.warning("dl2 windowed proxy connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
         return Response(status_code=502, content=b"upstream connect failed")
 
@@ -919,8 +959,10 @@ async def proxy_stream_response(
                         out_headers.update(extra_headers)
                         out_headers["X-DL2-Mode"] = "proxy"
                         out_headers["X-DL2-Range-Cache"] = "head_fallback"
+                        range_block_cache.record_head_fallback()
                         return Response(status_code=final_status, headers=out_headers)
             except Exception as probe_exc:
+                range_block_cache.record_upstream_connect_error()
                 logger.warning(
                     "dl2 proxy HEAD+fallback failed drive=%s path=%s head_err=%s probe_err=%s",
                     drive_key,
@@ -946,6 +988,8 @@ async def proxy_stream_response(
                     )
             break
 
+        if probe_status >= 400:
+            range_block_cache.record_upstream_status(probe_status)
         if probe_status in (401, 403, 412) and callable(on_auth_error):
             on_auth_error()
         out_headers = dict(extra_headers)
@@ -983,6 +1027,7 @@ async def proxy_stream_response(
     try:
         up_resp = await client.send(req_obj, stream=True)
     except Exception as exc:
+        range_block_cache.record_upstream_connect_error()
         logger.warning("dl2 proxy GET connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
         return Response(status_code=502, content=b"upstream connect failed")
 
@@ -990,6 +1035,7 @@ async def proxy_stream_response(
         try:
             new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
             if new_url:
+                range_block_cache.record_refresh_retry(failed=False)
                 retry_hdrs = {k: v for k, v in new_hdrs if k and v}
                 if req_range:
                     retry_hdrs["Range"] = req_range
@@ -1001,6 +1047,7 @@ async def proxy_stream_response(
                 await up_resp.aclose()
                 up_resp = retry_resp
         except Exception as refresh_exc:
+            range_block_cache.record_refresh_retry(failed=True)
             logger.warning(
                 "dl2 proxy small-range refresh failed drive=%s path=%s err=%s",
                 drive_key,
@@ -1008,6 +1055,8 @@ async def proxy_stream_response(
                 refresh_exc,
             )
 
+    if up_resp.status_code >= 400:
+        range_block_cache.record_upstream_status(up_resp.status_code)
     if up_resp.status_code in (401, 403, 412) and callable(on_auth_error):
         on_auth_error()
 

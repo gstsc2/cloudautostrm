@@ -126,6 +126,35 @@ export interface DiagnosticStatus {
   post_ingest?: PostIngestStats
   background_jobs?: BackgroundJobsStats
   outbound_probes?: OutboundProbesStats
+  dl2_playback?: {
+    source: 'playback_process' | 'local' | 'unreachable' | string
+    enabled?: boolean
+    cache_size?: number
+    hits?: number
+    misses?: number
+    hit_rate?: number
+    errors_total?: number
+    negative_cache?: { size: number; hits: number; misses: number; ttl_sec: number }
+    proxy_cache?: {
+      hits: number
+      misses: number
+      hit_rate?: number
+      upstream_connect_errors?: number
+      upstream_4xx?: number
+      upstream_5xx?: number
+      head_fallbacks?: number
+    }
+    reverse_proxy?: {
+      enabled: boolean
+      running: boolean
+      metrics?: {
+        hijack_302_hits: number
+        hijack_fallbacks: number
+        playbackinfo_rewrites: number
+      }
+    }
+    error?: string
+  }
 }
 
 export async function fetchDiagnosticStatus(): Promise<DiagnosticStatus> {

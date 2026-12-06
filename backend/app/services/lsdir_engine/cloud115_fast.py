@@ -168,20 +168,32 @@ def scan_115_flat_subtree(
     def _is_cancelled() -> bool:
         return bool(cancel_event is not None and cancel_event.is_set())
 
-    def _emit_progress(current_path: str, pending: int) -> None:
+    def _emit_progress(
+        current_path: str,
+        pending: int,
+        *,
+        scanned_dirs: int | None = None,
+        cached_items: int | None = None,
+    ) -> None:
         if progress_hook is None:
             return
+        from types import SimpleNamespace
+
+        eff_scanned = int(result["scanned_dirs"] if scanned_dirs is None else scanned_dirs)
+        eff_cached = int(result["cached_items"] if cached_items is None else cached_items)
+        eff_pending = max(0, int(pending))
         payload = {
-            "scanned_dirs": result["scanned_dirs"],
-            "cached_items": result["cached_items"],
-            "pending_dirs": max(0, int(pending)),
+            "scanned_dirs": eff_scanned,
+            "cached_items": eff_cached,
+            "pending_dirs": eff_pending,
             "current_path": current_path,
         }
         try:
             progress_hook(payload)
         except TypeError:
             try:
-                progress_hook(result["scanned_dirs"], result["cached_items"], current_path)  # type: ignore[misc]
+                stats_ns = SimpleNamespace(scanned_dirs=eff_scanned, cached_items=eff_cached)
+                progress_hook(stats_ns, current_path, eff_pending)  # type: ignore[misc]
             except Exception as exc2:
                 logger.debug("115 flat scan 3-arg progress_hook skipped: %s", exc2)
         except Exception as exc:
@@ -191,8 +203,30 @@ def scan_115_flat_subtree(
         result["paused"] = True
         return result
 
-    _emit_progress(f"{norm_base} (115 扁平极速拉取中)", 1)
-    flat_res = adapter.list_subtree_files_flat(norm_root_fid, max_pages=max_pages)
+    _emit_progress(f"{norm_base} (115 扁平极速拉取中)", 1, scanned_dirs=0, cached_items=0)
+
+    def _on_flat_page(pages: int, fetched: int, total_cnt: int) -> None:
+        est_left_pages = max(1, (total_cnt - fetched + 1149) // 1150) if total_cnt > fetched else 1
+        suffix = f"/{total_cnt}" if total_cnt > 0 else ""
+        _emit_progress(
+            f"{norm_base} (115 扁平第 {pages} 页 · 已拉取 {fetched}{suffix} 文件)",
+            est_left_pages,
+            scanned_dirs=pages,
+            cached_items=fetched,
+        )
+
+    try:
+        flat_res = adapter.list_subtree_files_flat(
+            norm_root_fid,
+            max_pages=max_pages,
+            on_page_progress=_on_flat_page,
+            cancel_event=cancel_event,
+        )
+    except TypeError:
+        flat_res = adapter.list_subtree_files_flat(norm_root_fid, max_pages=max_pages)
+    if isinstance(flat_res, dict) and bool(flat_res.get("paused")):
+        result["paused"] = True
+        return result
     if not isinstance(flat_res, dict) or int(flat_res.get("code", 1)) != 0:
         result["error"] = str((flat_res or {}).get("message") or "115 扁平拉取失败")
         result["fallback_subtrees"] = [norm_base]
@@ -265,8 +299,13 @@ def scan_115_flat_subtree(
                 fid_to_parent[ac] = prev_cid
             prev_cid = ac
         fid_to_path[pfid] = resolved_p
-        if idx % 20 == 0:
-            _emit_progress(resolved_p, len(missing_pfids) - idx)
+        if idx == 0 or idx % 10 == 0 or idx + 1 == len(missing_pfids):
+            _emit_progress(
+                f"{resolved_p} (反查目录 {idx + 1}/{len(missing_pfids)})",
+                max(0, len(missing_pfids) - idx - 1),
+                scanned_dirs=idx + 1,
+                cached_items=len(raw_files),
+            )
 
     # 3. 过滤归属 base_path 内、非排除子树的路径，并按父目录组装完整子目录 + 文件分组
     base_prefix = "/" if norm_base == "/" else f"{norm_base}/"

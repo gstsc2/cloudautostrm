@@ -147,12 +147,17 @@ def _reload_dl302_if_needed(
         logger.debug("dl302 reload skipped/failed: %s", msg)
 
 def _out(item, *, db: Session | None = None) -> DriveAccountOut:
+    from app.services.dl302_settings import extract_dl302_strm_scan_base_paths
+
     payload = serialize_drive_account(item)
     base_path = extract_dl302_cache_base_path(item)
     static_base_path = extract_dl302_static_cache_base_path(item)
+    strm_paths = extract_dl302_strm_scan_base_paths(item)
     stats_base_path = base_path or static_base_path
-    payload["has_302_path"] = bool(stats_base_path)
+    payload["has_302_path"] = bool(stats_base_path or strm_paths)
     payload["lsdir_cache_base_path"] = stats_base_path
+    payload["lsdir_cache_static_base_path"] = static_base_path
+    payload["strm_scan_base_path"] = ", ".join(strm_paths) if strm_paths else None
     payload["lsdir_cache_file_total"] = 0
     payload["lsdir_cache_updated_at"] = None
     payload["lsdir_cache_refresh"] = _lsdir_refresh_status_payload(getattr(item, "id", None))

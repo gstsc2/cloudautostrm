@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
-from app.services.notifications.sender import send_runtime
+from app.services.notifications.sender import send_runtime, send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
 import logging
 logger = logging.getLogger(__name__)
@@ -169,8 +169,16 @@ def build_sync_execution_section(task: SyncTask, execution: SyncExecution, files
     return "\n".join([p for p in parts if p is not None]), True
 
 
-def send_sync_execution_notification(db: Session, task: SyncTask, execution: SyncExecution) -> None:
+def send_sync_execution_notification(
+    db: Session,
+    task: SyncTask,
+    execution: SyncExecution,
+    *,
+    async_dispatch: bool = True,
+) -> None:
     try:
+        if task is None or execution is None:
+            return
         status = str(getattr(execution, "status", "") or "")
         if status not in {"success", "failed"}:
             return
@@ -181,6 +189,17 @@ def send_sync_execution_notification(db: Session, task: SyncTask, execution: Syn
         mode = str(getattr(task, "mode", "") or "one_way")
         source = f"{getattr(task, 'source_type', '')}:{getattr(task, 'source_path', '')}"
         target = f"{getattr(task, 'target_type', '')}:{getattr(task, 'target_path', '')}"
+
+        def _dispatch(content_text: str) -> None:
+            if async_dispatch:
+                send_runtime_async(
+                    SYNC_NOTIFY_TITLE,
+                    content_text,
+                    bind=db.get_bind(),
+                    job_name=f"同步通知:{name[:24]}",
+                )
+            else:
+                send_runtime(db, SYNC_NOTIFY_TITLE, content_text)
 
         if status == "failed":
             stage = str(getattr(execution, "stage", "") or "")
@@ -194,7 +213,7 @@ def send_sync_execution_notification(db: Session, task: SyncTask, execution: Syn
                 parts.append(f"阶段: {stage}")
             if message:
                 parts.append(f"原因: {message}")
-            send_runtime(db, SYNC_NOTIFY_TITLE, "\n".join([p for p in parts if p]))
+            _dispatch("\n".join([p for p in parts if p]))
             return
 
         rows = (
@@ -206,7 +225,7 @@ def send_sync_execution_notification(db: Session, task: SyncTask, execution: Syn
         if not should or not content:
             content, should = _build_sync_success_summary(task, execution)
         if should and content:
-            send_runtime(db, SYNC_NOTIFY_TITLE, content)
+            _dispatch(content)
     except Exception as _exc:
         logger.warning("handled exception at services/notifications/sync_notify.py:207: %s", _exc)
         return

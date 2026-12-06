@@ -4,6 +4,7 @@ import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { Activity, Save, RefreshCw, Zap, Trash2, KeyRound, Eye, EyeOff, Copy, Sparkles, Pause, X } from 'lucide-vue-next'
+import Dl2PlaybackProbeCard from '@/components/business/playback/Dl2PlaybackProbeCard.vue'
 import { useDl302Context } from './useDl302State'
 
 const {
@@ -508,6 +509,8 @@ const {
       </div>
     </template>
   </SettingCard>
+
+  <Dl2PlaybackProbeCard />
     </div>
   </div>
 </template>

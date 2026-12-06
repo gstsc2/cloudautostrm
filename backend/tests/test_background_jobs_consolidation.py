@@ -575,6 +575,7 @@ def test_m3_migrated_modules_have_zero_raw_thread_or_module_executor():
         "services/telegram_bot/handlers.py",
         "services/telegram_bot/handlers_ai.py",
         "services/monitor_organize/internal_hook.py",
+        "services/drive_account_lsdir_scan.py",
     ]
     for rel in migrated_rel_paths:
         tree = ast.parse((app_dir / rel).read_text(encoding="utf-8"), filename=rel)

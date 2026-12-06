@@ -11,6 +11,7 @@ import {
   History,
   Wrench,
   Sparkles,
+  Network,
 } from 'lucide-vue-next'
 import {
   clearStreamHeadCache,
@@ -101,8 +102,8 @@ export function useDl302State(props: Dl302SectionProps) {
 
   const showQuarkCompareTable = ref(false)
 
-  type PolicySubTabKey = 'routes' | 'quark' | 'webdav' | 'cas' | 'proxy'
-  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'webdav', 'cas', 'proxy']
+  type PolicySubTabKey = 'routes' | 'quark' | 'webdav' | 'cas' | 'proxy' | 'edge'
+  const POLICY_SUB_KEYS: readonly string[] = ['routes', 'quark', 'webdav', 'cas', 'proxy', 'edge']
   const policySubTab = ref<PolicySubTabKey>('routes')
 
   const POLICY_SUB_TABS: ReadonlyArray<{
@@ -116,6 +117,7 @@ export function useDl302State(props: Dl302SectionProps) {
     { key: 'webdav', label: '外网 WebDAV', icon: Globe },
     { key: 'cas', label: 'CAS 秒传', icon: Database, advanced: true },
     { key: 'proxy', label: '播放器反代', icon: Server, advanced: true },
+    { key: 'edge', label: '外部边缘网关', icon: Network, advanced: true },
   ]
 
   function selectPolicySubTab(sub: PolicySubTabKey) {

@@ -353,6 +353,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
     )
 
     from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
+    from app.api.routes.dl2_probe import router as dl2_probe_router
     from app.api.routes.health import router as health_router
     from app.api.routes.webdav import router as webdav_router
 
@@ -360,6 +361,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
         # v2.46.1: 独立播放数据面仅挂载健康探针、/api/dl2/*、/dl2/*、/dl/* 与 /dav/*
         app.include_router(health_router, prefix=settings.api_prefix)
         app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2")
+        app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2")
         app.include_router(dl2_router)
         app.include_router(webdav_router)
         return app

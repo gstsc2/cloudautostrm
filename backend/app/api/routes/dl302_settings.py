@@ -961,6 +961,51 @@ class DL302CasLegacyMigrateIn(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
 
 
+class DL302CasAssetCleanupIn(BaseModel):
+    dry_run: bool = True
+
+
+@router.get("/cas/assets", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_cas_assets(
+    filter_mode: str = Query(default="all", pattern="^(all|multi|single|orphan)$"),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """返回本地 CAS 多源灾备资产覆盖率、各盘副本分布与孤儿清单列表。"""
+    from app.services import native_cas
+
+    return native_cas.list_native_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit)
+
+
+@router.post("/cas/assets/cleanup", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_cas_assets_cleanup(
+    request: Request,
+    payload: DL302CasAssetCleanupIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。"""
+    from app.services import native_cas
+
+    body = payload or DL302CasAssetCleanupIn()
+    res = native_cas.cleanup_orphan_cas_manifests(db, dry_run=bool(body.dry_run))
+    if not body.dry_run:
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="dl302.cas.purge",
+            target_type="dl302_cas",
+            target_id="orphan_manifests",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+            detail=f"deleted_orphans={res.get('deleted', 0)}",
+        )
+        db.commit()
+    return res
+
+
 @router.post("/cas/migrate-legacy", dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_dl302_cas_migrate_legacy(
     request: Request,

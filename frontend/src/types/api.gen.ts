@@ -1007,6 +1007,131 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl2/diagnostics-hints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl2 Diagnostics Hints
+         * @description 返回当前播放与 302 配置/运行时自诊断建议列表。
+         */
+        get: operations["get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Dl2 Edge Nodes */
+        get: operations["get_dl2_edge_nodes_api_dl2_edge_nodes_get"];
+        put?: never;
+        /** Post Dl2 Edge Node */
+        post: operations["post_dl2_edge_node_api_dl2_edge_nodes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Dl2 Edge Node */
+        get: operations["get_dl2_edge_node_api_dl2_edge_nodes__node_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Dl2 Edge Node */
+        delete: operations["delete_dl2_edge_node_api_dl2_edge_nodes__node_id__delete"];
+        options?: never;
+        head?: never;
+        /** Patch Dl2 Edge Node */
+        patch: operations["patch_dl2_edge_node_api_dl2_edge_nodes__node_id__patch"];
+        trace?: never;
+    };
+    "/api/dl2/edge/nodes/{node_id}/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Dl2 Edge Rotate Secret */
+        post: operations["post_dl2_edge_rotate_secret_api_dl2_edge_nodes__node_id__rotate_secret_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Dl2 Edge Pair */
+        post: operations["post_dl2_edge_pair_api_dl2_edge_pair_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Dl2 Edge Register */
+        post: operations["post_dl2_edge_register_api_dl2_edge_register_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Dl2 Edge Resolve */
+        post: operations["post_dl2_edge_resolve_api_dl2_edge_resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl2/health": {
         parameters: {
             query?: never;
@@ -1021,6 +1146,26 @@ export interface paths {
         get: operations["get_dl2_health_api_dl2_health_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl2 Playback Probe
+         * @description 一键执行端到端 302 播放链路探针（STRM/URL/网盘路径 -> 直链解析 -> 安全上游 Range 探活 -> 自诊断建议）。
+         */
+        post: operations["post_dl2_playback_probe_api_dl2_probe_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1139,6 +1284,46 @@ export interface paths {
         put?: never;
         /** Post Dl302 Cas Task */
         post: operations["post_dl302_cas_task_api_dl302_cas_accounts__account_id__tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/cas/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Cas Assets
+         * @description 返回本地 CAS 多源灾备资产覆盖率、各盘副本分布与孤儿清单列表。
+         */
+        get: operations["get_dl302_cas_assets_api_dl302_cas_assets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/cas/assets/cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Cas Assets Cleanup
+         * @description 预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。
+         */
+        post: operations["post_dl302_cas_assets_cleanup_api_dl302_cas_assets_cleanup_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9572,6 +9757,42 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** Dl2PlaybackProbeIn */
+        Dl2PlaybackProbeIn: {
+            /** Drive */
+            drive?: string | null;
+            /**
+             * Mode
+             * @default
+             */
+            mode: string;
+            /**
+             * Nocache
+             * @default true
+             */
+            nocache: boolean;
+            /** Path */
+            path?: string | null;
+            /**
+             * Probe Upstream
+             * @default true
+             */
+            probe_upstream: boolean;
+            /**
+             * Quality
+             * @default
+             */
+            quality: string;
+            /** Strm Rel Path */
+            strm_rel_path?: string | null;
+            /** Url */
+            url?: string | null;
+            /**
+             * User Agent
+             * @default cloudautostrm-probe/1.0
+             */
+            user_agent: string;
+        };
         /** Dl2ResolveIn */
         Dl2ResolveIn: {
             /** Drive */
@@ -9588,6 +9809,14 @@ export interface components {
              * @default
              */
             user_agent: string;
+        };
+        /** DL302CasAssetCleanupIn */
+        DL302CasAssetCleanupIn: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
         };
         /** DL302CasGenerateIn */
         DL302CasGenerateIn: {
@@ -11084,6 +11313,8 @@ export interface components {
              */
             lsdir_cache_file_total: number;
             lsdir_cache_refresh?: components["schemas"]["DriveAccountLsdirCacheStatusOut"] | null;
+            /** Lsdir Cache Static Base Path */
+            lsdir_cache_static_base_path?: string | null;
             /** Lsdir Cache Updated At */
             lsdir_cache_updated_at?: string | null;
             /** Name */
@@ -11113,6 +11344,8 @@ export interface components {
             } | null;
             /** Runtime Status */
             runtime_status?: string | null;
+            /** Strm Scan Base Path */
+            strm_scan_base_path?: string | null;
             /** Token Pending */
             token_pending?: boolean | null;
             /** Total Space */
@@ -11379,6 +11612,211 @@ export interface components {
             };
             /** Drive Name */
             drive_name: string;
+        };
+        /** EdgeNodeCreatedOut */
+        EdgeNodeCreatedOut: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Has Secret */
+            has_secret: boolean;
+            /** Id */
+            id: number;
+            /** Invalidate Webhook Url */
+            invalidate_webhook_url?: string | null;
+            /** Last Ip */
+            last_ip?: string | null;
+            /** Last Seen At */
+            last_seen_at?: string | null;
+            /** Name */
+            name: string;
+            /** Node Id */
+            node_id: string;
+            /** Node Secret */
+            node_secret: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Scope */
+            scope: string;
+            /** Secret Status */
+            secret_status: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** EdgeNodeCreateIn */
+        EdgeNodeCreateIn: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Invalidate Webhook Url */
+            invalidate_webhook_url?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Scope
+             * @default redirect_only
+             */
+            scope: string;
+        };
+        /** EdgeNodeDeleteOut */
+        EdgeNodeDeleteOut: {
+            /** Node Id */
+            node_id: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+        };
+        /** EdgeNodeListOut */
+        EdgeNodeListOut: {
+            /** Items */
+            items: components["schemas"]["EdgeNodeOut"][];
+            /** Total */
+            total: number;
+        };
+        /** EdgeNodeOut */
+        EdgeNodeOut: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Has Secret */
+            has_secret: boolean;
+            /** Id */
+            id: number;
+            /** Invalidate Webhook Url */
+            invalidate_webhook_url?: string | null;
+            /** Last Ip */
+            last_ip?: string | null;
+            /** Last Seen At */
+            last_seen_at?: string | null;
+            /** Name */
+            name: string;
+            /** Node Id */
+            node_id: string;
+            /** Scope */
+            scope: string;
+            /** Secret Status */
+            secret_status: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** EdgeNodeUpdateIn */
+        EdgeNodeUpdateIn: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Invalidate Webhook Url */
+            invalidate_webhook_url?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Scope */
+            scope?: string | null;
+        };
+        /** EdgePairIn */
+        EdgePairIn: {
+            /** Origin Url */
+            origin_url?: string | null;
+            /**
+             * Scope
+             * @default redirect_only
+             */
+            scope: string;
+        };
+        /** EdgePairOut */
+        EdgePairOut: {
+            /** Expires At */
+            expires_at: string;
+            /**
+             * Expires In
+             * @default 600
+             */
+            expires_in: number;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Origin Url */
+            origin_url: string;
+            /** Pair Code */
+            pair_code: string;
+            /** Pairing Token */
+            pairing_token: string;
+            /**
+             * Protocol
+             * @default edge-v1
+             */
+            protocol: string;
+            /** Scope */
+            scope: string;
+        };
+        /** EdgeRegisterIn */
+        EdgeRegisterIn: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string | null;
+            /** Invalidate Webhook Url */
+            invalidate_webhook_url?: string | null;
+            /** Node Name */
+            node_name: string;
+            /** Pair Code */
+            pair_code: string;
+        };
+        /** EdgeRegisterOut */
+        EdgeRegisterOut: {
+            /** Created At */
+            created_at: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Name */
+            name: string;
+            /** Node Id */
+            node_id: string;
+            /** Node Secret */
+            node_secret: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Protocol
+             * @default edge-v1
+             */
+            protocol: string;
+            /** Scope */
+            scope: string;
+        };
+        /** EdgeRotateSecretOut */
+        EdgeRotateSecretOut: {
+            /** Node Id */
+            node_id: string;
+            /** Node Secret */
+            node_secret: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Rotated At */
+            rotated_at: string;
         };
         /** EmbyDriftReconcileIn */
         EmbyDriftReconcileIn: {
@@ -13972,7 +14410,7 @@ export interface components {
              * @default skip
              * @enum {string}
              */
-            conflict_policy: "skip" | "replace" | "coexist" | "redundant";
+            conflict_policy: "skip" | "replace" | "coexist" | "redundant" | "upgrade";
             /**
              * Dedupe Policy
              * @default off
@@ -14062,6 +14500,10 @@ export interface components {
             variety_extra_keywords?: string[] | null;
             /** Variety Extra Policy */
             variety_extra_policy?: string | null;
+            /** Wash Rules */
+            wash_rules?: {
+                [key: string]: unknown;
+            } | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -14146,6 +14588,10 @@ export interface components {
             variety_extra_keywords?: string[];
             /** Variety Extra Policy */
             variety_extra_policy?: string | null;
+            /** Wash Rules */
+            wash_rules?: {
+                [key: string]: unknown;
+            } | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -14158,7 +14604,7 @@ export interface components {
             /** Clean Empty Dirs */
             clean_empty_dirs?: boolean | null;
             /** Conflict Policy */
-            conflict_policy?: ("skip" | "replace" | "coexist" | "redundant") | null;
+            conflict_policy?: ("skip" | "replace" | "coexist" | "redundant" | "upgrade") | null;
             /** Dedupe Policy */
             dedupe_policy?: ("off" | "keep_best") | null;
             /** Dir Layout */
@@ -14211,6 +14657,10 @@ export interface components {
             variety_extra_keywords?: string[] | null;
             /** Variety Extra Policy */
             variety_extra_policy?: string | null;
+            /** Wash Rules */
+            wash_rules?: {
+                [key: string]: unknown;
+            } | null;
             /** Words Replace */
             words_replace?: string | null;
         };
@@ -19860,6 +20310,297 @@ export interface operations {
             };
         };
     };
+    get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    get_dl2_edge_nodes_api_dl2_edge_nodes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodeListOut"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_node_api_dl2_edge_nodes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeNodeCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodeCreatedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl2_edge_node_api_dl2_edge_nodes__node_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_dl2_edge_node_api_dl2_edge_nodes__node_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodeDeleteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_dl2_edge_node_api_dl2_edge_nodes__node_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeNodeUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeNodeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_rotate_secret_api_dl2_edge_nodes__node_id__rotate_secret_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeRotateSecretOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_pair_api_dl2_edge_pair_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EdgePairIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgePairOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_register_api_dl2_edge_register_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeRegisterIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeRegisterOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_resolve_api_dl2_edge_resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_dl2_health_api_dl2_health_get: {
         parameters: {
             query?: never;
@@ -19878,6 +20619,41 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    post_dl2_playback_probe_api_dl2_probe_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Dl2PlaybackProbeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -20073,6 +20849,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DL302CasGenerateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_cas_assets_api_dl302_cas_assets_get: {
+        parameters: {
+            query?: {
+                filter_mode?: string;
+                limit?: number;
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_cas_assets_cleanup_api_dl302_cas_assets_cleanup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DL302CasAssetCleanupIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

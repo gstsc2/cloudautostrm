@@ -67,20 +67,35 @@ def _compute_summary(results: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+_CHECK_FIX_ROUTES: dict[str, tuple[str, str]] = {
+    "data.accounts_health": ("/drives", "检查网盘账号"),
+    "data.strm_prefix": ("/drives/strm", "修复 STRM 前缀"),
+    "data.naming_conflicts": ("/organize/records", "处理命名冲突"),
+    "data.three_way_reconcile": ("/drives/strm?section=reconcile", "打开三方对账"),
+    "data.library_health": ("/settings?section=media_library", "查看库健康"),
+    "resource.db_integrity": ("/logs?tab=backup", "数据库维护"),
+    "resource.backup": ("/logs?tab=backup", "配置自动备份"),
+}
+
+
 def _extract_recommendations(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     recs: list[dict[str, Any]] = []
     for r in results:
         rec = r.get("recommendation")
         if not rec:
             continue
+        check_name = str(r.get("name") or "")
+        fix_route, fix_label = _CHECK_FIX_ROUTES.get(check_name, (None, None))
         recs.append(
             {
                 "priority": int(r.get("priority") or 3),
                 "group": r.get("group"),
-                "check": r.get("name"),
+                "check": check_name,
                 "title": r.get("title"),
                 "status": r.get("status"),
                 "action": str(rec),
+                "fix_route": r.get("fix_route") or fix_route,
+                "fix_label": r.get("fix_label") or fix_label,
             }
         )
     recs.sort(key=lambda x: (x["priority"], 0 if x["status"] == "fail" else 1))

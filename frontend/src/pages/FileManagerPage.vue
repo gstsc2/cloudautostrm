@@ -48,6 +48,7 @@ import {
   searchStorageFiles,
 } from '@/api/organizeHub'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
@@ -63,6 +64,7 @@ import type {
 const route = useRoute()
 const router = useRouter()
 const { toast } = useToast()
+const { confirm: confirmDialog, prompt: promptDialog } = useConfirmDialog()
 
 // 整理冗余区收敛为工具栏按钮 + 侧滑抽屉，全宽单面板浏览，并兼容旧 ?tab=redundant 路由
 const redundantDrawerOpen = ref(route.query.tab === 'redundant')
@@ -360,9 +362,12 @@ function openHistoryDrawer() {
 }
 
 async function handleRollbackBatch(batch: OrganizeBatchItem) {
-  const ok = window.confirm(
-    `确认回滚批次 #${batch.batch_id}（${batch.source_label} · 共 ${batch.move_count} 个文件）？\n将尝试把文件恢复回原文件名与原目录，并同步刷新缓存/STRM。`,
-  )
+  const ok = await confirmDialog({
+    title: `回滚整理批次 #${batch.batch_id}`,
+    description: `来源：${batch.source_label} · 共 ${batch.move_count} 个文件。\n将尝试把文件恢复回原文件名与原目录，并同步刷新缓存/STRM。`,
+    confirmText: '确认回滚',
+    variant: 'destructive',
+  })
   if (!ok) return
   rollingBackId.value = batch.batch_id
   try {
@@ -639,7 +644,12 @@ function openDeleteForEntries(list: StorageEntryItem[]) {
 
 async function handleMkdir() {
   if (!activeSourceKey.value) return
-  const name = window.prompt('请输入新文件夹名称：')
+  const name = await promptDialog({
+    title: '新建文件夹',
+    description: `将在当前目录 ${currentPath.value || '/'} 下创建新文件夹`,
+    placeholder: '请输入新文件夹名称',
+    confirmText: '创建',
+  })
   if (!name || !name.trim()) return
   try {
     await mkdirInStorage({ source_key: activeSourceKey.value, parent_path: currentPath.value, name: name.trim() })
@@ -652,7 +662,13 @@ async function handleMkdir() {
 
 async function handleRename(entry: StorageEntryItem) {
   if (!activeSourceKey.value) return
-  const nextName = window.prompt('请输入新名称：', entry.name)
+  const nextName = await promptDialog({
+    title: '重命名项目',
+    description: `原名称：${entry.name}`,
+    defaultValue: entry.name,
+    placeholder: '请输入新名称',
+    confirmText: '保存名称',
+  })
   if (!nextName || !nextName.trim() || nextName.trim() === entry.name) return
   try {
     await renameInStorage({
@@ -959,6 +975,18 @@ onUnmounted(() => {
         <div v-if="loading && !displayEntries.length" class="flex items-center justify-center py-16 text-xs text-[hsl(var(--muted-foreground))]">
           <Loader2 class="mr-2 h-4 w-4 animate-spin" />
           加载目录中...
+        </div>
+
+        <div v-else-if="!sources.length" class="glass-card py-16 px-4 text-center space-y-2.5">
+          <Cloud class="mx-auto h-9 w-9 text-[hsl(var(--muted-foreground)/0.5)]" />
+          <div class="text-sm font-medium text-[hsl(var(--foreground))]">尚未配置任何网盘或本地存储源</div>
+          <p class="mx-auto max-w-md text-xs text-[hsl(var(--muted-foreground))]">
+            先添加 1 个启用状态的网盘账号（支持 115 / 夸克 / 天翼 / 123 等一键扫码）或本地监控目录，即可在此统一浏览、整理与刮削。
+          </p>
+          <div class="pt-1 flex flex-wrap items-center justify-center gap-2">
+            <Button size="sm" @click="router.push('/drives')">前往添加网盘</Button>
+            <Button size="sm" variant="outline" @click="router.push('/organize/directories')">配置监控目录</Button>
+          </div>
         </div>
 
         <div v-else-if="!displayEntries.length" class="glass-card py-16 text-center space-y-2">

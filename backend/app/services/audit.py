@@ -151,6 +151,12 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "diagnostics.mode": ("system_settings", "切换诊断模式"),
     "diagnostics.bundle_download": ("system_settings", "下载诊断包"),
     "diagnostics.clear_logs": ("system_settings", "清理诊断日志"),
+    # 外部边缘网关
+    "dl2.edge.pair": ("dl302", "生成边缘网关配对码"),
+    "dl2.edge.create": ("dl302", "创建边缘网关节点"),
+    "dl2.edge.update": ("dl302", "更新边缘网关节点"),
+    "dl2.edge.rotate_secret": ("dl302", "轮换边缘网关密钥"),
+    "dl2.edge.delete": ("dl302", "吊销边缘网关节点"),
 }
 
 

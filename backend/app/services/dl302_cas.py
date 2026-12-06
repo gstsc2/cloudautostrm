@@ -77,6 +77,16 @@ def _is_within_any_base(path: str, base_paths: list[str]) -> bool:
     return False
 
 
+def _require_native_cas_enabled(action: str) -> None:
+    """v2.33.0 已彻底移除内置 Go dl302/gRPC 引擎，CAS 仅支持内置纯 Python 引擎。"""
+    raise ApiError(
+        code="DL302_RPC_UNAVAILABLE",
+        message=f"内置纯 Python CAS 引擎已禁用，无法执行{action}（Go dl302 gRPC 引擎已于 v2.33.0 移除）",
+        http_status=503,
+        detail="请确保 NATIVE_CAS_ENABLED=1（默认开启）",
+    )
+
+
 def _wrap_dl302_rpc_error(exc: Exception, *, action: str) -> ApiError:
     if isinstance(exc, ApiError):
         return exc
@@ -354,22 +364,8 @@ def submit_dl302_cas_task(account_id: int, db, *, fast_compute: bool = False) ->
             cas_root_dir=cas_root_dir,
             fast_compute=bool(fast_compute),
         )
-    # R2-74: 发起 dl302 gRPC 网络 I/O 前先提交/释放数据库事务，绝不在事务内做网络等待
-    from app.thirdparty.dl302_grpc_client import submit_cas_task
-
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-    try:
-        resp = submit_cas_task(
-            drive_type=drive_type_val,
-            account=account_name_val,
-            fast_compute=bool(fast_compute),
-        )
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务提交") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 任务提交")
+    return {}
 
 
 def refresh_dl302_cas_output_directory_cache(
@@ -562,7 +558,6 @@ def submit_dl302_cas_task_delta(
     file_paths: list[str] | None,
     fast_compute: bool = False,
 ) -> dict[str, object]:
-    from app.thirdparty.dl302_grpc_client import submit_cas_task_delta
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
     config = load_dl302_config(get_or_create_dl302_setting(db))
@@ -636,18 +631,8 @@ def submit_dl302_cas_task_delta(
             file_paths=filtered_files,
         )
 
-    try:
-        resp = submit_cas_task_delta(
-            drive_type=drive_type_val,
-            account=account_name_val,
-            base_path=effective_base_path,
-            dir_paths=filtered_dirs,
-            file_paths=filtered_files,
-            fast_compute=bool(fast_compute),
-        )
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 增量任务提交") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 增量任务提交")
+    return {}
 
 
 def list_dl302_cas_tasks(account_id: int, db, *, limit: int = 5) -> list[dict[str, object]]:
@@ -660,17 +645,8 @@ def list_dl302_cas_tasks(account_id: int, db, *, limit: int = 5) -> list[dict[st
             account=str(getattr(account, "name", "") or ""),
             limit=int(limit or 5),
         )
-    from app.thirdparty.dl302_grpc_client import list_cas_tasks
-
-    try:
-        resp = list_cas_tasks(
-            drive_type=str(getattr(account, "drive_type", "") or ""),
-            account=str(getattr(account, "name", "") or ""),
-            limit=int(limit or 5),
-        )
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务列表查询") from exc
-    return [_task_to_dict(item) for item in list(getattr(resp, "tasks", []) or [])]
+    _require_native_cas_enabled("CAS 任务列表查询")
+    return []
 
 
 def get_dl302_cas_task(task_id: str) -> dict[str, object]:
@@ -678,13 +654,8 @@ def get_dl302_cas_task(task_id: str) -> dict[str, object]:
 
     if native_cas.is_native_cas_enabled():
         return native_cas.get_native_cas_task(str(task_id or ""))
-    from app.thirdparty.dl302_grpc_client import get_cas_task
-
-    try:
-        resp = get_cas_task(task_id=str(task_id or ""))
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务详情查询") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 任务详情查询")
+    return {}
 
 
 def list_dl302_cas_task_items(task_id: str) -> list[dict[str, object]]:
@@ -692,13 +663,8 @@ def list_dl302_cas_task_items(task_id: str) -> list[dict[str, object]]:
 
     if native_cas.is_native_cas_enabled():
         return native_cas.list_native_cas_task_items(str(task_id or ""))
-    from app.thirdparty.dl302_grpc_client import list_cas_task_items
-
-    try:
-        resp = list_cas_task_items(task_id=str(task_id or ""))
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务明细查询") from exc
-    return [_task_item_to_dict(item) for item in list(getattr(resp, "items", []) or [])]
+    _require_native_cas_enabled("CAS 任务明细查询")
+    return []
 
 
 def pause_dl302_cas_task(task_id: str) -> dict[str, object]:
@@ -706,13 +672,8 @@ def pause_dl302_cas_task(task_id: str) -> dict[str, object]:
 
     if native_cas.is_native_cas_enabled():
         return native_cas.pause_native_cas_task(str(task_id or ""))
-    from app.thirdparty.dl302_grpc_client import pause_cas_task
-
-    try:
-        resp = pause_cas_task(task_id=str(task_id or ""))
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务暂停") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 任务暂停")
+    return {}
 
 
 def resume_dl302_cas_task(task_id: str) -> dict[str, object]:
@@ -720,13 +681,8 @@ def resume_dl302_cas_task(task_id: str) -> dict[str, object]:
 
     if native_cas.is_native_cas_enabled():
         return native_cas.resume_native_cas_task(str(task_id or ""))
-    from app.thirdparty.dl302_grpc_client import resume_cas_task
-
-    try:
-        resp = resume_cas_task(task_id=str(task_id or ""))
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务恢复") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 任务恢复")
+    return {}
 
 
 def cancel_dl302_cas_task(task_id: str) -> dict[str, object]:
@@ -734,13 +690,8 @@ def cancel_dl302_cas_task(task_id: str) -> dict[str, object]:
 
     if native_cas.is_native_cas_enabled():
         return native_cas.cancel_native_cas_task(str(task_id or ""))
-    from app.thirdparty.dl302_grpc_client import cancel_cas_task
-
-    try:
-        resp = cancel_cas_task(task_id=str(task_id or ""))
-    except Exception as exc:
-        raise _wrap_dl302_rpc_error(exc, action="CAS 任务取消") from exc
-    return _task_to_dict(getattr(resp, "task", None))
+    _require_native_cas_enabled("CAS 任务取消")
+    return {}
 
 
 def get_dl302_cas_task_summary(account_id: int, db) -> dict[str, object] | None:
@@ -762,19 +713,7 @@ def get_dl302_cas_task_summary(account_id: int, db) -> dict[str, object] | None:
         except Exception as exc:
             logger.debug("查询自研 CAS 任务摘要失败 account_id=%s err=%s", account_id, exc)
             return None
-    try:
-        from app.thirdparty.dl302_grpc_client import list_cas_tasks
-
-        resp = list_cas_tasks(
-            drive_type=str(getattr(account, "drive_type", "") or ""),
-            account=str(getattr(account, "name", "") or ""),
-            limit=1,
-        )
-    except Exception as exc:
-        logger.debug("查询 CAS 任务摘要失败 account_id=%s err=%s", account_id, exc)
-        return None
-    tasks = [_task_to_dict(item) for item in list(getattr(resp, "tasks", []) or [])]
-    return tasks[0] if tasks else None
+    return None
 
 
 _TERMINAL_CAS_STATUSES = frozenset({"success", "done", "finished", "failed", "cancelled", "canceled"})

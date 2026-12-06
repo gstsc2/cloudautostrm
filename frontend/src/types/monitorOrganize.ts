@@ -10,8 +10,21 @@
 /** 运行模式：dry_run 只出计划表，apply 才真动网盘 */
 export type MonitorOrganizeRunMode = 'dry_run' | 'apply'
 
-/** 冲突策略：skip 跳过 / replace 覆盖 / coexist 共存 / redundant 移入冗余区 */
-export type MonitorConflictPolicy = 'skip' | 'replace' | 'coexist' | 'redundant'
+/** 冲突策略：skip 跳过 / replace 覆盖 / coexist 共存 / redundant 移入冗余区 / upgrade 智能洗版 */
+export type MonitorConflictPolicy = 'skip' | 'replace' | 'coexist' | 'redundant' | 'upgrade'
+
+/** v2.51.0: 可视化自定义洗版规则（零迁移，后端随任务持久化） */
+export type MonitorWashRules = {
+  resolution_order: string[]
+  source_order: string[]
+  prefer_tags: string[]
+  prefer_keywords: string[]
+  exclude_keywords: string[]
+  reject_excluded: boolean
+  size_preference: 'larger' | 'smaller'
+  min_size_mb: number
+  max_size_mb: number
+}
 
 /** 媒体类型：auto 自动判断 / movie 强制电影 / tv 强制剧集 */
 export type MonitorTaskMediaType = 'auto' | 'movie' | 'tv'
@@ -201,6 +214,7 @@ export type OrganizeTaskItem = {
   /** 执行后动作，后端返回为空时是 null */
   post_actions: string[] | null
   redundant_config?: Record<string, any> | null
+  wash_rules?: MonitorWashRules | null
   no_new_dirs: boolean
   use_tmdb: boolean
   max_works_per_run: number
@@ -238,6 +252,7 @@ export type OrganizeTaskPayload = {
   sidecar_exts: string | null
   post_actions: MonitorPostAction[]
   redundant_config?: Record<string, any> | null
+  wash_rules?: MonitorWashRules | null
   no_new_dirs: boolean
   use_tmdb: boolean
   max_works_per_run: number

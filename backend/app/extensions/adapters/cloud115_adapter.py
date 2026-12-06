@@ -182,8 +182,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         },
         {
             "key": "life_delta_enabled",
-            "label": "开启 115 生活事件秒级增量轮询（可选）",
-            "description": "默认关闭。开启后后台按设定间隔拉取 115 生活日志（需 115 App 开启「最近操作」），仅定向刷新发生变动的目录并联动 STRM。",
+            "label": "开启 115 生活事件定时增量轮询（分钟级，可选）",
+            "description": "默认关闭。开启后后台按分钟间隔拉取 115 生活日志（需 115 App 开启「最近操作」），仅定向刷新发生变动的目录并联动 STRM；与下方高频实时监听互斥二选一。",
             "input_type": "switch",
             "required": False,
             "secret": False,
@@ -191,7 +191,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         {
             "key": "life_delta_interval_minutes",
             "label": "生活事件增量轮询间隔（分钟）",
-            "description": "仅在开启生活事件增量轮询后生效，建议 3–15 分钟（允许范围 2–60）。",
+            "description": "仅在开启定时增量轮询后生效，建议 3–15 分钟（允许范围 2–60）。",
             "input_type": "number",
             "required": False,
             "secret": False,
@@ -199,8 +199,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         },
         {
             "key": "life_realtime_enabled",
-            "label": "开启 115 生活事件高频实时监听（15–60 秒级，可选）",
-            "description": "默认关闭。开启后启动独立常驻监听协程按秒级间隔拉取生活事件并直接 O(1) 增量更新本地 STRM 与 Emby 局部刷新；遇 405 自动退避并切 WebAPI 24h 兜底。",
+            "label": "开启 115 生活事件高频实时监听（15–120 秒级，可选）",
+            "description": "默认关闭。开启后启动独立常驻监听按秒级间隔拉取生活事件并直接 O(1) 增量更新本地 STRM 与 Emby 局部刷新（自动接管分钟轮询）；遇 405 自动退避并切 WebAPI 24h 兜底。",
             "input_type": "switch",
             "required": False,
             "secret": False,
@@ -1793,11 +1793,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         *,
         max_pages: int = 150,
         max_items: int = 0,
+        on_page_progress: Any = None,
+        cancel_event: Any = None,
     ) -> Dict[str, Any]:
-        """v2.49.0: 115 扁平拉取子树全部文件（`show_dir=0 & cur=0`，对齐 p115client::fs_files）。
+        """v2.49.0 / v2.51.0: 115 扁平拉取子树全部文件（`show_dir=0 & cur=0`，对齐 p115client::fs_files）。
 
         一次请求跨子目录拉取 1,150（Web）或 200（OpenAPI）个文件，并保留每条文件的 `parent_fid`（原始 `cid`）。
-        触及 `max_pages` 或接口异常时返回 `truncated=True` / `code=1`，供上层 Fail-Closed 回退标准 BFS。
+        支持分页实时进度回调与安全暂停响应；触及 `max_pages` 或接口异常时返回 `truncated=True` / `code=1`，供上层 Fail-Closed 回退标准 BFS。
         """
         target_cid = str(root_cid or "0").strip() or "0"
         use_open = self._has_openapi_credentials()
@@ -1809,6 +1811,16 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         web_order_field = "user_ptime"
 
         while pages < max(1, int(max_pages or 150)):
+            if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                return {
+                    "code": 0,
+                    "message": "paused",
+                    "data": {"list": items_out},
+                    "truncated": False,
+                    "paused": True,
+                    "pages": pages,
+                    "source": "openapi" if use_open else "web",
+                }
             pages += 1
             if use_open:
                 try:
@@ -1925,6 +1937,11 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     conv["parent_fid"] = str(raw.get("cid") or raw.get("pid") or target_cid).strip()
                     items_out.append(conv)
 
+            if callable(on_page_progress):
+                try:
+                    on_page_progress(pages, len(items_out), int(total_count or 0))
+                except Exception as prog_exc:
+                    logger.debug("115 flat page progress callback skipped: %s", prog_exc)
             if max_items > 0 and len(items_out) >= max_items:
                 items_out = items_out[:max_items]
                 truncated = True

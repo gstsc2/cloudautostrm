@@ -498,8 +498,20 @@ async function handleRefreshStorage() {
         </div>
       </div>
 
-      <div v-else class="flex flex-col items-center justify-center py-8 text-xs text-[hsl(var(--muted-foreground))]">
-        <span>{{ actFilter === 'fail' ? '近 30 天无异常记录' : '暂无转存动态，创建追剧任务后将自动展示' }}</span>
+      <div v-else-if="dash.dramaLoading.value" class="my-2 space-y-2">
+        <div v-for="i in 3" :key="i" class="h-12 animate-pulse rounded-[13px] bg-[hsl(var(--muted)/0.65)]" />
+      </div>
+
+      <div v-else class="flex flex-col items-center justify-center gap-2 py-7 text-center text-xs text-[hsl(var(--muted-foreground))]">
+        <span>{{ actFilter === 'fail' ? '近 30 天无异常记录' : '暂无转存与整理动态，创建追剧任务或配置目录监控后自动展示' }}</span>
+        <button
+          v-if="actFilter !== 'fail'"
+          type="button"
+          class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-1 text-[11.5px] font-medium text-[hsl(var(--foreground))] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
+          @click="router.push('/discover')"
+        >
+          去影视发现添加追剧
+        </button>
       </div>
     </div>
 
@@ -548,10 +560,18 @@ async function handleRefreshStorage() {
             class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
             :class="(storageSummary?.warning_account_count || 0) > 0
               ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-              : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'"
+              : (storageSummary?.account_count || 0) === 0
+                ? 'bg-[var(--apple-recessed)] text-[hsl(var(--muted-foreground))]'
+                : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'"
           >
             <AlertTriangle v-if="(storageSummary?.warning_account_count || 0) > 0" class="h-3 w-3" />
-            {{ (storageSummary?.warning_account_count || 0) > 0 ? `${storageSummary?.warning_account_count} 账号预警` : '存储健康 · 0 预警' }}
+            {{
+              (storageSummary?.warning_account_count || 0) > 0
+                ? `${storageSummary?.warning_account_count} 账号预警`
+                : (storageSummary?.account_count || 0) === 0
+                  ? '尚未连接网盘'
+                  : '存储健康 · 0 预警'
+            }}
           </span>
           <button
             type="button"
@@ -633,8 +653,18 @@ async function handleRefreshStorage() {
           </div>
         </div>
       </div>
-      <div v-else-if="size !== 'S' && !storageAccounts.length" class="py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
-        暂未添加网盘账号
+      <div v-else-if="dash.capacityLoading.value" class="my-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div v-for="i in 2" :key="i" class="h-[62px] animate-pulse rounded-[13px] bg-[hsl(var(--muted)/0.65)]" />
+      </div>
+      <div v-else-if="size !== 'S' && !storageAccounts.length" class="flex flex-col items-center justify-center gap-2 py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
+        <span>暂未添加网盘账号，添加后可实时汇总多盘容量与预警</span>
+        <button
+          type="button"
+          class="rounded-full bg-[hsl(var(--primary))] px-3.5 py-1.5 text-[11.5px] font-medium text-[hsl(var(--primary-foreground))] transition hover:opacity-90 cursor-pointer"
+          @click="router.push('/drives')"
+        >
+          前往添加网盘
+        </button>
       </div>
     </div>
 
@@ -648,7 +678,7 @@ async function handleRefreshStorage() {
       <button
         type="button"
         class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer"
-        @click="router.push('/settings/drive-accounts')"
+        @click="router.push('/drives')"
       >
         管理网盘账号与空间 <ArrowUpRight class="h-3 w-3" />
       </button>

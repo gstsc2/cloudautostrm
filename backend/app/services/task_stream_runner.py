@@ -32,7 +32,7 @@ from app.schemas.task import TaskCreateIn, TaskExecutionOut
 from app.services import audit
 from app.services.drama_linked_pipeline import run_drama_linked_pipeline
 from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
-from app.services.notifications.sender import send_runtime
+from app.services.notifications.sender import send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
 from app.services.sync_task_triggers import (
     should_trigger_linked_sync_for_drama_execution,
@@ -394,8 +394,7 @@ def run_single_task(
                     tname = str(getattr(task, "taskname", "") or "")
                     mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
                     mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
-                    send_runtime(
-                        adb,
+                    send_runtime_async(
                         DRAMA_NOTIFY_TITLE,
                         section,
                         event_key=ev_key,
@@ -414,6 +413,8 @@ def run_single_task(
                             "save_path": str(getattr(task, "savepath", "") or ""),
                             "file_list_preview": section[:260],
                         },
+                        bind=bind_engine or adb.get_bind(),
+                        job_name=f"追剧通知:{tname[:24]}",
                     )
             except Exception as notify_exc:
                 logger.debug("manual task run notify skipped: %s", notify_exc)
@@ -447,9 +448,12 @@ def run_single_task(
                         f"cas_tasks={len(result.get('cas_tasks') or [])}",
                         f"strm_ok={bool((result.get('strm') or {}).get('ok'))}",
                     ]
-                    with _open_short_session(bind=bind_engine, session_factory=session_factory) as ndb:
-                        send_runtime(ndb, DRAMA_NOTIFY_TITLE, "\n".join(summary_lines))
-                        ndb.commit()
+                    send_runtime_async(
+                        DRAMA_NOTIFY_TITLE,
+                        "\n".join(summary_lines),
+                        bind=bind_engine,
+                        job_name=f"联动通知:{drama_uid[:16]}",
+                    )
                     _try_auto_delete_completed(
                         tid_for_auto_del,
                         execution,
@@ -459,9 +463,12 @@ def run_single_task(
                     )
                 except Exception as exc:
                     message = str(getattr(exc, "message", None) or str(exc) or type(exc).__name__).strip()
-                    with _open_short_session(bind=bind_engine, session_factory=session_factory) as ndb:
-                        send_runtime(ndb, DRAMA_NOTIFY_TITLE, f"追剧联动后置流程失败 drama_uid={drama_uid}\nerr={message}")
-                        ndb.commit()
+                    send_runtime_async(
+                        DRAMA_NOTIFY_TITLE,
+                        f"追剧联动后置流程失败 drama_uid={drama_uid}\nerr={message}",
+                        bind=bind_engine,
+                        job_name=f"联动异常:{drama_uid[:16]}",
+                    )
 
             threading.Thread(target=_linked_worker, daemon=True).start()
 
@@ -498,8 +505,7 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
         preview_lines = f"{preview_lines}\n状态：{ingest_note}"
     else:
         preview_lines = f"{section[:220]}\n状态：{ingest_note}"
-    send_runtime(
-        db,
+    send_runtime_async(
         DRAMA_NOTIFY_TITLE,
         section,
         event_key=ev_key,
@@ -518,6 +524,8 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
             "save_path": sp_raw,
             "file_list_preview": preview_lines,
         },
+        bind=db.get_bind(),
+        job_name=f"追剧通知:{tname[:24]}",
     )
 
 

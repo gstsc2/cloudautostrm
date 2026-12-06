@@ -57,14 +57,14 @@ const userInitial = computed(() => {
   const s = (userName.value || 'U').trim()
   return s ? s.charAt(0).toUpperCase() : 'U'
 })
-const buildTag = ref<string>('v2.37.12')
+const buildTag = ref<string>('')
 const buildSha = ref<string | null>(null)
 const githubUrl = ref<string>('https://github.com/hufangchao123/cloudautostrm')
 const versionCheck = ref<VersionCheckOut | null>(null)
 const checkingVersion = ref(false)
 const hasUpdate = computed(() => Boolean(versionCheck.value?.has_update))
 const versionText = computed(() => {
-  const tag = (buildTag.value || '').trim() || 'v2.37.12'
+  const tag = (buildTag.value || '').trim() || '—'
   const sha = (buildSha.value || '').trim()
   if (sha && sha !== 'local' && sha !== 'cloudautostrm-full') return `${tag} (${sha.slice(0, 7)})`
   return tag
@@ -236,11 +236,11 @@ onMounted(async () => {
   document.addEventListener('mousedown', handleDocumentClick)
   try {
     const health = await getHealth()
-    buildTag.value = health.build_tag || health.version || 'v2.37.11'
+    buildTag.value = health.build_tag || health.version || ''
     buildSha.value = health.build_sha || null
     if (health.github_url) githubUrl.value = health.github_url
   } catch {
-    buildTag.value = 'v2.37.11'
+    buildTag.value = ''
     buildSha.value = null
   }
   void handleCheckVersion(false)
@@ -382,7 +382,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="compactSearchOpen"
-            class="cinema-dropdown absolute right-0 top-[calc(100%+12px)] z-50 w-[min(300px,calc(100vw-24px))] p-2.5"
+            class="cinema-dropdown fixed inset-x-3 top-[72px] z-50 p-2.5 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+12px)] sm:w-[300px]"
           >
             <div class="relative flex items-center gap-1.5">
               <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />

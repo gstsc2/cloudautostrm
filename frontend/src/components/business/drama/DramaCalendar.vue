@@ -610,7 +610,7 @@ const totalShows = computed(() => schedules.value.length)
         >
           <button
             type="button"
-            class="h-6 w-6 inline-flex items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors"
+            class="h-8 w-8 sm:h-6 sm:w-6 inline-flex items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors cursor-pointer"
             title="上一周期"
             @click="viewMode === 'week' ? prevWeek() : prevMonth()"
           >
@@ -618,14 +618,14 @@ const totalShows = computed(() => schedules.value.length)
           </button>
           <button
             type="button"
-            class="px-2.5 h-6 rounded-full text-[11.5px] font-medium text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors"
+            class="px-2.5 h-8 sm:h-6 rounded-full text-[11.5px] font-medium text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors cursor-pointer"
             @click="goToday"
           >
             今天
           </button>
           <button
             type="button"
-            class="h-6 w-6 inline-flex items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors"
+            class="h-8 w-8 sm:h-6 sm:w-6 inline-flex items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[var(--apple-pill-active)] transition-colors cursor-pointer"
             title="下一周期"
             @click="viewMode === 'week' ? nextWeek() : nextMonth()"
           >
@@ -642,6 +642,34 @@ const totalShows = computed(() => schedules.value.length)
         :key="i"
         class="h-[108px] animate-pulse rounded-[14px] bg-[hsl(var(--muted)/.6)]"
       />
+    </div>
+
+    <!-- Empty State when 0 drama schedules exist (avoids 790px dead mobile scroll of 7 empty boxes) -->
+    <div
+      v-else-if="!schedules.length"
+      class="flex flex-col items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--apple-hairline)] bg-[var(--apple-recessed)]/55 py-7 px-4 text-center"
+    >
+      <CalendarDays class="h-7 w-7 text-[hsl(var(--muted-foreground)/0.55)]" />
+      <div class="text-xs font-medium text-[hsl(var(--foreground))]">当前暂无在追剧集排期</div>
+      <p class="max-w-sm text-[11px] text-[hsl(var(--muted-foreground))]">
+        创建绑定 TMDB 的追剧任务后，这里会自动按周/月排布近期更新集数与进度。
+      </p>
+      <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
+        <button
+          type="button"
+          class="rounded-full bg-[hsl(var(--primary))] px-3.5 py-1.5 text-xs font-medium text-[hsl(var(--primary-foreground))] hover:opacity-90 cursor-pointer"
+          @click="router.push('/discover')"
+        >
+          去影视发现挑片
+        </button>
+        <button
+          type="button"
+          class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-1.5 text-xs font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+          @click="router.push('/tasks')"
+        >
+          管理追剧任务
+        </button>
+      </div>
     </div>
 
     <!-- ═══════════ WEEK VIEW: Compact 7-Column Horizontal Strip ═══════════ -->

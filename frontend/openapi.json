@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.50.1"
+    "version": "v2.51.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -2023,6 +2023,137 @@
             }
           }
         }
+      }
+    },
+    "/api/dl302/cas/assets": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Cas Assets",
+        "description": "返回本地 CAS 多源灾备资产覆盖率、各盘副本分布与孤儿清单列表。",
+        "operationId": "get_dl302_cas_assets_api_dl302_cas_assets_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "filter_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(all|multi|single|orphan)$",
+              "default": "all",
+              "title": "Filter Mode"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Dl302 Cas Assets Api Dl302 Cas Assets Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/cas/assets/cleanup": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Assets Cleanup",
+        "description": "预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。",
+        "operationId": "post_dl302_cas_assets_cleanup_api_dl302_cas_assets_cleanup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DL302CasAssetCleanupIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Assets Cleanup Api Dl302 Cas Assets Cleanup Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/dl302/cas/migrate-legacy": {
@@ -23990,6 +24121,474 @@
         }
       }
     },
+    "/api/dl2/edge/pair": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Pair",
+        "operationId": "post_dl2_edge_pair_api_dl2_edge_pair_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgePairIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgePairOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/register": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Register",
+        "operationId": "post_dl2_edge_register_api_dl2_edge_register_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeRegisterIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeRegisterOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes": {
+      "get": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Get Dl2 Edge Nodes",
+        "operationId": "get_dl2_edge_nodes_api_dl2_edge_nodes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeListOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Node",
+        "operationId": "post_dl2_edge_node_api_dl2_edge_nodes_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeNodeCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeCreatedOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}": {
+      "get": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Get Dl2 Edge Node",
+        "operationId": "get_dl2_edge_node_api_dl2_edge_nodes__node_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Patch Dl2 Edge Node",
+        "operationId": "patch_dl2_edge_node_api_dl2_edge_nodes__node_id__patch",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeNodeUpdateIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Delete Dl2 Edge Node",
+        "operationId": "delete_dl2_edge_node_api_dl2_edge_nodes__node_id__delete",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeDeleteOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}/rotate-secret": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Rotate Secret",
+        "operationId": "post_dl2_edge_rotate_secret_api_dl2_edge_nodes__node_id__rotate_secret_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeRotateSecretOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/resolve": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Resolve",
+        "operationId": "post_dl2_edge_resolve_api_dl2_edge_resolve_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl2 Edge Resolve Api Dl2 Edge Resolve Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/probe": {
+      "post": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Post Dl2 Playback Probe",
+        "description": "一键执行端到端 302 播放链路探针（STRM/URL/网盘路径 -> 直链解析 -> 安全上游 Range 探活 -> 自诊断建议）。",
+        "operationId": "post_dl2_playback_probe_api_dl2_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dl2PlaybackProbeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl2 Playback Probe Api Dl2 Probe Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/diagnostics-hints": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Diagnostics Hints",
+        "description": "返回当前播放与 302 配置/运行时自诊断建议列表。",
+        "operationId": "get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Diagnostics Hints Api Dl2 Diagnostics Hints Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/webdav/config": {
       "get": {
         "tags": [
@@ -28631,6 +29230,17 @@
         "type": "object",
         "title": "DL302CASTaskOut"
       },
+      "DL302CasAssetCleanupIn": {
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "DL302CasAssetCleanupIn"
+      },
       "DL302CasGenerateIn": {
         "properties": {
           "fast_compute": {
@@ -30146,6 +30756,88 @@
         ],
         "title": "DiagnosticModeIn"
       },
+      "Dl2PlaybackProbeIn": {
+        "properties": {
+          "strm_rel_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Rel Path"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "drive": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drive"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "user_agent": {
+            "type": "string",
+            "maxLength": 512,
+            "title": "User Agent",
+            "default": "cloudautostrm-probe/1.0"
+          },
+          "quality": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Quality",
+            "default": ""
+          },
+          "mode": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Mode",
+            "default": ""
+          },
+          "nocache": {
+            "type": "boolean",
+            "title": "Nocache",
+            "default": true
+          },
+          "probe_upstream": {
+            "type": "boolean",
+            "title": "Probe Upstream",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "Dl2PlaybackProbeIn"
+      },
       "Dl2ResolveIn": {
         "properties": {
           "drive": {
@@ -31543,6 +32235,28 @@
             ],
             "title": "Lsdir Cache Base Path"
           },
+          "lsdir_cache_static_base_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lsdir Cache Static Base Path"
+          },
+          "strm_scan_base_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Scan Base Path"
+          },
           "lsdir_cache_file_total": {
             "type": "integer",
             "title": "Lsdir Cache File Total",
@@ -32328,6 +33042,559 @@
           "class_name"
         ],
         "title": "DriveTypeOut"
+      },
+      "EdgeNodeCreateIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "scope": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Scope",
+            "default": "redirect_only"
+          },
+          "invalidate_webhook_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidate Webhook Url"
+          },
+          "allowed_cidrs": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Cidrs"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "EdgeNodeCreateIn"
+      },
+      "EdgeNodeCreatedOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "invalidate_webhook_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidate Webhook Url"
+          },
+          "allowed_cidrs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Cidrs"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "has_secret": {
+            "type": "boolean",
+            "title": "Has Secret"
+          },
+          "secret_status": {
+            "type": "string",
+            "title": "Secret Status"
+          },
+          "last_seen_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen At"
+          },
+          "last_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Ip"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "node_secret": {
+            "type": "string",
+            "title": "Node Secret"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "node_id",
+          "name",
+          "scope",
+          "enabled",
+          "has_secret",
+          "secret_status",
+          "created_at",
+          "updated_at",
+          "node_secret"
+        ],
+        "title": "EdgeNodeCreatedOut"
+      },
+      "EdgeNodeDeleteOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id"
+        ],
+        "title": "EdgeNodeDeleteOut"
+      },
+      "EdgeNodeListOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeNodeOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "EdgeNodeListOut"
+      },
+      "EdgeNodeOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "invalidate_webhook_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidate Webhook Url"
+          },
+          "allowed_cidrs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Cidrs"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "has_secret": {
+            "type": "boolean",
+            "title": "Has Secret"
+          },
+          "secret_status": {
+            "type": "string",
+            "title": "Secret Status"
+          },
+          "last_seen_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen At"
+          },
+          "last_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Ip"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "node_id",
+          "name",
+          "scope",
+          "enabled",
+          "has_secret",
+          "secret_status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "EdgeNodeOut"
+      },
+      "EdgeNodeUpdateIn": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          },
+          "invalidate_webhook_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidate Webhook Url"
+          },
+          "allowed_cidrs": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Cidrs"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "title": "EdgeNodeUpdateIn"
+      },
+      "EdgePairIn": {
+        "properties": {
+          "origin_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Url"
+          },
+          "scope": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Scope",
+            "default": "redirect_only"
+          }
+        },
+        "type": "object",
+        "title": "EdgePairIn"
+      },
+      "EdgePairOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "protocol": {
+            "type": "string",
+            "title": "Protocol",
+            "default": "edge-v1"
+          },
+          "pair_code": {
+            "type": "string",
+            "title": "Pair Code"
+          },
+          "origin_url": {
+            "type": "string",
+            "title": "Origin Url"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "pairing_token": {
+            "type": "string",
+            "title": "Pairing Token"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In",
+            "default": 600
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pair_code",
+          "origin_url",
+          "scope",
+          "pairing_token",
+          "expires_at"
+        ],
+        "title": "EdgePairOut"
+      },
+      "EdgeRegisterIn": {
+        "properties": {
+          "pair_code": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Pair Code"
+          },
+          "node_name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Node Name"
+          },
+          "invalidate_webhook_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidate Webhook Url"
+          },
+          "allowed_cidrs": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Cidrs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pair_code",
+          "node_name"
+        ],
+        "title": "EdgeRegisterIn"
+      },
+      "EdgeRegisterOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "protocol": {
+            "type": "string",
+            "title": "Protocol",
+            "default": "edge-v1"
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "node_secret": {
+            "type": "string",
+            "title": "Node Secret"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id",
+          "node_secret",
+          "name",
+          "scope",
+          "created_at"
+        ],
+        "title": "EdgeRegisterOut"
+      },
+      "EdgeRotateSecretOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "node_secret": {
+            "type": "string",
+            "title": "Node Secret"
+          },
+          "rotated_at": {
+            "type": "string",
+            "title": "Rotated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id",
+          "node_secret",
+          "rotated_at"
+        ],
+        "title": "EdgeRotateSecretOut"
       },
       "EmbyDriftReconcileIn": {
         "properties": {
@@ -38939,7 +40206,8 @@
               "skip",
               "replace",
               "coexist",
-              "redundant"
+              "redundant",
+              "upgrade"
             ],
             "title": "Conflict Policy",
             "default": "skip"
@@ -39184,6 +40452,18 @@
             ],
             "title": "Redundant Config"
           },
+          "wash_rules": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wash Rules"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled",
@@ -39413,6 +40693,18 @@
             ],
             "title": "Redundant Config"
           },
+          "wash_rules": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wash Rules"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
@@ -39546,7 +40838,8 @@
                   "skip",
                   "replace",
                   "coexist",
-                  "redundant"
+                  "redundant",
+                  "upgrade"
                 ]
               },
               {
@@ -39860,6 +41153,18 @@
               }
             ],
             "title": "Redundant Config"
+          },
+          "wash_rules": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wash Rules"
           },
           "enabled": {
             "anyOf": [

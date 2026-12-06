@@ -57,25 +57,44 @@ _RATE_OR_AUTH_COOLDOWN_TOKENS: tuple[str, ...] = (
 
 
 _DL2_PLAYBACK_OPTS_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+_DL2_PLAYBACK_OPTS_BIND_KEY: str = ""
+_DL2_ROUTE_POLICY_BIND_KEY: str = ""
+
+
+def _db_bind_key(db: Session | None) -> str:
+    if db is None:
+        return ""
+    get_bind_fn = getattr(db, "get_bind", None)
+    if not callable(get_bind_fn):
+        return ""
+    bind_obj = get_bind_fn()
+    if bind_obj is None:
+        return ""
+    url_obj = getattr(bind_obj, "url", None)
+    return str(url_obj) if url_obj is not None else str(id(bind_obj))
 
 
 def invalidate_dl2_routing_policy_cache() -> None:
-    global _DL2_ROUTE_POLICY_CACHE, _DL2_PLAYBACK_OPTS_CACHE
+    global _DL2_ROUTE_POLICY_CACHE, _DL2_PLAYBACK_OPTS_CACHE, _DL2_PLAYBACK_OPTS_BIND_KEY, _DL2_ROUTE_POLICY_BIND_KEY
     with _DL2_ROUTE_POLICY_LOCK:
         _DL2_ROUTE_POLICY_CACHE = (0.0, "priority", True)
         _DL2_PLAYBACK_OPTS_CACHE = (0.0, {})
+        _DL2_PLAYBACK_OPTS_BIND_KEY = ""
+        _DL2_ROUTE_POLICY_BIND_KEY = ""
 
 
 def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
     """读取夸克取链模式、外网多码率转码开关、内网网段与 /dl/ 可选 Token（3s 轻量缓存）。"""
-    global _DL2_PLAYBACK_OPTS_CACHE
+    global _DL2_PLAYBACK_OPTS_CACHE, _DL2_PLAYBACK_OPTS_BIND_KEY
     now = time.monotonic()
+    bind_key = _db_bind_key(db)
     stale_cached: dict[str, Any] = {}
     with _DL2_ROUTE_POLICY_LOCK:
         exp, cached = _DL2_PLAYBACK_OPTS_CACHE
-        if now < exp and cached:
+        same_bind = (not bind_key) or (not _DL2_PLAYBACK_OPTS_BIND_KEY) or (bind_key == _DL2_PLAYBACK_OPTS_BIND_KEY)
+        if same_bind and now < exp and cached:
             return dict(cached)
-        if cached:
+        if same_bind and cached:
             stale_cached = dict(cached)
 
     opts: dict[str, Any] = {
@@ -117,6 +136,8 @@ def get_dl2_playback_options(db: Session | None) -> dict[str, Any]:
     if loaded_ok:
         with _DL2_ROUTE_POLICY_LOCK:
             _DL2_PLAYBACK_OPTS_CACHE = (now + 3.0, dict(opts))
+            if bind_key:
+                _DL2_PLAYBACK_OPTS_BIND_KEY = bind_key
     return opts
 
 
@@ -148,11 +169,13 @@ def is_ip_intranet(ip_str: str | None, cidrs: list[str] | tuple[str, ...] | None
 
 def get_dl2_routing_policy(db: Session | None) -> tuple[str, bool]:
     """读取 302 播放选路策略 (priority/weighted_rr/smart) 与缓存命中优先开关（3s 轻量缓存）。"""
-    global _DL2_ROUTE_POLICY_CACHE
+    global _DL2_ROUTE_POLICY_CACHE, _DL2_ROUTE_POLICY_BIND_KEY
     now = time.monotonic()
+    bind_key = _db_bind_key(db)
     with _DL2_ROUTE_POLICY_LOCK:
         exp, cached_strategy, cached_prefer = _DL2_ROUTE_POLICY_CACHE
-        if now < exp:
+        same_bind = (not bind_key) or (not _DL2_ROUTE_POLICY_BIND_KEY) or (bind_key == _DL2_ROUTE_POLICY_BIND_KEY)
+        if same_bind and now < exp:
             return cached_strategy, cached_prefer
 
     strategy = "priority"
@@ -171,6 +194,8 @@ def get_dl2_routing_policy(db: Session | None) -> tuple[str, bool]:
 
     with _DL2_ROUTE_POLICY_LOCK:
         _DL2_ROUTE_POLICY_CACHE = (now + 3.0, strategy, prefer_cached)
+        if bind_key:
+            _DL2_ROUTE_POLICY_BIND_KEY = bind_key
     return strategy, prefer_cached
 
 
@@ -625,6 +650,18 @@ def record_dl2_auth_failure(
             drive_key,
             str(detail or "")[:120],
         )
+        try:
+            from app.services.edge_gateway import schedule_edge_invalidation
+
+            schedule_edge_invalidation(
+                event="account_changed",
+                drive_type=drive_key,
+                account_id=aid,
+                paths=[],
+                clear_all=True,
+            )
+        except Exception as edge_exc:
+            logger.debug("edge webhook auth_alert skipped account_id=%s err=%s", aid, edge_exc)
         if async_dispatch:
             _dispatch_dl2_auth_alert_async(aid, str(account_name or ""), drive_key, detail)
     return should_alert

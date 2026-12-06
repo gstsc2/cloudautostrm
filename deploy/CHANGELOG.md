@@ -5,6 +5,44 @@
 
 ---
 
+## [v2.51.0] - 2026-12-06（开源体验深度打磨 5 批次 + 外部边缘播放网关协议 External Edge Protocol v1，新增 1 迁移）
+
+> **数据库迁移**：新增 1 个双库幂等迁移 **`20261206_edge_gateway_nodes`**（单 head；`Base.metadata` 零差异；OpenAPI **`473`** 条路径〔新增外部边缘协议 v1 路由、`/api/dl2/probe`、`/api/dl2/diagnostics-hints`、`GET /api/dl302/cas/assets`、`POST /api/dl302/cas/assets/cleanup`〕；静默吞错基线 **`0/0`**；5 道静态门禁全 `0`；前端 `vue-tsc -b && vite build` `0` 错误，PWA `sw.js` 升级至 `v2.51.0-r1`）。
+>
+> 1. **Batch 1 — 前端线上真实 Bug 清零与桌面/移动端体验精修**：
+>    - 新增 `NotFoundPage.vue` 404 兜底页、`/settings/drive-accounts` → `/drives` 历史路由兼容重定向，并修复首页与追剧大盘两处死链；
+>    - 修复 `http.ts` 403 拦截器在 `/setup`（`SETUP_TOKEN_INVALID`）及非 `GET/HEAD` 写操作场景误跳 `/403` 清屏丢表单问题；
+>    - 新增全站居中毛玻璃确认/输入弹窗 `useConfirmDialog.ts` + `GlobalConfirmDialog.vue`（替代 `FileManagerPage.vue` 全部原生 `window.confirm`/`window.prompt`），`SettingsPage.vue` 收敛单层滚动、`ForbiddenPage`/`SetupPage`/`LoginPage` 切 `100dvh`、`Header.vue` 移除过期版本号硬编码并修复手机端顶部搜索与捷径浮层裁切；
+>    - 为豆瓣热门影视补充报错/空态重试引导，修复 0 网盘假绿徽标与空日历 7 空白框，补齐发现页/整理记录/订阅中心骨架屏与移动端触控热区，使触控屏可直接点按悬浮 AI 助手调参按钮。
+> 2. **Batch 2 — 多网盘并发扫盘入池收敛 & 通知彻底异步解耦**：
+>    - `drive_account_lsdir_scan.py` 全部 4 处裸 `threading.Thread` 迁入统一 `BackgroundJobManager`（`lsdir_scan` 命名空间，默认并发上限从 `6` 下调至 `2`〔SQLite ≤2 / MySQL ≤4〕，彻底消灭 30 分钟空闲等待线程），同步登记至 AST 零裸线程门禁；
+>    - `legacy_notify.py` 读取已配置/已启用渠道改为完全无锁，彻底解除后台通知重试期间对 `GET /api/system/overview` 首页的锁阻塞；新增 `notifications/sender.py::send_runtime_async()`（`notify_dispatch` 独立单飞有界队列 + 短会话）并接入追剧/同步/监控整理/修链/三方对账等 9 处后台通知出口，严禁在数据库写事务内阻塞发通知。
+> 3. **Batch 3 — 一键端到端 302 播放链路探针、短期负缓存与双进程可观测补盲**：
+>    - 新增 `services/dl2_playback_probe.py`、`api/routes/dl2_probe.py`（`POST /api/dl2/probe`、`GET /api/dl2/diagnostics-hints`、`GET /api/dl2/internal/stats`）与前端 `Dl2PlaybackProbeCard.vue`（支持 `.strm` 相对路径 / `/dl2/` URL / 显式网盘路径 4 阶段探测，内置严格路径防越界、后台低优先级、手动逐跳 SSRF 校验、天翼/夸克/UC HEAD-403 自动 Range 回退、零 Cookie/账号名泄露与 5 大规则自诊断，并在 STRM 目录预览行支持一键探测）；
+>    - 新增 `_NegativeTTLCache`（20s 短期负缓存，仅缓存确定性 404/无账号，自动联动 `nocache=1` 与 `dl2_link_cache` 失效驱逐）抑制 Emby/ffprobe 重复打穿；
+>    - 补全流式反代与 `:8097` 反代运行计数器，新增 `playback_sync.fetch_playback_stats_snapshot()` 供控制面 `:8000` `/api/diagnostics/status` 与诊断包实时回环聚合 `:8001` 播放进程真实指标（不可达时显式报告 `unreachable` 拒绝伪绿），前端 `DiagnosticsSection.vue` 新增「播放与 302 运行时指标」卡片。
+> 4. **Batch 4 — 纯 Python CAS 秒传与多源透明灾备深度打磨**：
+>    - 跨盘秒传优先复用 `DriveAccountLsdirCache.content_hash`（115/阿里 `sha1`、123/夸克/天翼 `md5`、139 `sha256`）并支持 128 KiB 微拉取补齐 `pre_sha1`/`pre_md5`，满足目标盘需求时跳过整片 GB 级下载直接跨盘秒传；
+>    - 秒传生成新副本后以非裁剪模式（`prune_missing=False`）即时回写目标账号 `lsdir_cache`，文件管理与 `/dl2/` 立即可见且不误删兄弟文件；动态读取 `cas_workers`（1–8）并在 `dl2_redirect.py` 实现普通 `/dl2/{drive}/{path}` 主盘失败时静默读取本地 `.cas` 清单**透明跨盘切至备用源**（严格尊重 `strict_account_id` 锁号）；
+>    - 新增 CAS 多源灾备资产覆盖率清单与孤儿 `.cas` 清理（`GET /api/dl302/cas/assets`、`POST /api/dl302/cas/assets/cleanup`、`Dl302CasAssetsCard.vue`），移除 `dl302_cas.py` 中已废弃的 Go gRPC 死分支与前端无效的 `copy_download_mode` 控件。
+> 5. **Batch 5 — 开源 0→1 新手引导、一键修复直达与 README / Compose 交付整理**：
+>    - `/api/system/overview` 新增纯 DB `onboarding` 聚合状态，首页升级为服务端直算「新手 5 步开播引导」（解耦豆瓣与无效字段，新增「一键验证 302 起播」，未绑网盘前静默通知横幅），禁用首次登录强弹全屏导览并同步更新手动重播文案；
+>    - `/api/health/probes` 与一键全量自检推荐项补齐结构化 `fix_route` / `fix_label`，前端探针卡与自检建议列表支持一键点击「去修复 →」直达对应配置页；
+>    - 重写 `fork-full/README.md`（移除上游旧徽标/失效 Wiki/赞助收款码与超长更新墙，补齐架构图、10 盘真实矩阵、无语法错误 3 分钟快速启动、完整环境变量表与 FAQ），新增开箱即用 `fork-full/docker-compose.yml` 与 `fork-full/.env.example`，修复 `deploy/cloudautostrm*.compose.yaml` 透传 `SETUP_TOKEN`/`ALLOW_OPEN_SETUP`/`CREDENTIAL_ENCRYPTION_KEY`/`DRIVE_CREDENTIALS_ENCRYPT_ALL`/`REVERSE_PROXY_302_ENABLED`/`DUAL_PROCESS_PLAYBACK` 并清理私有占位符。
+> 6. **External Edge Protocol v1 — 外部边缘播放网关开放协议**：
+>    - 新增 `edge_gateway_nodes` 表、配对/注册/鉴权握手探针（`drive="__ping__"` 刷新 `last_seen_at`/`last_ip` 且不污染失败计数）/CRUD/凭证轮换接口、HMAC-SHA256 防重放与 Nonce 并发竞争防护、锚点 IDOR 防护、多账号 Failover 票据解析、双进程 `:8000`/`:8001` 边缘遥测聚合及 SSRF 校验的缓存失效 Webhook，详见 `fork-full/docs/EXTERNAL_EDGE_PROTOCOL_V1.md`。
+> 7. **115/百度极速扫盘进度与 STRM 运维体验专项修复（6 项 Bug + 2 项布局优化）**：
+>    - **115/百度极速扫盘进度实时上报与取消响应**：修复 `cloud115_fast.py` / `baidu_fast.py` 3 参进度回调传参不兼容（改为 `SimpleNamespace` + `_build_refresh_progress_hook` 双签名兼容），为 `Cloud115Adapter.list_subtree_files_flat` 增加逐页进度回调 `on_page_progress` 与 `cancel_event` 协作取消，前端 `lsdirCache.ts` 实时展示「扁平快扫第 N 页（已拉取 X/Y 项）」，彻底消灭卡在「已扫 0 目录/0 项」假象；
+>    - **双路径展示与 STRM 扫描根对齐**：`DriveAccountOut` 新增 `lsdir_cache_static_base_path` 与 `strm_scan_base_path`，网盘卡片与「刷新缓存」弹窗清晰区分展示动态目录与静态媒体库目录；`dl302_strm.run_strm_sync` 严格优先扫描 `strm_scan_base_paths`（如 `/Emby`），静态归档库首次缓存为空时自动开扫，`_persist_checkpoint_if_full` 在剩余队列全为静态任务时正确标记静态库路径为断点标签；同步增加 `is_account_scan_running` 前置判断，账号正在后台刷缓存时立即明确提示而非卡满 60s 误报「目录缓存为 0」；
+>    - **115 生活事件三态互斥单选 & 默认目录冲突一键同步**：修正 115 配置字段文案（分钟级定时增量 vs 15–120 秒级实时监听），`DriveAccountSheet.vue` 将两项互斥开关改为「关闭 / 标准定时增量（推荐）/ 高频实时监听」三态单选并提交归一化；顶部「默认业务目录」卡片实时检测下方折叠的高级自定义覆盖（含旧 `302_path`），冲突时高亮告警并提供「一键同步到下方（恢复自动跟随）」按钮；
+>    - **STRM 同步页动线重排与伴随字幕收纳**：`Dl302StrmOpsPanel.vue` 将原独立「伴随外挂字幕 / NFO / 海报镜像」卡合并为顶部主同步卡内的折叠条（运行或出结果自动展开）；将「目录预览与各网盘缓存状态」提至主同步卡正下方零阻挡直达，「STRM 死链巡检」「孤儿回收」与「三方差集对账」统一沉底维护区；新增 `tests/test_v2510_scan_progress_and_strm_roots.py` 回归覆盖。
+> 8. **可视化自定义洗版规则、跨时间智能洗版（`upgrade`）与监控策略引导补全（零新迁移）**：
+>    - 新增纯函数评分引擎 `services/monitor_organize/wash_rules.py`（零迁移持久化在 `redundant_config._wash_rules`，同步接入 `backup_restore` 导出/导入），支持自定义清晰度优先级顺序、片源质量顺序（Remux/BluRay/WEB-DL/WEBRip/HDTV）、加分特性（DV/HDR/HEVC/60fps/Atmos/中字）、自定义压制组加分关键词、同画质体积偏好与最小/最大体积区间、以及枪版黑名单（TC/TS/CAM 等）直接淘汰；
+>    - 监控整理冲突策略新增 **`upgrade`（智能洗版：高优替换，旧版安全移入冗余区）**：自动回查 `MonitorFileRecord` 原文件名并比对综合得分，新版更优则先将库内旧版安全移入 `/冗余/` 并记台账（支持一键还原；若新版落盘失败自动把旧版移回原位防双失），旧版更优/同级则将新版移入 `/冗余/`；
+>    - `OrganizeTasksSection.vue` 新增「可视化自定义洗版规则」面板（含 4K 极致影音 / 均衡推荐 / 省空间 1080p 三套一键预设与左右微调排序胶囊），并在「监控来源目录」卡中补充「轮询间隔 vs 分网盘监控策略（含站内 8 秒直推与 115 生活事件关系）」的简明新手说明。
+
+---
+
 ## [v2.50.1] - 2026-12-06（移动端丝滑度全面升级 + 扩展市场新增 8 套官方精选插件配方至 13 套，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head `20261206_monitor_source_mode`；OpenAPI 保持 **`463`** 条路径；静默吞错基线保持 **`0/0`**；5 道静态门禁全 `0` 通过）。

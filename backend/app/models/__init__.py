@@ -7,6 +7,7 @@ from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.drive_account_probe_scheduler_setting import DriveAccountProbeSchedulerSetting
 from app.models.drive_account_token_lock import DriveAccountTokenLock
+from app.models.edge_gateway_node import EdgeGatewayNode
 from app.models.execution_logs_v2 import SyncExecutionLogEntry, TaskExecutionFile, TaskExecutionLogEntry
 from app.models.extended_subscriptions import KeywordSubscription, RssItem, RssSubscription, TmdbSubscription
 from app.models.hdhive_account import HDHiveAccount
@@ -73,6 +74,7 @@ __all__ = [
     "DriveAccountTokenLock",
     "DoubanSubscription",
     "DoubanSubscriptionItem",
+    "EdgeGatewayNode",
     "HDHiveAccount",
     "IdentifyCache",
     "InvalidShareLink",

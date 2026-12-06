@@ -215,7 +215,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mp-app-bg relative flex min-h-screen items-center justify-center overflow-hidden p-4">
+  <div class="mp-app-bg relative flex min-h-[100dvh] items-center justify-center overflow-hidden p-4">
     <div
       class="pointer-events-none absolute -top-28 -left-24 h-[400px] w-[400px] rounded-full bg-[hsl(var(--cinema-gold)/0.13)] blur-[120px]"
     />

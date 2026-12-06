@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
     <Transition name="shortcut-pop">
       <div
         v-if="open"
-        class="modal-surface cinema-dropdown absolute right-0 top-[calc(100%+12px)] z-50 w-[328px] max-w-[calc(100vw-24px)] rounded-[22px] p-3 shadow-2xl"
+        class="modal-surface cinema-dropdown fixed inset-x-3 top-[72px] z-50 rounded-[22px] p-3 shadow-2xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+12px)] sm:w-[328px]"
       >
         <div class="mb-2.5 flex items-center justify-between px-1">
           <div>

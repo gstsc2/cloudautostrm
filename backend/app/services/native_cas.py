@@ -166,15 +166,36 @@ _CAS_EXEC_POOL = BackgroundJobExecutorProxy(
 )
 
 
-def _get_cas_exec_pool() -> BackgroundJobExecutorProxy:
+def _resolve_configured_cas_workers(db=None) -> int:
+    """读取用户配置的 cas_workers（限 1..8，默认 2），替代原硬编码并发上限。"""
+    raw = 2
+    try:
+        if db is not None:
+            cfg = load_dl302_config(get_or_create_dl302_setting(db))
+            raw = int(cfg.get("cas_workers") or 2)
+        else:
+            from app.db.session import SessionLocal
+
+            with SessionLocal() as sdb:
+                cfg = load_dl302_config(get_or_create_dl302_setting(sdb))
+                raw = int(cfg.get("cas_workers") or 2)
+    except Exception as exc:
+        logger.debug("resolve configured cas_workers fallback=2: %s", exc)
+    return max(1, min(8, raw))
+
+
+def _get_cas_exec_pool(max_workers: int | None = None) -> BackgroundJobExecutorProxy:
     global _CAS_EXEC_POOL
+    eff_workers = max(1, min(8, int(max_workers))) if max_workers is not None else _resolve_configured_cas_workers()
     with _RUNTIME_LOCK:
         if _CAS_EXEC_POOL is None or getattr(_CAS_EXEC_POOL, "_shutdown", False):
             _CAS_EXEC_POOL = BackgroundJobExecutorProxy(
                 namespace="native_cas",
-                max_workers=2,
+                max_workers=eff_workers,
                 job_meta_resolver=_cas_proxy_meta_resolver,
             )
+        else:
+            _CAS_EXEC_POOL._max_workers = eff_workers
         return _CAS_EXEC_POOL
 
 
@@ -584,6 +605,163 @@ def _row_to_file_hashes(row: sqlite3.Row) -> cas_rapid_upload.FileHashes:
         pre_md5=str(row["pre_md5"]),
         slice_md5=str(row["slice_md5"]),
     )
+
+
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
+
+def _build_hashes_from_native_content_hash(
+    drive_type: str,
+    content_hash: str,
+    size: int,
+) -> cas_rapid_upload.FileHashes | None:
+    """复用 lsdir 缓存里网盘原生返回的 content_hash（如 115/阿里 SHA1、123/夸克/天翼 MD5、移动 SHA256），免整片下载。"""
+    h = str(content_hash or "").strip().lower()
+    if not h or not _HEX_RE.match(h):
+        return None
+    dt = str(drive_type or "").strip().lower()
+    sz = max(0, int(size or 0))
+    md5_val = ""
+    sha1_val = ""
+    sha256_val = ""
+    slice_md5_val = ""
+    if len(h) == 32 and dt in {"123pan", "quark", "uc", "cloud189", "baidu", "guangya"}:
+        md5_val = h
+        if 0 < sz <= _CLOUD189_SLICE_BYTES:
+            slice_md5_val = h
+    elif len(h) == 40 and dt in {"115", "aliyun", "quark", "uc"}:
+        sha1_val = h
+    elif len(h) == 64 and dt in {"cloud139"}:
+        sha256_val = h
+    else:
+        return None
+    return cas_rapid_upload.FileHashes(
+        size=sz,
+        md5=md5_val,
+        sha1=sha1_val,
+        sha256=sha256_val,
+        pre_sha1="",
+        pre_md5="",
+        slice_md5=slice_md5_val,
+    )
+
+
+def _fetch_pre_hashes_128k(url: str, headers: dict[str, str] | None) -> tuple[str, str]:
+    """仅拉取源文件前 128 KiB（Range: bytes=0-131071）算出 pre_sha1 与 pre_md5，用于 115 等秒传免整片下载。"""
+    if not url:
+        return "", ""
+    req_headers = dict(headers or {})
+    req_headers["Range"] = f"bytes=0-{_PRE_HASH_BYTES - 1}"
+    try:
+        with requests.get(url, headers=req_headers, timeout=(10, 20), stream=True, allow_redirects=True) as resp:
+            if resp.status_code not in (200, 206):
+                return "", ""
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=32768):
+                if not chunk:
+                    continue
+                need = _PRE_HASH_BYTES - len(buf)
+                if need <= 0:
+                    break
+                buf.extend(chunk[:need])
+                if len(buf) >= _PRE_HASH_BYTES:
+                    break
+            if not buf:
+                return "", ""
+            raw = bytes(buf)
+            return hashlib.sha1(raw).hexdigest().lower(), hashlib.md5(raw).hexdigest().lower()
+    except Exception as exc:
+        logger.debug("fetch 128k pre-hash skipped: %s", exc)
+        return "", ""
+
+
+def _hashes_cover_drive(hashes: cas_rapid_upload.FileHashes | None, target_drive_type: str) -> bool:
+    if hashes is None:
+        return False
+    req = cas_rapid_upload._DRIVE_REQUIRED_HASHES.get(str(target_drive_type or "").strip(), ())
+    if not req:
+        return False
+    return all(bool(getattr(hashes, field, "")) for field in req)
+
+
+def _write_back_rapid_replica_to_lsdir_cache(
+    *,
+    account_id: int,
+    drive_type: str,
+    remote_path: str,
+    file_id: str,
+    file_name: str,
+    file_size: int,
+    hashes: cas_rapid_upload.FileHashes,
+) -> None:
+    """跨盘秒传成功后即时把新副本写入目标账号 lsdir_cache，文件管理与 /dl2/ 立即可见。"""
+    if not account_id or not remote_path or not file_id:
+        return
+    try:
+        from app.db.session import SessionLocal
+        from app.services.drive_account_lsdir_cache import upsert_drive_account_lsdir_items
+
+        norm_path = "/" + str(remote_path).strip().strip("/")
+        parent_path = str(PurePosixPath(norm_path).parent)
+        if not parent_path.startswith("/"):
+            parent_path = "/" + parent_path.lstrip("/")
+        c_hash = ""
+        dt = str(drive_type or "").strip().lower()
+        if dt in {"115", "aliyun"} and hashes.sha1:
+            c_hash = hashes.sha1
+        elif dt == "cloud139" and hashes.sha256:
+            c_hash = hashes.sha256
+        elif hashes.md5:
+            c_hash = hashes.md5
+        with SessionLocal() as wdb:
+            upsert_drive_account_lsdir_items(
+                wdb,
+                account_id=int(account_id),
+                drive_type=str(drive_type or ""),
+                parent_path=parent_path,
+                parent_fid="",
+                items=[
+                    {
+                        "fid": str(file_id),
+                        "name": str(file_name or PurePosixPath(norm_path).name),
+                        "full_path": norm_path,
+                        "is_dir": False,
+                        "size": int(file_size or hashes.size or 0),
+                        "content_hash": c_hash or None,
+                    }
+                ],
+                prune_missing=False,
+            )
+            wdb.commit()
+    except Exception as wb_exc:
+        logger.debug("cas rapid replica lsdir write-back skipped acc=%s path=%s err=%s", account_id, remote_path, wb_exc)
+
+
+def _lookup_native_content_hash(account_id: int, file_path: str, file_id: str) -> str:
+    """从 DriveAccountLsdirCache 查询源文件网盘自带 content_hash。"""
+    try:
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as db:
+            row = None
+            if file_path:
+                row = db.execute(
+                    select(DriveAccountLsdirCache.content_hash).where(
+                        DriveAccountLsdirCache.account_id == int(account_id),
+                        DriveAccountLsdirCache.full_path == str(file_path),
+                    )
+                ).scalars().first()
+            if not row and file_id:
+                row = db.execute(
+                    select(DriveAccountLsdirCache.content_hash).where(
+                        DriveAccountLsdirCache.account_id == int(account_id),
+                        DriveAccountLsdirCache.fid == str(file_id),
+                    )
+                ).scalars().first()
+            return str(row or "").strip()
+    except Exception as exc:
+        logger.debug("lookup native content_hash skipped acc=%s path=%s err=%s", account_id, file_path, exc)
+        return ""
 
 
 def _verify_pre_md5_sample(
@@ -1118,6 +1296,7 @@ def _execute_cas_task_worker(
 
             try:
                 hashes = lookup_cached_hashes(account_id, file_path, file_id, file_size) if fast_compute else None
+                hash_origin = "cache" if hashes is not None else "missing"
                 source_url = ""
                 source_headers: dict[str, str] = {}
 
@@ -1144,6 +1323,37 @@ def _execute_cas_task_worker(
                         source_headers = dict(lnk.upstream_headers)
                     return source_url, dict(source_headers)
 
+                # Batch 4 P0: 缓存未命中时优先复用 lsdir_cache 里网盘原生自带的 content_hash（如 115/阿里 sha1、123/夸克 md5、139 sha256）
+                target_dtypes = [t_dtype for (_tid, t_dtype, _tn, _tc) in other_targets]
+                if hashes is None:
+                    native_ch = _lookup_native_content_hash(account_id, file_path, file_id)
+                    native_hashes = _build_hashes_from_native_content_hash(drive_type, native_ch, file_size)
+                    if native_hashes is not None:
+                        # 若目标包含 115 且已有 sha1，仅拉取 128 KiB 算 pre_sha1/pre_md5，彻底避免整片下载
+                        if "115" in target_dtypes and native_hashes.sha1 and not native_hashes.pre_sha1:
+                            try:
+                                u_pre, h_pre = _lazy_resolve_source_url()
+                                pre_s1, pre_m5 = _fetch_pre_hashes_128k(u_pre, h_pre)
+                                if pre_s1:
+                                    native_hashes = cas_rapid_upload.FileHashes(
+                                        size=native_hashes.size,
+                                        md5=native_hashes.md5,
+                                        sha1=native_hashes.sha1,
+                                        sha256=native_hashes.sha256,
+                                        pre_sha1=pre_s1,
+                                        pre_md5=pre_m5,
+                                        slice_md5=native_hashes.slice_md5,
+                                    )
+                            except Exception as pre_exc:
+                                logger.debug("cas 128k pre_sha1 micro-fetch skipped path=%s err=%s", file_path, pre_exc)
+                        all_targets_covered = (not target_dtypes) or all(
+                            _hashes_cover_drive(native_hashes, td) for td in target_dtypes
+                        )
+                        any_target_covered = any(_hashes_cover_drive(native_hashes, td) for td in target_dtypes)
+                        if all_targets_covered or (fast_compute_only and any_target_covered):
+                            hashes = native_hashes
+                            hash_origin = "native_content_hash"
+
                 if hashes is None and fast_compute_only:
                     skipped_items += 1
                     _update_item_row(
@@ -1153,7 +1363,7 @@ def _execute_cas_task_worker(
                         stage="skipped_no_cached_hash",
                         stage_done=0,
                         stage_total=file_size,
-                        last_error="已开启纯零流量模式（fast_compute_only），未命中本地哈希缓存，已跳过流式下载",
+                        last_error="已开启纯零流量模式（fast_compute_only），未命中本地哈希缓存且网盘原生哈希不足，已跳过流式下载",
                     )
                     _update_task_row(conn, task_id, skipped_items=skipped_items)
                     continue
@@ -1187,7 +1397,8 @@ def _execute_cas_task_worker(
                     )
                     save_cached_hashes(account_id, file_path, file_id, hashes)
                 else:
-                    _update_item_row(conn, item_id, stage="hash_cached", stage_done=hashes.size, stage_total=hashes.size)
+                    stage_name = "hash_native_reused" if hash_origin == "native_content_hash" else "hash_cached"
+                    _update_item_row(conn, item_id, stage=stage_name, stage_done=hashes.size or file_size, stage_total=hashes.size or file_size)
 
                 # Stage 2: 跨盘零流量原生秒传探测
                 _update_item_row(conn, item_id, stage="rapid_upload", stage_done=0, stage_total=max(1, len(other_targets)))
@@ -1247,15 +1458,25 @@ def _execute_cas_task_worker(
                             if t_dtype not in rapid_matched:
                                 rapid_matched.append(t_dtype)
                             t_dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
+                            replica_path = r_res.remote_path or f"{dst_dir.rstrip('/')}/{file_name}"
                             sources.append(
                                 {
                                     "drive": t_dkey,
                                     "drive_type": t_dtype,
                                     "account_id": int(t_id),
                                     "fid": r_res.file_id,
-                                    "path": r_res.remote_path or f"{dst_dir.rstrip('/')}/{file_name}",
+                                    "path": replica_path,
                                     "role": "rapid_replica",
                                 }
+                            )
+                            _write_back_rapid_replica_to_lsdir_cache(
+                                account_id=int(t_id),
+                                drive_type=t_dtype,
+                                remote_path=replica_path,
+                                file_id=str(r_res.file_id or ""),
+                                file_name=file_name,
+                                file_size=file_size,
+                                hashes=hashes,
                             )
                     except AccountWriteBusyError as busy_exc:
                         logger.warning(
@@ -1523,7 +1744,7 @@ def submit_native_cas_task(
         with _RUNTIME_LOCK:
             _TASK_CONTROLS[task_id] = {"pause": threading.Event(), "cancel": threading.Event()}
         if run_async:
-            _get_cas_exec_pool().submit(
+            _get_cas_exec_pool(_resolve_configured_cas_workers(db)).submit(
                 _execute_cas_task_worker,
                 task_id,
                 account_id=account_id,
@@ -1669,6 +1890,173 @@ def get_native_cas_engine_stats() -> dict[str, Any]:
         "local_cas_files": cas_file_count,
         "total_tasks": task_count,
         "active_tasks": running_count,
+    }
+
+
+def list_native_cas_assets(
+    db,
+    *,
+    filter_mode: str = "all",
+    q: str = "",
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Batch 4 P1: 汇总本地 cas_store 全部 `.cas` 多源灾备资产、覆盖率与孤儿清单检测。"""
+    store_dir = get_local_cas_store_dir(create=False)
+    enabled_ids: set[int] = set(
+        int(x)
+        for x in db.execute(select(DriveAccount.id).where(DriveAccount.enabled.is_(True))).scalars().all()
+    )
+    eff_limit = max(1, min(500, int(limit or 100)))
+    keyword = str(q or "").strip().lower()
+    mode = str(filter_mode or "all").strip().lower()
+
+    total_manifests = 0
+    multi_source_count = 0
+    single_source_count = 0
+    orphan_count = 0
+    by_drive: dict[str, int] = {}
+    replica_by_drive: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+
+    if store_dir.exists():
+        store_root = store_dir.resolve()
+        for p in sorted(store_root.rglob("*.cas")):
+            if not p.is_file():
+                continue
+            total_manifests += 1
+            rel_store_path = str(p.relative_to(store_root)).replace("\\", "/")
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.debug("parse cas asset failed path=%s err=%s", rel_store_path, exc)
+                orphan_count += 1
+                if mode in ("all", "orphan") and (not keyword or keyword in rel_store_path.lower()):
+                    if len(items) < eff_limit:
+                        items.append(
+                            {
+                                "store_rel_path": rel_store_path,
+                                "rel_path": rel_store_path,
+                                "name": p.name,
+                                "size": 0,
+                                "source_count": 0,
+                                "active_source_count": 0,
+                                "origin_drive": "",
+                                "drives": [],
+                                "replica_drives": [],
+                                "is_orphan": True,
+                                "orphan_reason": "JSON 清单损坏",
+                                "updated_at": None,
+                            }
+                        )
+                continue
+
+            sources = [s for s in (data.get("sources") or []) if isinstance(s, dict)]
+            active_sources = [
+                s for s in sources if (int(s.get("account_id") or 0) in enabled_ids) or (int(s.get("account_id") or 0) <= 0)
+            ]
+            drives: list[str] = []
+            replica_drives: list[str] = []
+            origin_drive = ""
+            for src in sources:
+                d_label = str(src.get("drive_type") or src.get("drive") or "").strip()
+                if not d_label:
+                    continue
+                if d_label not in drives:
+                    drives.append(d_label)
+                    by_drive[d_label] = int(by_drive.get(d_label, 0)) + 1
+                role = str(src.get("role") or "").strip()
+                if role == "origin" and not origin_drive:
+                    origin_drive = d_label
+                elif role == "rapid_replica" or src.get("rapid_uploaded"):
+                    if d_label not in replica_drives:
+                        replica_drives.append(d_label)
+                        replica_by_drive[d_label] = int(replica_by_drive.get(d_label, 0)) + 1
+
+            is_orphan = len(active_sources) == 0
+            if is_orphan:
+                orphan_count += 1
+            elif len(active_sources) >= 2:
+                multi_source_count += 1
+            else:
+                single_source_count += 1
+
+            rel_path = str(data.get("rel_path") or rel_store_path)
+            name = str(data.get("name") or PurePosixPath(rel_path).name)
+            if mode == "multi" and (is_orphan or len(active_sources) < 2):
+                continue
+            if mode == "single" and (is_orphan or len(active_sources) != 1):
+                continue
+            if mode == "orphan" and not is_orphan:
+                continue
+            if keyword and keyword not in rel_path.lower() and keyword not in name.lower():
+                continue
+            if len(items) < eff_limit:
+                items.append(
+                    {
+                        "store_rel_path": rel_store_path,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "size": int(data.get("size") or 0),
+                        "source_count": len(sources),
+                        "active_source_count": len(active_sources),
+                        "origin_drive": origin_drive or (drives[0] if drives else ""),
+                        "drives": drives,
+                        "replica_drives": replica_drives,
+                        "is_orphan": is_orphan,
+                        "orphan_reason": "无已启用源账号" if is_orphan else "",
+                        "updated_at": data.get("updated_at"),
+                    }
+                )
+
+    coverage_ratio = round(multi_source_count / total_manifests, 4) if total_manifests > 0 else 0.0
+    return {
+        "ok": True,
+        "summary": {
+            "total_manifests": total_manifests,
+            "multi_source_count": multi_source_count,
+            "single_source_count": single_source_count,
+            "orphan_count": orphan_count,
+            "coverage_ratio": coverage_ratio,
+            "by_drive": by_drive,
+            "replica_by_drive": replica_by_drive,
+        },
+        "items": items,
+        "total_matched": len(items),
+    }
+
+
+def cleanup_orphan_cas_manifests(db, *, dry_run: bool = True) -> dict[str, Any]:
+    """清理 cas_store 中全部源账号均已删除/禁用或清单损坏的孤儿 `.cas` 文件。"""
+    store_dir = get_local_cas_store_dir(create=False)
+    if not store_dir.exists():
+        return {"ok": True, "dry_run": bool(dry_run), "orphan_count": 0, "deleted": 0, "paths": []}
+    report = list_native_cas_assets(db, filter_mode="orphan", limit=500)
+    orphan_items = report.get("items") or []
+    paths = [str(it.get("store_rel_path") or "") for it in orphan_items if it.get("store_rel_path")]
+    deleted = 0
+    if not dry_run:
+        store_root = store_dir.resolve()
+        for rel in paths:
+            target = (store_root / rel).resolve()
+            if not target.is_relative_to(store_root) or target.suffix.lower() != ".cas":
+                continue
+            try:
+                if target.is_file():
+                    target.unlink()
+                    deleted += 1
+            except OSError as exc:
+                logger.warning("delete orphan cas manifest failed path=%s err=%s", rel, exc)
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "orphan_count": len(paths),
+        "deleted": deleted,
+        "paths": paths[:50],
+        "message": (
+            f"[预览] 发现 {len(paths)} 份孤儿 .cas 清单"
+            if dry_run
+            else f"已安全清理 {deleted} / {len(paths)} 份孤儿 .cas 清单"
+        ),
     }
 
 

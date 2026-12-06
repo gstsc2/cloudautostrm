@@ -54,7 +54,18 @@ services:
       # 数据库（SQLite 默认落盘至 /app/backend/data/app.db）
       DB_DRIVER: sqlite
 
+      # 首次初始化与凭据加密
+      SETUP_TOKEN: "${SETUP_TOKEN:-}"
+      ALLOW_OPEN_SETUP: "${ALLOW_OPEN_SETUP:-0}"
+      CREDENTIAL_ENCRYPTION_KEY: "${CREDENTIAL_ENCRYPTION_KEY:-}"
+      DRIVE_CREDENTIALS_ENCRYPT_ALL: "${DRIVE_CREDENTIALS_ENCRYPT_ALL:-1}"
+
+      # 双进程播放隔离与可选 :8097 302 透明反代
+      DUAL_PROCESS_PLAYBACK: "${DUAL_PROCESS_PLAYBACK:-1}"
+      REVERSE_PROXY_302_ENABLED: "${REVERSE_PROXY_302_ENABLED:-0}"
+
       # 追剧与扫描防风控限流
+      DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "${DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY:-2}"
       DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS: "${DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS:-30}"
       DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS: "${DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS:-300}"
       DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS: "${DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS:-0}"
@@ -77,8 +88,8 @@ services:
       # STRM 文件 + NFO / 海报 / 背景图落地目录（dl302 默认 StrmRootDir=/strm）
       # ⚠️ 若宿主机同时运行旧实例，切勿将两个实例同时挂载到同一宿主机 STRM 目录写盘
       - ${STRM_DIR:-./strm}:/strm
-      # 可选：本地媒体目录挂载（F-085：启用「本地目录监控整理 local 源」时取消注释，建议只读 :ro；容器内默认指向 /media）
-      # - ${MEDIA_DIR:-/vol2/1000/Media}:/media:ro
+      # 可选：本地媒体目录挂载（启用「本地目录监控整理 local 源」时取消注释，建议只读 :ro；容器内默认指向 /media）
+      # - ${MEDIA_DIR:-./media}:/media:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
       interval: 30s

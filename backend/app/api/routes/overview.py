@@ -295,6 +295,52 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
     except Exception as dl2_exc:
         logger.debug("overview dl2 snapshot failed: %s", dl2_exc)
 
+    # 10. Batch 5: 服务端直算 0->1 新手开播引导状态（纯 DB 零外网，解耦豆瓣与本地缓存假状态）
+    onboarding_info: dict[str, Any] = {
+        "drives_active": active_count,
+        "drives_enabled": sum(1 for a in serialized_accs if a.get("enabled")),
+        "drives_with_302_path": 0,
+        "tmdb_configured": False,
+        "strm_enabled": False,
+        "strm_files": int(strm_info.get("total_files") or 0),
+        "strm_prefix_configured": False,
+        "strm_prefix_loopback": False,
+        "media_targets_count": 0,
+    }
+    try:
+        from urllib.parse import urlsplit
+        from app.models.media_post import ExternalMediaTarget
+        from app.models.tmdb_setting import TMDBSetting
+        from app.services import tmdb_settings as tmdb_settings_service
+        from app.services.dl302_settings import (
+            extract_dl302_cache_base_paths,
+            get_or_create_dl302_setting,
+            load_dl302_config,
+        )
+
+        onboarding_info["drives_with_302_path"] = sum(
+            1 for a in accounts if bool(getattr(a, "enabled", False)) and bool(extract_dl302_cache_base_paths(a))
+        )
+        tmdb_row = db.execute(select(TMDBSetting).order_by(TMDBSetting.id.asc()).limit(1)).scalars().first()
+        if tmdb_row is not None:
+            tmdb_rt = tmdb_settings_service.get_tmdb_runtime_config(tmdb_row)
+            onboarding_info["tmdb_configured"] = bool(str(tmdb_rt.get("api_key") or "").strip())
+        dl_cfg = load_dl302_config(get_or_create_dl302_setting(db))
+        onboarding_info["strm_enabled"] = bool(dl_cfg.get("strm_enabled"))
+        prefix_url = str(dl_cfg.get("strm_prefix_url") or "").strip()
+        onboarding_info["strm_prefix_configured"] = bool(prefix_url)
+        if prefix_url:
+            host = (urlsplit(prefix_url).hostname or "").strip().lower()
+            onboarding_info["strm_prefix_loopback"] = host in {"127.0.0.1", "localhost", "::1"}
+        onboarding_info["media_targets_count"] = int(
+            db.execute(
+                select(func.count()).select_from(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))
+            ).scalar()
+            or 0
+        )
+    except Exception as ob_exc:
+        logger.debug("overview onboarding summary failed: %s", ob_exc)
+
     return {
         "generated_at": now_utc.isoformat(),
         "cached": False,
@@ -304,6 +350,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "uptime_seconds": int(time.monotonic() - _PROCESS_START_MONO),
         },
         "dl2": dl2_info,
+        "onboarding": onboarding_info,
         "notifications": {
             "configured": notify_configured,
             "enabled_count": notify_enabled_count,

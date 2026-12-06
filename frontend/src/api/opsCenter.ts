@@ -863,6 +863,8 @@ export interface HealthProbeItem {
   ok: boolean
   latency_ms: number
   message: string
+  fix_route?: string | null
+  fix_label?: string | null
 }
 
 export interface HealthProbesResult {

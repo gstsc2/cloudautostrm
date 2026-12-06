@@ -83,6 +83,8 @@ class DriveAccountOut(BaseModel):
     last_error: str | None = None
     has_302_path: bool = False
     lsdir_cache_base_path: str | None = None
+    lsdir_cache_static_base_path: str | None = None
+    strm_scan_base_path: str | None = None
     lsdir_cache_file_total: int = 0
     lsdir_cache_updated_at: datetime | None = None
     lsdir_cache_refresh: DriveAccountLsdirCacheStatusOut | None = None

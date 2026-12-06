@@ -28,6 +28,7 @@ import {
   type StrmPreviewAccountCacheItem,
   type StrmPreviewFileItem,
 } from '@/api/dl302'
+import { runDl2PlaybackProbe, type Dl2PlaybackProbeResult } from '@/api/dl2Probe'
 import { refreshDriveAccountLsdirCache } from '@/api/extensions'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -60,6 +61,31 @@ const refreshingAccountId = ref<number | null>(null)
 const filePreviewLoading = ref(false)
 const filePreview = ref<StrmFilePreviewResult | null>(null)
 const plannedInlinePreview = ref<StrmPreviewFileItem | null>(null)
+const probingStrm = ref(false)
+const strmProbeResult = ref<Dl2PlaybackProbeResult | null>(null)
+
+async function handleProbePreviewedStrm() {
+  if (!filePreview.value?.rel_path || probingStrm.value) return
+  probingStrm.value = true
+  strmProbeResult.value = null
+  try {
+    const res = await runDl2PlaybackProbe({
+      strm_rel_path: filePreview.value.rel_path,
+      nocache: true,
+      probe_upstream: true,
+    })
+    strmProbeResult.value = res
+    if (res.ok) {
+      toast.success(`302 播放链探测通过（${res.elapsed_ms} ms · HTTP ${res.stage4_upstream?.http_status ?? 'OK'}）`)
+    } else {
+      toast.error(res.stage3_resolve?.error || res.stage4_upstream?.error || '302 播放链探测异常')
+    }
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '探测 302 播放链失败'))
+  } finally {
+    probingStrm.value = false
+  }
+}
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let previewAbort: AbortController | null = null
@@ -699,10 +725,40 @@ onMounted(() => void loadPreview())
                     与当前配置前缀（{{ filePreview.configured_prefix || '未配' }}）不一致
                   </span>
                 </div>
-                <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" @click="copyText(filePreview.strm_url, '已复制 STRM 原始播放地址')">
-                  <Copy class="mr-1 h-3 w-3" />
-                  复制原始 URL
-                </Button>
+                <div class="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    class="h-6 px-2 text-[11px]"
+                    :disabled="probingStrm"
+                    @click="handleProbePreviewedStrm"
+                  >
+                    <Loader2 v-if="probingStrm" class="mr-1 h-3 w-3 animate-spin" />
+                    <Sparkles v-else class="mr-1 h-3 w-3" />
+                    {{ probingStrm ? '探测中...' : '探测 302 播放链' }}
+                  </Button>
+                  <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" @click="copyText(filePreview.strm_url, '已复制 STRM 原始播放地址')">
+                    <Copy class="mr-1 h-3 w-3" />
+                    复制原始 URL
+                  </Button>
+                </div>
+              </div>
+              <div
+                v-if="strmProbeResult"
+                class="rounded-lg border px-2.5 py-1.5 text-[11px]"
+                :class="
+                  strmProbeResult.ok
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                "
+              >
+                <span class="font-semibold">{{ strmProbeResult.ok ? '✅ 播放链通过' : '❌ 播放链异常' }}</span>
+                · 模式 {{ strmProbeResult.stage3_resolve?.effective_transport || '—' }}
+                · 解析 {{ strmProbeResult.stage3_resolve?.resolve_ms ?? '—' }} ms
+                · 上游 HTTP {{ strmProbeResult.stage4_upstream?.http_status ?? 'ERR' }}
+                <span v-if="strmProbeResult.stage3_resolve?.error || strmProbeResult.stage4_upstream?.error">
+                  （{{ strmProbeResult.stage3_resolve?.error || strmProbeResult.stage4_upstream?.error }}）
+                </span>
               </div>
               <div class="break-all rounded bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-[11px]">
                 {{ filePreview.strm_url || '(空文件)' }}

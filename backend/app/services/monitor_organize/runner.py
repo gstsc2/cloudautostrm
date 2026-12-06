@@ -524,57 +524,94 @@ def _apply_dedupe_policy(
     stats: dict[str, Any],
     log: list[str],
 ) -> int:
-    """洗版择优（dedupe_policy=keep_best）：同作品同季同集只留最优一个进 apply。
-
-    排序依据 (分辨率 2160p>1080p>720p>其它, 体积, updated_at)，全部降序取第一；
-    其余计划项标 `status=skipped` / `action=none`，reason 写明被谁淘汰。
+    """洗版择优（dedupe_policy=keep_best）：按可视化自定义洗版规则（分辨率/片源/特性标签/压制组/体积区间/黑名单）
+    同作品同季同集只留最优一个进 apply；支持命中黑名单直接淘汰与淘汰项移入冗余区。
     """
+    from app.services.monitor_organize import wash_rules as wash_rules_mod
+
     policy = str(getattr(task, "dedupe_policy", "off") or "off").strip().lower()
+    conflict_pol = str(getattr(task, "conflict_policy", "") or "").strip().lower()
+    rules = wash_rules_mod.parse_task_wash_rules(task)
+
+    move_losers_to_redundant = False
+    if conflict_pol in ("redundant", "upgrade"):
+        from app.services.monitor_organize.redundant import parse_redundant_config
+
+        rcfg = parse_redundant_config(task)
+        move_losers_to_redundant = bool(rcfg.get("redundant_on_dedupe", False)) or conflict_pol == "upgrade"
+
+    eliminated = 0
+    # 1. 若开启「命中黑名单直接淘汰不入库」（如枪版 TC/TS/CAM），在组内比较前直接淘汰
+    if (policy == "keep_best" or conflict_pol == "upgrade") and bool(rules.get("reject_excluded")):
+        for item in items:
+            if item.status != "planned":
+                continue
+            item_size = meta.get(id(item), (0, ""))[0]
+            sc = wash_rules_mod.score_candidate(item.origin_name, item_size, rules)
+            if sc.excluded:
+                if move_losers_to_redundant:
+                    item.action = "redundant"
+                    item.reason = ((item.reason + "；") if item.reason else "") + (
+                        f"洗版黑名单命中「{sc.matched_excluded}」→移入冗余区"
+                    )
+                else:
+                    item.status = "skipped"
+                    item.action = "none"
+                    item.reason = ((item.reason + "；") if item.reason else "") + (
+                        f"洗版黑名单命中「{sc.matched_excluded}」已跳过"
+                    )
+                    rec = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
+                    if rec is not None:
+                        rec.status = "skipped"
+                    stats["skipped"] += 1
+                    stats["planned"] -= 1
+                eliminated += 1
+
     if policy != "keep_best":
-        stats["deduped"] = 0
-        return 0
+        stats["deduped"] = eliminated
+        if eliminated:
+            log.append(f"洗版黑名单：过滤 {eliminated} 个低质/枪版文件")
+        return eliminated
 
     buckets: dict[tuple[Any, ...], list[MonitorOrganizePlanItem]] = {}
     for item in items:
-        if item.status != "planned":
+        if item.status != "planned" or item.action == "redundant":
             continue
         key = _dedupe_bucket_key(item)
         if key is None:
             continue
         buckets.setdefault(key, []).append(item)
 
-    eliminated = 0
-    move_losers_to_redundant = False
-    if str(getattr(task, "conflict_policy", "") or "").strip().lower() == "redundant":
-        from app.services.monitor_organize.redundant import parse_redundant_config
-
-        rcfg = parse_redundant_config(task)
-        move_losers_to_redundant = bool(rcfg.get("redundant_on_dedupe", False))
-
+    scored_cache: dict[int, wash_rules_mod.CandidateScore] = {}
     for members in buckets.values():
         if len(members) < 2:
             continue
+        for entry in members:
+            e_size = meta.get(id(entry), (0, ""))[0]
+            scored_cache[id(entry)] = wash_rules_mod.score_candidate(entry.origin_name, e_size, rules)
         ordered = sorted(
             members,
             key=lambda entry: (
+                scored_cache[id(entry)].sort_key,
                 resolution_ranks.get(id(entry), 0),
-                meta.get(id(entry), (0, ""))[0],
                 meta.get(id(entry), (0, ""))[1],
             ),
             reverse=True,
         )
         winner = ordered[0]
+        w_sum = scored_cache[id(winner)].summary
         for loser in ordered[1:]:
+            l_sum = scored_cache[id(loser)].summary
             if move_losers_to_redundant:
                 loser.action = "redundant"
                 loser.reason = ((loser.reason + "；") if loser.reason else "") + (
-                    f"洗版淘汰→移入冗余区（保留 {winner.origin_name}）"
+                    f"洗版淘汰→移入冗余区（[{l_sum}] 败给 {winner.origin_name} [{w_sum}]）"
                 )
             else:
                 loser.status = "skipped"
                 loser.action = "none"
                 loser.reason = ((loser.reason + "；") if loser.reason else "") + (
-                    f"洗版淘汰（保留 {winner.origin_name}）"
+                    f"洗版淘汰（[{l_sum}] 败给 {winner.origin_name} [{w_sum}]）"
                 )
                 loser_record = db.get(MonitorFileRecord, loser.file_record_id) if loser.file_record_id else None
                 if loser_record is not None:
@@ -585,7 +622,7 @@ def _apply_dedupe_policy(
 
     stats["deduped"] = eliminated
     if eliminated:
-        log.append(f"洗版择优：淘汰 {eliminated} 个低优先级版本（保留分辨率/体积更优的一份）")
+        log.append(f"洗版择优：淘汰 {eliminated} 个低优先级版本（按自定义洗版规则保留最优版本）")
     return eliminated
 
 
@@ -1456,8 +1493,39 @@ def _record_item_apply_outcome(
         failed_this = True
     elif result.status == "applied":
         stats["applied"] += 1
+        if result.old_redundant_path:
+            stats["redundant_moved"] = int(stats.get("redundant_moved", 0)) + 1
+            if result.message:
+                item.reason = (item.reason + "；" if item.reason else "") + result.message
+            try:
+                operation_logs.write_operation_log(
+                    db,
+                    module="organize_redundant",
+                    action="move",
+                    status="success",
+                    trigger="apply",
+                    target_type="file",
+                    target_id=str(result.old_redundant_fid or item.fid),
+                    target_name=result.old_origin_name or item.target_name or item.origin_name,
+                    summary=f"智能洗版旧版移入冗余区：{result.dest_path} → {result.old_redundant_path}",
+                    detail={
+                        "task_id": int(ctx.task.id),
+                        "source_id": int(ctx.source.id),
+                        "account_name": ctx.source.account_name,
+                        "origin_name": result.old_origin_name or os.path.basename(result.dest_path or ""),
+                        "src_path": result.dest_path or "",
+                        "src_fid": str(result.old_redundant_fid or ""),
+                        "dst_fid": str(result.old_redundant_fid or ""),
+                        "dst_path": result.old_redundant_path,
+                        "redundant_root": effective_redundant_root or "/冗余",
+                        "size": int(result.old_size or 0),
+                    },
+                )
+            except Exception:
+                logger.warning("写入智能洗版旧版冗余台账失败", exc_info=True)
         if move_sidecars and item.origin_path:
             src_dir = os.path.dirname(item.origin_path.replace("\\", "/"))
+            sc_conflict = "replace" if (ctx.task.conflict_policy or "") == "upgrade" else (ctx.task.conflict_policy or "skip")
             sc_outcomes = applier.move_companion_sidecars(
                 ctx.adapter,
                 source_dir=src_dir,
@@ -1465,7 +1533,7 @@ def _record_item_apply_outcome(
                 video_target_name=os.path.basename(result.dest_path) if result.dest_path else (item.target_name or item.origin_name),
                 rel_dir=item.target_dir or "",
                 target_root=apply_root,
-                conflict_policy=ctx.task.conflict_policy or "skip",
+                conflict_policy=sc_conflict,
                 no_new_dirs=bool(ctx.task.no_new_dirs),
                 dir_cache=ctx.dir_cache,
                 in_place=action_type == "rename",
@@ -1565,7 +1633,7 @@ def execute_plan(
     log: list[str],
 ) -> bool:
     """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，严禁持锁做网络 I/O 或 sleep。"""
-    from app.services.monitor_organize import redundant as redundant_service
+    from app.services.monitor_organize import redundant as redundant_service, wash_rules as wash_rules_service
 
     apply_root = ctx.plan_config.apply_root
     action_type = ctx.plan_config.action_type
@@ -1575,9 +1643,11 @@ def execute_plan(
     sidecar_exts = applier.normalize_sidecar_exts(getattr(ctx.task, "sidecar_exts", None))
     source_entries_cache: dict[str, list[dict[str, Any]]] = {}
     redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
+    task_wash_rules = wash_rules_service.parse_task_wash_rules(ctx.task)
+    eff_conflict_policy = str(ctx.task.conflict_policy or "skip").strip().lower()
     effective_redundant_root = (
         str(redundant_cfg.get("root") or applier.default_redundant_root(apply_root))
-        if (ctx.task.conflict_policy or "skip") == "redundant"
+        if eff_conflict_policy in ("redundant", "upgrade")
         else None
     )
 
@@ -1636,7 +1706,7 @@ def execute_plan(
             target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
             force_redundant = item.action == "redundant"
             if target_key in claimed and not force_redundant:
-                if (ctx.task.conflict_policy or "skip") == "redundant" and effective_redundant_root:
+                if eff_conflict_policy in ("redundant", "upgrade") and effective_redundant_root:
                     force_redundant = True
                 else:
                     item.status = "skipped"
@@ -1650,6 +1720,20 @@ def execute_plan(
 
             target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
             src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
+            existing_origin_name: str | None = None
+            if eff_conflict_policy == "upgrade":
+                expected_dest = applier.norm_join(
+                    applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root),
+                    item.target_name or item.origin_name,
+                )
+                prev_rec = db.scalars(
+                    select(MonitorFileRecord)
+                    .where(MonitorFileRecord.dest_path == expected_dest, MonitorFileRecord.status == "applied")
+                    .order_by(MonitorFileRecord.id.desc())
+                    .limit(1)
+                ).first()
+                if prev_rec is not None and str(prev_rec.name or "").strip():
+                    existing_origin_name = str(prev_rec.name).strip()
             result = applier.execute_item(
                 ctx.adapter,
                 fid=item.fid,
@@ -1657,7 +1741,7 @@ def execute_plan(
                 target_name=item.target_name or item.origin_name,
                 rel_dir=item.target_dir or "",
                 target_root=apply_root,
-                conflict_policy=ctx.task.conflict_policy or "skip",
+                conflict_policy=eff_conflict_policy or "skip",
                 dry_run=False,
                 no_new_dirs=bool(ctx.task.no_new_dirs),
                 dir_cache=ctx.dir_cache,
@@ -1668,6 +1752,8 @@ def execute_plan(
                 redundant_task_name=ctx.task.name,
                 dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
                 force_redundant=force_redundant,
+                wash_rules=task_wash_rules,
+                existing_origin_name=existing_origin_name,
             )
             ops_done += 1
             failed_this = _record_item_apply_outcome(
@@ -1989,8 +2075,9 @@ def run_task(
 
     if str(run.status or "") == "failed":
         try:
-            _send_runtime_notify(
-                db,
+            from app.services.notifications.sender import send_runtime_async
+
+            send_runtime_async(
                 f"媒体整理失败：{task_name_snapshot}",
                 str(run.message or "监控整理执行失败"),
                 event_key="organize_failed",
@@ -2001,6 +2088,8 @@ def run_task(
                     "account": source_account_snapshot,
                     "count": int(stats.get("failed") or 0),
                 },
+                bind=db.get_bind(),
+                job_name=f"整理失败通知:{task_id}",
             )
         except Exception:
             logger.debug("发送 organize_failed 通知失败 task=%s", task_id, exc_info=True)

@@ -1,13 +1,25 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.50.1（移动端丝滑度全面升级 + 扩展市场新增 8 套官方精选插件至 13 套 + v2.50.0 全量审计/调度中枢/防和谐识别基线；Alembic Schema Head：`20261206_monitor_source_mode`，OpenAPI 463 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.51.0（开源体验 5 批次深度打磨〔前端体验清零 + 扫盘入池与无锁异步通知 + 302 端到端探针/负缓存/双进程聚合 + CAS 原生哈希复用与透明跨盘切源 + 0→1 五步引导与开箱 Compose〕+ External Edge Protocol v1；Alembic Schema Head：`20261206_edge_gateway_nodes`，OpenAPI 473 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
+> **生产宿主机部署规范**：在生产 NAS / 宿主机执行构建与部署时，请将全部编排文件与卷隔离在独立应用部署目录（如 `<DEPLOY_DIR>`）内，严禁覆盖 `data/`（线上数据库 `app.db` 与 `secrets.json`）或在仓库/脚本中落盘明文密码。
+
 ---
 
-## 0. 最新版本变更摘要（v2.50.1 / v2.50.0 / v2.49.1 / v2.49.0 / v2.48.1 / v2.48.0 / v2.47.1 / v2.47.0 / v2.46.3 / v2.46.2 / v2.46.1 / v2.46.0 / v2.45.9 / v2.45.8 / v2.45.7 / v2.45.6 / v2.45.5 / v2.45.4 / v2.45.3 / v2.45.2 / v2.45.1 / v2.45.0 / v2.44.3 / v2.44.2 / v2.44.1 / v2.44.0 / v2.43.4 / v2.43.3 / v2.43.2 / v2.43.1 / v2.43.0 / v2.42.1 / v2.42.0 / v2.41.7 / v2.41.6 / v2.41.5 / v2.41.4 / v2.41.3 / v2.41.2 / v2.41.1 / v2.41.0 / v2.40.2 / v2.40.1 / v2.40.0 / v2.39.14 / v2.39.13 / v2.39.12 / v2.39.11 / v2.39.10 / v2.39.9 / v2.39.8 / v2.39.7 / v2.39.6 / v2.39.5 / v2.39.4 / v2.39.3 / v2.39.2 / v2.39.1 / v2.39.0 / v2.38.4 / v2.38.3 / v2.38.2 / v2.38.1 / v2.38.0 / v2.37.19 / v2.37.18 / v2.37.17 / v2.37.16 / v2.37.15 / v2.37.14 / v2.37.13 / v2.37.12 / v2.37.11 / v2.37.10 / v2.37.9 / v2.37.8 / v2.37.7 / v2.37.6 / v2.37.5 / v2.37.4 / v2.37.3 / v2.37.2 / v2.37.1 / v2.37.0 / v2.36.7 / v2.36.6 / v2.36.5 / v2.36.4 / v2.36.3 / v2.36.2 / v2.36.1 / v2.36.0 / v2.35.1 / v2.35.0 / v2.34.0 / v2.33.0 / v2.32.0 / v2.31.1 / v2.31.0 / v2.30.0 / v2.29.0 / v2.28.4 / v2.28.3 / v2.28.2 / v2.28.0 / v2.27.1 / v2.27.0 / v2.26.x / v2.25.0 / v2.24.0 / v2.23.0 / v2.22.0 / v2.21.0 / v2.20.0 / v2.19.1 / v2.19.0 / v2.18.1 / v2.18.0 / v2.17.0 / v2.16.0 / v2.15.4 / v2.15.3 / v2.15.2 / v2.15.1 / v2.15.0 / v2.14.0 / v2.13.0 / v2.12.0 / v2.11.0 / v2.10.1 / v2.10.0 / v2.9.2 / v2.9.1 / v2.9.0 / v2.8.0 / v2.7.0 / v2.6.0 / v2.5.0 / v2.4.0 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.1 / v2.2.0 / v2.1.0 / v2.0.2 / v2.0.1 / v2.0.0）
+## 0. 最新版本变更摘要（v2.51.0 / v2.50.1 / v2.50.0 ...）
+
+- **v2.51.0 开源体验 5 批次深度打磨 + External Edge Protocol v1（新增 1 迁移 `20261206_edge_gateway_nodes`，OpenAPI 473 路由，吞错基线 `0/0`，5 项架构门禁全 `0`）**：
+  - **Batch 1（前端缺陷与双端体验）**：新增 404 页与历史路由重定向、修复 `/setup`/写操作 403 误跳、替换全站原生 `confirm/prompt` 为 `.modal-surface` 弹窗、收敛设置页单层滚动并修复移动端搜索/捷径裁切与空态引导；
+  - **Batch 2（扫盘队列与通知解耦）**：多盘扫盘全量迁入 `BackgroundJobManager`（默认并发 `2`）清零裸线程；`legacy_notify` 读配置无锁化 + 后台通知全面走 `send_runtime_async()` 独立队列短会话，彻底消除首页卡顿；
+  - **Batch 3（302 端到端探针、负缓存与 `:8001` 聚合）**：上线 `POST /api/dl2/probe` 4 阶段安全探针（STRM/URL/网盘路径 + HEAD-403 Range 回退 + SSRF 防护 + 5 大规则自诊断）、20s 确定性负缓存与控制面 `:8000` 自动回环聚合 `:8001` 播放指标；
+  - **Batch 4（CAS 深度打磨与透明切源）**：优先复用 `lsdir_cache.content_hash`（+ 128 KiB 头微拉）免整片下载秒传、秒传结果非裁剪即时回写 `lsdir_cache`、普通 `/dl2/{drive}/...` 故障透明切至 `.cas` 备源、新增 CAS 资产覆盖率/孤儿清理面板并清零废弃 Go gRPC 死分支；
+  - **Batch 5（0→1 开播引导与开源交付）**：服务端直算 5 步开播引导、健康探针/全量自检补齐一键「去修复 →」直达链接、重写 `fork-full/README.md` 并新增开箱 `fork-full/docker-compose.yml`/`.env.example` 与补全 `deploy/*.compose.yaml` 关键环境变量透传；
+  - **External Edge Protocol v1**：新增 `edge_gateway_nodes` 表、配对/注册/鉴权握手探针（`__ping__`）/轮换/解析/双进程遥测聚合与缓存失效 Webhook 全套开放协议（见 `fork-full/docs/EXTERNAL_EDGE_PROTOCOL_V1.md`）；
+  - **扫盘进度与 STRM 运维专项修复**：修复 115/百度极速扫盘进度回调兼容与逐页上报/暂停响应、网盘卡片双路径透出、STRM 同步直扫 `strm_scan_path` 与静态断点标签、并发扫盘前置提示、115 生活事件三态互斥单选、默认业务目录冲突一键同步，以及 STRM 运维页合并伴随字幕折叠条并重排「主同步 → 目录预览与缓存 → 底部维护/对账」动线；
+  - **可视化自定义洗版规则与跨时间智能洗版（零迁移）**：新增 `wash_rules.py` 评分引擎、`upgrade` 智能洗版冲突策略（高优替换并将旧版安全移入 `/冗余/` 台账，失败自动回滚）、可视化洗版规则自定义面板（3 套预设、清晰度/片源排序、DV/HDR/HEVC/压制组加分、体积区间与枪版黑名单），并在监控来源配置补充轮询间隔与分网盘监控策略关系说明。
 
 - **v2.50.1 移动端丝滑度全面升级 + 扩展市场新增 8 套官方精选插件配方至 13 套（零新迁移，Alembic Head `20261206_monitor_source_mode`，OpenAPI 463 路由，吞错基线 `0/0`，5 项架构门禁全 `0`）**：
   - **移动端原生触控、单层流畅滚动与 PWA 秒开**：`AppLayout` 切换 `100dvh` + `overscroll-y-contain` + 路由切页自动回顶；全站 16 个标准功能页统一收敛为单层滚动，彻底消除手机/平板端 `SettingsSubRail` 吸顶功能栏下偏 `24px` 悬空漏内容及桌面端 `PageHeader` 底线横切卡片问题，并修复 `TasksPage` 离线子栏重叠；修复 115 离线不生成生活事件导致的离线目录监控漏检（`scanner.py` 对 `offline_complete` 绕过 `life_event`、`strategies.py` 对 115 `offline` 源及 `/云下载`、`/离线下载`、`/离线磁力` 自动切轻量轮询并同步前端提醒与 `OfflineTasksSection` 文案）；精简 `OrganizeTasksSection.vue` 移除遗留「复用已有监控源」双模式切换，同步修正 `StrmScrapeSection` / `DriveFileTrashDialog` / `CommandPalette` / `useCreateTaskForm` 过时入口指引、设置顶栏更名为「TMDB、搜源与 AI」并澄清 8097 反代路径映射自动识别说明；`globals.css` 去点击灰蓝高亮并启用 `touch-action: manipulation` + `overscroll-behavior: none`，`sw.js` 升级至 `v2.50.1-r5` 对带 hash `/assets/*` 启用 Cache-First 秒开与 HTML Network-First 自动清旧缓存；`FloatingAgentMascot` 接入 `ai_agent_settings` 跨端同步形象并拆分手机端独立尺寸（`44–120px`，默认 `64px`）与桌面端尺寸（`72–156px`，默认 `112px`），修复手机端调节大小无反应并避让底部 Dock；
@@ -694,16 +706,16 @@
 
 ## 1. 系统架构与核心功能清单
 
-`cloudautostrm` 采用 **100% 纯 Python 单容器双进程架构**（`supervisord` 托管 `uvicorn` + `nginx`，`v2.33.0` 起已彻底移除闭源 Go `/app/dl302` 与 `:9000/:9001`）：
+`cloudautostrm` 采用 **100% 纯 Python 单容器三进程物理隔离架构**（`supervisord` 托管 `uvicorn-control (:8000)` + `uvicorn-playback (:8001)` + `nginx (:5115)`，低内存机器可设 `DUAL_PROCESS_PLAYBACK=0` 退回两进程；`v2.33.0` 起已彻底移除闭源 Go `/app/dl302` 与 `:9000/:9001`）：
 
 ```text
 客户端 / 浏览器 / Emby / Infuse / 播放器
        │
        ├── :5115 (Nginx, keepalive 32)
        │     ├── /           ──► 前端静态资源 (Vue 3 + Tailwind)
-       │     ├── /api/*      ──► FastAPI / Uvicorn (:8000) + APScheduler 后台调度器（封堵 /api/*/internal/* 返回 404）
-       │     ├── /dl/* /dl2/*──► 纯 Python 8 盘 302 直连 / 窗口流式反代 / CAS 备源切换 + dl302_access.log 播放遥测
-       │     └── /dav/*      ──► 内置只读 WebDAV 融合媒体库（0 网盘扫库、多子账号目录隔离、真 302 优先）
+       │     ├── /api/*      ──► Control 进程 (:8000) + APScheduler 调度器（封堵 /api/*/internal/* 返回 404）
+       │     ├── /dl/* /dl2/* /api/dl2/* ──► Playback 进程 (:8001) 真 302 / 窗口流式反代 / 负缓存 / CAS 透明切源
+       │     └── /dav/*      ──► Playback 进程 (:8001) 内置只读 WebDAV 融合媒体库（0 网盘扫库、多子账号目录隔离）
        │
        └── :8097 (可选纯 Python 反代插件，默认 REVERSE_PROXY_302_ENABLED=0 关闭)
                              ──► Emby / Jellyfin 外网透明 302 反代与 PlaybackInfo 改写
@@ -941,37 +953,37 @@ docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d
 
 #### 旧镜像归档至 GitHub（GHCR）并清理 NAS 本地旧镜像
 
-NAS 长期迭代会累积大量旧版 `cloudautostrm` 镜像。使用仓库同目录脚本 `deploy/sync-images-to-ghcr.sh`（宿主机路径 `/opt/cloudautostrm/scripts/sync-images-to-ghcr.sh`）可将全部旧镜像先推送到 `ghcr.io/hufangchao123/cloudautostrm:<tag>`，**单标签推送确认成功后才自动删除该本地旧标签**，最终 NAS 仅保留最新 1 版（`cloudautostrm:<最新tag>` 与 `cloudautostrm:latest`）：
+NAS 长期迭代会累积大量旧版 `cloudautostrm` 镜像。使用仓库同目录脚本 `deploy/sync-images-to-ghcr.sh`（宿主机路径 `<DEPLOY_DIR>/scripts/sync-images-to-ghcr.sh`）可将全部旧镜像先推送到 `ghcr.io/hufangchao123/cloudautostrm:<tag>`，**单标签推送确认成功后才自动删除该本地旧标签**，最终 NAS 仅保留最新 1 版（`cloudautostrm:<最新tag>` 与 `cloudautostrm:latest`）：
 
 ```bash
 # 1. 登录 GHCR（需 GitHub Classic PAT，勾选 write:packages + read:packages）
 echo '<你的_GITHUB_PAT>' | sudo docker login ghcr.io -u hufangchao123 --password-stdin
 
 # 2. （可选）先只读演练核对保留标签与待清理清单
-sudo /opt/cloudautostrm/scripts/sync-images-to-ghcr.sh --dry-run
+sudo <DEPLOY_DIR>/scripts/sync-images-to-ghcr.sh --dry-run
 
 # 3. 正式全量归档并清理 NAS 旧镜像与悬空层（推荐放后台执行，断 SSH 不中断）
 sudo -v
-sudo sh -c 'nohup /opt/cloudautostrm/scripts/sync-images-to-ghcr.sh --prune-dangling > /opt/cloudautostrm/ghcr-sync.log 2>&1 &'
-sleep 1 && sudo tail -f /opt/cloudautostrm/ghcr-sync.log
+sudo sh -c 'nohup <DEPLOY_DIR>/scripts/sync-images-to-ghcr.sh --prune-dangling > <DEPLOY_DIR>/ghcr-sync.log 2>&1 &'
+sleep 1 && sudo tail -f <DEPLOY_DIR>/ghcr-sync.log
 
 # 4. 完成后确认剩余镜像并退出 GHCR 登录（清除 /root/.docker/config.json 中的明文 Token）
 sudo docker images cloudautostrm
 sudo docker logout ghcr.io
 ```
 
-> 约定：每次在 NAS 完成新版构建部署并验收后，应主动询问用户是否需要执行 `sync-images-to-ghcr.sh --prune-dangling` 将旧镜像归档至 GHCR 并清理 NAS 旧版本。
+> 约定：每次在宿主机完成新版构建部署并验收后，应主动询问用户是否需要执行 `sync-images-to-ghcr.sh --prune-dangling` 将旧镜像归档至 GHCR 并清理旧版本。
 
 ### 6.4 排障常用命令
 
 ```bash
-# 1. 查看容器内双常驻进程状态（uvicorn / nginx；v2.33.0 起已无 dl302）
+# 1. 查看容器内三常驻进程状态（uvicorn-control / uvicorn-playback / nginx；单进程模式为 uvicorn / nginx）
 docker exec cloudautostrm supervisorctl status
 
 # 2. 查看后端实时日志
 docker logs -f --tail 200 cloudautostrm
 
-# 3. 检查数据库迁移版本（应为 20260911_ai_agent (head)）
+# 3. 检查数据库迁移版本（应为 20261206_edge_gateway_nodes (head)）
 docker exec cloudautostrm sh -c "cd /app/backend && python -m alembic current"
 
 # 4. 检查 302 播放遥测日志是否正常落盘

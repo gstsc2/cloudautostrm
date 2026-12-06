@@ -375,6 +375,8 @@ def rewrite_emby_playback_info_payload(
 
         rewritten += 1
 
+    if rewritten > 0:
+        _record_rp_metric("playbackinfo_rewrites", rewritten)
     return payload, rewritten
 
 
@@ -519,9 +521,12 @@ def _build_proxy_asgi_app(
                         is_m3u8=dl2_redirect.is_streaming_direct_link(link),
                     )
                     if force_px:
+                        _record_rp_metric("hijack_fallbacks")
                         return None
+                _record_rp_metric("hijack_302_hits")
                 return RedirectResponse(url=link.url, status_code=307, headers={"X-CloudAutoStrm-Proxy": "302-hijack"})
         except Exception as exc:
+            _record_rp_metric("hijack_fallbacks")
             logger.debug("reverse_proxy hijack fallback to upstream item=%s err=%s", item_id, exc)
         return None
 
@@ -1013,6 +1018,26 @@ def reload_reverse_proxy() -> dict[str, Any]:
     return get_reverse_proxy_status()
 
 
+_RP_METRICS_LOCK = threading.Lock()
+_RP_METRICS: dict[str, int] = {
+    "hijack_302_hits": 0,
+    "hijack_fallbacks": 0,
+    "playbackinfo_rewrites": 0,
+    "intranet_bypasses": 0,
+    "upstream_errors": 0,
+}
+
+
+def _record_rp_metric(key: str, delta: int = 1) -> None:
+    with _RP_METRICS_LOCK:
+        _RP_METRICS[key] = int(_RP_METRICS.get(key, 0)) + max(1, int(delta))
+
+
+def snapshot_reverse_proxy_metrics() -> dict[str, int]:
+    with _RP_METRICS_LOCK:
+        return dict(_RP_METRICS)
+
+
 def get_reverse_proxy_status() -> dict[str, Any]:
     enabled = is_reverse_proxy_enabled()
     with _STATE_LOCK:
@@ -1053,6 +1078,7 @@ def get_reverse_proxy_status() -> dict[str, Any]:
         "running": running,
         "mode": "python_plugin",
         "listeners": listeners,
+        "metrics": snapshot_reverse_proxy_metrics(),
         "last_error": last_error or None,
         "note": (
             f"可选纯 Python 反代 302 插件运行中（已校验监听 {verified_count}/{len(listeners)} 个端口）"

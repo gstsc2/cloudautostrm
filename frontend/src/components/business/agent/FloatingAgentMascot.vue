@@ -537,10 +537,10 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 悬停浮现迷你换肤/大小按钮 -->
+      <!-- 悬停浮现迷你换肤/大小按钮（触屏端轻显，避免移动端无法悬停或右键） -->
       <button
         type="button"
-        class="mascot-tune-btn absolute -top-1 -right-1 z-20 flex h-6 w-6 items-center justify-center rounded-full border opacity-0 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:opacity-100 focus:opacity-100"
+        class="mascot-tune-btn absolute -top-1 -right-1 z-20 flex h-7 w-7 sm:h-6 sm:w-6 items-center justify-center rounded-full border opacity-85 sm:opacity-0 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:opacity-100 focus:opacity-100"
         title="更换看板娘形象与调节大小（也可右键小人）"
         aria-label="更换看板娘形象与调节大小"
         @pointerdown.stop

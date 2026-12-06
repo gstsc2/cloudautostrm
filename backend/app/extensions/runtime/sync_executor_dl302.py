@@ -435,7 +435,8 @@ class Dl302SyncExecutor:
                 self._write_with_session(lambda db: db.merge(execution))
                 self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
                 _release_lock()
-                self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
+                with SessionLocal() as ndb:
+                    send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
                 return execution
 
             if "local" in (source.type, target.type) and "netdisk" in (source.type, target.type):
@@ -624,7 +625,8 @@ class Dl302SyncExecutor:
             self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
             _release_lock()
             if execution.status != "aborted":
-                self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
+                with SessionLocal() as ndb:
+                    send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
             return execution
         except SyncCancelled as exc:
             message = str(getattr(exc, "message", None) or str(exc) or "cancelled").strip() or "cancelled"
@@ -681,7 +683,8 @@ class Dl302SyncExecutor:
             self._write_with_session(lambda db: db.merge(execution))
             self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
             _release_lock()
-            self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
+            with SessionLocal() as ndb:
+                send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
             raise exc
 
     def _run_native_netdisk_sync(

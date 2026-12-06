@@ -179,6 +179,19 @@ export function dedupePolicyText(policy?: string | null): string {
   return policy === 'keep_best' ? '洗版只留最优版本' : '不处理'
 }
 
+/** 冲突策略文案 */
+export function conflictPolicyText(policy?: string | null): string {
+  const map: Record<string, string> = {
+    skip: '跳过',
+    redundant: '移入冗余区',
+    upgrade: '智能洗版（旧版进冗余）',
+    replace: '覆盖',
+    coexist: '共存',
+  }
+  const key = String(policy || '')
+  return map[key] || key || '跳过'
+}
+
 /** 执行后动作选项（勾选框顺序即此处顺序） */
 export const POST_ACTION_OPTIONS: { value: MonitorPostAction; label: string }[] = [
   { value: 'strm', label: '生成 STRM' },

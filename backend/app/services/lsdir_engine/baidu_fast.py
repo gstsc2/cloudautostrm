@@ -184,9 +184,15 @@ def scan_baidu_divided_listall(
         try:
             progress_hook(payload)
         except TypeError:
-            # v2.50.0 (M-12): 兼容 drive_account_lsdir_scan 的 3 参 (scanned_dirs, cached_items, current_path) 回调
+            # v2.51.0: 对齐 drive_account_lsdir_scan 的 3 参 (ScanStats, current_path, queue_len) 回调签名
+            from types import SimpleNamespace
+
             try:
-                progress_hook(result["scanned_dirs"], result["cached_items"], current_path)  # type: ignore[misc]
+                stats_ns = SimpleNamespace(
+                    scanned_dirs=int(result["scanned_dirs"]),
+                    cached_items=int(result["cached_items"]),
+                )
+                progress_hook(stats_ns, current_path, max(0, int(pending_dirs)))  # type: ignore[misc]
             except Exception as exc2:
                 logger.debug("baidu fast listall 3-arg progress_hook skipped: %s", exc2)
         except Exception as exc:

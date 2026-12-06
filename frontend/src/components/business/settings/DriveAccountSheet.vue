@@ -726,12 +726,47 @@ const openApiDriveTip = computed(() => {
   if (dt === 'baidu') return '默认关闭；PB 级大库可按需开启二级分治 listall 极速扫盘（触及页数上限自动安全回退标准 BFS）。'
   return '开放平台凭据与实验加速项均为可选，纯 Cookie/扫码用户可保持默认折叠。'
 })
-function is115FieldDimmed(key: string): boolean {
-  if (key === 'life_delta_interval_minutes') {
-    return !state.configData.life_delta_enabled || Boolean(state.configData.life_realtime_enabled)
-  }
-  if (key === 'life_realtime_interval_seconds') {
-    return !state.configData.life_realtime_enabled
+const CLOUD115_LIFE_MODE_FIELD_KEYS = new Set([
+  'life_delta_enabled',
+  'life_delta_interval_minutes',
+  'life_realtime_enabled',
+  'life_realtime_interval_seconds',
+])
+const cloud115OtherAccelFields = computed(() =>
+  cloud115AccelDriveFields.value.filter((field) => !CLOUD115_LIFE_MODE_FIELD_KEYS.has(field.key)),
+)
+type Cloud115LifeMode = 'off' | 'delta' | 'realtime'
+const cloud115LifeMode = computed<Cloud115LifeMode>({
+  get() {
+    if (state.configData.life_realtime_enabled) return 'realtime'
+    if (state.configData.life_delta_enabled) return 'delta'
+    return 'off'
+  },
+  set(mode: Cloud115LifeMode) {
+    if (mode === 'realtime') {
+      state.configData.life_realtime_enabled = true
+      state.configData.life_delta_enabled = false
+      if (!Number(state.configData.life_realtime_interval_seconds)) {
+        state.configData.life_realtime_interval_seconds = 20
+      }
+    } else if (mode === 'delta') {
+      state.configData.life_delta_enabled = true
+      state.configData.life_realtime_enabled = false
+      if (!Number(state.configData.life_delta_interval_minutes)) {
+        state.configData.life_delta_interval_minutes = 5
+      }
+    } else {
+      state.configData.life_delta_enabled = false
+      state.configData.life_realtime_enabled = false
+    }
+  },
+})
+const hasLegacyBoth115LifeModes = computed(
+  () => Boolean(state.configData.life_delta_enabled) && Boolean(state.configData.life_realtime_enabled),
+)
+function is115OtherFieldDimmed(key: string): boolean {
+  if (key === 'life_delete_sync_strm') {
+    return cloud115LifeMode.value === 'off'
   }
   return false
 }
@@ -748,14 +783,44 @@ function normalizeDisplayPath(raw: unknown): string {
 const hasCustomAdvancedPaths = computed(() =>
   Boolean(
     normalizeDisplayPath(state.configData.lsdir_cache_path) ||
+      normalizeDisplayPath(state.configData['302_path']) ||
       normalizeDisplayPath(state.configData.static_lsdir_cache_path) ||
       normalizeDisplayPath(state.configData.strm_scan_path) ||
       String(state.configData.strm_output_subdir || '').trim(),
   ),
 )
 
+const customAdvancedPathSync = computed(() => {
+  const explicitDynamic =
+    normalizeDisplayPath(state.configData.lsdir_cache_path) ||
+    normalizeDisplayPath(state.configData['302_path'])
+  const explicitStatic = normalizeDisplayPath(state.configData.static_lsdir_cache_path)
+  const explicitStrm = normalizeDisplayPath(state.configData.strm_scan_path)
+  const defaultTransfer = state.default_transfer_dir.trim()
+  const defaultLibrary = state.default_library_root.trim()
+
+  const hasPathOverride = Boolean(explicitDynamic || explicitStatic || explicitStrm)
+  const mismatches: string[] = []
+  if (explicitDynamic && defaultTransfer && explicitDynamic !== defaultTransfer) {
+    mismatches.push(`动态缓存=${explicitDynamic}`)
+  }
+  if (explicitStatic && defaultLibrary && explicitStatic !== defaultLibrary) {
+    mismatches.push(`静态大库=${explicitStatic}`)
+  }
+  if (explicitStrm && defaultLibrary && explicitStrm !== defaultLibrary) {
+    mismatches.push(`STRM 扫描=${explicitStrm}`)
+  }
+  return {
+    hasPathOverride,
+    hasMismatch: mismatches.length > 0,
+    mismatches,
+  }
+})
+
 const effectivePathSummary = computed(() => {
-  const explicitDynamic = normalizeDisplayPath(state.configData.lsdir_cache_path)
+  const explicitDynamic =
+    normalizeDisplayPath(state.configData.lsdir_cache_path) ||
+    normalizeDisplayPath(state.configData['302_path'])
   const explicitStatic = normalizeDisplayPath(state.configData.static_lsdir_cache_path)
   const explicitStrm = normalizeDisplayPath(state.configData.strm_scan_path)
   const outputSubdir = String(state.configData.strm_output_subdir || '')
@@ -771,7 +836,7 @@ const effectivePathSummary = computed(() => {
   let staticVal = explicitStatic
   let staticAuto = false
   if (!staticVal && defaultLibrary) {
-    const dynRoots = parseMultiRootForSubmit(state.configData.lsdir_cache_path)
+    const dynRoots = parseMultiRootForSubmit(state.configData.lsdir_cache_path || state.configData['302_path'])
     const dynList = Array.isArray(dynRoots) ? dynRoots : []
     const coveredByExplicitDynamic = dynList.some(
       (b) => defaultLibrary === b || b === '/' || defaultLibrary.startsWith(`${b.replace(/\/+$/, '')}/`),
@@ -814,6 +879,16 @@ function fillOutputSubdirFromScanPath() {
   toast.success(`已填入本地 STRM 输出子目录：${seg}`)
 }
 
+function syncDefaultDirsToAdvancedPaths() {
+  state.configData.lsdir_cache_path = ''
+  state.configData.static_lsdir_cache_path = ''
+  state.configData.strm_scan_path = ''
+  if ('302_path' in state.configData) {
+    state.configData['302_path'] = ''
+  }
+  toast.success('已同步到下方高级路径（已清空旧自定义覆盖，后续修改上方默认目录将自动联动）')
+}
+
 function applyDefaultDirsToAdvancedPaths() {
   const transfer = state.default_transfer_dir.trim()
   const library = state.default_library_root.trim()
@@ -826,7 +901,10 @@ function applyDefaultDirsToAdvancedPaths() {
     state.configData.static_lsdir_cache_path = library
     state.configData.strm_scan_path = library
   }
-  toast.success('已按上方默认目录套用动静分离路径')
+  if ('302_path' in state.configData) {
+    state.configData['302_path'] = ''
+  }
+  toast.success('已将上方默认目录写入高级自定义框（便于追加多根目录微调）')
 }
 
 function clearAdvancedPathsToAuto() {
@@ -834,6 +912,9 @@ function clearAdvancedPathsToAuto() {
   state.configData.static_lsdir_cache_path = ''
   state.configData.strm_scan_path = ''
   state.configData.strm_output_subdir = ''
+  if ('302_path' in state.configData) {
+    state.configData['302_path'] = ''
+  }
   toast.success('已清空自定义路径，恢复由上方默认业务目录自动推导')
 }
 
@@ -1083,6 +1164,10 @@ function handleSubmit() {
   }
   submitConfig.default_transfer_dir = String(state.default_transfer_dir || '').trim()
   submitConfig.default_library_root = String(state.default_library_root || '').trim()
+  // 115 生活事件定时增量与高频实时监听互斥，提交时规范为单选避免历史配置残留双开
+  if (submitConfig.life_realtime_enabled && submitConfig.life_delta_enabled) {
+    submitConfig.life_delta_enabled = false
+  }
   for (const k of MULTI_ROOT_PATH_KEYS) {
     if (k in submitConfig) {
       submitConfig[k] = parseMultiRootForSubmit(submitConfig[k])
@@ -1439,30 +1524,65 @@ function handleSubmit() {
                 </div>
               </div>
 
-              <!-- 实时生效路径预览条 -->
+              <!-- 实时生效路径预览条 + 高级覆盖冲突一键同步 -->
               <div
                 v-if="advancedPathDriveFields.length"
-                class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+                class="space-y-2 rounded-lg border px-3 py-2.5 text-[11px]"
+                :class="
+                  customAdvancedPathSync.hasMismatch
+                    ? 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] text-[hsl(var(--muted-foreground))]'
+                "
               >
-                <span class="font-medium text-[hsl(var(--foreground))]">
-                  {{ hasCustomAdvancedPaths ? '当前生效（含高级自定义）' : '已自动生效（动静分离）' }}：
-                </span>
-                <span>
-                  动态缓存
-                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.dynamicVal || '未设' }}</code>
-                </span>
-                <span>
-                  静态大库
-                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.staticVal || '未设' }}</code>
-                </span>
-                <span>
-                  STRM 扫描
-                  <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.strmVal || '未设' }}</code>
-                </span>
-                <span v-if="effectivePathSummary.outputSubdir">
-                  本地输出子目录
-                  <code class="rounded bg-sky-500/15 px-1 py-0.5 text-sky-700 dark:text-sky-300">/{{ effectivePathSummary.outputSubdir }}/</code>
-                </span>
+                <div
+                  v-if="customAdvancedPathSync.hasMismatch"
+                  class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-amber-500/25"
+                >
+                  <span class="font-medium">
+                    检测到下方「高级自定义路径」仍保留旧值（{{ customAdvancedPathSync.mismatches.join('、') }}），已覆盖上方默认目录
+                  </span>
+                  <button
+                    type="button"
+                    class="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-500/30 dark:text-amber-100 cursor-pointer"
+                    @click="syncDefaultDirsToAdvancedPaths"
+                  >
+                    <Sparkles class="h-3 w-3" />
+                    一键同步到下方（恢复自动跟随）
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span class="font-medium text-[hsl(var(--foreground))]">
+                      {{ customAdvancedPathSync.hasPathOverride ? '当前生效（含高级自定义）' : '已自动生效（动静分离）' }}：
+                    </span>
+                    <span>
+                      动态缓存
+                      <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.dynamicVal || '未设' }}</code>
+                    </span>
+                    <span>
+                      静态大库
+                      <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.staticVal || '未设' }}</code>
+                    </span>
+                    <span>
+                      STRM 扫描
+                      <code class="rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[hsl(var(--foreground))]">{{ effectivePathSummary.strmVal || '未设' }}</code>
+                    </span>
+                    <span v-if="effectivePathSummary.outputSubdir">
+                      本地输出子目录
+                      <code class="rounded bg-sky-500/15 px-1 py-0.5 text-sky-700 dark:text-sky-300">/{{ effectivePathSummary.outputSubdir }}/</code>
+                    </span>
+                  </div>
+                  <button
+                    v-if="customAdvancedPathSync.hasPathOverride && !customAdvancedPathSync.hasMismatch"
+                    type="button"
+                    class="inline-flex shrink-0 items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-0.5 text-[11px] text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--muted))] cursor-pointer"
+                    title="清空下方手动硬编码的自定义路径，改为自动跟随上方两个默认目录"
+                    @click="syncDefaultDirsToAdvancedPaths"
+                  >
+                    <Sparkles class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    改为自动跟随上方
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1797,7 +1917,7 @@ function handleSubmit() {
                         </span>
                       </div>
                       <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                        配置秒级生活事件实时监听、删除事件是否同步清理本地 STRM，以及 show_dir=0 扁平全量极速扫盘。
+                        配置生活事件监听模式（分钟级定时增量 / 秒级实时监听二选一）、删除事件同步清理 STRM，以及 show_dir=0 扁平全量极速扫盘。
                       </p>
                     </div>
                   </div>
@@ -1805,16 +1925,110 @@ function handleSubmit() {
 
                 <div v-if="advanced115AccelOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
                   <div
-                    v-if="state.configData.life_realtime_enabled && state.configData.life_delta_enabled"
-                    class="rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300"
+                    v-if="hasLegacyBoth115LifeModes"
+                    class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
                   >
-                    已开启高频实时监听：后台定时增量任务会自动让位给实时守护进程，避免重复拉取与游标冲突。
+                    检测到旧配置曾同时勾选了两项监听：当前实际以「高频实时监听」生效，保存后将自动规范为单选，避免重复拉取与游标冲突。
                   </div>
+
+                  <!-- 115 生活事件监听模式：三态互斥单选（彻底杜绝双勾困惑） -->
+                  <div class="space-y-2.5">
+                    <label class="block text-xs font-medium text-[hsl(var(--foreground))]">
+                      115 生活事件增量监听模式（三选一互斥 · 需 115 App 开启「最近操作」）
+                    </label>
+                    <div class="grid gap-2 sm:grid-cols-3">
+                      <button
+                        type="button"
+                        class="flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition cursor-pointer"
+                        :class="
+                          cloud115LifeMode === 'off'
+                            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
+                            : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] hover:bg-[hsl(var(--muted)/0.4)]'
+                        "
+                        @click="cloud115LifeMode = 'off'"
+                      >
+                        <span class="text-xs font-semibold text-[hsl(var(--foreground))]">关闭监听</span>
+                        <span class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
+                          仅按需手动或定时扫盘，零后台生活事件请求
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        class="flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition cursor-pointer"
+                        :class="
+                          cloud115LifeMode === 'delta'
+                            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
+                            : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] hover:bg-[hsl(var(--muted)/0.4)]'
+                        "
+                        @click="cloud115LifeMode = 'delta'"
+                      >
+                        <div class="flex items-center gap-1.5">
+                          <span class="text-xs font-semibold text-[hsl(var(--foreground))]">标准定时增量</span>
+                          <span class="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">推荐</span>
+                        </div>
+                        <span class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
+                          分钟级低频拉取变动目录并联动 STRM，最稳低风控
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        class="flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition cursor-pointer"
+                        :class="
+                          cloud115LifeMode === 'realtime'
+                            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)] ring-1 ring-[hsl(var(--primary)/0.35)]'
+                            : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] hover:bg-[hsl(var(--muted)/0.4)]'
+                        "
+                        @click="cloud115LifeMode = 'realtime'"
+                      >
+                        <span class="text-xs font-semibold text-[hsl(var(--foreground))]">高频实时监听</span>
+                        <span class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
+                          秒级常驻协程 O(1) 直推 STRM 与 Emby 局部刷新
+                        </span>
+                      </button>
+                    </div>
+
+                    <div v-if="cloud115LifeMode === 'delta'" class="space-y-1.5 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.55)] p-3">
+                      <label class="block text-xs font-medium text-[hsl(var(--foreground))]">
+                        定时增量轮询间隔（分钟）
+                      </label>
+                      <Input
+                        v-model="state.configData.life_delta_interval_minutes"
+                        type="number"
+                        min="2"
+                        max="60"
+                        placeholder="5"
+                        class="h-8 text-xs"
+                      />
+                      <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        建议 3–15 分钟（允许范围 2–60），按间隔定向刷新发生变动的目录并联动 STRM。
+                      </p>
+                    </div>
+
+                    <div v-else-if="cloud115LifeMode === 'realtime'" class="space-y-1.5 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.55)] p-3">
+                      <label class="block text-xs font-medium text-[hsl(var(--foreground))]">
+                        高频实时监听间隔（秒）
+                      </label>
+                      <Input
+                        v-model="state.configData.life_realtime_interval_seconds"
+                        type="number"
+                        min="15"
+                        max="120"
+                        placeholder="20"
+                        class="h-8 text-xs"
+                      />
+                      <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        建议 20–30 秒（允许范围 15–120），独立常驻监听协程直推 STRM 与 Emby 局部刷新；遇 405 自动退避并切 WebAPI 24h 兜底。
+                      </p>
+                    </div>
+                  </div>
+
                   <div
-                    v-for="field in cloud115AccelDriveFields"
+                    v-for="field in cloud115OtherAccelFields"
                     :key="field.key"
                     class="space-y-2 transition-opacity"
-                    :class="is115FieldDimmed(field.key) ? 'opacity-55' : ''"
+                    :class="is115OtherFieldDimmed(field.key) ? 'opacity-60' : ''"
                   >
                     <label class="flex items-center justify-between text-xs font-medium text-[hsl(var(--foreground))]">
                       <span>{{ field.label || field.key }}</span>
@@ -1834,14 +2048,12 @@ function handleSubmit() {
                       v-else-if="field.input_type === 'number'"
                       v-model="state.configData[field.key]"
                       type="number"
-                      :disabled="is115FieldDimmed(field.key)"
                       :placeholder="field.placeholder || ''"
                     />
                     <Input
                       v-else
                       v-model="state.configData[field.key]"
                       type="text"
-                      :disabled="is115FieldDimmed(field.key)"
                       :placeholder="field.placeholder || ''"
                     />
                     <p v-if="field.description" class="text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -2004,20 +2216,21 @@ function handleSubmit() {
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <button
-                          type="button"
-                          class="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300 cursor-pointer"
-                          @click="applyDefaultDirsToAdvancedPaths"
-                        >
-                          <Sparkles class="h-3 w-3" />
-                          一键按上方默认目录套用动静分离
-                        </button>
-                        <button
                           v-if="hasCustomAdvancedPaths"
                           type="button"
-                          class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] cursor-pointer"
+                          class="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-2 py-1 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300 cursor-pointer"
                           @click="clearAdvancedPathsToAuto"
                         >
-                          清空恢复自动推导
+                          <Sparkles class="h-3 w-3" />
+                          清空并自动跟随上方（推荐）
+                        </button>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] cursor-pointer"
+                          title="将上方默认目录复制到下方自定义框，适合需要再手动追加多根目录的场景"
+                          @click="applyDefaultDirsToAdvancedPaths"
+                        >
+                          复制上方目录用于多根微调
                         </button>
                       </div>
                     </div>

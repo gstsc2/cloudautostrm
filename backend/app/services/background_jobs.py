@@ -47,6 +47,9 @@ _DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
     "three_way_reconcile": ("low", "三方对账扫描"),
     "strm_prefix_audit": ("low", "STRM 前缀审计"),
     "monitor_renumber": ("normal", "综艺重编号"),
+    "lsdir_scan": ("low", "网盘目录缓存扫盘"),
+    "lsdir_batch_refresh": ("low", "批量目录缓存刷新"),
+    "notify_dispatch": ("low", "异步通知派发"),
 }
 
 
@@ -568,6 +571,7 @@ class BackgroundJobManager:
         cancel_event: threading.Event | None = None,
         on_cancel: Callable[[], None] | None = None,
         wait_timeout: float | None = None,
+        max_pending: int | None = None,
     ) -> dict[str, Any]:
         ns = str(namespace or "default").strip() or "default"
         clean_dedup = str(dedup_key).strip() if dedup_key is not None and str(dedup_key).strip() else None
@@ -593,6 +597,24 @@ class BackgroundJobManager:
                                 raise duplicate_exc_factory(existing_snap)
                             raise RuntimeError(f"重复作业正在运行：{ns}/{clean_dedup} (job #{existing.job_id})")
                         return existing_snap
+
+            limit = self._concurrency_limits.get(ns, max(1, int(max_concurrency or 1)))
+            if (
+                not sync
+                and max_pending is not None
+                and int(max_pending) >= 0
+                and self._running_counts.get(ns, 0) >= limit
+                and len(self._pending_queues[ns]) >= int(max_pending)
+            ):
+                return {
+                    "job_id": "",
+                    "namespace": ns,
+                    "name": str(name or ns)[:160],
+                    "status": "dropped",
+                    "dropped": True,
+                    "finished": True,
+                    "queued": len(self._pending_queues[ns]),
+                }
 
             jid = str(job_id or "").strip() or uuid.uuid4().hex[:16]
             now_iso = _utc_now_iso()
@@ -623,7 +645,6 @@ class BackgroundJobManager:
             )
 
             if not sync:
-                limit = self._concurrency_limits.get(ns, max(1, int(max_concurrency or 1)))
                 if self._running_counts.get(ns, 0) < limit:
                     dispatch_cancel_cb = self._dispatch_locked(ns, pending_item)
                 else:

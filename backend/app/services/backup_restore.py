@@ -487,6 +487,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
                 "dedupe_policy": t.dedupe_policy,
                 "move_sidecars": bool(t.move_sidecars),
                 "post_actions_json": t.post_actions_json,
+                "redundant_config": t.redundant_config,
                 "enabled": bool(t.enabled),
             }
             for t in tasks
@@ -718,8 +719,11 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
             changed = (
                 row.target_root != target_root
                 or row.mode != str(item.get("mode") or row.mode)
+                or row.conflict_policy != str(item.get("conflict_policy") or row.conflict_policy or "skip")
+                or row.dedupe_policy != str(item.get("dedupe_policy") or row.dedupe_policy or "off")
                 or bool(row.enabled) != bool(item.get("enabled", True))
                 or row.post_actions_json != post_json
+                or ("redundant_config" in item and row.redundant_config != item.get("redundant_config"))
             )
             if changed:
                 diff["monitor_organize_tasks"]["update"] += 1
@@ -737,6 +741,8 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     row.dedupe_policy = str(item.get("dedupe_policy") or row.dedupe_policy or "off")
                     row.move_sidecars = bool(item.get("move_sidecars", False))
                     row.post_actions_json = post_json
+                    if "redundant_config" in item:
+                        row.redundant_config = item.get("redundant_config")
                     row.enabled = bool(item.get("enabled", True))
                     if src_obj is not None:
                         row.source_id = int(src_obj.id)
@@ -772,6 +778,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                         dedupe_policy=str(item.get("dedupe_policy") or "off"),
                         move_sidecars=bool(item.get("move_sidecars", False)),
                         post_actions_json=item.get("post_actions_json"),
+                        redundant_config=item.get("redundant_config"),
                         enabled=bool(item.get("enabled", True)),
                     )
                 )
@@ -1132,6 +1139,10 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
                         "UPDATE dl302_settings SET config_kv = ? WHERE id = ?",
                         (serialize_dl302_config_kv(kv_map), dl_id),
                     )
+    if "edge_gateway_nodes" in tables:
+        cols = _table_cols("edge_gateway_nodes")
+        if "secret_encrypted" in cols:
+            cur.execute("UPDATE edge_gateway_nodes SET secret_encrypted = ''")
     conn.commit()
     try:
         conn.execute("VACUUM")

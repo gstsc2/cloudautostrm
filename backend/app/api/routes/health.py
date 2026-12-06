@@ -149,19 +149,24 @@ def health_probes(
             "ok": dl_ok,
             "latency_ms": int((time.monotonic() - t_dl) * 1000),
             "message": dl_msg,
+            "fix_route": None if dl_ok else "/settings?section=dl302",
+            "fix_label": None if dl_ok else "检查 302 引擎",
         }
     )
 
     # 3. 网盘账号健康度
     accounts = list(db.scalars(select(DriveAccount).where(DriveAccount.enabled.is_(True))).all())
     active_cnt = sum(1 for a in accounts if str(a.runtime_status or "").lower() == "active")
+    drives_ok = (active_cnt == len(accounts)) if accounts else True
     probes.append(
         {
             "key": "drive_accounts",
             "label": "网盘账号",
-            "ok": (active_cnt == len(accounts)) if accounts else True,
+            "ok": drives_ok,
             "latency_ms": 0,
             "message": f"在线 {active_cnt} / 启用 {len(accounts)}" if accounts else "尚未添加启用账号",
+            "fix_route": "/drives" if (not accounts or not drives_ok) else None,
+            "fix_label": ("添加网盘账号" if not accounts else "修复网盘登录") if (not accounts or not drives_ok) else None,
         }
     )
 
@@ -230,26 +235,34 @@ def health_probes(
             "ok": tmdb_ok,
             "latency_ms": tmdb_latency_ms,
             "message": tmdb_message,
+            "fix_route": None if tmdb_ok else "/settings?section=engines&sub=tmdb",
+            "fix_label": None if tmdb_ok else "配置 TMDB Key",
         }
     )
 
+    ai_ok = bool(ai_cfg.available) if ai_cfg.enabled else True
     probes.append(
         {
             "key": "ai_provider",
             "label": "AI 兜底识别",
-            "ok": bool(ai_cfg.available) if ai_cfg.enabled else True,
+            "ok": ai_ok,
             "latency_ms": 0,
             "message": f"已启用（{ai_cfg.model}）" if ai_cfg.available else ("已启用但配置不完整" if ai_cfg.enabled else "未启用（按需开启）"),
+            "fix_route": None if ai_ok else "/settings?section=engines&sub=ai",
+            "fix_label": None if ai_ok else "补全 AI 配置",
         }
     )
 
+    targets_ok = (ok_targets == total_targets) if total_targets else True
     probes.append(
         {
             "key": "media_targets",
             "label": "外部媒体库目标",
-            "ok": (ok_targets == total_targets) if total_targets else True,
+            "ok": targets_ok,
             "latency_ms": 0,
             "message": f"最近测试通过 {ok_targets}/{total_targets}" if total_targets else "未配置外部媒体库",
+            "fix_route": None if targets_ok else "/settings?section=media_library",
+            "fix_label": None if targets_ok else "检查媒体库连接",
         }
     )
 

@@ -905,7 +905,8 @@ class SyncExecutor:
             self._write_with_session(lambda db: db.merge(execution))
             self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
             _release_lock()
-            self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
+            with SessionLocal() as ndb:
+                send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
             log.section("同步完成")
             return execution
         except SyncCancelled as exc:
@@ -951,7 +952,8 @@ class SyncExecutor:
             self._write_with_session(lambda db: db.merge(execution))
             self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
             _release_lock()
-            self._write_with_session(lambda db: send_sync_execution_notification(db, db.get(SyncTask, task_id), db.get(SyncExecution, int(execution.id))))
+            with SessionLocal() as ndb:
+                send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
             raise
 
     def _load_strategy(self, task: SyncTask, *, override: dict[str, Any] | None) -> Strategy:

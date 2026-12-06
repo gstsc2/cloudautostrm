@@ -171,6 +171,10 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '设置' },
       },
       {
+        path: 'settings/drive-accounts',
+        redirect: '/drives',
+      },
+      {
         path: 'docs',
         name: 'docs',
         component: () => import('@/pages/DocsPage.vue'),
@@ -210,5 +214,11 @@ export const publicRoutes: RouteRecordRaw[] = [
     name: 'forbidden',
     component: () => import('@/pages/ForbiddenPage.vue'),
     meta: { title: '无权限' },
+  },
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'not-found',
+    component: () => import('@/pages/NotFoundPage.vue'),
+    meta: { title: '页面未找到' },
   },
 ]

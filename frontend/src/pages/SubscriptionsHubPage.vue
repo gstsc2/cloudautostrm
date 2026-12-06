@@ -467,7 +467,13 @@ onMounted(loadTab)
           </p>
         </div>
         <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-          <div v-if="!doubanSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无豆瓣订阅</div>
+          <div v-if="loading && !doubanSubs.length" class="space-y-2 p-4">
+            <div v-for="i in 3" :key="i" class="h-10 animate-pulse rounded-lg bg-[hsl(var(--muted)/0.65)]" />
+          </div>
+          <div v-else-if="!doubanSubs.length" class="py-12 px-4 text-center space-y-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+            <div class="font-medium text-[hsl(var(--foreground))]">暂无豆瓣订阅</div>
+            <p>在上方填写豆瓣用户 ID、公开豆列或热门榜单后点击「添加豆瓣订阅」，系统会按定时计划自动搜片追更。</p>
+          </div>
           <template v-else>
             <div class="divide-y divide-[hsl(var(--border))] md:hidden">
               <div v-for="s in doubanSubs" :key="`md-${s.id}`" class="space-y-2 p-3.5 text-xs">
@@ -798,7 +804,13 @@ onMounted(loadTab)
           </div>
         </div>
         <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-          <div v-if="!mpSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 MoviePilot 订阅记录</div>
+          <div v-if="loading && !mpSubs.length" class="space-y-2 p-4">
+            <div v-for="i in 3" :key="i" class="h-10 animate-pulse rounded-lg bg-[hsl(var(--muted)/0.65)]" />
+          </div>
+          <div v-else-if="!mpSubs.length" class="py-12 px-4 text-center space-y-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+            <div class="font-medium text-[hsl(var(--foreground))]">暂无 MoviePilot 订阅记录</div>
+            <p>在上方填写 MoviePilot 地址与 API Token 后点击「立即拉取订阅」，即可将 MP 订阅同步转为本站网盘追剧任务。</p>
+          </div>
           <template v-else>
             <div class="divide-y divide-[hsl(var(--border))] md:hidden">
               <div v-for="m in mpSubs" :key="`mm-${m.id}`" class="space-y-2 p-3.5 text-xs">

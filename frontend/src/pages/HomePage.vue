@@ -104,7 +104,7 @@ watch(
 )
 
 const currentHotCategory = computed(() => categories.value.find((c) => c.key === hotCategory.value) || null)
-const { data: hotData, isLoading: hotLoading } = useDoubanListQuery(hotCategory, hotSub, hotStart, 14)
+const { data: hotData, isLoading: hotLoading, isError: hotError, refetch: refetchHot } = useDoubanListQuery(hotCategory, hotSub, hotStart, 14)
 const hotItems = computed<DoubanListItem[]>(() => hotData.value?.items || [])
 const hotTmdbConfigured = computed(() => Boolean(hotData.value?.tmdb_configured))
 const resolvingHotId = ref('')
@@ -362,6 +362,9 @@ const showNotifyUnconfiguredBanner = computed(() => {
   if (notifyBannerDismissed.value) return false
   const ov = dash.systemOverview.value as any
   if (!ov || !ov.notifications) return false
+  // 新手尚未绑定任何网盘前不打扰通知提醒，先专注跑通开播主链路
+  const enabledDrives = Number(ov?.onboarding?.drives_enabled ?? ov?.accounts?.total ?? 0)
+  if (enabledDrives <= 0) return false
   return !ov.notifications.configured || Number(ov.notifications.enabled_count || 0) <= 0
 })
 
@@ -396,17 +399,27 @@ const guideManualExpanded = ref<boolean | null>(
 
 const quickStartSteps = computed(() => {
   const ov = dash.systemOverview.value as any
+  const ob = ov?.onboarding || {}
   const accItems = Array.isArray(ov?.accounts?.items) ? ov.accounts.items : []
   const step1Done =
-    Number(ov?.accounts?.active || 0) > 0 || accItems.some((a: any) => Boolean(a?.enabled))
-  const step2Done = Boolean(hotTmdbConfigured.value)
-  const step3Done = Number(ov?.strm?.total_files || 0) > 0
-  const step4Done = Boolean(guidePlayerCopied.value || (step3Done && Number(ov?.storage?.media_targets || 0) > 0))
+    Number(ob.drives_enabled ?? 0) > 0 ||
+    Number(ov?.accounts?.active || 0) > 0 ||
+    accItems.some((a: any) => Boolean(a?.enabled))
+  const step2Done = ob.tmdb_configured !== undefined ? Boolean(ob.tmdb_configured) : Boolean(hotTmdbConfigured.value)
+  const strmFiles = Number(ob.strm_files ?? ov?.strm?.total_files ?? 0)
+  const step3Done = strmFiles > 0
+  const mediaTargetsCount = Number(ob.media_targets_count ?? 0)
+  const step4Done = Boolean(guidePlayerCopied.value || mediaTargetsCount > 0)
+  const dl2Played = Number(ov?.dl2?.hits || 0) + Number(ov?.dl2?.misses || 0) > 0
+  const step5Done = Boolean(step3Done && dl2Played)
+  const loopbackWarn = Boolean(ob.strm_prefix_loopback)
   return [
     {
       num: 1,
       title: '扫码绑第 1 个网盘',
-      desc: step1Done ? '已绑定可用网盘账号' : '支持 115 / 天翼 / 夸克 / UC / 阿里等一键扫码',
+      desc: step1Done
+        ? `已绑定 ${Number(ob.drives_active ?? ov?.accounts?.active ?? 1)} 个在线网盘账号`
+        : '支持 115 / 天翼 / 夸克 / UC / 阿里等一键扫码',
       done: step1Done,
       to: '/drives',
       actionLabel: step1Done ? '管理网盘' : '去绑网盘',
@@ -422,18 +435,36 @@ const quickStartSteps = computed(() => {
     {
       num: 3,
       title: '开启并生成 STRM',
-      desc: step3Done ? `已生成 ${Number(ov?.strm?.total_files || 0)} 个 .strm 文件` : '为媒体库生成 302 秒播 .strm 文件',
+      desc: step3Done
+        ? loopbackWarn
+          ? `已生成 ${strmFiles} 个（⚠️ 前缀仍为 127.0.0.1，建议改为局域网 IP）`
+          : `已生成 ${strmFiles} 个 .strm 文件`
+        : '为媒体库生成 302 秒播 .strm 文件',
       done: step3Done,
-      to: '/dl302',
+      to: '/drives/strm',
       actionLabel: step3Done ? 'STRM 运维' : '去开 STRM',
     },
     {
       num: 4,
-      title: '复制地址给播放器',
-      desc: step4Done ? '已复制播放入口，可随时在 Emby / Infuse 使用' : 'Emby 挂 /strm，Infuse / VidHub 连 /dav/',
+      title: '连接播放器 / 媒体库',
+      desc: step4Done
+        ? mediaTargetsCount > 0
+          ? `已关联 ${mediaTargetsCount} 个外部媒体库，或随时复制入口`
+          : '已复制播放入口，可随时在 Emby / Infuse 使用'
+        : 'Emby 挂 /strm，Infuse / VidHub 连 /dav/',
       done: step4Done,
       to: '/settings?section=dl302&sub=webdav',
       actionLabel: 'WebDAV 设置',
+    },
+    {
+      num: 5,
+      title: '一键验证 302 起播',
+      desc: step5Done
+        ? '已产生实时 302 播放记录，可随时复测链路'
+        : '用 302 链路探针实测直链与上游 Range 连通性',
+      done: step5Done,
+      to: '/settings?section=dl302',
+      actionLabel: '去测 302 链路',
     },
   ]
 })
@@ -954,7 +985,7 @@ const allWidgetIds = computed(() => layout.order)
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-xs sm:text-sm font-semibold text-[hsl(var(--foreground))]">
-                  {{ quickStartAllDone ? '4 步开播引导已全部就绪' : '新手 4 步开播引导' }}
+                  {{ quickStartAllDone ? '5 步开播引导已全部就绪' : '新手 5 步开播引导' }}
                 </span>
                 <span
                   class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
@@ -962,7 +993,7 @@ const allWidgetIds = computed(() => layout.order)
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                     : 'bg-[var(--apple-gold-soft)] text-[var(--apple-gold)]'"
                 >
-                  {{ quickStartDoneCount }} / 4 已完成
+                  {{ quickStartDoneCount }} / {{ quickStartSteps.length }} 已完成
                 </span>
               </div>
               <p v-if="!quickStartExpanded" class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -990,7 +1021,7 @@ const allWidgetIds = computed(() => layout.order)
 
         <div
           v-if="quickStartExpanded"
-          class="grid gap-2.5 border-t border-[var(--apple-hairline)] p-3.5 sm:grid-cols-2 xl:grid-cols-4"
+          class="grid gap-2.5 border-t border-[var(--apple-hairline)] p-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5"
         >
           <div
             v-for="step in quickStartSteps"
@@ -1188,7 +1219,7 @@ const allWidgetIds = computed(() => layout.order)
                     type="button"
                     class="hero-kpi-pill"
                     :class="(dash.systemOverview.value?.oplogs?.failed || 0) <= 0 ? 'col-span-2 sm:col-span-1' : ''"
-                    @click="router.push('/settings/drive-accounts')"
+                    @click="router.push('/drives')"
                   >
                     <span class="hero-kpi-label">空间使用</span>
                     <span class="hero-kpi-val">
@@ -1306,6 +1337,35 @@ const allWidgetIds = computed(() => layout.order)
               <div v-for="i in 7" :key="i" class="space-y-2">
                 <div class="aspect-[2/2.86] animate-pulse rounded-[18px] bg-[hsl(var(--muted))]" />
                 <div class="h-3.5 w-3/4 animate-pulse rounded bg-[hsl(var(--muted))]" />
+              </div>
+            </div>
+
+            <div
+              v-else-if="!visibleHotItems.length"
+              class="flex flex-col items-center justify-center gap-2 rounded-[18px] border border-dashed border-[var(--apple-hairline)] bg-[var(--apple-recessed)]/60 py-10 px-4 text-center"
+            >
+              <Film class="h-7 w-7 text-[hsl(var(--muted-foreground)/0.55)]" />
+              <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                {{ hotError ? '豆瓣榜单拉取超时或受限' : '当前分类暂无推荐片单' }}
+              </div>
+              <p class="max-w-sm text-[11px] text-[hsl(var(--muted-foreground))]">
+                若服务器在海外或网络受限，可重试或直接前往「影视发现」切换 TMDB 探索。
+              </p>
+              <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-1.5 text-xs font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                  @click="refetchHot()"
+                >
+                  重新加载
+                </button>
+                <button
+                  type="button"
+                  class="rounded-full bg-[hsl(var(--primary))] px-3.5 py-1.5 text-xs font-medium text-[hsl(var(--primary-foreground))] hover:opacity-90 cursor-pointer"
+                  @click="router.push('/discover?tab=tmdb')"
+                >
+                  前往 TMDB 探索
+                </button>
               </div>
             </div>
 

@@ -629,6 +629,19 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
     if event.invalidate_adapter_cache and (acc_name or drive_type):
         _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
 
+    try:
+        from app.services.edge_gateway import schedule_edge_invalidation
+
+        schedule_edge_invalidation(
+            event="path_mutated",
+            drive_type=drive_type,
+            account_id=acc_id,
+            paths=merged,
+            clear_all=False,
+        )
+    except Exception as edge_exc:
+        logger.debug("edge webhook emit_change_event skipped err=%s", edge_exc)
+
     woken_sources: list[int] = []
     src_low = source.lower()
     if event.wake_monitor and acc_name and not any(src_low.startswith(pfx) for pfx in _MONITOR_WAKEUP_IGNORED_PREFIXES):
@@ -778,6 +791,19 @@ def report_cache_miss_and_heal(
         _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
     if acc_name:
         mark_account_write_epoch(normalize_account_key(acc_name), paths=norm)
+
+    try:
+        from app.services.edge_gateway import schedule_edge_invalidation
+
+        schedule_edge_invalidation(
+            event="path_mutated",
+            drive_type=drive_type,
+            account_id=acc_id,
+            paths=[norm],
+            clear_all=False,
+        )
+    except Exception as edge_exc:
+        logger.debug("edge webhook report_cache_miss_and_heal skipped err=%s", edge_exc)
 
     if refresh_fn is None:
         return {

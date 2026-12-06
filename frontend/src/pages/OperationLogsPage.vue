@@ -1421,7 +1421,17 @@ onBeforeUnmount(() => {
               <XCircle v-else class="h-4 w-4 text-rose-500" />
             </div>
             <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ p.message }}</div>
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">延迟：{{ p.latency_ms }} ms</div>
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">延迟：{{ p.latency_ms }} ms</div>
+              <button
+                v-if="p.fix_route"
+                type="button"
+                class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="router.push(p.fix_route)"
+              >
+                {{ p.fix_label || '去修复' }} →
+              </button>
+            </div>
           </div>
         </div>
 
