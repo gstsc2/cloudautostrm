@@ -26,7 +26,7 @@ const emit = defineEmits<{ close: [] }>()
         @click.self="emit('close')"
       >
         <div
-          class="modal-surface relative flex max-h-[91dvh] w-full flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
+          class="modal-surface relative flex max-h-[91dvh] w-full flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
           :class="width || 'max-w-[740px]'"
         >
           <header class="modal-header relative z-10 flex items-start justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">

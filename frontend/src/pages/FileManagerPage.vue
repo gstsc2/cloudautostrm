@@ -708,14 +708,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="文件管理"
       subtitle="统一管理 8 大网盘与授权本地媒体目录——支持文件夹一键整理/刮削、自定义模板与综艺重编、大目录自动后台进度与一键回滚"
       :icon="FolderOpen"
     />
 
-    <div class="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
+    <div class="mx-auto w-full max-w-[1440px] px-4 py-5 sm:px-6">
       <PageFrame>
         <div class="space-y-4">
           <!-- 云盘 + 本地大目录自动异步进度条与安全停止 -->
@@ -969,7 +969,112 @@ onUnmounted(() => {
           </p>
         </div>
 
-        <div v-else class="glass-card overflow-x-auto p-0 shadow-sm">
+        <div v-else class="glass-card overflow-hidden p-0 shadow-sm">
+          <!-- Mobile select-all bar + touch card list (< md) -->
+          <div class="flex items-center justify-between border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3.5 py-2.5 text-xs md:hidden">
+            <label class="inline-flex items-center gap-2 font-medium text-[hsl(var(--foreground))] cursor-pointer">
+              <input
+                type="checkbox"
+                class="h-4 w-4 accent-[hsl(var(--primary))] cursor-pointer"
+                :checked="displayEntries.length > 0 && displayEntries.every((e) => selectedSet.has(e.path))"
+                @change="toggleSelectAll"
+              />
+              <span>全选本页（{{ displayEntries.length }}）</span>
+            </label>
+            <span v-if="selectedPaths.length > 0" class="text-[11px] font-medium text-[hsl(var(--primary))]">
+              已选 {{ selectedPaths.length }} 项
+            </span>
+          </div>
+          <div class="divide-y divide-[hsl(var(--border)/0.55)] md:hidden">
+            <div
+              v-for="entry in displayEntries"
+              :key="`m-${entry.path}`"
+              class="space-y-2.5 px-3.5 py-3 transition-colors"
+              :class="selectedSet.has(entry.path) ? 'bg-[hsl(var(--primary)/0.07)]' : ''"
+            >
+              <div class="flex items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  class="mt-1 h-4 w-4 shrink-0 accent-[hsl(var(--primary))] cursor-pointer"
+                  :checked="selectedSet.has(entry.path)"
+                  @change="toggleSelect(entry.path)"
+                />
+                <button
+                  type="button"
+                  class="flex min-w-0 flex-1 items-start gap-2 text-left"
+                  :class="entry.is_dir ? 'cursor-pointer' : 'cursor-default'"
+                  @click="entry.is_dir && loadDir(false, entry.path)"
+                >
+                  <Folder v-if="entry.is_dir" class="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                  <FileIcon v-else class="mt-0.5 h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                  <div class="min-w-0 flex-1">
+                    <div
+                      class="break-all text-[13.5px] leading-snug"
+                      :class="entry.is_dir ? 'font-semibold text-[hsl(var(--foreground))]' : 'text-[hsl(var(--foreground))]'"
+                    >
+                      {{ entry.name }}
+                    </div>
+                    <div v-if="deepSearchMode" class="mt-0.5 truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+                      {{ entry.path }}
+                    </div>
+                    <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                      <span>{{ entry.is_dir ? (entry.children_count != null ? `${entry.children_count} 项` : '目录') : formatBytes(entry.size) }}</span>
+                      <span v-if="entry.updated_at">{{ formatTime(entry.updated_at) }}</span>
+                    </div>
+                  </div>
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 pl-6">
+                <button
+                  type="button"
+                  class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 py-1 text-xs font-medium hover:bg-[hsl(var(--accent))] active:scale-95 disabled:opacity-45"
+                  :disabled="isDirWriteLocked"
+                  @click="openOrganizeForEntries([entry])"
+                >
+                  <Wand2 class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                  整理
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 py-1 text-xs font-medium hover:bg-[hsl(var(--accent))] active:scale-95"
+                  @click="openScrapeForEntries([entry])"
+                >
+                  <Sparkles class="h-3.5 w-3.5 text-amber-500" />
+                  刮削
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 py-1 text-xs text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] active:scale-95 disabled:opacity-45"
+                  :disabled="isDirWriteLocked"
+                  @click="handleRename(entry)"
+                >
+                  <Pencil class="h-3.5 w-3.5" />
+                  改名
+                </button>
+                <button
+                  v-if="entry.from_cache"
+                  type="button"
+                  class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2 py-1 text-xs text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] active:scale-95"
+                  title="清理幽灵缓存"
+                  @click="handleEvictGhost(entry)"
+                >
+                  <Eraser class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="ml-auto inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-rose-500/25 px-2.5 py-1 text-xs text-rose-500 hover:bg-rose-500/10 active:scale-95 disabled:opacity-45"
+                  :disabled="isDirWriteLocked"
+                  @click="openDeleteForEntries([entry])"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                  删除
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Desktop table (>= md) -->
+          <div class="hidden overflow-x-auto md:block">
           <table class="w-full text-left text-xs">
             <thead class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] text-[11px] text-[hsl(var(--muted-foreground))]">
               <tr>
@@ -1076,13 +1181,14 @@ onUnmounted(() => {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
         </div>
 
         <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
         <div
           v-if="selectedPaths.length > 0"
-          class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:rounded-full"
+          class="fixed bottom-[calc(78px+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-3.5 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:w-auto md:max-w-none md:rounded-full md:px-4"
         >
           <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>
           <Button
@@ -1133,7 +1239,7 @@ onUnmounted(() => {
         class="fixed inset-0 z-[84] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="closeRedundantDrawer"
       >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88dvh] sm:rounded-[28px]">
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -1183,7 +1289,7 @@ onUnmounted(() => {
         class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="historyDrawerOpen = false"
       >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88dvh] sm:rounded-[28px]">
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">

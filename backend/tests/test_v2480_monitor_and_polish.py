@@ -349,6 +349,12 @@ def test_b1_strategy_matrix_all_drives_and_override():
     for dt in ("quark", "uc", "123pan", "xunlei", "guangya"):
         assert resolve_monitor_strategy(source_type="account", drive_type=dt).strategy == "recent_poll"
     assert resolve_monitor_strategy(source_type="account", drive_type="115", requested_mode="full_poll").strategy == "full_poll"
+    # v2.50.1: 115 离线下载不产生生活事件，offline 类型或 /云下载 /离线下载 在 auto 模式下必须避开 life_event
+    assert resolve_monitor_strategy(source_type="offline", drive_type="115", dir_path="/自定义离线").strategy == "recent_poll"
+    assert resolve_monitor_strategy(source_type="account", drive_type="115", dir_path="/云下载").strategy == "recent_poll"
+    assert resolve_monitor_strategy(source_type="account", drive_type="115", dir_path="/云下载/电影").strategy == "recent_poll"
+    assert resolve_monitor_strategy(source_type="account", drive_type="115", dir_path="/离线下载").strategy == "recent_poll"
+    assert resolve_monitor_strategy(source_type="account", drive_type="115", dir_path="/待整理").strategy == "life_event"
 
 
 def test_b2_115_monitor_life_event_fast_skip_and_targeted_refresh():
@@ -426,6 +432,16 @@ def test_b2_115_monitor_life_event_fast_skip_and_targeted_refresh():
         assert [r.fid for r in o3.new_files] == ["v3"]
         all_fids = {r.fid for r in db.scalars(select(MonitorFileRecord).where(MonitorFileRecord.source_id == src.id)).all()}
         assert all_fids == {"v1", "v2", "v3"}
+
+        # 4) v2.50.1: 离线完成联动（trigger="offline_complete"）即使 115 返回 0 条生活事件，也必须绕过 life_event 短路直接检出新文件
+        adapter.ls_calls.clear()
+        adapter.events = []
+        adapter.files_in_a.append({"fid": "v4", "file_name": "Ep03.mkv", "dir": False, "size": 1600, "updated_at": "2026-01-03"})
+        o4 = scanner.scan_source(db, src, adapter, root_fid="root_115", trigger="offline_complete")
+        db.commit()
+        assert o4.fast_skipped is False
+        assert o4.strategy_detail == "离线完成联动即时扫描"
+        assert [r.fid for r in o4.new_files] == ["v4"]
 
 
 def test_b3_cloud189_mtime_prune_and_baidu_fast_listall():

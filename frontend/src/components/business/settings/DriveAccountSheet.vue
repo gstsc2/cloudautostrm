@@ -1115,7 +1115,7 @@ function handleSubmit() {
           @click="handleClose"
         />
         <!-- Centered Modal Panel (F-065) -->
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[900px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[900px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2.5">
@@ -2104,7 +2104,7 @@ function handleSubmit() {
       class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
       @click.self="dirPicker.open = false"
     >
-      <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+      <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
           <div class="flex items-center gap-2 min-w-0">
             <FolderOpen class="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />

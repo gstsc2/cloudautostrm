@@ -45,6 +45,7 @@ import { useAuthStore } from '@/stores/auth'
 import {
   MONITOR_MODE_META,
   getMonitorModeMeta,
+  isCloud115OfflineDir,
   type MonitorDirLayout,
   type MonitorDedupePolicy,
   type MonitorMode,
@@ -105,6 +106,9 @@ function inferInlineDriveMismatchWarning(sourceType: MonitorSourceType, accountN
   if (mode === 'life_event' && dt !== '115') {
     return `当前账号是 ${acc?.name || dt}（非 115），不支持 115 生活事件，运行时会自动回落为该网盘最优策略。`
   }
+  if (mode === 'life_event' && dt === '115' && (sourceType === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path))) {
+    return '115 离线下载不会生成生活事件，用「115 生活事件」监控离线目录会导致 115 App 离线漏检（需等 6 小时兜底），建议改选「自动按网盘择优」或「倒序轮询 + 站内直推」。'
+  }
   if (mode === 'fast_listall' && dt !== 'baidu') {
     return `当前账号是 ${acc?.name || dt}（非百度网盘），不支持百度 listall，运行时会自动回落为该网盘最优策略。`
   }
@@ -124,9 +128,15 @@ function inferInlineAutoStrategyText(sourceType: MonitorSourceType, accountName:
   const acc = availableDriveAccounts.value.find((item) => item.name === accountName)
   const dt = String(acc?.drive_type || '').trim().toLowerCase()
   if (dt === '115') {
+    if (sourceType === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path)) {
+      return {
+        label: '倒序轮询 + 站内直推（115 离线目录避开生活事件）',
+        hint: '115 离线下载不会生成生活事件；离线目录自动改走轻量目录轮询 + 离线完成即时直推唤醒，避免漏检或等 6 小时对账。',
+      }
+    }
     return {
       label: '115 生活事件 + 站内直推',
-      hint: '通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次列目录（需 115 App 开启「最近操作」，异常自动回退）。',
+      hint: '通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次列目录（注：115 离线下载不产生生活事件，离线目录请用「离线磁力目录」类型或选倒序轮询）。',
     }
   }
   if (dt === 'cloud189' || dt === 'cloud139' || dt === 'aliyun') {
@@ -2330,7 +2340,7 @@ defineExpose({
           class="fixed inset-0 z-[95] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="taskDirPicker.open = false"
         >
-          <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+          <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
             <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.7)] px-5 py-3.5">
               <div class="flex min-w-0 items-center gap-2">
                 <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">

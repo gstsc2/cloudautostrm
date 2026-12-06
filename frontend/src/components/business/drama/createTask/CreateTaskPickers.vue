@@ -27,23 +27,23 @@ const {
 <template>
   <!-- ===== StartFID Picker Modal ===== -->
   <Teleport to="body">
-    <div v-if="showStartfidPicker" class="fixed inset-0 z-[100] flex items-center justify-center">
-      <div class="absolute inset-0 bg-black/60" @click="showStartfidPicker = false" />
-      <div class="modal-surface relative z-10 flex max-h-[70vh] w-[560px] flex-col overflow-hidden">
-        <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">
+    <div v-if="showStartfidPicker" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-4">
+      <div class="modal-backdrop absolute inset-0" @click="showStartfidPicker = false" />
+      <div class="modal-surface relative z-10 flex max-h-[84dvh] w-full max-w-[560px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[75dvh] sm:rounded-[28px]">
+        <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">选择起始文件</h3>
           <button class="icon-action" @click="showStartfidPicker = false">
             <X class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
           </button>
         </div>
-        <div class="px-5 py-2 border-b border-[hsl(var(--border))]">
+        <div class="px-4 py-2 border-b border-[hsl(var(--border))] sm:px-5">
           <p class="text-xs text-[hsl(var(--muted-foreground))]">选择一个文件作为转存起始点，排在此文件之前的文件将被跳过（按日期从新到旧排序）</p>
         </div>
         <!-- Table Header -->
-        <div class="grid grid-cols-[1fr_70px_110px] gap-2 px-5 py-2 border-b border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]">
-          <span>文件名</span><span>大小</span><span>日期</span>
+        <div class="grid grid-cols-[1fr_64px] sm:grid-cols-[1fr_70px_110px] gap-2 px-4 sm:px-5 py-2 border-b border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]">
+          <span>文件名</span><span>大小</span><span class="hidden sm:inline">日期</span>
         </div>
-        <div class="flex-1 overflow-y-auto px-5 py-3">
+        <div class="flex-1 overflow-y-auto overscroll-y-contain px-4 sm:px-5 py-3">
           <div v-if="startfidLoading" class="flex items-center justify-center py-8">
             <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
           </div>
@@ -53,7 +53,7 @@ const {
             <div
               v-for="item in startfidItems"
               :key="item.fid"
-              class="grid grid-cols-[1fr_70px_110px] gap-2 items-center px-3 py-2 rounded cursor-pointer hover:bg-[hsl(var(--accent))] text-sm"
+              class="grid grid-cols-[1fr_64px] sm:grid-cols-[1fr_70px_110px] gap-2 items-center px-3 py-2.5 sm:py-2 rounded-xl cursor-pointer hover:bg-[hsl(var(--accent))] text-sm"
               :class="state.startfid === item.fid ? 'bg-[hsl(var(--accent))] ring-1 ring-[hsl(var(--primary))]' : ''"
               @click="selectStartfid(item)"
             >
@@ -62,11 +62,14 @@ const {
                 <span class="truncate text-[hsl(var(--foreground))]">{{ item.name }}</span>
               </div>
               <span class="text-[hsl(var(--muted-foreground))] text-xs">{{ item.size ? formatSize(item.size) : '-' }}</span>
-              <span class="text-[hsl(var(--muted-foreground))] text-xs">{{ formatTime(item.updated_at) }}</span>
+              <span class="hidden sm:inline text-[hsl(var(--muted-foreground))] text-xs">{{ formatTime(item.updated_at) }}</span>
             </div>
           </div>
         </div>
-        <div class="modal-bar flex items-center justify-between border-t border-[hsl(var(--border))] px-5 py-3">
+        <div
+          class="modal-bar flex items-center justify-between border-t border-[hsl(var(--border))] px-4 pt-3 sm:px-5 sm:py-3"
+          style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px))"
+        >
           <Button v-if="state.startfid" size="sm" variant="outline" class="rounded-full" @click="state.startfid = ''; showStartfidPicker = false">
             清除选择
           </Button>
@@ -81,9 +84,9 @@ const {
 
   <!-- ===== Path Browser Modal ===== -->
   <Teleport to="body">
-    <div v-if="showPathBrowser" class="fixed inset-0 z-[100] flex items-center justify-center">
-      <div class="absolute inset-0 bg-black/50" @click="showPathBrowser = false" />
-      <div class="modal-surface relative z-10 flex max-h-[80vh] w-[600px] flex-col overflow-hidden">
+    <div v-if="showPathBrowser" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-4">
+      <div class="modal-backdrop absolute inset-0" @click="showPathBrowser = false" />
+      <div class="modal-surface relative z-10 flex max-h-[86dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[80dvh] sm:rounded-[28px]">
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">浏览保存路径</h3>
           <button class="icon-action" @click="showPathBrowser = false">

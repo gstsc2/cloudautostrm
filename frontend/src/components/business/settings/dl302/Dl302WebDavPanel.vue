@@ -445,7 +445,7 @@ onMounted(() => {
         class="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
         @click.self="modalOpen = false"
       >
-        <div class="modal-surface max-h-[90vh] w-full max-w-lg overflow-y-auto p-5 space-y-4">
+        <div class="modal-surface max-h-[90dvh] w-full max-w-lg overflow-y-auto p-5 space-y-4">
           <div class="flex items-center justify-between gap-2">
             <div class="text-base font-semibold text-[hsl(var(--foreground))]">
               {{ editingId ? '编辑 WebDAV 只读子账号' : '新建 WebDAV 只读子账号' }}

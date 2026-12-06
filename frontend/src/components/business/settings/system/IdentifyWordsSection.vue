@@ -800,7 +800,7 @@ onMounted(() => void loadRules())
         class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="tmdbPicker.open = false"
       >
-        <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+        <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
             <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">搜索 TMDB 并绑定到当前规则</h4>
             <button type="button" class="icon-action h-7 w-7" @click="tmdbPicker.open = false">

@@ -397,7 +397,7 @@ onMounted(loadTab)
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="自动订阅"
       subtitle="统一管理豆瓣片单/榜单、关键词、RSS、TMDB、MoviePilot 自动追更与求片审批（TG 机器人与群组监控已归入「系统设置 → 通知与交互」）"
@@ -417,7 +417,7 @@ onMounted(loadTab)
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
       <SettingsSubRail
@@ -466,36 +466,59 @@ onMounted(loadTab)
             支持三类来源：① 豆瓣用户想看/在看/看过（自动解析官方 RSS 并降级 Rexxar）；② 豆瓣公开片单/豆列（支持直接粘贴豆列链接）；③ 热门电影/剧集/综艺/Top250 榜单。
           </p>
         </div>
-        <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+        <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!doubanSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无豆瓣订阅</div>
-          <table v-else class="mp-table w-full text-xs">
-            <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-              <tr>
-                <th class="px-3 py-2">名称</th>
-                <th class="px-3 py-2">来源类型 / 目标</th>
-                <th class="px-3 py-2">Top N / 最低分</th>
-                <th class="px-3 py-2">上次同步</th>
-                <th class="px-3 py-2 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="s in doubanSubs" :key="s.id" class="border-t border-[hsl(var(--border))]">
-                <td class="px-3 py-2 font-medium">{{ s.name }}</td>
-                <td class="px-3 py-2">
-                  <span class="pill pill--info mr-1">{{ doubanSourceLabel(s.main_category) }}</span>
-                  <span class="font-mono text-[11px]">{{ s.sub_category }}</span>
-                </td>
-                <td class="px-3 py-2">Top {{ s.top_n }} / ≥ {{ s.min_rating }}</td>
-                <td class="px-3 py-2">{{ formatTime(s.last_synced_at) }}</td>
-                <td class="px-3 py-2 text-right">
-                  <Button variant="ghost" size="sm" @click="handleSyncDouban(s.id)">立即同步</Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteDouban(s.id)">
+          <template v-else>
+            <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+              <div v-for="s in doubanSubs" :key="`md-${s.id}`" class="space-y-2 p-3.5 text-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-[13.5px] text-[hsl(var(--foreground))]">{{ s.name }}</div>
+                  <span class="pill pill--info shrink-0">{{ doubanSourceLabel(s.main_category) }}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <span class="font-mono text-[hsl(var(--foreground)/0.85)]">{{ s.sub_category }}</span>
+                  <span>Top {{ s.top_n }} · ≥ {{ s.min_rating }}</span>
+                  <span>上次：{{ formatTime(s.last_synced_at) }}</span>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-0.5">
+                  <Button variant="outline" size="sm" class="h-8 px-3 text-xs" @click="handleSyncDouban(s.id)">立即同步</Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-8 px-2 text-[hsl(var(--destructive))]" @click="handleDeleteDouban(s.id)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+              <table class="mp-table w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-2">名称</th>
+                    <th class="px-3 py-2">来源类型 / 目标</th>
+                    <th class="px-3 py-2">Top N / 最低分</th>
+                    <th class="px-3 py-2">上次同步</th>
+                    <th class="px-3 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in doubanSubs" :key="s.id" class="border-t border-[hsl(var(--border))]">
+                    <td class="px-3 py-2 font-medium">{{ s.name }}</td>
+                    <td class="px-3 py-2">
+                      <span class="pill pill--info mr-1">{{ doubanSourceLabel(s.main_category) }}</span>
+                      <span class="font-mono text-[11px]">{{ s.sub_category }}</span>
+                    </td>
+                    <td class="px-3 py-2">Top {{ s.top_n }} / ≥ {{ s.min_rating }}</td>
+                    <td class="px-3 py-2">{{ formatTime(s.last_synced_at) }}</td>
+                    <td class="px-3 py-2 text-right">
+                      <Button variant="ghost" size="sm" @click="handleSyncDouban(s.id)">立即同步</Button>
+                      <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteDouban(s.id)">
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </template>
 
@@ -529,37 +552,60 @@ onMounted(loadTab)
             按周期从已启用的网盘搜索源（CloudSaver / PanSou / TG 频道）自动匹配关键词、画质与网盘类型，并支持一键或自动创建追剧任务。
           </p>
         </div>
-        <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+        <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!keywordSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无关键词订阅</div>
-          <table v-else class="mp-table w-full text-xs">
-            <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-              <tr>
-                <th class="px-3 py-2">名称</th>
-                <th class="px-3 py-2">关键词 / 画质</th>
-                <th class="px-3 py-2">上次命中 / 状态</th>
-                <th class="px-3 py-2 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="k in keywordSubs" :key="k.id" class="border-t border-[hsl(var(--border))]">
-                <td class="px-3 py-2 font-medium">{{ k.name }}</td>
-                <td class="px-3 py-2">
-                  <span>{{ k.keywords.join('、') }}</span>
-                  <span v-if="k.quality.length" class="ml-1.5 text-[10px] text-[hsl(var(--muted-foreground))]">[{{ k.quality.join('/') }}]</span>
-                </td>
-                <td class="px-3 py-2">
+          <template v-else>
+            <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+              <div v-for="k in keywordSubs" :key="`mk-${k.id}`" class="space-y-2 p-3.5 text-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-[13.5px] text-[hsl(var(--foreground))]">{{ k.name }}</div>
+                  <span v-if="k.quality.length" class="pill pill--info shrink-0">{{ k.quality.join('/') }}</span>
+                </div>
+                <div class="break-words text-xs text-[hsl(var(--foreground)/0.85)]">{{ k.keywords.join('、') }}</div>
+                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
                   <span v-if="k.last_error" class="text-rose-500">{{ k.last_error }}</span>
-                  <span v-else>{{ k.last_matches.length }} 条 · {{ formatTime(k.last_run_at) }}</span>
-                </td>
-                <td class="px-3 py-2 text-right">
-                  <Button variant="ghost" size="sm" @click="handleSyncKeyword(k.id)">立即搜索</Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteKeyword(k.id)">
+                  <span v-else>命中 {{ k.last_matches.length }} 条 · {{ formatTime(k.last_run_at) }}</span>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-0.5">
+                  <Button variant="outline" size="sm" class="h-8 px-3 text-xs" @click="handleSyncKeyword(k.id)">立即搜索</Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-8 px-2 text-[hsl(var(--destructive))]" @click="handleDeleteKeyword(k.id)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+              <table class="mp-table w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-2">名称</th>
+                    <th class="px-3 py-2">关键词 / 画质</th>
+                    <th class="px-3 py-2">上次命中 / 状态</th>
+                    <th class="px-3 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="k in keywordSubs" :key="k.id" class="border-t border-[hsl(var(--border))]">
+                    <td class="px-3 py-2 font-medium">{{ k.name }}</td>
+                    <td class="px-3 py-2">
+                      <span>{{ k.keywords.join('、') }}</span>
+                      <span v-if="k.quality.length" class="ml-1.5 text-[10px] text-[hsl(var(--muted-foreground))]">[{{ k.quality.join('/') }}]</span>
+                    </td>
+                    <td class="px-3 py-2">
+                      <span v-if="k.last_error" class="text-rose-500">{{ k.last_error }}</span>
+                      <span v-else>{{ k.last_matches.length }} 条 · {{ formatTime(k.last_run_at) }}</span>
+                    </td>
+                    <td class="px-3 py-2 text-right">
+                      <Button variant="ghost" size="sm" @click="handleSyncKeyword(k.id)">立即搜索</Button>
+                      <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteKeyword(k.id)">
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </template>
 
@@ -589,34 +635,54 @@ onMounted(loadTab)
             <Button size="sm" @click="handleCreateRss"><Plus class="mr-1 h-3.5 w-3.5" />新建 RSS 订阅</Button>
           </div>
         </div>
-        <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+        <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!rssSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 RSS 订阅</div>
-          <table v-else class="mp-table w-full text-xs">
-            <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-              <tr>
-                <th class="px-3 py-2">名称</th>
-                <th class="px-3 py-2">源地址</th>
-                <th class="px-3 py-2">上次抓取 / 状态</th>
-                <th class="px-3 py-2 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in rssSubs" :key="r.id" class="border-t border-[hsl(var(--border))]">
-                <td class="px-3 py-2 font-medium">{{ r.name }}</td>
-                <td class="max-w-xs truncate px-3 py-2 font-mono text-[11px]">{{ r.feed_url }}</td>
-                <td class="px-3 py-2">
+          <template v-else>
+            <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+              <div v-for="r in rssSubs" :key="`mr-${r.id}`" class="space-y-2 p-3.5 text-xs">
+                <div class="font-semibold text-[13.5px] text-[hsl(var(--foreground))]">{{ r.name }}</div>
+                <div class="truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]">{{ r.feed_url }}</div>
+                <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
                   <span v-if="r.last_error" class="text-rose-500">{{ r.last_error }}</span>
-                  <span v-else>{{ formatTime(r.last_fetched_at) }}</span>
-                </td>
-                <td class="px-3 py-2 text-right">
-                  <Button variant="ghost" size="sm" @click="handleSyncRss(r.id)">立即抓取</Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteRss(r.id)">
+                  <span v-else>上次抓取：{{ formatTime(r.last_fetched_at) }}</span>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-0.5">
+                  <Button variant="outline" size="sm" class="h-8 px-3 text-xs" @click="handleSyncRss(r.id)">立即抓取</Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-8 px-2 text-[hsl(var(--destructive))]" @click="handleDeleteRss(r.id)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+              <table class="mp-table w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-2">名称</th>
+                    <th class="px-3 py-2">源地址</th>
+                    <th class="px-3 py-2">上次抓取 / 状态</th>
+                    <th class="px-3 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="r in rssSubs" :key="r.id" class="border-t border-[hsl(var(--border))]">
+                    <td class="px-3 py-2 font-medium">{{ r.name }}</td>
+                    <td class="max-w-xs truncate px-3 py-2 font-mono text-[11px]">{{ r.feed_url }}</td>
+                    <td class="px-3 py-2">
+                      <span v-if="r.last_error" class="text-rose-500">{{ r.last_error }}</span>
+                      <span v-else>{{ formatTime(r.last_fetched_at) }}</span>
+                    </td>
+                    <td class="px-3 py-2 text-right">
+                      <Button variant="ghost" size="sm" @click="handleSyncRss(r.id)">立即抓取</Button>
+                      <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteRss(r.id)">
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </template>
 
@@ -662,37 +728,60 @@ onMounted(loadTab)
             <Button size="sm" @click="handleCreateTmdb"><Plus class="mr-1 h-3.5 w-3.5" />新建 TMDB 订阅</Button>
           </div>
         </div>
-        <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+        <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!tmdbSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 TMDB 订阅</div>
-          <table v-else class="mp-table w-full text-xs">
-            <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-              <tr>
-                <th class="px-3 py-2">名称</th>
-                <th class="px-3 py-2">模式 / 条件</th>
-                <th class="px-3 py-2">上次同步 / 状态</th>
-                <th class="px-3 py-2 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="t in tmdbSubs" :key="t.id" class="border-t border-[hsl(var(--border))]">
-                <td class="px-3 py-2 font-medium">{{ t.name }}</td>
-                <td class="px-3 py-2">
-                  <span class="pill pill--info mr-1">{{ t.kind }}</span>
+          <template v-else>
+            <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+              <div v-for="t in tmdbSubs" :key="`mt-${t.id}`" class="space-y-2 p-3.5 text-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-[13.5px] text-[hsl(var(--foreground))]">{{ t.name }}</div>
+                  <span class="pill pill--info shrink-0">{{ t.kind }}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
                   <span>{{ t.media_type }} · Top {{ t.top_n }} · ≥{{ t.min_vote }}</span>
-                </td>
-                <td class="px-3 py-2">
                   <span v-if="t.last_error" class="text-rose-500">{{ t.last_error }}</span>
                   <span v-else>{{ t.last_items.length }} 部 · {{ formatTime(t.last_synced_at) }}</span>
-                </td>
-                <td class="px-3 py-2 text-right">
-                  <Button variant="ghost" size="sm" @click="handleSyncTmdb(t.id)">立即同步</Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteTmdb(t.id)">
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-0.5">
+                  <Button variant="outline" size="sm" class="h-8 px-3 text-xs" @click="handleSyncTmdb(t.id)">立即同步</Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-8 px-2 text-[hsl(var(--destructive))]" @click="handleDeleteTmdb(t.id)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+              <table class="mp-table w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-2">名称</th>
+                    <th class="px-3 py-2">模式 / 条件</th>
+                    <th class="px-3 py-2">上次同步 / 状态</th>
+                    <th class="px-3 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="t in tmdbSubs" :key="t.id" class="border-t border-[hsl(var(--border))]">
+                    <td class="px-3 py-2 font-medium">{{ t.name }}</td>
+                    <td class="px-3 py-2">
+                      <span class="pill pill--info mr-1">{{ t.kind }}</span>
+                      <span>{{ t.media_type }} · Top {{ t.top_n }} · ≥{{ t.min_vote }}</span>
+                    </td>
+                    <td class="px-3 py-2">
+                      <span v-if="t.last_error" class="text-rose-500">{{ t.last_error }}</span>
+                      <span v-else>{{ t.last_items.length }} 部 · {{ formatTime(t.last_synced_at) }}</span>
+                    </td>
+                    <td class="px-3 py-2 text-right">
+                      <Button variant="ghost" size="sm" @click="handleSyncTmdb(t.id)">立即同步</Button>
+                      <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteTmdb(t.id)">
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </template>
 
@@ -708,36 +797,59 @@ onMounted(loadTab)
             <Button size="sm" @click="handlePullMP">立即拉取订阅</Button>
           </div>
         </div>
-        <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+        <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <div v-if="!mpSubs.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 MoviePilot 订阅记录</div>
-          <table v-else class="mp-table w-full text-xs">
-            <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
-              <tr>
-                <th class="px-3 py-2">标题</th>
-                <th class="px-3 py-2">类型 / 季</th>
-                <th class="px-3 py-2">TMDB</th>
-                <th class="px-3 py-2">状态</th>
-                <th class="px-3 py-2 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="m in mpSubs" :key="m.id" class="border-t border-[hsl(var(--border))]">
-                <td class="px-3 py-2 font-medium">{{ m.title }}</td>
-                <td class="px-3 py-2">{{ m.media_type }} {{ m.season != null ? `S${m.season}` : '' }}</td>
-                <td class="px-3 py-2">{{ m.tmdb_id ?? '—' }}</td>
-                <td class="px-3 py-2">
-                  <span class="pill pill--info">{{ m.state }}</span>
-                  <span v-if="m.linked_task_id" class="ml-1 text-[11px] text-[hsl(var(--muted-foreground))]">#{{ m.linked_task_id }}</span>
-                </td>
-                <td class="px-3 py-2 text-right">
-                  <Button v-if="canWrite && !m.linked_task_id" variant="ghost" size="sm" @click="handleCreateTaskFromMP(m.id)">转追剧任务</Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteMP(m.id)">
+          <template v-else>
+            <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+              <div v-for="m in mpSubs" :key="`mm-${m.id}`" class="space-y-2 p-3.5 text-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-[13.5px] text-[hsl(var(--foreground))]">{{ m.title }}</div>
+                  <span class="pill pill--info shrink-0">{{ m.state }}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <span>{{ m.media_type }} {{ m.season != null ? `S${m.season}` : '' }}</span>
+                  <span>TMDB: {{ m.tmdb_id ?? '—' }}</span>
+                  <span v-if="m.linked_task_id">任务 #{{ m.linked_task_id }}</span>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-0.5">
+                  <Button v-if="canWrite && !m.linked_task_id" variant="outline" size="sm" class="h-8 px-3 text-xs" @click="handleCreateTaskFromMP(m.id)">转追剧任务</Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-8 px-2 text-[hsl(var(--destructive))]" @click="handleDeleteMP(m.id)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+              <table class="mp-table w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-2">标题</th>
+                    <th class="px-3 py-2">类型 / 季</th>
+                    <th class="px-3 py-2">TMDB</th>
+                    <th class="px-3 py-2">状态</th>
+                    <th class="px-3 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="m in mpSubs" :key="m.id" class="border-t border-[hsl(var(--border))]">
+                    <td class="px-3 py-2 font-medium">{{ m.title }}</td>
+                    <td class="px-3 py-2">{{ m.media_type }} {{ m.season != null ? `S${m.season}` : '' }}</td>
+                    <td class="px-3 py-2">{{ m.tmdb_id ?? '—' }}</td>
+                    <td class="px-3 py-2">
+                      <span class="pill pill--info">{{ m.state }}</span>
+                      <span v-if="m.linked_task_id" class="ml-1 text-[11px] text-[hsl(var(--muted-foreground))]">#{{ m.linked_task_id }}</span>
+                    </td>
+                    <td class="px-3 py-2 text-right">
+                      <Button v-if="canWrite && !m.linked_task_id" variant="ghost" size="sm" @click="handleCreateTaskFromMP(m.id)">转追剧任务</Button>
+                      <Button v-if="canWrite" variant="ghost" size="sm" class="text-[hsl(var(--destructive))]" @click="handleDeleteMP(m.id)">
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
         </div>
       </template>
 

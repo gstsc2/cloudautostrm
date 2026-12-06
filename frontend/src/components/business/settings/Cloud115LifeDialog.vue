@@ -214,7 +214,7 @@ watch(
         @click.self="close"
       >
         <div
-          class="modal-surface flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
+          class="modal-surface flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
         >
           <!-- Header -->
           <div class="modal-header flex items-start justify-between gap-3 px-5 py-4 sm:px-6">

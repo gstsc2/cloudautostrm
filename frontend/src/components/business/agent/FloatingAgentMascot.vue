@@ -69,10 +69,11 @@ function loadSavedSize(): number {
 const activeSkinId = ref<string>(loadSavedSkinId())
 const mascotSize = ref<number>(loadSavedSize())
 const selectedCategory = ref<'all' | MascotCategory>('all')
+const isMobileViewport = ref<boolean>(typeof window !== 'undefined' ? window.innerWidth < 768 : false)
 
 const activeSkin = computed(() => resolveMascotSkin(activeSkinId.value))
-const mascotHeight = computed(() => mascotSize.value)
-const mascotWidth = computed(() => Math.max(44, Math.round(mascotSize.value * activeSkin.value.aspectRatio)))
+const mascotHeight = computed(() => (isMobileViewport.value ? Math.min(mascotSize.value, 60) : mascotSize.value))
+const mascotWidth = computed(() => Math.max(40, Math.round(mascotHeight.value * activeSkin.value.aspectRatio)))
 
 const categoryCounts = computed<Record<'all' | MascotCategory, number>>(() => {
   const counts: Record<'all' | MascotCategory, number> = {
@@ -208,8 +209,9 @@ let startY = 0
 let movedEnough = false
 
 function clampPos(x: number, y: number): { x: number; y: number } {
+  const bottomGuard = isMobileViewport.value ? 86 : EDGE_PADDING
   const maxX = Math.max(EDGE_PADDING, window.innerWidth - mascotWidth.value - EDGE_PADDING)
-  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - mascotHeight.value - EDGE_PADDING)
+  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - mascotHeight.value - bottomGuard)
   return {
     x: Math.min(maxX, Math.max(EDGE_PADDING, Math.round(x))),
     y: Math.min(maxY, Math.max(EDGE_PADDING + 56, Math.round(y))),
@@ -315,6 +317,7 @@ function onPointerUp(e: PointerEvent) {
 }
 
 function handleResize() {
+  isMobileViewport.value = window.innerWidth < 768
   if (!initialized.value) return
   const clamped = clampPos(pos.x, pos.y)
   pos.x = clamped.x
@@ -399,7 +402,7 @@ onBeforeUnmount(() => {
         @click.self="closeMascotCustomizer"
       >
         <div
-          class="modal-surface mascot-customizer-dialog relative flex max-h-[88vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
+          class="modal-surface mascot-customizer-dialog relative flex max-h-[88dvh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
           role="dialog"
           aria-modal="true"
           aria-label="AI 看板娘形象与大小设置"

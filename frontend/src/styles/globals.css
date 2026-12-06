@@ -235,6 +235,18 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  /* Native mobile touch ergonomics: remove tap flash box & 300ms click delay */
+  a,
+  button,
+  [role='button'],
+  label,
+  summary,
+  select {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
   }
 
   /* Prevent iOS Safari automatic page zoom when focusing any input < 16px on mobile */

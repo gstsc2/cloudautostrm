@@ -46,7 +46,7 @@ const refreshKey = ref(0)
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="媒体库与刮削补全"
       subtitle="统一管理本地 STRM 的 NFO 与海报刮削、每周库健康巡检周报，以及 Emby / Plex / 飞牛影视连接目标"
@@ -60,7 +60,7 @@ const refreshKey = ref(0)
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
           <SettingsSubRail

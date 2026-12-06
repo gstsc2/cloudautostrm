@@ -310,7 +310,7 @@ function execStatusClass(status: string): string {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="跨盘/本地同步"
       subtitle="本地目录与多网盘之间、以及跨网盘双向 / 定时文件同步编排"
@@ -341,7 +341,7 @@ function execStatusClass(status: string): string {
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
       <div class="space-y-6">
@@ -505,7 +505,50 @@ function execStatusClass(status: string): string {
         暂无执行记录
       </div>
 
-      <div v-else class="overflow-x-auto rounded-md border border-[hsl(var(--border))] overflow-hidden">
+      <div v-else class="rounded-xl border border-[hsl(var(--border))] overflow-hidden">
+        <!-- Mobile card list (< md) -->
+        <div class="divide-y divide-[hsl(var(--border))] md:hidden">
+          <div
+            v-for="exec in executions"
+            :key="`m-${exec.id}`"
+            class="space-y-2 p-3.5 transition-colors active:bg-[hsl(var(--muted)/0.35)]"
+            @click="selectedTask && handleViewLog(selectedTask, exec.id)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <span class="text-xs font-semibold" :class="execStatusClass(exec.status)">{{ execStatusLabel(exec.status) }}</span>
+                <span v-if="Number(exec.stats?.failed_files || 0) > 0" class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] text-red-600 dark:text-red-400">
+                  失败 {{ exec.stats?.failed_files }}
+                </span>
+              </div>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatTime(exec.started_at) }}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-xs text-[hsl(var(--muted-foreground))]">
+              <span class="inline-flex items-center gap-1 text-[hsl(var(--foreground))]">
+                <FileCheck class="h-3.5 w-3.5" />
+                {{ exec.stats?.done_files ?? 0 }} / {{ exec.stats?.total_files ?? '—' }} 文件
+              </span>
+              <span>耗时 {{ formatDuration(exec.started_at, exec.finished_at) }}</span>
+            </div>
+            <div class="flex items-center justify-end gap-2 pt-0.5">
+              <Button variant="outline" size="sm" class="h-8 px-3 text-xs" @click.stop="selectedTask && handleViewLog(selectedTask, exec.id)">
+                查看报告
+              </Button>
+              <Button
+                v-if="Number(exec.stats?.failed_files || 0) > 0 && selectedTask"
+                variant="outline"
+                size="sm"
+                class="h-8 border-red-500/35 px-3 text-xs text-red-600 hover:bg-red-500/10 dark:text-red-400"
+                @click.stop="handleRetryFailed(selectedTask, exec.id)"
+              >
+                重试失败
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop table (>= md) -->
+        <div class="hidden overflow-x-auto md:block">
         <table class="mp-table w-full text-sm">
           <thead class="bg-[hsl(var(--muted))]/50">
             <tr>
@@ -556,6 +599,7 @@ function execStatusClass(status: string): string {
             </tr>
           </tbody>
         </table>
+        </div>
       </div>
     </div>
       </div>

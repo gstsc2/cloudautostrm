@@ -596,7 +596,7 @@ async function openPluginLogs(plugin: PluginItem) {
       <Transition name="fade">
         <div v-if="sheetOpen" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
           <div class="absolute inset-0 modal-backdrop" @click="closeSheet" />
-          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
             <!-- Header -->
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
@@ -830,7 +830,7 @@ async function openPluginLogs(plugin: PluginItem) {
               <X class="h-5 w-5" />
             </button>
           </div>
-          <div class="max-h-[65vh] overflow-y-auto p-5 space-y-3 text-xs">
+          <div class="max-h-[65dvh] overflow-y-auto p-5 space-y-3 text-xs">
             <div v-if="logsData" class="flex flex-wrap items-center gap-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2">
               <span>连续异常：<strong>{{ logsData.consecutive_errors }} / {{ logsData.max_consecutive_errors }}</strong></span>
               <span :class="logsData.circuit_open ? 'text-destructive font-semibold' : 'text-emerald-600 dark:text-emerald-400'">

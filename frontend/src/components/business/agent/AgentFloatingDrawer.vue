@@ -189,7 +189,7 @@ onBeforeUnmount(() => {
             aria-modal="false"
             aria-label="AI 智能体悬浮窗"
             :style="shellStyle"
-            class="agent-spotlight-shell pointer-events-auto relative flex flex-col overflow-hidden w-full h-[84vh] rounded-[22px] sm:h-[min(76vh,640px)] sm:rounded-[24px]"
+            class="agent-spotlight-shell pointer-events-auto relative flex flex-col overflow-hidden w-full h-[84dvh] rounded-[22px] sm:h-[min(76dvh,640px)] sm:rounded-[24px]"
             :class="[
               isWide ? 'sm:max-w-[720px]' : 'sm:max-w-[440px]',
               isDragging ? 'select-none transition-none' : 'agent-spotlight-smooth',

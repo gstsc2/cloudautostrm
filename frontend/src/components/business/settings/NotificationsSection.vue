@@ -922,7 +922,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
           @click.self="closeChannelEditor"
         >
           <div
-            class="modal-surface flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
+            class="modal-surface flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
             :class="editingChannelDef.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
           >
           <!-- Header -->

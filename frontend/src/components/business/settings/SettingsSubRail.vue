@@ -49,8 +49,8 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
     class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6"
     :class="topDivider ? 'lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5' : ''"
   >
-    <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题，下滑吸顶固定） -->
-    <div class="sticky top-0 z-20 -mx-1 flex items-center gap-2 border-b border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.94)] px-1 backdrop-blur-md lg:hidden">
+    <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题，下滑吸顶贴紧顶栏零缝隙） -->
+    <div class="sticky top-0 z-20 -mx-2 flex min-h-[42px] items-center gap-2 border-b border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.98)] px-2 backdrop-blur-md lg:hidden">
       <nav
         class="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         :aria-label="ariaLabel"

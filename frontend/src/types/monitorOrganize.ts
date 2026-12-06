@@ -54,9 +54,9 @@ export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
   },
   {
     value: 'life_event',
-    label: '115 生活事件（仅 115 网盘）',
-    suitable: '仅 115 网盘（需开启「最近操作」）',
-    plainHint: '只查 115「最近操作」动态，目录没变动时 0 次翻文件夹，最省请求防风控。',
+    label: '115 生活事件（仅 115 普通目录）',
+    suitable: '仅 115 网盘普通上传/转存目录（需开启「最近操作」）',
+    plainHint: '只查 115「最近操作」动态，无变动时 0 次翻目录。注意：115 离线下载不会生成生活事件，监控 /云下载 或离线目录请选「自动」或「倒序轮询」。',
   },
   {
     value: 'local_watch',
@@ -78,9 +78,9 @@ export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
   },
   {
     value: 'recent_poll',
-    label: '倒序轮询 + 站内直推（适合夸克 / UC / 123 / 迅雷 / 光鸭）',
-    suitable: '夸克 / UC / 123 云盘 / 迅雷 / 光鸭',
-    plainHint: '这类网盘官方无事件推送：本系统转存/离线完会 8 秒直推唤醒整理，平时靠定时轮询兜底手动上传的文件。',
+    label: '倒序轮询 + 站内直推（夸克 / UC / 123 / 迅雷 / 光鸭 / 115 离线）',
+    suitable: '夸克 / UC / 123 / 迅雷 / 光鸭 / 115 离线目录',
+    plainHint: '本系统转存/离线完会自动直推即时扫描，平时按轮询周期轻扫目录兜底外部上传与 115 离线落盘文件。',
   },
   {
     value: 'full_poll',
@@ -89,6 +89,12 @@ export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
     plainHint: '每次定时老老实实把全部子目录全翻一遍；最稳不漏文件但请求最多，仅异常排查兜底使用。',
   },
 ]
+
+export function isCloud115OfflineDir(dirPath?: string | null): boolean {
+  const norm = '/' + String(dirPath || '').trim().replace(/^\/+|\/+$/g, '')
+  const low = norm.toLowerCase()
+  return ['/云下载', '/离线下载', '/lixian'].some((root) => low === root || low.startsWith(`${root}/`))
+}
 
 export function getMonitorModeMeta(mode?: string | null): MonitorModeOptionMeta {
   return MONITOR_MODE_META.find((m) => m.value === mode) || MONITOR_MODE_META[0]

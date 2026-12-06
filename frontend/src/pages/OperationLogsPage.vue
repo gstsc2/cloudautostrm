@@ -948,8 +948,47 @@ onBeforeUnmount(() => {
             >
               当前暂无正在运行的后台任务
             </div>
-            <div v-else class="overflow-x-auto">
-              <table class="mp-table w-full text-left text-xs">
+            <template v-else>
+              <!-- Mobile running cards (< md) -->
+              <div class="space-y-2.5 md:hidden">
+                <div
+                  v-for="item in filteredRunningItems"
+                  :key="`mr-${item.id}`"
+                  class="space-y-2 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] p-3"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="rounded-md bg-[hsl(var(--muted)/0.7)] px-2 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))]">
+                      {{ item.module_label || moduleLabel(item.module) }}
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                        :class="item.stale ? 'bg-amber-500/15 text-amber-500 border-amber-500/30' : statusBadgeClass('running')"
+                      >
+                        {{ item.stale ? '疑似卡滞' : '进行中' }}
+                      </span>
+                      <span class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatDurationMs(item.elapsed_ms) }}</span>
+                    </div>
+                  </div>
+                  <div class="break-words text-[13px] font-medium text-[hsl(var(--foreground))]">{{ item.name }}</div>
+                  <div class="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="truncate">{{ item.stage || item.action }}<span v-if="formatRunningProgressText(item)"> · {{ formatRunningProgressText(item) }}</span></span>
+                      <span v-if="getRunningProgressPercent(item) !== null" class="shrink-0 text-[11px] font-medium text-indigo-400">
+                        {{ getRunningProgressPercent(item) }}%
+                      </span>
+                    </div>
+                    <div v-if="getRunningProgressPercent(item) !== null" class="h-1.5 w-full overflow-hidden rounded-full bg-[hsl(var(--muted)/0.6)]">
+                      <div class="h-full rounded-full bg-indigo-500 transition-all duration-300" :style="{ width: `${getRunningProgressPercent(item)}%` }" />
+                    </div>
+                  </div>
+                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">来源：{{ item.source }}</div>
+                </div>
+              </div>
+
+              <!-- Desktop table (>= md) -->
+              <div class="hidden overflow-x-auto md:block">
+                <table class="mp-table w-full text-left text-xs">
                 <thead class="border-b border-[hsl(var(--border)/0.7)] text-[hsl(var(--muted-foreground))]">
                   <tr>
                     <th class="py-2 pr-3">模块</th>
@@ -1001,15 +1040,46 @@ onBeforeUnmount(() => {
                   </tr>
                 </tbody>
               </table>
-            </div>
+              </div>
+            </template>
           </template>
 
           <template v-else>
             <div v-if="!logsList.length && !logsLoading" class="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">
               暂无符合条件的运行日志记录
             </div>
-            <div v-else class="overflow-x-auto">
-              <table class="mp-table-lg w-full text-left text-xs">
+            <template v-else>
+              <!-- Mobile history cards (< md) -->
+              <div class="divide-y divide-[hsl(var(--border)/0.6)] overflow-hidden rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] md:hidden">
+                <div
+                  v-for="item in logsList"
+                  :key="`ml-${item.id}`"
+                  class="space-y-1.5 px-3.5 py-3 transition-colors active:bg-[hsl(var(--accent)/0.45)] cursor-pointer"
+                  :class="activeLogId === item.id && detailDrawerOpen ? 'bg-[hsl(var(--primary)/0.08)]' : ''"
+                  @click="openLogDetail(item)"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      <span class="shrink-0 font-medium text-xs text-[hsl(var(--foreground))]">{{ moduleLabel(item.module) }}</span>
+                      <span class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">· {{ item.action }}</span>
+                    </div>
+                    <span class="inline-flex shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(item.status)">
+                      {{ statusLabel(item.status) }}
+                    </span>
+                  </div>
+                  <div class="line-clamp-2 break-words text-xs text-[hsl(var(--foreground)/0.9)]">
+                    {{ item.summary || item.target_name || '-' }}
+                  </div>
+                  <div class="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    <span>{{ formatTime(item.created_at) }} · {{ item.duration_ms }} ms</span>
+                    <span class="font-medium text-[hsl(var(--primary))]">查看明细 ›</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Desktop table (>= md) -->
+              <div class="hidden overflow-x-auto md:block">
+                <table class="mp-table-lg w-full text-left text-xs">
                 <thead class="border-b border-[hsl(var(--border)/0.7)] text-[hsl(var(--muted-foreground))]">
                   <tr>
                     <th class="py-2 pr-3">时间</th>
@@ -1045,7 +1115,8 @@ onBeforeUnmount(() => {
                   </tr>
                 </tbody>
               </table>
-            </div>
+              </div>
+            </template>
 
             <div v-if="logsTotal > logFilters.pageSize" class="flex items-center justify-between pt-2 text-xs text-[hsl(var(--muted-foreground))]">
               <span>共 {{ logsTotal }} 条记录，第 {{ logFilters.page }} 页</span>
@@ -1079,7 +1150,7 @@ onBeforeUnmount(() => {
                 @click="closeLogDrawer"
               />
               <aside
-                class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
+                class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
               >
                 <!-- 弹窗顶栏 -->
                 <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
@@ -1183,7 +1254,7 @@ onBeforeUnmount(() => {
 
                     <div v-if="selectedLogDetail.detail" class="space-y-1.5">
                       <div class="text-xs font-semibold text-[hsl(var(--foreground))]">结构化明细（JSON）</div>
-                      <pre class="max-h-[45vh] overflow-auto overscroll-contain rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.4)] p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">{{
+                      <pre class="max-h-[45dvh] overflow-auto overscroll-contain rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.4)] p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">{{
                         JSON.stringify(selectedLogDetail.detail, null, 2)
                       }}</pre>
                     </div>

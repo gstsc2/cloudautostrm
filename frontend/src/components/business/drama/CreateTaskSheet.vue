@@ -77,7 +77,7 @@ const {
     <Transition name="fade">
       <div v-if="props.open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @mousedown.self="handleOverlayClick">
         <!-- Panel -->
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
           <!-- Header -->
           <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="flex min-w-0 items-center gap-2.5">

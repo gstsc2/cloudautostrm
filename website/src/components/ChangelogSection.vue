@@ -6,6 +6,15 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.50.1',
+    tag: '移动端丝滑度全面升级 · 四大管理页手机卡片流 · 扩展市场 13 套精选插件',
+    title: '移动端原生触控与单层流畅滚动（16 页消缝隙 + 38+ 弹窗 dvh + 四大管理页手机卡片流）+ 115 离线联动即时扫描修复 + 扩展市场新增 8 套官方精选插件配方至 13 套（OpenAPI 463 路由 · 吞错 0/0）',
+    highlights: [
+      '移动端与 PWA 体验全面升级：AppLayout 100dvh + 单层滚动消除 16 页吸顶缝隙；sw.js v2.50.1-r3 对静态产物启用 Cache-First 秒开；38+ 弹窗统一 dvh 防键盘遮挡；文件管理、自动订阅（5 分表）、跨盘同步与运维日志新增 < md 手机端大触控卡片流；修复 115 离线目录监控漏检（offline_complete 绕过 life_event）',
+      '扩展市场官方精选扩容至 13 套（全覆盖 6 大业务分类）：新增 Emby/Jellyfin 每日入库日报、ChineseSubFinder/Bazarr 字幕触发、Kodi 局部扫库、钉钉/飞书加签卡片、Gotify/Ntfy 推送、Home Assistant 播报、Notion 影视数据库直写与青龙面板批量任务触发，全部通过 5 层 AST 安全审计',
+    ],
+  },
+  {
     version: 'v2.50.0',
     tag: '14 项安全/正确性 Blocker 清零 · 统一云盘变更与入库编排中枢 · 防和谐脱壳重命名',
     title: '全局深度审计 14 Blocker + 22 Major 清零 + 统一云盘变更/入库编排/探测熔断三大中枢 + 12 项人性化体验升级 + 防和谐混淆命名与追剧脱壳重命名（OpenAPI 463 路由 · 吞错 0/0）',
@@ -735,7 +744,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.50.0）
+                更新记录（最新 v2.50.1）
               </h2>
             </div>
             <button

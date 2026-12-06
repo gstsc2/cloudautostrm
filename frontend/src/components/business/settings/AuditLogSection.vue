@@ -332,7 +332,7 @@ loadData()
           class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="closeDetail"
         >
-          <div class="modal-surface flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+          <div class="modal-surface flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
             <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/.45)] px-5 py-4">
               <div class="min-w-0">
                 <div class="flex items-center gap-2">

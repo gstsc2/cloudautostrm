@@ -718,7 +718,7 @@ onMounted(refreshAll)
       <Transition name="fade">
         <div v-if="drawer.visible" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
           <div class="absolute inset-0 modal-backdrop" @click="drawer.visible = false" />
-          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <div>
                 <div class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ drawer.row?.display_title || '缓存详情' }}</div>
@@ -797,7 +797,7 @@ onMounted(refreshAll)
                 <div v-else-if="drawer.status && !drawer.status.exists" class="text-sm text-[hsl(var(--muted-foreground))]">未找到缓存条目（可能尚未写入缓存）</div>
                 <div v-else-if="drawerPayloadText" class="overflow-hidden rounded-lg border border-[hsl(var(--border))]">
                   <div class="border-b border-[hsl(var(--border))] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]">大小：{{ drawerPayloadSize }} 字符</div>
-                  <pre class="max-h-[60vh] overflow-auto whitespace-pre-wrap p-3 text-xs leading-relaxed text-[hsl(var(--foreground))]">{{ drawerPayloadText }}</pre>
+                  <pre class="max-h-[60dvh] overflow-auto whitespace-pre-wrap p-3 text-xs leading-relaxed text-[hsl(var(--foreground))]">{{ drawerPayloadText }}</pre>
                 </div>
                 <div v-else class="text-sm text-[hsl(var(--muted-foreground))]">无缓存数据</div>
               </div>

@@ -256,7 +256,7 @@ function getUserInitial(name: string) {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="用户管理"
       subtitle="管理系统用户、角色授权、启停状态与安全删除"
@@ -270,7 +270,7 @@ function getUserInitial(name: string) {
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
       <div class="space-y-6">

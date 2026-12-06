@@ -427,7 +427,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="min-w-0 space-y-5 overflow-x-hidden">
+  <div class="min-w-0 space-y-5 overflow-x-clip">
     <div class="min-w-0">
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">通知与交互</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
@@ -681,7 +681,7 @@ onMounted(() => {
           class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="closeTemplateEditor"
         >
-          <div class="modal-surface flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+          <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <!-- Header -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-3.5 py-3 sm:px-5 sm:py-3.5">
             <div class="flex min-w-0 items-center gap-2.5">

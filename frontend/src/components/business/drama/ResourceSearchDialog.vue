@@ -486,12 +486,12 @@ watch(
 
 <template>
   <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6">
+    <div v-if="visible" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-6">
       <!-- Overlay -->
-      <div class="absolute inset-0 bg-black/60" @mousedown.self="close" />
+      <div class="modal-backdrop absolute inset-0" @mousedown.self="close" />
 
       <!-- Panel -->
-      <div class="modal-surface relative z-10 flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden">
+      <div class="modal-surface relative z-10 flex h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:h-[85dvh] sm:rounded-[28px]">
         <!-- Header -->
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="flex items-center gap-2">
@@ -815,7 +815,10 @@ watch(
         </div>
 
         <!-- Footer -->
-        <div class="modal-bar flex items-center justify-between border-t border-[hsl(var(--border))] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))] sm:px-5">
+        <div
+          class="modal-bar flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-4 pt-2.5 text-xs text-[hsl(var(--muted-foreground))] sm:px-5 sm:py-2.5"
+          style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px))"
+        >
           <span v-if="multiSelect">共 {{ stats.total }} 条结果，已选 {{ selectedItems.length }} 项</span>
           <span v-else>共 {{ stats.total }} 条结果，点击条目填入分享链接</span>
           <div class="flex items-center gap-2">

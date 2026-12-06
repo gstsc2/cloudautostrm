@@ -366,10 +366,10 @@ watch(
 
 <template>
   <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 flex items-center justify-center" :style="{ zIndex }">
-      <div class="absolute inset-0 bg-black/60" @click="close" />
-      <div class="modal-surface relative z-10 flex max-h-[80vh] w-[720px] flex-col overflow-hidden">
-        <div class="modal-bar flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3">
+    <div v-if="visible" class="fixed inset-0 flex items-end justify-center p-0 sm:items-center sm:p-4" :style="{ zIndex }">
+      <div class="modal-backdrop absolute inset-0" @click="close" />
+      <div class="modal-surface relative z-10 flex max-h-[90dvh] w-full max-w-[720px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[82dvh] sm:rounded-[28px]">
+        <div class="modal-bar flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="min-w-0">
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">分享链接预览（共 {{ total }} 个文件）</h3>
             <p v-if="title" class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]" :title="title">{{ title }}</p>
@@ -379,7 +379,7 @@ watch(
           </button>
         </div>
         <!-- Toolbar -->
-        <div class="modal-bar flex items-center gap-2 border-b border-[hsl(var(--border))] px-5 py-2">
+        <div class="modal-bar flex flex-wrap items-center gap-2 border-b border-[hsl(var(--border))] px-4 py-2 sm:px-5">
           <button class="icon-action" title="刷新" @click="refresh" :disabled="previewing">
             <RefreshCw class="h-4 w-4" :class="previewing ? 'animate-spin' : ''" />
           </button>
@@ -413,9 +413,9 @@ watch(
         >
           <span>💡 当前未绑定 TMDB 且未启用正则预设，预览将显示原文件名；在创建弹窗顶部搜索并绑定 TMDB 后，即可按全站与综艺策略实时预览规范重命名。</span>
         </div>
-        <!-- Table Header -->
+        <!-- Table Header (desktop grid; mobile shows compact select-all bar when selectable) -->
         <div
-          class="grid gap-2 items-center px-3 py-2 border-b-2 border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]"
+          class="hidden sm:grid gap-2 items-center px-3 py-2 border-b-2 border-[hsl(var(--border))] text-xs font-medium text-[hsl(var(--muted-foreground))]"
           :class="selectableFiles ? 'grid-cols-[28px_1fr_80px_1fr_120px]' : 'grid-cols-[1fr_80px_1fr_120px]'"
         >
           <button
@@ -432,8 +432,20 @@ watch(
           </button>
           <span>名称</span><span>大小</span><span>重命名预览</span><span>时间</span>
         </div>
+        <div
+          v-if="selectableFiles && selectableFileItems.length"
+          class="flex sm:hidden items-center justify-between px-4 py-2 border-b border-[hsl(var(--border))] text-xs text-[hsl(var(--muted-foreground))]"
+        >
+          <button type="button" class="inline-flex items-center gap-1.5 font-medium" @click="toggleSelectAllFiles">
+            <CheckSquare v-if="allFilesSelected" class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <MinusSquare v-else-if="someFilesSelected" class="h-4 w-4 text-[hsl(var(--primary))]" />
+            <Square v-else class="h-4 w-4" />
+            <span>{{ allFilesSelected ? '取消全选' : '全选当前目录文件' }}</span>
+          </button>
+          <span>共 {{ pageItems.length }} 项</span>
+        </div>
         <!-- Table Body -->
-        <div class="flex-1 overflow-y-auto">
+        <div class="flex-1 overflow-y-auto overscroll-y-contain">
           <div v-if="previewing && !items.length" class="flex items-center justify-center py-10">
             <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
           </div>
@@ -442,15 +454,16 @@ watch(
           <div
             v-for="(item, idx) in pageItems"
             :key="item.fid || idx"
-            class="grid gap-2 items-center px-3 py-2 border-b border-[hsl(var(--border))] hover:bg-[hsl(var(--accent)/.5)] text-sm transition-colors"
+            class="border-b border-[hsl(var(--border))] hover:bg-[hsl(var(--accent)/.5)] text-sm transition-colors"
             :class="[
-              selectableFiles ? 'grid-cols-[28px_1fr_80px_1fr_120px]' : 'grid-cols-[1fr_80px_1fr_120px]',
+              'flex flex-col gap-1 px-4 py-2.5 sm:grid sm:gap-2 sm:items-center sm:px-3 sm:py-2',
+              selectableFiles ? 'sm:grid-cols-[28px_1fr_80px_1fr_120px]' : 'sm:grid-cols-[1fr_80px_1fr_120px]',
               isItemSelected(item) ? 'bg-[hsl(var(--primary)/0.08)]' : '',
               selectableFiles && !item.is_dir ? 'cursor-pointer' : '',
             ]"
             @click="selectableFiles && !item.is_dir && toggleItemSelect(item)"
           >
-            <div v-if="selectableFiles" class="flex items-center justify-center">
+            <div v-if="selectableFiles" class="hidden sm:flex items-center justify-center">
               <button
                 v-if="!item.is_dir && item.fid"
                 type="button"
@@ -462,17 +475,27 @@ watch(
               </button>
             </div>
             <div class="flex items-center gap-2 min-w-0">
+              <button
+                v-if="selectableFiles && !item.is_dir && item.fid"
+                type="button"
+                class="flex sm:hidden shrink-0 items-center justify-center text-[hsl(var(--muted-foreground))]"
+                @click.stop="toggleItemSelect(item)"
+              >
+                <CheckSquare v-if="isItemSelected(item)" class="h-4 w-4 text-[hsl(var(--primary))]" />
+                <Square v-else class="h-4 w-4" />
+              </button>
               <component :is="item.is_dir ? Folder : FileText" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
-              <span class="truncate" :class="item.is_dir ? 'cursor-pointer text-[hsl(var(--primary))] hover:underline' : ''" @click.stop="item.is_dir ? enterDir(item) : (selectableFiles && toggleItemSelect(item))">{{ item.name }}</span>
+              <span class="truncate font-medium sm:font-normal" :class="item.is_dir ? 'cursor-pointer text-[hsl(var(--primary))] hover:underline' : ''" @click.stop="item.is_dir ? enterDir(item) : (selectableFiles && toggleItemSelect(item))">{{ item.name }}</span>
+              <span class="ml-auto shrink-0 text-[11px] text-[hsl(var(--muted-foreground))] sm:hidden">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</span>
             </div>
-            <div class="text-[hsl(var(--muted-foreground))] text-xs">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</div>
-            <div class="truncate text-xs">
-              <span v-if="item.file_name_re" class="text-green-600">{{ item.file_name_re }}</span>
+            <div class="hidden sm:block text-[hsl(var(--muted-foreground))] text-xs">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</div>
+            <div class="truncate text-xs pl-6 sm:pl-0">
+              <span v-if="item.file_name_re" class="text-green-600">→ {{ item.file_name_re }}</span>
               <span v-else-if="item.file_name_saved" class="text-[hsl(var(--muted-foreground))]">{{ item.file_name_saved }}</span>
               <span v-else-if="hasPattern" class="text-red-500">×</span>
-              <span v-else class="text-[hsl(var(--muted-foreground))]">-</span>
+              <span v-else class="hidden sm:inline text-[hsl(var(--muted-foreground))]">-</span>
             </div>
-            <div class="text-[hsl(var(--muted-foreground))] text-xs">{{ formatTime(item.updated_at) }}</div>
+            <div class="hidden sm:block text-[hsl(var(--muted-foreground))] text-xs">{{ formatTime(item.updated_at) }}</div>
           </div>
         </div>
         <!-- 勾选文件底部动作条：支持一次性仅转存选中文件或自动设置起追集号 -->
@@ -525,7 +548,8 @@ watch(
         <!-- 详情底部直达动作条：查看分享内容后直接替换主链接或添加到备用链接，不必退回列表再找 -->
         <div
           v-if="hasFooterActions"
-          class="modal-bar flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-5 py-3"
+          class="modal-bar flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-4 pt-3 sm:px-5 sm:py-3"
+          style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px))"
         >
           <div class="flex min-w-0 items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
             <Badge v-if="dirStack.length > 0" variant="outline" class="shrink-0 border-[hsl(var(--primary)/0.4)] text-[10px] text-[hsl(var(--primary))]">

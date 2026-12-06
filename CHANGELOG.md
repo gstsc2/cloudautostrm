@@ -5,6 +5,34 @@
 
 ---
 
+## [v2.50.1] - 2026-12-06（移动端丝滑度全面升级 + 扩展市场新增 8 套官方精选插件配方至 13 套，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head `20261206_monitor_source_mode`；OpenAPI 保持 **`463`** 条路径；静默吞错基线保持 **`0/0`**；5 道静态门禁全 `0` 通过）。
+>
+> 1. **移动端底层手感、PWA 秒开与悬浮控件自适应升级**：
+>    - `AppLayout.vue` 外层壳体由 `h-screen` 升级为 `h-screen h-[100dvh]`，`<main>` 接入 `overscroll-y-contain` 与路由切换自动回顶，PWA 新版本轻提示条精准避让底部全面屏安全区（`env(safe-area-inset-bottom)`）；
+>    - **全站单层流畅滚动与吸顶栏零缝隙修复**：修复 `TasksPage` / `SubscriptionsHubPage` / `MediaTargetsPage` / `MonitorOrganizePage` / `TelegramPage` / `StrmSyncPage` / `Dl302Page` 等 16 个功能页因双层滚动容器携带 `py-6` 导致的手机/平板端 `SettingsSubRail` 吸顶栏下偏 `24px` 悬空漏内容与桌面端 `PageHeader` 底线横切卡片问题，统一收敛至 `AppLayout <main>` 单层滚动；优化 `SettingsSubRail` 吸顶层与 `TasksPage` 离线子栏（`top-[42px] lg:top-0`）防重叠、`PageHeader` 增 `shrink-0`、`NotifyAndChannelsSection` 切 `overflow-x-clip` 保吸顶生效；
+>    - `globals.css` 补充全站 `overscroll-behavior: none` 及交互控件 `-webkit-tap-highlight-color: transparent` + `touch-action: manipulation`（消除点击灰蓝闪烁与 300ms 延迟）；
+>    - `public/sw.js` 升级缓存至 `cloudautostrm-shell-v2.50.1-r3` 并拆分缓存策略：带内容指纹的 Vite 静态产物（`/assets/*`）走 **Cache-First** 毫秒级秒开，HTML 导航走 **Network-First**（4s 超时离线兜底），严格绕过 `/api/`、`/dl/`、`/dl2/`、`/dav/`、`/ws/`，发版自动清理历史旧缓存；
+>    - **115 离线目录监控与联动即时扫描修复（因 115 离线不生成生活事件）**：`monitor_organize/scanner.py` 将 `trigger="offline_complete"` 纳入短路绕过（绕开 `life_event`/`mtime_prune` 确保离线完成首次联动必检出新文件）；`monitor_organize/strategies.py` 在 `monitor_mode="auto"` 下对 115 的 `source_type="offline"` 及 `/云下载`、`/离线下载`、`/lixian` 目录自动避开 `life_event` 改走轻量目录轮询（`recent_poll`），避免 115 App 手动离线等待 6 小时全量对账；同步更新前端策略预览、错选警告与 `test_v2480_monitor_and_polish.py` 回归断言；
+>    - `FloatingAgentMascot.vue` 在 `< md` 手机端自动缩至 `<=60px` 精致尺寸且底部边界默认避让 `MobileNav` 悬浮 Dock（不覆盖用户桌面端尺寸偏好）。
+> 2. **全站 38+ 弹窗小屏 `dvh` 视口升级 + 3 处窄屏横溢修复 + 四大管理页移动端卡片流**：
+>    - 全仓 38 处弹窗/抽屉统一由静态 `vh` 升级为动态 `dvh`（防止手机软键盘弹出顶出底部按钮）；修复 `SharePreviewDialog.vue`（原硬编码 `w-[720px]`）与 `CreateTaskPickers.vue`（原 `w-[560px]`/`w-[600px]`）在窄屏下的横向溢出，并为 `ResourceSearchDialog.vue`、`SharePreviewDialog.vue`、`CreateTaskPickers.vue` 补齐手机端贴底圆角、安全区底栏与列表堆叠视图；
+>    - 为 **文件管理（`FileManagerPage.vue`）**、**自动订阅（`SubscriptionsHubPage.vue` 全部 5 张订阅分表）**、**跨盘同步执行记录（`SyncPage.vue`）** 与 **运维日志（`OperationLogsPage.vue` 运行中与历史双表）** 新增 `< md` 手机端大触控卡片流，告别小屏横拉表格，桌面端表格 100% 保持不变。
+> 3. **扩展市场新增 8 套开箱即用官方精选插件配方（总计 13 套，全覆盖 6 大业务分类）**：
+>    - `services/plugin_hub.py::_CURATED_RECIPES` 新增 8 套离线即点即装、零外部依赖且全量通过严格 5 层 AST 白名单审计的官方精选配方：
+>      1. **Emby / Jellyfin 每日入库日报**（`emby_daily_digest` · `schedule` · 媒体库与挂载）；
+>      2. **ChineseSubFinder / Bazarr 字幕触发器**（`subtitle_trigger_bridge` · `organize` · 整理与清洗）；
+>      3. **Kodi JSON-RPC 局部扫库**（`kodi_library_refresh` · `organize` · 媒体库与挂载）；
+>      4. **钉钉 / 飞书群机器人卡片**（`dingtalk_feishu_bot` · `organize` · 通知与播报，原生 HMAC-SHA256 加签）；
+>      5. **Gotify / Ntfy 自托管推送**（`gotify_ntfy_push` · `cas` · 通知与播报）；
+>      6. **Home Assistant 语音 / 电视播报**（`homeassistant_announce` · `organize` · 通知与播报）；
+>      7. **Notion 影视数据库直写**（`notion_media_database` · `organize` · 账本与记录，官方 REST API 免网关）；
+>      8. **青龙面板任务触发 / 多站批量签到**（`qinglong_batch_runner` · `schedule` · 联动与工具）；
+>    - 新增永久回归测试 `tests/test_curated_plugins_v2501.py` 校验全部 13 套配方的严格 AST 白名单、6 分类完整覆盖、空配置未激活及模拟运行。
+
+---
+
 ## [v2.50.0] - 2026-12-06（v2.47–v2.49 全局深度审计 14 项安全/正确性 Blocker 清零 + 统一云盘变更与缓存调度中枢 + 22 项可靠性修复 + 12 项人性化体验升级）
 
 > **数据库迁移**：**零新迁移**（`ExternalMediaTarget.extra_config_json` 已存量支持 `strm_path_map`，保持单一 Alembic head `20261206_monitor_source_mode`；OpenAPI **`463`** 条路径〔新增 `GET /api/dl302/strm/mirror-sidecars/status`、`POST /api/resource-search/sources/tg_user/test`〕；静默吞错基线保持 **`0/0`**；5 道静态门禁全 `0` 通过；隔离库回归测试 **`211 passed`**、前端 `corepack pnpm build` **`0`** 错误）。

@@ -252,7 +252,7 @@ watch(
       class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
       @click.self="emit('update:open', false)"
     >
-      <div class="modal-surface flex h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+      <div class="modal-surface flex h-[86dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <!-- Header -->
         <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="min-w-0">

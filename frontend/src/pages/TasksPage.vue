@@ -599,7 +599,7 @@ async function handleCloneTask(task: TaskItem) {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <!-- Header -->
     <PageHeader
       title="追剧任务"
@@ -615,7 +615,7 @@ async function handleCloneTask(task: TaskItem) {
     </PageHeader>
 
     <!-- Content -->
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
       <PageFrame>
       <SettingsSubRail
@@ -626,7 +626,7 @@ async function handleCloneTask(task: TaskItem) {
         @update:model-value="pageTab = $event as 'drama' | 'offline'"
       >
       <template v-if="pageTab === 'offline'">
-        <div class="sticky top-0 z-20 -mx-2 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-b border-[hsl(var(--border)/0.45)] bg-[hsl(var(--card)/0.92)] px-2 py-2 backdrop-blur-md">
+        <div class="sticky top-[42px] z-10 -mx-2 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-b border-[hsl(var(--border)/0.45)] bg-[hsl(var(--card)/0.97)] px-2 py-2 backdrop-blur-md lg:top-0 lg:z-20">
           <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
             <button
               type="button"

@@ -450,7 +450,7 @@ const matchedShortcuts = computed(() => {
     />
 
     <!-- Preset A：MP v2 风格顶部横排 8 Tab + 右侧「搜设置项」直达搜索（悬浮白卡强化视觉层级） -->
-    <div class="sticky top-0 z-20 bg-[hsl(var(--background)/0.86)] backdrop-blur-md">
+    <div class="sticky top-0 z-20 shrink-0 bg-[hsl(var(--background)/0.86)] backdrop-blur-md">
       <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2 sm:px-6">
         <div class="flex flex-col gap-2.5 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
         <!-- 横排 8 Tab（移动端与窄屏自动横向流畅滚动） -->

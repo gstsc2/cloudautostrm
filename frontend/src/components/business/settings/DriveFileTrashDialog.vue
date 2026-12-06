@@ -365,7 +365,7 @@ watch(forcePermanent, () => {
   <Teleport to="body">
     <div v-if="open" class="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6">
       <div class="absolute inset-0 bg-black/60" @click="emit('close')" />
-      <div class="modal-surface relative z-10 flex h-[82vh] w-full max-w-3xl flex-col overflow-hidden">
+      <div class="modal-surface relative z-10 flex h-[82dvh] w-full max-w-3xl flex-col overflow-hidden">
         <!-- Header -->
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2 min-w-0">

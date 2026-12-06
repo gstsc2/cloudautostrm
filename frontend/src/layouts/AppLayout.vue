@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import { RouterView } from 'vue-router'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
 import MobileNav from '@/components/layout/MobileNav.vue'
 import Header from '@/components/layout/Header.vue'
 import CommandPalette from '@/components/layout/CommandPalette.vue'
@@ -8,7 +8,18 @@ import OnboardingTour from '@/components/onboarding/OnboardingTour.vue'
 import AgentFloatingDrawer from '@/components/business/agent/AgentFloatingDrawer.vue'
 import FloatingAgentMascot from '@/components/business/agent/FloatingAgentMascot.vue'
 
+const route = useRoute()
+const mainScrollRef = ref<HTMLElement | null>(null)
 const swUpdateAvailable = ref(false)
+
+watch(
+  () => route.path,
+  () => {
+    if (!route.hash && mainScrollRef.value) {
+      mainScrollRef.value.scrollTop = 0
+    }
+  },
+)
 
 function onSwUpdated() {
   swUpdateAvailable.value = true
@@ -28,11 +39,12 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="mp-app-bg flex h-screen flex-col overflow-hidden text-[hsl(var(--foreground))]">
+  <div class="mp-app-bg flex h-screen h-[100dvh] flex-col overflow-hidden text-[hsl(var(--foreground))]">
     <!-- F-052 PWA 新版本轻提示条 -->
     <div
       v-if="swUpdateAvailable"
-      class="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-400/40 bg-[#14141a]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur md:bottom-5"
+      class="fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-400/40 bg-[#14141a]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur md:bottom-5"
+      style="bottom: calc(82px + env(safe-area-inset-bottom, 0px))"
     >
       <button type="button" class="font-medium text-amber-300 hover:underline" @click="reloadApp">
         有新版本，点此刷新
@@ -51,7 +63,7 @@ onUnmounted(() => {
     <Header />
 
     <!-- Main full-width gallery canvas -->
-    <main class="flex-1 overflow-auto pb-[calc(86px+env(safe-area-inset-bottom,0px))] md:pb-4">
+    <main ref="mainScrollRef" class="flex-1 overflow-auto overscroll-y-contain pb-[calc(86px+env(safe-area-inset-bottom,0px))] md:pb-4">
       <RouterView />
     </main>
 

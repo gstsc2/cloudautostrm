@@ -469,8 +469,10 @@ def scan_source(
             outcome.errors.append(f"无法解析监控目录 fid：{source.dir_path}")
             return outcome
 
-        # v2.50.0 (M-14): 站内直推唤醒（trigger="internal_hook"）明确已知云盘有写变动，绕过无变更短路与 mtime_prune 确保必检出新集
-        is_internal_wakeup = str(trigger or "").strip().lower() == "internal_hook"
+        # v2.50.0 (M-14) / v2.50.1: 站内直推唤醒（internal_hook）与离线完成联动（offline_complete）
+        # 明确已知云盘有新文件落盘（且 115 离线不产生生活事件），必须绕过无变更短路与 mtime_prune 确保必检出
+        trig_low = str(trigger or "").strip().lower()
+        is_internal_wakeup = trig_low in {"internal_hook", "offline_complete"}
         bypass_shortcuts = bool(is_manual_full or is_internal_wakeup)
 
         # 1) 115 生活事件增量驱动
@@ -569,15 +571,19 @@ def scan_source(
                 next_leaf_dirs_out=next_leaf_dirs,
             )
             detail_msg = (
-                "站内写后直推即时扫描"
-                if is_internal_wakeup
+                "离线完成联动即时扫描"
+                if trig_low == "offline_complete"
                 else (
-                    f"叶子目录时间剪枝跳过 {pruned_cnt} 个未变目录"
-                    if pruned_cnt > 0
+                    "站内写后直推即时扫描"
+                    if is_internal_wakeup
                     else (
-                        "基线/定期全量安全对账"
-                        if resolved.strategy in {"life_event", "mtime_prune"}
-                        else resolved.label
+                        f"叶子目录时间剪枝跳过 {pruned_cnt} 个未变目录"
+                        if pruned_cnt > 0
+                        else (
+                            "基线/定期全量安全对账"
+                            if resolved.strategy in {"life_event", "mtime_prune"}
+                            else resolved.label
+                        )
                     )
                 )
             )

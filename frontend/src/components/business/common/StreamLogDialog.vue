@@ -198,7 +198,7 @@ const progressPercent = computed(() => {
         />
         <!-- Panel -->
         <div
-          class="modal-surface relative z-10 flex h-[85vh] w-[90vw] max-w-5xl flex-col overflow-hidden"
+          class="modal-surface relative z-10 flex h-[85dvh] w-[90vw] max-w-5xl flex-col overflow-hidden"
         >
           <!-- Header -->
           <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">

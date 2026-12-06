@@ -185,7 +185,7 @@ function close() {
       class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
       @click.self="close"
     >
-      <div class="modal-surface flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+      <div class="modal-surface flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
         <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <ShieldAlert class="h-4 w-4 text-rose-500" />
@@ -202,7 +202,7 @@ function close() {
           </button>
         </div>
 
-        <div class="max-h-[70vh] overflow-y-auto p-5 space-y-3.5">
+        <div class="max-h-[70dvh] overflow-y-auto p-5 space-y-3.5">
           <!-- 三档单选卡片 -->
           <div class="space-y-2">
             <button

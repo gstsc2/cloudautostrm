@@ -1491,7 +1491,7 @@ async function saveScheduler() {
         class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="diagDialog.open = false"
       >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
+        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
           <!-- 弹窗头 -->
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
             <div class="min-w-0">

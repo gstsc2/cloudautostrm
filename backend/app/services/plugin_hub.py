@@ -381,6 +381,736 @@ class DailyHttpCheckin:
         return result
 ''',
     },
+    {
+        "id": "curated:emby_daily_digest",
+        "kind": "schedule",
+        "plugin_key": "emby_daily_digest",
+        "filename": "emby_daily_digest.py",
+        "name": "Emby / Jellyfin 每日入库日报",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "媒体库与挂载",
+        "description": "按 Cron 定时汇总 Emby / Jellyfin 媒体库总数与最近 24 小时新入库影片，自动推送到自定义通知 Webhook。",
+        "tags": ["Emby", "Jellyfin", "日报", "独立定时"],
+        "source_name": "官方精选",
+        "code": '''"""Emby / Jellyfin 每日入库与媒体库概览日报插件（独立定时触发）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class EmbyDailyDigest:
+    plugin_name = "emby_daily_digest"
+    plugin_version = "1.0.0"
+    plugin_trigger = "schedule"
+    plugin_category = "媒体库与挂载"
+    default_cron = "0 21 * * *"
+
+    default_config = {
+        "cron": "0 21 * * *",  # 5 段 crontab 定时表达式（默认每晚 21:00）
+        "server_url": "",  # Emby / Jellyfin 地址（如 http://192.168.1.10:8096，留空不激活）
+        "api_key": "",  # Emby / Jellyfin API Key（自动脱敏存储）
+        "notify_webhook": "",  # 汇总推送目标 Webhook（如企微/钉钉/飞书/Bark/自定义网关）
+        "recent_limit": 12,  # 最多展示最近入库条数
+        "timeout": 15,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.cron = str(kwargs.get("cron") or self.default_cron).strip()
+        self.server_url = str(kwargs.get("server_url") or "").strip().rstrip("/")
+        self.api_key = str(kwargs.get("api_key") or "").strip()
+        self.notify_webhook = str(kwargs.get("notify_webhook") or "").strip()
+        self.recent_limit = max(1, min(50, int(kwargs.get("recent_limit") or 12)))
+        self.timeout = int(kwargs.get("timeout") or 15)
+        if self.server_url and self.api_key:
+            self.is_active = True
+
+    def run(self, context=None, **kwargs):
+        headers = {"X-Emby-Token": self.api_key}
+        counts = {}
+        recent_titles = []
+        since_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            r_cnt = requests.get(f"{self.server_url}/Items/Counts", headers=headers, timeout=self.timeout)
+            if r_cnt.ok:
+                counts = r_cnt.json() or {}
+            r_rec = requests.get(
+                f"{self.server_url}/Items",
+                headers=headers,
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Movie,Episode",
+                    "SortBy": "DateCreated",
+                    "SortOrder": "Descending",
+                    "MinDateCreated": since_iso,
+                    "Limit": self.recent_limit,
+                },
+                timeout=self.timeout,
+            )
+            if r_rec.ok:
+                for it in (r_rec.json() or {}).get("Items") or []:
+                    series = str(it.get("SeriesName") or "").strip()
+                    name = str(it.get("Name") or "").strip()
+                    label = f"{series} · {name}" if series else name
+                    if label:
+                        recent_titles.append(label)
+        except Exception as exc:
+            logger.warning("[%s] 拉取 Emby 日报失败: %s", self.plugin_name, exc)
+            return {"ok": False, "error": str(exc)}
+
+        movie_n = int(counts.get("MovieCount") or 0)
+        series_n = int(counts.get("SeriesCount") or 0)
+        ep_n = int(counts.get("EpisodeCount") or 0)
+        lines = [
+            f"媒体库总览：电影 {movie_n} 部 · 剧集 {series_n} 部（共 {ep_n} 集）",
+            f"近 24 小时新入库：{len(recent_titles)} 项",
+        ]
+        if recent_titles:
+            lines.extend(f"- {t}" for t in recent_titles[: self.recent_limit])
+        summary = "\\n".join(lines)
+        logger.info("[%s] %s", self.plugin_name, summary.replace("\\n", " | "))
+        if self.notify_webhook:
+            try:
+                requests.post(
+                    self.notify_webhook,
+                    json={
+                        "event": "emby_daily_digest",
+                        "title": "Emby 每日入库日报",
+                        "text": summary,
+                        "counts": {"movies": movie_n, "series": series_n, "episodes": ep_n},
+                        "recent": recent_titles,
+                    },
+                    timeout=10,
+                )
+            except Exception as notify_exc:
+                logger.warning("[%s] Emby 日报推送失败: %s", self.plugin_name, notify_exc)
+        return {"ok": True, "movies": movie_n, "series": series_n, "episodes": ep_n, "recent_count": len(recent_titles)}
+''',
+    },
+    {
+        "id": "curated:subtitle_trigger_bridge",
+        "kind": "organize",
+        "plugin_key": "subtitle_trigger_bridge",
+        "filename": "subtitle_trigger_bridge.py",
+        "name": "ChineseSubFinder / Bazarr 字幕触发器",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "整理与清洗",
+        "description": "监控整理或手动整理刚把影片入库，立即通知 ChineseSubFinder 或 Bazarr 触发中文字幕搜寻与下载。",
+        "tags": ["整理入库", "字幕", "ChineseSubFinder", "Bazarr"],
+        "source_name": "官方精选",
+        "code": '''"""ChineseSubFinder / Bazarr 外挂字幕即时触发插件（整理入库后置）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class SubtitleTriggerBridge:
+    plugin_name = "subtitle_trigger_bridge"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "整理与清洗"
+
+    default_config = {
+        "provider": "bazarr",  # 服务类型：bazarr 或 chinesesubfinder
+        "server_url": "",  # 服务地址（如 http://192.168.1.10:6767，留空不激活）
+        "api_key": "",  # Bazarr API Key 或 ChineseSubFinder Bearer Token（自动脱敏存储）
+        "path_from": "",  # 可选：路径映射原前缀（如 /strm）
+        "path_to": "",  # 可选：路径映射目标前缀（如 /media/strm）
+        "timeout": 12,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.provider = str(kwargs.get("provider") or "bazarr").strip().lower()
+        self.server_url = str(kwargs.get("server_url") or "").strip().rstrip("/")
+        self.api_key = str(kwargs.get("api_key") or "").strip()
+        self.path_from = str(kwargs.get("path_from") or "").strip().rstrip("/")
+        self.path_to = str(kwargs.get("path_to") or "").strip().rstrip("/")
+        self.timeout = int(kwargs.get("timeout") or 12)
+        if self.server_url and self.api_key:
+            self.is_active = True
+
+    def _map_path(self, raw_path: str) -> str:
+        p = str(raw_path or "").strip()
+        if self.path_from and p.startswith(self.path_from):
+            return self.path_to + p[len(self.path_from) :]
+        return p
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        items = [it for it in (task.get("items") or []) if isinstance(it, dict)]
+        if not items:
+            return task
+        try:
+            if self.provider == "chinesesubfinder":
+                headers = {"Authorization": f"Bearer {self.api_key}"}
+                for it in items[:20]:
+                    dest = self._map_path(str(it.get("dest_path") or ""))
+                    if not dest:
+                        continue
+                    video_type = 1 if str(it.get("media_type") or "").lower() == "tv" else 0
+                    requests.post(
+                        f"{self.server_url}/api/v1/add-job",
+                        json={"video_type": video_type, "physical_video_file_full_path": dest, "task_priority_level": 3},
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+            else:
+                headers = {"X-API-KEY": self.api_key}
+                has_tv = any(str(it.get("media_type") or "").lower() == "tv" for it in items)
+                has_movie = any(str(it.get("media_type") or "").lower() == "movie" for it in items)
+                if has_tv:
+                    requests.post(
+                        f"{self.server_url}/api/system/tasks",
+                        params={"taskid": "wanted_search_missing_subtitles_series"},
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+                if has_movie or not has_tv:
+                    requests.post(
+                        f"{self.server_url}/api/system/tasks",
+                        params={"taskid": "wanted_search_missing_subtitles_movies"},
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+            logger.info("[%s] 已触发 %s 字幕搜寻 items=%d", self.plugin_name, self.provider, len(items))
+        except Exception as exc:
+            logger.warning("[%s] 触发字幕服务失败: %s", self.plugin_name, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:kodi_library_refresh",
+        "kind": "organize",
+        "plugin_key": "kodi_library_refresh",
+        "filename": "kodi_library_refresh.py",
+        "name": "Kodi JSON-RPC 局部扫库",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "媒体库与挂载",
+        "description": "影片整理入库后，自动调用 Kodi / CoreELEC JSON-RPC 接口执行视频库扫描刷新。",
+        "tags": ["Kodi", "CoreELEC", "整理入库", "刷库"],
+        "source_name": "官方精选",
+        "code": '''"""Kodi / CoreELEC JSON-RPC 视频库刷新插件（整理入库后置）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class KodiLibraryRefresh:
+    plugin_name = "kodi_library_refresh"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "媒体库与挂载"
+
+    default_config = {
+        "server_url": "",  # Kodi Web 地址（如 http://192.168.1.20:8080，留空不激活）
+        "username": "kodi",  # Kodi Web 用户名（可选）
+        "password": "",  # Kodi Web 密码（自动脱敏存储，可选）
+        "scan_directory": "",  # 可选：指定仅扫描的 Kodi 路径（留空则触发常规视频库增量扫描）
+        "show_dialogs": False,  # 扫描时是否在电视屏幕上显示进度弹窗
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.server_url = str(kwargs.get("server_url") or "").strip().rstrip("/")
+        self.username = str(kwargs.get("username") or "").strip()
+        self.password = str(kwargs.get("password") or "").strip()
+        self.scan_directory = str(kwargs.get("scan_directory") or "").strip()
+        self.show_dialogs = bool(kwargs.get("show_dialogs", False))
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.server_url:
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        params = {"showdialogs": self.show_dialogs}
+        if self.scan_directory:
+            params["directory"] = self.scan_directory
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "VideoLibrary.Scan", "params": params}
+        auth = (self.username, self.password) if (self.username or self.password) else None
+        try:
+            resp = requests.post(f"{self.server_url}/jsonrpc", json=payload, auth=auth, timeout=self.timeout)
+            logger.info("[%s] Kodi 刷库已发送 HTTP %s", self.plugin_name, resp.status_code)
+        except Exception as exc:
+            logger.warning("[%s] Kodi 刷库请求失败: %s", self.plugin_name, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:dingtalk_feishu_bot",
+        "kind": "organize",
+        "plugin_key": "dingtalk_feishu_bot",
+        "filename": "dingtalk_feishu_bot.py",
+        "name": "钉钉 / 飞书群机器人卡片",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "通知与播报",
+        "description": "整理入库后向钉钉或飞书自定义群机器人推送格式化入库卡片，原生支持 HMAC-SHA256 加签校验。",
+        "tags": ["钉钉", "飞书", "群机器人", "整理入库"],
+        "source_name": "官方精选",
+        "code": '''"""钉钉 / 飞书自定义群机器人入库播报插件（支持加签）。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+import time
+from urllib.parse import quote_plus
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class DingtalkFeishuBot:
+    plugin_name = "dingtalk_feishu_bot"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "通知与播报"
+
+    default_config = {
+        "platform": "feishu",  # 平台类型：feishu（飞书）或 dingtalk（钉钉）
+        "webhook_url": "",  # 群机器人 Webhook 地址（留空不激活）
+        "secret": "",  # 可选加签密钥（自动脱敏存储）
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.platform = str(kwargs.get("platform") or "feishu").strip().lower()
+        self.webhook_url = str(kwargs.get("webhook_url") or "").strip()
+        self.secret = str(kwargs.get("secret") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.webhook_url:
+            self.is_active = True
+
+    def _build_lines(self, task: dict) -> list[str]:
+        items = [it for it in (task.get("items") or []) if isinstance(it, dict)]
+        lines = [f"本次入库成功：{int(task.get('applied_count') or len(items))} 项"]
+        for it in items[:10]:
+            title = str(it.get("title") or "未命名作品").strip()
+            s = it.get("season")
+            e = it.get("episode")
+            se = f" S{int(s):02d}E{int(e):02d}" if (s is not None and e is not None) else ""
+            lines.append(f"• {title}{se}")
+        if len(items) > 10:
+            lines.append(f"… 等共 {len(items)} 项")
+        return lines
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        lines = self._build_lines(task)
+        body_text = "\\n".join(lines)
+        try:
+            if self.platform == "dingtalk":
+                url = self.webhook_url
+                if self.secret:
+                    ts = str(int(time.time() * 1000))
+                    sign_raw = f"{ts}\\n{self.secret}".encode("utf-8")
+                    sig = quote_plus(
+                        base64.b64encode(hmac.new(self.secret.encode("utf-8"), sign_raw, digestmod=hashlib.sha256).digest())
+                    )
+                    sep = "&" if "?" in url else "?"
+                    url = f"{url}{sep}timestamp={ts}&sign={sig}"
+                payload = {
+                    "msgtype": "markdown",
+                    "markdown": {"title": "媒体整理入库完成", "text": f"### 媒体整理入库完成\\n{body_text}"},
+                }
+                requests.post(url, json=payload, timeout=self.timeout)
+            else:
+                payload = {
+                    "msg_type": "interactive",
+                    "card": {
+                        "header": {"title": {"tag": "plain_text", "content": "媒体整理入库完成"}, "template": "wathet"},
+                        "elements": [{"tag": "markdown", "content": body_text}],
+                    },
+                }
+                if self.secret:
+                    ts = str(int(time.time()))
+                    str_to_sign = f"{ts}\\n{self.secret}".encode("utf-8")
+                    payload["timestamp"] = ts
+                    payload["sign"] = base64.b64encode(
+                        hmac.new(str_to_sign, b"", digestmod=hashlib.sha256).digest()
+                    ).decode("utf-8")
+                requests.post(self.webhook_url, json=payload, timeout=self.timeout)
+        except Exception as exc:
+            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.platform, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:gotify_ntfy_push",
+        "kind": "cas",
+        "plugin_key": "gotify_ntfy_push",
+        "filename": "gotify_ntfy_push.py",
+        "name": "Gotify / Ntfy 自托管推送",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "通知与播报",
+        "description": "追剧转存完成后向自建 Gotify 或 Ntfy 推送服务发送移动端即时提醒。",
+        "tags": ["Gotify", "Ntfy", "Android", "推送"],
+        "source_name": "官方精选",
+        "code": '''"""Gotify / Ntfy 自托管推送通知插件（追剧转存钩子）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class GotifyNtfyPush:
+    plugin_name = "gotify_ntfy_push"
+    plugin_version = "1.0.0"
+    plugin_trigger = "cas"
+    plugin_category = "通知与播报"
+
+    default_config = {
+        "provider": "ntfy",  # 推送类型：ntfy 或 gotify
+        "server_url": "",  # 服务地址（如 https://ntfy.sh 或 http://192.168.1.10:8080，留空不激活）
+        "topic_or_app": "cloudautostrm",  # Ntfy 主题名（Gotify 可留空）
+        "access_token": "",  # Gotify App Token 或 Ntfy Bearer Token（自动脱敏存储）
+        "priority": 4,  # 推送优先级（1-5）
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {
+        "enable": True,  # 是否对该追剧任务启用推送
+    }
+
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.provider = str(kwargs.get("provider") or "ntfy").strip().lower()
+        self.server_url = str(kwargs.get("server_url") or "").strip().rstrip("/")
+        self.topic_or_app = str(kwargs.get("topic_or_app") or "cloudautostrm").strip().strip("/")
+        self.access_token = str(kwargs.get("access_token") or "").strip()
+        self.priority = max(1, min(5, int(kwargs.get("priority") or 4)))
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.server_url and (self.provider == "ntfy" or self.access_token):
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        task_cfg = (task.get("addition") or {}).get(self.plugin_name) or self.default_task_config
+        if not task_cfg.get("enable", True):
+            return task
+        title = f"追剧更新：{task.get('taskname') or '未命名任务'}"
+        body = f"保存目录：{task.get('savepath') or '-'}"
+        try:
+            if self.provider == "gotify":
+                requests.post(
+                    f"{self.server_url}/message",
+                    headers={"X-Gotify-Key": self.access_token},
+                    json={"title": title, "message": body, "priority": self.priority},
+                    timeout=self.timeout,
+                )
+            else:
+                headers = {"Title": title.encode("utf-8").decode("latin-1", "ignore") or "cloudautostrm", "Priority": str(self.priority)}
+                if self.access_token:
+                    headers["Authorization"] = f"Bearer {self.access_token}"
+                requests.post(
+                    f"{self.server_url}/{self.topic_or_app}",
+                    data=f"{title}\\n{body}".encode("utf-8"),
+                    headers=headers,
+                    timeout=self.timeout,
+                )
+        except Exception as exc:
+            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.provider, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:homeassistant_announce",
+        "kind": "organize",
+        "plugin_key": "homeassistant_announce",
+        "filename": "homeassistant_announce.py",
+        "name": "Home Assistant 语音 / 电视播报",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "通知与播报",
+        "description": "新剧整理入库后调用 Home Assistant 服务，驱动音箱语音播报或客厅电视屏幕弹窗通知。",
+        "tags": ["HomeAssistant", "智能家居", "语音播报", "整理入库"],
+        "source_name": "官方精选",
+        "code": '''"""Home Assistant 语音 / 电视弹窗播报插件（整理入库后置）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class HomeassistantAnnounce:
+    plugin_name = "homeassistant_announce"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "通知与播报"
+
+    default_config = {
+        "ha_url": "",  # Home Assistant 地址（如 http://192.168.1.10:8123，留空不激活）
+        "long_lived_token": "",  # 长期访问令牌（自动脱敏存储）
+        "service_path": "notify/persistent_notification",  # 调用服务路径（如 notify/living_room_tv 或 tts/cloud_say）
+        "entity_id": "",  # 可选目标实体 ID（语音播报如 media_player.xiaoai）
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.ha_url = str(kwargs.get("ha_url") or "").strip().rstrip("/")
+        self.long_lived_token = str(kwargs.get("long_lived_token") or "").strip()
+        self.service_path = str(kwargs.get("service_path") or "notify/persistent_notification").strip().strip("/")
+        self.entity_id = str(kwargs.get("entity_id") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.ha_url and self.long_lived_token and "/" in self.service_path:
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        items = [it for it in (task.get("items") or []) if isinstance(it, dict)]
+        count = int(task.get("applied_count") or len(items))
+        first_title = str((items[0] if items else {}).get("title") or "新影视资源").strip()
+        msg = f"《{first_title}》等 {count} 个影视文件已整理入库，可以观看了。" if count > 1 else f"《{first_title}》已整理入库，可以观看了。"
+        payload = {"message": msg, "title": "cloudautostrm 入库播报"}
+        if self.entity_id:
+            payload["entity_id"] = self.entity_id
+        headers = {"Authorization": f"Bearer {self.long_lived_token}", "Content-Type": "application/json"}
+        try:
+            resp = requests.post(
+                f"{self.ha_url}/api/services/{self.service_path}",
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+            )
+            logger.info("[%s] HA 播报完成 HTTP %s", self.plugin_name, resp.status_code)
+        except Exception as exc:
+            logger.warning("[%s] HA 服务调用失败: %s", self.plugin_name, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:notion_media_database",
+        "kind": "organize",
+        "plugin_key": "notion_media_database",
+        "filename": "notion_media_database.py",
+        "name": "Notion 影视数据库直写",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "账本与记录",
+        "description": "整理入库后直接调用 Notion 官方 REST API 往影视数据库新增记录（片名、季集、TMDB ID、路径），无需自建中转网关。",
+        "tags": ["Notion", "账本", "影视记录", "整理入库"],
+        "source_name": "官方精选",
+        "code": '''"""Notion 官方 API 影视入库数据库直写插件（整理入库后置）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class NotionMediaDatabase:
+    plugin_name = "notion_media_database"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "账本与记录"
+
+    default_config = {
+        "notion_token": "",  # Notion Integration Token（secret_xxx，自动脱敏存储，留空不激活）
+        "database_id": "",  # 目标 Notion Database ID
+        "title_property": "Name",  # 数据库标题列名称（默认 Name）
+        "detail_property": "",  # 可选文本列名称（用于写入季集/TMDB/目标路径）
+        "max_items_per_run": 10,  # 单次最多写入条数（防触发 Notion 频率限制）
+        "timeout": 12,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.notion_token = str(kwargs.get("notion_token") or "").strip()
+        self.database_id = str(kwargs.get("database_id") or "").strip()
+        self.title_property = str(kwargs.get("title_property") or "Name").strip() or "Name"
+        self.detail_property = str(kwargs.get("detail_property") or "").strip()
+        self.max_items_per_run = max(1, min(30, int(kwargs.get("max_items_per_run") or 10)))
+        self.timeout = int(kwargs.get("timeout") or 12)
+        if self.notion_token and self.database_id:
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        items = [it for it in (task.get("items") or []) if isinstance(it, dict)]
+        if not items:
+            return task
+        headers = {
+            "Authorization": f"Bearer {self.notion_token}",
+            "Notion-Version": "2022-06-28",
+            "Content-Type": "application/json",
+        }
+        written = 0
+        for it in items[: self.max_items_per_run]:
+            title = str(it.get("title") or "未命名作品").strip()
+            s = it.get("season")
+            e = it.get("episode")
+            se = f" S{int(s):02d}E{int(e):02d}" if (s is not None and e is not None) else ""
+            tmdb_id = it.get("tmdb_id")
+            dest = str(it.get("dest_path") or "").strip()
+            props = {self.title_property: {"title": [{"text": {"content": f"{title}{se}"[:180]}}]}}
+            if self.detail_property:
+                detail = f"TMDB:{tmdb_id or '-'} | {dest}"[:1800]
+                props[self.detail_property] = {"rich_text": [{"text": {"content": detail}}]}
+            try:
+                resp = requests.post(
+                    "https://api.notion.com/v1/pages",
+                    headers=headers,
+                    json={"parent": {"database_id": self.database_id}, "properties": props},
+                    timeout=self.timeout,
+                )
+                if resp.ok:
+                    written += 1
+            except Exception as exc:
+                logger.warning("[%s] Notion 写入失败 title=%s err=%s", self.plugin_name, title, exc)
+        logger.info("[%s] 已写入 Notion %d/%d 条", self.plugin_name, written, min(len(items), self.max_items_per_run))
+        return task
+''',
+    },
+    {
+        "id": "curated:qinglong_batch_runner",
+        "kind": "schedule",
+        "plugin_key": "qinglong_batch_runner",
+        "filename": "qinglong_batch_runner.py",
+        "name": "青龙面板任务触发 / 多站批量签到",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "联动与工具",
+        "description": "按 Cron 定时调用青龙面板 OpenAPI 批量触发指定定时脚本，并支持附带多站点 URL 顺序签到与结果汇总推送。",
+        "tags": ["青龙面板", "多站签到", "联动", "独立定时"],
+        "source_name": "官方精选",
+        "code": '''"""青龙面板 OpenAPI 任务触发与多站点批量签到插件（独立定时触发）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class QinglongBatchRunner:
+    plugin_name = "qinglong_batch_runner"
+    plugin_version = "1.0.0"
+    plugin_trigger = "schedule"
+    plugin_category = "联动与工具"
+    default_cron = "15 8 * * *"
+
+    default_config = {
+        "cron": "15 8 * * *",  # 5 段 crontab 定时表达式（默认每天 08:15）
+        "ql_url": "",  # 青龙面板地址（如 http://192.168.1.10:5700，可与下方批量 URL 二选一或同时启用）
+        "ql_client_id": "",  # 青龙应用 Client ID（可选）
+        "ql_client_secret": "",  # 青龙应用 Client Secret（自动脱敏存储）
+        "ql_cron_ids": "",  # 逗号分隔的青龙任务 ID（如 1,3,8）
+        "checkin_urls": "",  # 可选：多行或逗号分隔的 HTTP 签到 URL 列表
+        "notify_webhook": "",  # 可选：执行汇总汇报 Webhook
+        "timeout": 15,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.cron = str(kwargs.get("cron") or self.default_cron).strip()
+        self.ql_url = str(kwargs.get("ql_url") or "").strip().rstrip("/")
+        self.ql_client_id = str(kwargs.get("ql_client_id") or "").strip()
+        self.ql_client_secret = str(kwargs.get("ql_client_secret") or "").strip()
+        self.ql_cron_ids = [x.strip() for x in str(kwargs.get("ql_cron_ids") or "").split(",") if x.strip()]
+        raw_urls = str(kwargs.get("checkin_urls") or "").replace("\\n", ",")
+        self.checkin_urls = [u.strip() for u in raw_urls.split(",") if u.strip().startswith(("http://", "https://"))]
+        self.notify_webhook = str(kwargs.get("notify_webhook") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 15)
+        has_ql = bool(self.ql_url and self.ql_client_id and self.ql_client_secret and self.ql_cron_ids)
+        if has_ql or self.checkin_urls:
+            self.is_active = True
+
+    def run(self, context=None, **kwargs):
+        report = {"qinglong": None, "checkins": []}
+        if self.ql_url and self.ql_client_id and self.ql_client_secret and self.ql_cron_ids:
+            try:
+                tok_resp = requests.get(
+                    f"{self.ql_url}/open/auth/token",
+                    params={"client_id": self.ql_client_id, "client_secret": self.ql_client_secret},
+                    timeout=self.timeout,
+                )
+                token = str(((tok_resp.json() or {}).get("data") or {}).get("token") or "").strip()
+                if token:
+                    ids = [int(x) if x.isdigit() else x for x in self.ql_cron_ids]
+                    run_resp = requests.put(
+                        f"{self.ql_url}/open/crons/run",
+                        json=ids,
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=self.timeout,
+                    )
+                    report["qinglong"] = {"ok": run_resp.ok, "status_code": run_resp.status_code, "count": len(ids)}
+                else:
+                    report["qinglong"] = {"ok": False, "error": "获取青龙 token 失败"}
+            except Exception as exc:
+                logger.warning("[%s] 青龙面板触发失败: %s", self.plugin_name, exc)
+                report["qinglong"] = {"ok": False, "error": str(exc)}
+
+        for u in self.checkin_urls[:20]:
+            try:
+                r = requests.post(u, headers={"User-Agent": "cloudautostrm-batch/1.0"}, timeout=self.timeout)
+                report["checkins"].append({"url": u[:80], "ok": 200 <= r.status_code < 300, "status_code": r.status_code})
+            except Exception as exc:
+                report["checkins"].append({"url": u[:80], "ok": False, "error": str(exc)[:120]})
+
+        logger.info("[%s] 定时联动执行完毕 ql=%s checkins=%d", self.plugin_name, report["qinglong"], len(report["checkins"]))
+        if self.notify_webhook:
+            try:
+                requests.post(
+                    self.notify_webhook,
+                    json={"event": "qinglong_batch_runner", "plugin": self.plugin_name, "report": report},
+                    timeout=10,
+                )
+            except Exception as notify_exc:
+                logger.warning("[%s] 汇总推送失败: %s", self.plugin_name, notify_exc)
+        return report
+''',
+    },
 ]
 
 

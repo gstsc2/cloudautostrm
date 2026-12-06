@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cloudautostrm-shell-v2.36.0';
+const CACHE_NAME = 'cloudautostrm-shell-v2.50.1-r3';
 const PRECACHE_URLS = [
   '/',
   '/offline.html',
@@ -6,7 +6,12 @@ const PRECACHE_URLS = [
   '/icon-192x192.png',
   '/icon-512x512.png',
 ];
-const NETWORK_TIMEOUT_MS = 5000;
+const NETWORK_TIMEOUT_MS = 4000;
+const BYPASS_PREFIXES = ['/api/', '/dl/', '/dl2/', '/dav/', '/ws/'];
+
+function isImmutableAsset(pathname) {
+  return pathname.startsWith('/assets/') && /\.[a-zA-Z0-9_-]{6,}\.(js|css|woff2?|png|svg|webp|jpg|jpeg|ico)$/.test(pathname);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -52,9 +57,32 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // 严禁缓存任何后端接口响应
-  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return;
+  // 严禁缓存任何后端接口、直链播放或 WebDAV 响应
+  if (
+    url.pathname === '/api' ||
+    BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))
+  ) {
+    return;
+  }
 
+  // 带内容指纹的 Vite 构建产物（/assets/*）：Cache-First 毫秒级秒开
+  if (isImmutableAsset(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res && res.ok && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => undefined);
+          }
+          return res;
+        });
+      }),
+    );
+    return;
+  }
+
+  // 页面导航与入口文档：Network-First（发版即时生效，断网优雅兜底）
   event.respondWith(
     fetchWithTimeout(req, NETWORK_TIMEOUT_MS)
       .then((res) => {

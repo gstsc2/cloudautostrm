@@ -347,7 +347,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="整理记录"
       subtitle="全站统一整理总账（自动汇总云盘监控整理、本地整理与追剧转存明细），支持按作品聚合、一键手动重整、AI 诊断与三档防复活清理"
@@ -363,7 +363,7 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
-    <div class="mx-auto w-full max-w-[1360px] flex-1 overflow-y-auto px-4 py-4 pb-24 sm:px-6">
+    <div class="mx-auto w-full max-w-[1360px] px-4 py-5 sm:px-6">
       <PageFrame>
       <div class="space-y-4">
       <!-- 顶部筛选与工具栏 -->

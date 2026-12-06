@@ -36,7 +36,7 @@ onMounted(() => void loadCalendar())
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="调度日历与错峰视图"
       subtitle="查看未来 24 小时全部定时任务（追剧、监控整理、网盘探活、日报与系统维护）的触发密度、同分钟冲突告警与历史耗时"
@@ -59,7 +59,7 @@ onMounted(() => void loadCalendar())
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
           <div class="space-y-6">

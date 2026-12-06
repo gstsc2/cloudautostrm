@@ -19,14 +19,14 @@ function openCreateWithTMDB(payload: DramaTaskPreset) {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="影视发现"
       subtitle="浏览豆瓣热门榜单或搜索 TMDB 影视库，一键加入自动追更"
       :icon="Compass"
     />
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
           <MediaDiscover :initial-query="initialQuery" :tracked-keys="launcher.trackedKeys.value" @add-task="openCreateWithTMDB" />

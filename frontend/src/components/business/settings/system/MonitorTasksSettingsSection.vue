@@ -309,7 +309,7 @@ function setCurrentAsMonitorDir(dirPath?: string) {
         class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="browserOpen = false"
       >
-        <div class="modal-surface flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+        <div class="modal-surface flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-3.5">
             <div class="flex min-w-0 items-center gap-2">
               <FolderOpen class="h-4.5 w-4.5 shrink-0 text-[hsl(var(--primary))]" />

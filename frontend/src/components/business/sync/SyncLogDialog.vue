@@ -703,7 +703,7 @@ onBeforeUnmount(() => {
         <div class="absolute inset-0 modal-backdrop" @click="close" />
 
         <!-- Panel -->
-        <div class="modal-surface relative z-10 flex h-[85vh] w-[92vw] max-w-5xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+        <div class="modal-surface relative z-10 flex h-[85dvh] w-[92vw] max-w-5xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <!-- Header -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] px-5 py-3.5">
             <div class="flex flex-wrap items-center gap-2.5">

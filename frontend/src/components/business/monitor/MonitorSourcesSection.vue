@@ -26,6 +26,7 @@ import { useAuthStore } from '@/stores/auth'
 import {
   MONITOR_MODE_META,
   getMonitorModeMeta,
+  isCloud115OfflineDir,
   type MonitorMode,
   type MonitorSourceItem,
   type MonitorSourcePayload,
@@ -102,9 +103,15 @@ const autoStrategyPreview = computed(() => {
   }
   const dt = String(selectedAccountObj.value?.drive_type || '').trim().toLowerCase()
   if (dt === '115') {
+    if (sourceDialog.form.source_type === 'offline' || isCloud115OfflineDir(sourceDialog.form.dir_path)) {
+      return {
+        label: '倒序轮询 + 站内直推（115 离线目录避开生活事件）',
+        hint: '115 离线下载不会生成生活事件；离线目录自动改走轻量目录轮询 + 离线完成即时直推唤醒，避免漏检或等 6 小时对账。',
+      }
+    }
     return {
       label: '115 生活事件 + 站内直推',
-      hint: '通过 115 behavior/detail 秒级感知上传/转存/改名/移动，无变更时 0 次翻目录。',
+      hint: '通过 115 behavior/detail 秒级感知上传/转存/改名/移动，无变更时 0 次翻目录（注：115 离线下载不产生生活事件）。',
     }
   }
   if (['cloud189', 'cloud139', 'aliyun'].includes(dt)) {
@@ -146,6 +153,9 @@ const strategyMismatchWarning = computed(() => {
   if (!dt) return ''
   if (mode === 'life_event' && dt !== '115') {
     return `所选账号「${selectedAccountObj.value?.name}」为 ${dt}（非 115），不支持 115 生活事件，将自动回落。`
+  }
+  if (mode === 'life_event' && dt === '115' && (sourceDialog.form.source_type === 'offline' || isCloud115OfflineDir(sourceDialog.form.dir_path))) {
+    return '115 离线下载不会生成生活事件，用「115 生活事件」监控离线目录会导致 115 App 手动离线漏检（需等 6 小时兜底），建议改选「自动按网盘择优」或「倒序轮询 + 站内直推」。'
   }
   if (mode === 'fast_listall' && dt !== 'baidu') {
     return `所选账号「${selectedAccountObj.value?.name}」为 ${dt}（非百度网盘），不支持 listall 极速拉取。`

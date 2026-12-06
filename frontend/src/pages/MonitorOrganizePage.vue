@@ -109,7 +109,7 @@ function refreshActive() {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="min-h-full">
     <PageHeader
       title="监控整理"
       subtitle="一站式配置监控目录与自动整理任务，支持库内重整、计划校对、分类规则与冗余区清理"
@@ -123,7 +123,7 @@ function refreshActive() {
       </template>
     </PageHeader>
 
-    <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+    <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
         <PageFrame>
           <SettingsSubRail

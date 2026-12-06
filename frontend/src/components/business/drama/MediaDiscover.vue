@@ -986,7 +986,7 @@ function tmdbTracked(item: TMDBBrief): boolean {
         class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
         @click.self="detailItem = null"
       >
-        <div class="modal-surface relative max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] sm:rounded-[28px]">
+        <div class="modal-surface relative max-h-[88dvh] w-full max-w-2xl overflow-y-auto rounded-[24px] sm:rounded-[28px]">
           <!-- 头部虚化背景 + 详情 -->
           <div class="relative overflow-hidden border-b border-[hsl(var(--border))] p-5">
             <img

@@ -376,7 +376,7 @@ function closePicker() {
   <Teleport to="body">
     <Transition name="fade">
       <div v-if="pathPicker.visible" class="modal-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3" @click.self="closePicker">
-        <div class="modal-surface relative z-10 w-[640px] max-w-[92vw] max-h-[82vh] rounded-[24px] sm:rounded-[28px] overflow-hidden flex flex-col">
+        <div class="modal-surface relative z-10 w-[640px] max-w-[92vw] max-h-[82dvh] rounded-[24px] sm:rounded-[28px] overflow-hidden flex flex-col">
           <!-- Header -->
           <div class="modal-header flex items-center justify-between px-5 py-3.5">
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
@@ -477,7 +477,7 @@ function closePicker() {
       <div v-if="open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @click.self="handleOverlayClick">
         <!-- Panel -->
         <div
-          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[700px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
+          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[700px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
         >
           <!-- Header -->
           <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">

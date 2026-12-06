@@ -42,7 +42,7 @@ class ResolvedMonitorStrategy:
 _STRATEGY_META: dict[str, tuple[str, str]] = {
     "life_event": (
         "115 生活事件 + 站内直推",
-        "通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次扫盘（需 115 App 开启「最近操作」，异常自动回退全扫）。",
+        "通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次扫盘（需 115 App 开启「最近操作」；注：115 离线下载不会生成生活事件，监控 /云下载 或离线目录请使用「离线磁力目录」类型或选「倒序轮询 / 全树轮询」）。",
     ),
     "local_watch": (
         "本地实时监听 (inotify)",
@@ -65,6 +65,23 @@ _STRATEGY_META: dict[str, tuple[str, str]] = {
         "每次按 poll_seconds 递归扫描监控目录并做指纹比对（兼容性最强，适合排查问题时手动指定）。",
     ),
 }
+
+
+_CLOUD115_OFFLINE_DIR_ROOTS: tuple[str, ...] = ("/云下载", "/离线下载", "/lixian")
+
+
+def _is_115_offline_dir(dir_path: str | None) -> bool:
+    """识别 115 常见离线落盘目录（/云下载、/离线下载、/lixian 及其子目录）。
+
+    115 离线下载任务完成不会写入生活事件（behavior/detail），因此离线目录在 auto 模式下
+    必须避开 life_event 改走轻量目录轮询 + 离线完成即时直推唤醒。
+    """
+    norm = "/" + str(dir_path or "").strip().strip("/")
+    low = norm.lower()
+    for root in _CLOUD115_OFFLINE_DIR_ROOTS:
+        if low == root or low.startswith(root + "/"):
+            return True
+    return False
 
 
 def _normalize_drive_type(drive_type: str | None) -> str:
@@ -124,6 +141,12 @@ def resolve_monitor_strategy(
             return ResolvedMonitorStrategy("recent_poll", label, hint)
 
     if dtype == "115":
+        if stype == "offline" or _is_115_offline_dir(norm_dir):
+            return ResolvedMonitorStrategy(
+                "recent_poll",
+                "倒序轮询 + 站内直推（115 离线目录避开生活事件）",
+                "115 离线下载不会生成生活事件；离线目录自动改走轻量目录轮询 + 系统内离线完成即时直推唤醒，避免漏检或等待 6 小时全量对账。",
+            )
         label, hint = _STRATEGY_META["life_event"]
         return ResolvedMonitorStrategy("life_event", label, hint)
     if dtype in MTIME_PRUNE_MONITOR_DRIVES:

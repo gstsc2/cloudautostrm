@@ -434,7 +434,7 @@ onMounted(() => void loadAll())
 </script>
 
 <template>
-  <div :class="props.embedded ? 'space-y-4' : 'flex h-full flex-col'">
+  <div :class="props.embedded ? 'space-y-4' : 'min-h-full'">
     <PageHeader
       v-if="!props.embedded"
       title="Telegram 机器人与群组监控"
@@ -491,7 +491,7 @@ onMounted(() => void loadAll())
       </Button>
     </div>
 
-    <div :class="props.embedded ? 'space-y-4' : 'flex-1 overflow-y-auto px-4 py-6 sm:px-6'">
+    <div :class="props.embedded ? 'space-y-4' : 'px-4 py-6 sm:px-6'">
       <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl'">
         <component :is="!props.embedded ? PageFrame : 'div'" :class="props.embedded ? 'space-y-4' : 'space-y-5'">
           <component

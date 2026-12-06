@@ -224,14 +224,14 @@ onMounted(() => {
         class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="detailModal = null"
       >
-        <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-3 sm:rounded-[28px]">
+        <div class="modal-surface max-h-[88dvh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-3 sm:rounded-[28px]">
           <div class="flex items-center justify-between">
             <h3 class="text-base font-semibold">模板配置：{{ detailModal.name }}</h3>
             <button type="button" class="rounded-lg p-1 hover:bg-[hsl(var(--muted))]" @click="detailModal = null">
               <X class="h-4 w-4" />
             </button>
           </div>
-          <pre class="max-h-[60vh] overflow-auto rounded-xl bg-[hsl(var(--muted))]/50 p-3 font-mono text-xs">{{ JSON.stringify(detailModal.payload, null, 2) }}</pre>
+          <pre class="max-h-[60dvh] overflow-auto rounded-xl bg-[hsl(var(--muted))]/50 p-3 font-mono text-xs">{{ JSON.stringify(detailModal.payload, null, 2) }}</pre>
         </div>
       </div>
     </Teleport>
@@ -243,7 +243,7 @@ onMounted(() => {
         class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="instantiateModal.open = false"
       >
-        <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-4 sm:rounded-[28px]">
+        <div class="modal-surface max-h-[88dvh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-4 sm:rounded-[28px]">
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] pb-3">
             <div>
               <h3 class="text-base font-semibold">一键新建 N 份：{{ instantiateModal.tpl.name }}</h3>
