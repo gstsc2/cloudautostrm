@@ -41,7 +41,7 @@
 >    - `drama_executor.py`（`_sync_share_dir`）复用绑定 `tmdb_series_title` 对子目录内视频就地执行 TMDB/guessit 重命名，并落地单壳子目录自动脱壳直存至 `savepath`（严格保留 `Season 01` 标准季目录与多子目录结构不被误脱壳），同步更新 `task_share_preview.py` 预览提示为「将自动递归转存（脱壳）」。
 > 9. **线上实测热修（Live Hotfixes）**：
 >    - 修复确认弹窗落出视口底部无法点击的问题（`globals.css` 将 `position: relative` 限定于 `.modal-surface:not(.fixed):not(.absolute):not(.sticky)`，`AlertDialogContent.vue` 补齐 `max-h-[90dvh] overflow-y-auto`）；
->    - 修复移动云盘 139 追剧同步转存误将 `richlifeApp` 外链 `outer_task_id` 传入 `/hcy/task/get` 报错 `系统服务调用错误(00010014)` 的问题（`cloud139_adapter.py` 将 `outer_task_id` 与空 `task_id` 分离，`drama_executor.py` 识别 `_sync=True` 跳过 `_query_task`，同时保持 `query_task()` Fail-Closed 不吞真实错误）。
+>    - 修复移动云盘 139 追剧同步转存误将 `richlifeApp` 外链 `outer_task_id` 传入 `/hcy/task/get` 报错 `系统服务调用错误(00010014)` 的问题（`cloud139_adapter.py` 将 `outer_task_id` 与空 `task_id` 分离，`drama_executor.py` 识别 `_sync=True` 跳过 `_query_task`，同时保持 `query_task()` Fail-Closed 不吞真实错误），并顺手为 `quark_adapter.py` / `uc_adapter.py` 的 `query_task()` 补齐 `quark_sync_*` / `uc_sync_*` 合成任务号前置短路双保险。
 
 ---
 

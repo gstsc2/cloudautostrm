@@ -1098,6 +1098,13 @@ class UCAdapter(BaseCloudDriveAdapter):
 
     def query_task(self, task_id: str) -> Dict:
         """查询任务状态"""
+        if str(task_id or "").strip().startswith("uc_sync_"):
+            return {
+                "status": 200,
+                "code": 0,
+                "data": {"status": 2, "task_title": "转存文件", "save_as": {"save_as_top_fids": []}},
+                "message": "success",
+            }
         retry_index = 0
         max_retries = 60
         result = {"status": 500, "code": 1, "message": "任务查询超时"}

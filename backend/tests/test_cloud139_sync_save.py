@@ -7,6 +7,8 @@ import json
 import pytest
 
 from app.extensions.adapters.cloud139_adapter import Cloud139Adapter
+from app.extensions.adapters.quark_adapter import QuarkAdapter
+from app.extensions.adapters.uc_adapter import UCAdapter
 from app.extensions.runtime.drama_executor import DramaPlanItem, DramaTaskExecutor
 from app.extensions.runtime.execution_log import ExecutionLog
 
@@ -160,3 +162,29 @@ def test_cloud139_query_task_remains_fail_closed_on_errors(monkeypatch):
     res_missing = ad.query_task("real-hcy-task-2")
     assert res_missing["code"] == 1
     assert res_missing["data"]["status"] == 3
+
+
+def test_quark_query_task_short_circuits_synthetic_sync_id(monkeypatch):
+    ad = QuarkAdapter(cookie="test=1", no_login=True)
+    monkeypatch.setattr(
+        ad,
+        "_send_request",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("synthetic quark_sync_ must not hit network")),
+    )
+    res = ad.query_task("quark_sync_1733480000000")
+    assert res["code"] == 0
+    assert res["status"] == 200
+    assert res["data"]["status"] == 2
+
+
+def test_uc_query_task_short_circuits_synthetic_sync_id(monkeypatch):
+    ad = UCAdapter(cookie="test=1", no_login=True)
+    monkeypatch.setattr(
+        ad,
+        "_send_request",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("synthetic uc_sync_ must not hit network")),
+    )
+    res = ad.query_task("uc_sync_1733480000000")
+    assert res["code"] == 0
+    assert res["status"] == 200
+    assert res["data"]["status"] == 2
