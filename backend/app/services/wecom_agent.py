@@ -759,12 +759,12 @@ def handle_wecom_callback_post(
     if sync_for_test:
         _process_wecom_text_background(cfg, from_user, content, msg_id)
     else:
-        threading.Thread(
-            target=_process_wecom_text_background,
-            args=(cfg, from_user, content, msg_id),
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.submit_ephemeral(
+            lambda c=cfg, u=from_user, txt=content, mid=msg_id: _process_wecom_text_background(c, u, txt, mid),
             name=f"wecom-agent-{msg_id or 'msg'}",
-            daemon=True,
-        ).start()
+        )
     return {"ok": True, "action": "queued", "from_user": from_user, "msg_id": msg_id}
 
 

@@ -86,6 +86,9 @@ class DriveAccountOut(BaseModel):
     lsdir_cache_file_total: int = 0
     lsdir_cache_updated_at: datetime | None = None
     lsdir_cache_refresh: DriveAccountLsdirCacheStatusOut | None = None
+    life_cursor_ts: int | None = None
+    life_active_channel: str | None = None
+    life_in_web_fallback: bool = False
     created_at: datetime
     updated_at: datetime
 

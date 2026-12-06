@@ -4,9 +4,11 @@ import {
   Download,
   FileArchive,
   Info,
+  Layers,
   Loader2,
   Lock,
   RefreshCw,
+  ShieldAlert,
   Stethoscope,
   Trash2,
 } from 'lucide-vue-next'
@@ -54,6 +56,43 @@ const bundleCapLabel = computed(() =>
   status.value ? formatBytes(status.value.bundle_logs_cap_bytes) : '128 MB',
 )
 const activeWrites = computed(() => status.value?.active_writes ?? [])
+const bgJobs = computed(() => status.value?.background_jobs ?? null)
+const postIngest = computed(() => status.value?.post_ingest ?? null)
+const outboundProbes = computed(() => status.value?.outbound_probes ?? null)
+
+const bgNamespaceEntries = computed(() => {
+  const nsMap = bgJobs.value?.namespaces ?? {}
+  return Object.entries(nsMap)
+    .map(([key, item]) => ({ key, ...item }))
+    .sort((a, b) => {
+      const aActive = (a.running || 0) + (a.queued || 0)
+      const bActive = (b.running || 0) + (b.queued || 0)
+      if (bActive !== aActive) return bActive - aActive
+      return (b.retained || 0) - (a.retained || 0)
+    })
+})
+
+const outboundDomainEntries = computed(() => {
+  const domMap = outboundProbes.value?.domains ?? {}
+  return Object.entries(domMap).map(([domain, item]) => ({ domain, ...item }))
+})
+
+const outboundSourceEntries = computed(() => {
+  const srcMap = outboundProbes.value?.sources ?? {}
+  return Object.values(srcMap).sort((a, b) => {
+    const aOpen = a.state === 'open' || (a.cooldown_remaining_s || 0) > 0 ? 1 : 0
+    const bOpen = b.state === 'open' || (b.cooldown_remaining_s || 0) > 0 ? 1 : 0
+    if (bOpen !== aOpen) return bOpen - aOpen
+    return (b.total_failures || 0) - (a.total_failures || 0)
+  })
+})
+
+const openCircuitCount = computed(
+  () =>
+    outboundSourceEntries.value.filter(
+      (s) => s.state === 'open' || Number(s.cooldown_remaining_s || 0) > 0,
+    ).length,
+)
 
 async function loadStatus() {
   loading.value = true
@@ -243,6 +282,235 @@ onMounted(() => {
         class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))]"
       >
         当前无活跃写入锁（追剧转存 / 监控整理 / 手动整理 / 库内重整均空闲）
+      </div>
+    </SettingCard>
+
+    <!-- 卡片 2.5：P1 后台异步作业与后处理队列 -->
+    <SettingCard
+      title="后台异步作业与后处理队列"
+      description="统一监控 BackgroundJobManager 全局作业池、分域命名空间并发配额、轻任务短池与 PostIngest 6 阶段防抖聚合管线。"
+      :icon="Layers"
+    >
+      <template #actions>
+        <div class="flex items-center gap-1.5">
+          <Badge :variant="(bgJobs?.active_total ?? 0) > 0 ? 'default' : 'outline'" class="text-[10px]">
+            {{
+              (bgJobs?.active_total ?? 0) > 0
+                ? `运行 ${bgJobs?.running_total ?? 0} · 排队 ${bgJobs?.queued_total ?? 0}`
+                : '队列空闲'
+            }}
+          </Badge>
+          <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
+            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+            刷新
+          </Button>
+        </div>
+      </template>
+
+      <div class="space-y-3 text-xs">
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">全局运行 / 上限</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ bgJobs?.running_total ?? 0 }} / {{ bgJobs?.max_workers ?? 8 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">全局排队</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ bgJobs?.queued_total ?? 0 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">轻任务短池</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ bgJobs?.ephemeral?.running ?? 0 }} / {{ bgJobs?.ephemeral?.max_workers ?? 4 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">短池累计派发</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ bgJobs?.ephemeral?.submitted_total ?? 0 }}
+            </div>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">命名空间队列配额</div>
+          <div v-if="bgNamespaceEntries.length > 0" class="flex flex-wrap gap-1.5">
+            <span
+              v-for="ns in bgNamespaceEntries"
+              :key="ns.key"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
+              :class="
+                ns.running > 0 || ns.queued > 0
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] text-[hsl(var(--muted-foreground))]'
+              "
+            >
+              <span class="font-medium text-[hsl(var(--foreground))]">{{ ns.label || ns.key }}</span>
+              <span class="font-mono">
+                运行 {{ ns.running }} · 排队 {{ ns.queued }} · 上限 {{ ns.max_concurrency }}
+              </span>
+            </span>
+          </div>
+          <div
+            v-else
+            class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3 py-2 text-[hsl(var(--muted-foreground))]"
+          >
+            暂无已注册后台命名空间作业
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.22)] px-3.5 py-2.5 space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium text-[hsl(var(--foreground))]">PostIngest 入库后处理管线（6 阶段 DAG）</span>
+            <Badge
+              :variant="postIngest?.running_stage ? 'default' : 'outline'"
+              class="text-[10px] font-mono"
+            >
+              {{ postIngest?.running_stage ? `执行中: ${postIngest.running_stage}` : '空闲' }}
+            </Badge>
+          </div>
+          <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+            <span>待合并批次：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.pending_count ?? 0 }}</strong></span>
+            <span>防抖合并事件：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.merged_events ?? 0 }}</strong></span>
+            <span>累计执行：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.total_runs ?? 0 }}</strong></span>
+            <span>
+              失败阶段：
+              <strong
+                class="font-mono"
+                :class="(postIngest?.failed_stages ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[hsl(var(--foreground))]'"
+              >
+                {{ postIngest?.failed_stages ?? 0 }}
+              </strong>
+            </span>
+          </div>
+        </div>
+      </div>
+    </SettingCard>
+
+    <!-- 卡片 2.6：P2 外部探测与熔断冷却 -->
+    <SettingCard
+      title="外部探测与熔断冷却"
+      description="统一展示 OutboundProbeCoordinator 跨模块 Single-Flight 合并命中、分域并发限流与各外部源熔断冷却状态。"
+      :icon="ShieldAlert"
+    >
+      <template #actions>
+        <div class="flex items-center gap-1.5">
+          <Badge
+            :variant="openCircuitCount > 0 ? 'destructive' : 'outline'"
+            class="text-[10px]"
+          >
+            {{ openCircuitCount > 0 ? `${openCircuitCount} 源熔断冷却中` : '全部通道正常' }}
+          </Badge>
+          <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
+            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+            刷新
+          </Button>
+        </div>
+      </template>
+
+      <div class="space-y-3 text-xs">
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">Single-Flight 命中</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ outboundProbes?.single_flight_hits ?? 0 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">熔断快速跳过</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ outboundProbes?.fast_skips_total ?? 0 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">在途探测</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ outboundProbes?.inflight_count ?? 0 }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">探测池上限</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ outboundProbes?.max_workers ?? 8 }}
+            </div>
+          </div>
+        </div>
+
+        <div v-if="outboundDomainEntries.length > 0" class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">分域并发：</span>
+          <span
+            v-for="dom in outboundDomainEntries"
+            :key="dom.domain"
+            class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] px-2.5 py-0.5 font-mono text-[11px] text-[hsl(var(--foreground))]"
+          >
+            <span>{{ dom.domain }}</span>
+            <span class="text-[hsl(var(--muted-foreground))]">{{ dom.active }}/{{ dom.limit }}</span>
+          </span>
+        </div>
+
+        <div v-if="outboundSourceEntries.length > 0" class="space-y-1.5">
+          <div
+            v-for="src in outboundSourceEntries"
+            :key="src.source_key"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
+            :class="
+              src.state === 'open' || Number(src.cooldown_remaining_s || 0) > 0
+                ? 'border-rose-500/35 bg-rose-500/8'
+                : src.state === 'half_open'
+                  ? 'border-amber-500/35 bg-amber-500/8'
+                  : 'border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)]'
+            "
+          >
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <span
+                class="h-2 w-2 shrink-0 rounded-full"
+                :class="
+                  src.state === 'open' || Number(src.cooldown_remaining_s || 0) > 0
+                    ? 'bg-rose-500'
+                    : src.state === 'half_open'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                "
+              />
+              <code class="font-mono text-xs font-semibold text-[hsl(var(--foreground))]">
+                {{ src.source_key }}
+              </code>
+              <span
+                v-if="src.state === 'open' || Number(src.cooldown_remaining_s || 0) > 0"
+                class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              >
+                熔断冷却中 · 剩余 {{ Math.max(1, Number(src.cooldown_remaining_s || 0)) }}s
+              </span>
+              <span
+                v-else-if="src.state === 'half_open'"
+                class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+              >
+                半开试探中
+              </span>
+              <span
+                v-else
+                class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                正常
+              </span>
+              <span v-if="src.cooldown_reason || src.last_error" class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+                {{ src.cooldown_reason || src.last_error }}
+              </span>
+            </div>
+            <div class="shrink-0 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+              调用 {{ src.total_calls }} · 失败 {{ src.total_failures }} · 跳过 {{ src.fast_skips }}
+            </div>
+          </div>
+        </div>
+        <div
+          v-else
+          class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-[hsl(var(--muted-foreground))]"
+        >
+          暂无外部源探测记录（触发搜索、TMDB 查询或分享预览后将实时展示各源状态）
+        </div>
       </div>
     </SettingCard>
 

@@ -120,6 +120,9 @@ export type DL302Config = {
   strm_root_dir: string
   strm_prefix_url?: string | null
   strm_include_cas_root_dir: boolean
+  strm_embed_fid_anchor?: boolean
+  strm_mirror_sidecars?: boolean
+  strm_auto_refresh_media?: boolean
   strm_source_priority: 'video_first' | 'cas_first'
   cas_workers: number
   dl2_strm_drives?: string[]

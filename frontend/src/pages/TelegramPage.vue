@@ -711,7 +711,7 @@ onMounted(() => void loadAll())
           个人账号监控异常：{{ monitorStatus.last_error }}
         </div>
       </div>
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+      <div id="tg-user-monitor" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="flex items-center gap-2 text-sm font-semibold">
@@ -763,7 +763,7 @@ onMounted(() => void loadAll())
       </div>
 
       <!-- 群组选择与监控规则 -->
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+      <div id="tg-user-monitor" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="text-sm font-semibold">监听群组/频道与自动转存规则</div>

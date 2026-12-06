@@ -30,6 +30,8 @@ class MonitorSource(Base):
     recursive: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
     # 轮询间隔（秒），调度器按它注册定时任务
     poll_seconds: Mapped[int] = mapped_column(Integer, nullable=False, server_default="600")
+    # v2.48.0: 监控策略模式（auto 按网盘择优 / life_event / local_watch / mtime_prune / fast_listall / recent_poll / full_poll）
+    monitor_mode: Mapped[str] = mapped_column(String(32), nullable=False, server_default="auto")
     # F-061: 停稳扫描次数门槛（0=立即入计划，离线磁力目录默认 2）
     settle_scans: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     # 只扫这些扩展名（逗号分隔）；留空用内置视频扩展名白名单

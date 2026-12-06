@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -34,6 +33,7 @@ from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services import cas_rapid_upload, cloud189_upload, dl2_redirect
+from app.services.background_jobs import BackgroundJobExecutorProxy, background_job_manager
 from app.services.account_write_coordinator import (
     AccountWriteBusyError,
     acquire_account_write,
@@ -145,19 +145,41 @@ def _iter_source_stream_chunks(
 
 _RUNTIME_LOCK = threading.Lock()
 _TASK_CONTROLS: dict[str, dict[str, threading.Event]] = {}
-_CAS_EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="native-cas")
 
 
-def _get_cas_exec_pool() -> ThreadPoolExecutor:
+def _cas_proxy_meta_resolver(_fn: Any, args: tuple[Any, ...], _kwargs: dict[str, Any]) -> dict[str, Any]:
+    if args and isinstance(args[0], str) and args[0].startswith("cas-"):
+        tid = args[0]
+        with _RUNTIME_LOCK:
+            ctrl = _TASK_CONTROLS.get(tid)
+        meta: dict[str, Any] = {"job_id": tid, "name": f"CAS:{tid}"}
+        if ctrl is not None:
+            meta["cancel_event"] = ctrl["cancel"]
+        return meta
+    return {}
+
+
+_CAS_EXEC_POOL = BackgroundJobExecutorProxy(
+    namespace="native_cas",
+    max_workers=2,
+    job_meta_resolver=_cas_proxy_meta_resolver,
+)
+
+
+def _get_cas_exec_pool() -> BackgroundJobExecutorProxy:
     global _CAS_EXEC_POOL
     with _RUNTIME_LOCK:
         if _CAS_EXEC_POOL is None or getattr(_CAS_EXEC_POOL, "_shutdown", False):
-            _CAS_EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="native-cas")
+            _CAS_EXEC_POOL = BackgroundJobExecutorProxy(
+                namespace="native_cas",
+                max_workers=2,
+                job_meta_resolver=_cas_proxy_meta_resolver,
+            )
         return _CAS_EXEC_POOL
 
 
 def shutdown_native_cas_executor(*, wait: bool = False) -> None:
-    """服务退出时取消运行/暂停中的 CAS 任务并关闭后台线程池（幂等，关后提交自动懒重建）。"""
+    """服务退出时取消运行/暂停中的 CAS 任务并关闭兼容代理（幂等，关后提交自动懒重建）。"""
     global _CAS_EXEC_POOL
     with _RUNTIME_LOCK:
         for ctrl in _TASK_CONTROLS.values():
@@ -1618,6 +1640,10 @@ def cancel_native_cas_task(task_id: str) -> dict[str, object]:
             _update_task_row(conn, task_id, status="cancelled", finished_at=_now_iso())
         finally:
             conn.close()
+    try:
+        background_job_manager.cancel("native_cas", str(task_id))
+    except Exception as exc:
+        logger.debug("cancel native_cas in background_job_manager ignored task_id=%s err=%s", task_id, exc)
     return get_native_cas_task(task_id)
 
 

@@ -94,14 +94,26 @@ def health_probes(
     except Exception as exc:
         probes.append({"key": "database", "label": "数据库", "ok": False, "latency_ms": int((time.monotonic() - t0) * 1000), "message": str(exc)[:120]})
 
-    # 2. v2.34.0: 自研纯 Python 302 / CAS 引擎（已彻底替代已移除的 Go dl302 :9000/:9001）
+    # 2. v2.34.0 / v2.46.1: 自研纯 Python 302 / CAS 引擎（双进程模式下真实探测 :8001 独立播放面，拒绝伪绿）
     t_dl = time.monotonic()
     try:
+        from app.services.playback_sync import is_control_with_split_playback, probe_playback_process
+
         dl2_on = dl2_redirect.is_dl2_enabled()
         drive_cnt = len(dl2_redirect.DL2_DRIVE_SPECS)
         cas_stats = native_cas.get_native_cas_engine_stats()
-        rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
         cas_ok = bool(cas_stats.get("native_enabled"))
+        if is_control_with_split_playback():
+            pb_probe = probe_playback_process(timeout=2.0)
+            pb_ok = bool(pb_probe.get("ok"))
+            pb_data = pb_probe.get("data") if isinstance(pb_probe.get("data"), dict) else {}
+            rp_status = pb_data.get("reverse_proxy") if isinstance(pb_data.get("reverse_proxy"), dict) else {}
+            mode_tag = f"双进程隔离 :8001 ({pb_probe.get('latency_ms', 0)}ms)"
+        else:
+            pb_ok = True
+            pb_probe = {}
+            rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
+            mode_tag = "单进程模式"
         rp_enabled = bool(rp_status.get("enabled"))
         rp_listeners = rp_status.get("listeners") or []
         rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
@@ -118,12 +130,15 @@ def health_probes(
             )
         else:
             rp_note = "可选反代关闭"
-        dl_ok = bool(dl2_on and cas_ok and rp_ok)
-        dl_msg = (
-            f"纯 Python /dl2/ 已就绪（{drive_cnt} 盘）· 自研 CAS 正常 · {rp_note}"
-            if dl_ok
-            else f"/dl2/={'开启' if dl2_on else '已关闭(DL2_ENABLED=0)'} · 自研 CAS={'开启' if cas_ok else '关闭'} · {rp_note}"
-        )
+        dl_ok = bool(dl2_on and cas_ok and rp_ok and pb_ok)
+        if not pb_ok:
+            dl_msg = f"独立播放进程 :8001 不可达（{pb_probe.get('error') or 'unhealthy'}）· 自研 CAS={'开启' if cas_ok else '关闭'}"
+        else:
+            dl_msg = (
+                f"纯 Python /dl2/ 已就绪（{drive_cnt} 盘 · {mode_tag}）· 自研 CAS 正常 · {rp_note}"
+                if dl_ok
+                else f"/dl2/={'开启' if dl2_on else '已关闭(DL2_ENABLED=0)'} · 自研 CAS={'开启' if cas_ok else '关闭'} · {rp_note}"
+            )
     except Exception as exc:
         dl_ok = False
         dl_msg = f"自研 302/CAS 探针异常：{str(exc)[:100]}"

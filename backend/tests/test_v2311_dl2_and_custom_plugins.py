@@ -41,8 +41,13 @@ def _make_non_admin_user() -> CurrentUser:
 
 
 def test_d3_d4_dl2_head_200_and_resolve_privacy_and_expiry(db_session):
+    from app.services import dl302_settings
+
     dl2_redirect.dl2_link_cache.clear()
     dl2_redirect.dl2_adapter_cache.clear()
+    dl302_settings.update_dl302_setting(db_session, payload={"dl2_url_token": ""})
+    db_session.commit()
+    dl2_redirect.invalidate_dl2_routing_policy_cache()
 
     acc = DriveAccount(
         name="电信主号-私密名",
@@ -224,16 +229,16 @@ def test_custom_plugin_upload_security_lifecycle(db_session, tmp_path, monkeypat
             assert r_bad.json()["code"] == "PLUGIN_UNSAFE_CODE"
 
         # 5) 禁止覆盖系统内置插件
-        emby_conflict = b"class Emby:\n    plugin_name = 'emby'\n    def run(self, t, **k): return t\n"
+        builtin_conflict = b"class Openlist:\n    plugin_name = 'openlist'\n    def run(self, t, **k): return t\n"
         r_conf = client.post(
             "/api/plugins/upload",
-            files={"file": ("emby.py", emby_conflict, "text/x-python")},
+            files={"file": ("openlist.py", builtin_conflict, "text/x-python")},
         )
         assert r_conf.status_code == 400
         assert r_conf.json()["code"] == "PLUGIN_BUILTIN_CONFLICT"
 
         # 6) 禁止删除系统内置插件
-        r_del_builtin = client.delete("/api/plugins/emby")
+        r_del_builtin = client.delete("/api/plugins/openlist")
         assert r_del_builtin.status_code == 400
         assert r_del_builtin.json()["code"] == "PLUGIN_BUILTIN_READONLY"
 

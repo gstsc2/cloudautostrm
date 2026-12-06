@@ -373,6 +373,7 @@ def get_system_overview(
         if hit is not None:
             queue = dict(hit.get("queue") or {})
             queue["active_writes"] = snapshot_active_writes()
+            queue["background_jobs"] = background_job_manager.stats()
             return {**hit, "queue": queue, "cached": True}
     payload = _build_overview_payload(db, hours=hours)
     with _OVERVIEW_LOCK:

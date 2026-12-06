@@ -555,7 +555,8 @@ class DramaTaskExecutor:
         """在保存目录下创建（或获取）子目录 fid，用于首次转存时按规则过滤子目录内容"""
         savepath = str(self.task_data.get("savepath") or "").rstrip("/")
         relative = self._normalize_relative_dir(relative_path)
-        full_path = re.sub(r"/{2,}", "/", f"/{savepath}/{relative}")
+        raw_path = f"/{savepath}/{relative}" if relative else f"/{savepath}"
+        full_path = re.sub(r"/{2,}", "/", raw_path).rstrip("/") or "/"
         try:
             return self._ensure_dest_dir_fid(full_path)
         except Exception as exc:
@@ -607,7 +608,15 @@ class DramaTaskExecutor:
                 result[name] = fid
         return result
 
-    def _save_items(self, *, pwd_id: str, stoken: str, to_pdir_fid: str, items: list[dict[str, Any]]) -> None:
+    def _save_items(
+        self,
+        *,
+        pwd_id: str,
+        stoken: str,
+        to_pdir_fid: str,
+        items: list[dict[str, Any]],
+        target_names: dict[str, str] | None = None,
+    ) -> list[str]:
         plan: list[DramaPlanItem] = []
         all_dirs = True
         for raw in items:
@@ -620,12 +629,13 @@ class DramaTaskExecutor:
                 continue
             if not token:
                 raise RuntimeError("分享列表缺少 fid_token，无法转存")
+            target_name = str((target_names or {}).get(fid) or name)
             plan.append(
                 DramaPlanItem(
                     fid=fid,
                     fid_token=str(token),
                     origin_name=str(name),
-                    target_name=str(name),
+                    target_name=target_name,
                 )
             )
         if not plan:
@@ -640,11 +650,29 @@ class DramaTaskExecutor:
         self._remember_saved_history(saved_fids=saved_fids, plan=plan)
         return saved_fids
 
-    def _save_items_tolerant(self, *, pwd_id: str, stoken: str, to_pdir_fid: str, items: list[dict[str, Any]], context: str) -> bool:
+    def _save_items_tolerant(
+        self,
+        *,
+        pwd_id: str,
+        stoken: str,
+        to_pdir_fid: str,
+        items: list[dict[str, Any]],
+        context: str,
+        target_names: dict[str, str] | None = None,
+    ) -> bool:
         """子目录同步中的容错转存：单项失败记日志并计数，不中断整个任务。"""
         self._last_saved_fids: list[str] = []
         try:
-            self._last_saved_fids = self._save_items(pwd_id=pwd_id, stoken=stoken, to_pdir_fid=to_pdir_fid, items=items) or []
+            self._last_saved_fids = (
+                self._save_items(
+                    pwd_id=pwd_id,
+                    stoken=stoken,
+                    to_pdir_fid=to_pdir_fid,
+                    items=items,
+                    target_names=target_names,
+                )
+                or []
+            )
             return True
         except Exception as exc:
             self._subdir_sync_failures += 1
@@ -794,14 +822,15 @@ class DramaTaskExecutor:
                 break
 
             qret = None
-            job_id = (
+            is_sync_save = bool((save_ret.get("data") or {}).get("_sync") or save_ret.get("_sync"))
+            job_id = str(
                 (save_ret.get("data") or {}).get("task_id")
                 or (save_ret.get("data") or {}).get("taskId")
                 or save_ret.get("task_id")
                 or save_ret.get("taskId")
                 or ""
             ).strip()
-            if job_id:
+            if job_id and not is_sync_save:
                 self._line(f"转存任务 id: {job_id}")
                 qret = self._query_task(str(job_id))
                 status = ((qret.get("data") or {}).get("status"))
@@ -878,6 +907,104 @@ class DramaTaskExecutor:
         fids = {str(x).strip() for x in raw if str(x or "").strip()}
         return fids or None
 
+    def _build_subdir_rename_config(self) -> dict[str, Any]:
+        mr = MagicRename(magic_regex=(self.task_data.get("magic_regex") if isinstance(self.task_data.get("magic_regex"), dict) else None))
+        mr.set_taskname(str(self.task_data.get("taskname") or ""))
+        conv_pattern, conv_replace = mr.magic_regex_conv(
+            str(self.task_data.get("pattern") or ""),
+            str(self.task_data.get("replace") or ""),
+        )
+        filter_only_mode = bool(conv_pattern.strip()) and not bool(conv_replace.strip())
+        disable_guessit_fallback = bool(self.task_data.get("disable_guessit_tmdb_fallback_rename") or False)
+        tmdb_series_title = str(self.task_data.get("tmdb_series_title") or "").strip() or None
+        raw_year = self.task_data.get("tmdb_year")
+        tmdb_year = int(raw_year) if isinstance(raw_year, int) else None
+        return {
+            "conv_pattern": conv_pattern,
+            "can_tmdb_rename": (
+                (not filter_only_mode)
+                and (not disable_guessit_fallback)
+                and (not conv_pattern.strip())
+                and (not conv_replace.strip())
+                and bool(tmdb_series_title)
+            ),
+            "tmdb_series_title": tmdb_series_title,
+            "tmdb_media_type": str(self.task_data.get("tmdb_media_type") or "").strip().lower(),
+            "tmdb_year": tmdb_year,
+            "tmdb_tv_seasons": self.task_data.get("tmdb_tv_seasons") if isinstance(self.task_data.get("tmdb_tv_seasons"), list) else None,
+            "tmdb_tv_seasons_full": (
+                self.task_data.get("tmdb_tv_seasons_full")
+                if isinstance(self.task_data.get("tmdb_tv_seasons_full"), list)
+                else None
+            ),
+            "tv_tpl": str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
+            "movie_tpl": str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
+            "variety_episode_mode": str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+            "variety_extra_policy": str(self.task_data.get("variety_extra_policy") or "").strip().lower(),
+            "variety_extra_keywords": (
+                self.task_data.get("variety_extra_keywords")
+                if isinstance(self.task_data.get("variety_extra_keywords"), (list, tuple))
+                else None
+            ),
+            "global_identify_rules": (
+                self.task_data.get("global_identify_rules")
+                if isinstance(self.task_data.get("global_identify_rules"), list)
+                else None
+            ),
+            "ai_fallback_enabled": bool((self.task_data.get("extra") or {}).get("ai_fallback_enabled")),
+        }
+
+    def _resolve_subdir_target_name(
+        self,
+        origin_name: str,
+        *,
+        cfg: dict[str, Any],
+        sibling_names: list[str],
+    ) -> str:
+        if not cfg.get("can_tmdb_rename"):
+            return origin_name
+        try:
+            from app.extensions.runtime.guessit_fallback import (
+                guessit_media_target,
+                resolve_drama_ai_fallback_target,
+            )
+
+            target = guessit_media_target(
+                origin_name,
+                media_type=cfg["tmdb_media_type"],
+                tmdb_title=cfg["tmdb_series_title"],
+                tmdb_year=cfg["tmdb_year"],
+                tv_seasons=cfg["tmdb_tv_seasons"],
+                tv_seasons_full=cfg["tmdb_tv_seasons_full"],
+                tv_rename_template=cfg["tv_tpl"],
+                movie_rename_template=cfg["movie_tpl"],
+                variety_episode_mode=cfg["variety_episode_mode"],
+                variety_extra_policy=cfg["variety_extra_policy"] or None,
+                variety_extra_keywords=cfg["variety_extra_keywords"],
+                global_identify_rules=cfg["global_identify_rules"],
+                trace_tag="drama_subdir",
+            )
+            if not target and cfg.get("ai_fallback_enabled"):
+                ai_circuit = self.task_data.setdefault("_drama_ai_circuit", {"failures": 0})
+                target = resolve_drama_ai_fallback_target(
+                    origin_name,
+                    media_type=cfg["tmdb_media_type"],
+                    tmdb_id=self.task_data.get("tmdb_id"),
+                    tmdb_title=cfg["tmdb_series_title"],
+                    tmdb_year=cfg["tmdb_year"],
+                    parent_dir=str(self.task_data.get("taskname") or ""),
+                    tv_rename_template=cfg["tv_tpl"],
+                    movie_rename_template=cfg["movie_tpl"],
+                    sibling_names=sibling_names[:8],
+                    circuit_state=ai_circuit,
+                )
+                if target:
+                    self._line(f"AI 兜底识别: {origin_name} → {target}")
+            return target or origin_name
+        except Exception as exc:
+            logger.debug("drama subdir guessit/AI target skipped %s: %s", origin_name, exc)
+            return origin_name
+
     def _sync_share_dir(
         self,
         *,
@@ -912,6 +1039,10 @@ class DramaTaskExecutor:
         share_items = self._fetch_share_items(pwd_id=pwd_id, stoken=stoken, pdir_fid=share_dir_fid)
         dest_dir_map = self._list_dest_dir_map(dest_dir_fid) if dest_dir_fid else {}
         dest_file_names = self._list_dest_names(dest_dir_fid, ignore_extension) if dest_dir_fid else set()
+        rename_cfg = self._build_subdir_rename_config()
+        sibling_video_names = [
+            _get_name(x) for x in share_items if not _is_dir(x) and _is_video_name(_get_name(x))
+        ][:8]
 
         cur_dest_fid = dest_dir_fid
         cur_node_id = parent_node
@@ -959,7 +1090,7 @@ class DramaTaskExecutor:
                     bypass_library_dedup=bypass_library_dedup,
                 )
                 continue
-            # 子目录内文件仍按 pattern 过滤（仅过滤，不重命名）
+            # 子目录内文件按 pattern 过滤，若绑定了 TMDB 且未禁用 guessit 兜底则同步按 TMDB 标题规范重命名
             if file_pattern and not file_pattern.search(name):
                 self._line(f"跳过: 未命中过滤规则 {share_dir_name}/{name}")
                 continue
@@ -967,21 +1098,47 @@ class DramaTaskExecutor:
             if is_transfer_junk(name, allow_archives=allow_archives):
                 self._line(f"跳过: 过滤非媒体/归档文件 {share_dir_name}/{name}")
                 continue
-            if _normalize_name(name, ignore_extension) in dest_file_names:
-                continue
             if not _has_file_extension(name):
                 self._line(f"跳过: 无扩展名文件 {name}")
                 continue
-            if not bypass_library_dedup:
-                if self._is_history_transferred(origin_name=name, target_name=name):
-                    self._line(f"跳过: 历史已转存 origin={name} target={name}")
+            is_video_or_archive = _is_video_name(name) or (allow_archives and _is_archive_name(name))
+            if (
+                rename_cfg["variety_extra_policy"] == "exclude"
+                and not rename_cfg["conv_pattern"].strip()
+                and is_video_or_archive
+            ):
+                from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+                ex_hit, ex_kw = check_variety_extra_excluded(
+                    name,
+                    variety_extra_policy=rename_cfg["variety_extra_policy"],
+                    variety_extra_keywords=rename_cfg["variety_extra_keywords"],
+                )
+                if ex_hit:
+                    self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {share_dir_name}/{name}")
                     continue
-                skip_ep, skip_ep_reason = self._check_library_episode_dedup(name, file_size=raw.get("size"))
+            target_name = (
+                self._resolve_subdir_target_name(name, cfg=rename_cfg, sibling_names=sibling_video_names)
+                if is_video_or_archive
+                else name
+            )
+            if (
+                _normalize_name(name, ignore_extension) in dest_file_names
+                or _normalize_name(target_name, ignore_extension) in dest_file_names
+            ):
+                continue
+            if not bypass_library_dedup:
+                if self._is_history_transferred(origin_name=name, target_name=target_name):
+                    self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
+                    continue
+                skip_ep, skip_ep_reason = self._check_library_episode_dedup(
+                    name, target_name, file_size=raw.get("size")
+                )
                 if skip_ep:
                     self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
                     continue
             if self.partial_reason == "quota_exhausted":
-                label = str(name or "").strip()
+                label = str(target_name or name or "").strip()
                 if label and label not in self.missing_episodes:
                     self.missing_episodes.append(label)
                 continue
@@ -993,24 +1150,41 @@ class DramaTaskExecutor:
                     continue
             self._mark_changed_dir(dest_relative_path)
             if not self._save_items_tolerant(
-                pwd_id=pwd_id, stoken=stoken, to_pdir_fid=cur_dest_fid, items=[raw],
+                pwd_id=pwd_id,
+                stoken=stoken,
+                to_pdir_fid=cur_dest_fid,
+                items=[raw],
                 context=f"{share_dir_name}/{name}",
+                target_names={fid: target_name},
             ):
                 continue
             if self.partial_reason == "quota_exhausted":
                 continue
-            self._line(f"转存: {share_dir_name}/{name}")
-            target_parent = _ensure_dir_node()
             saved_fid = str(self._last_saved_fids[0] or "").strip() if getattr(self, "_last_saved_fids", None) else ""
+            final_name = name
+            if target_name != name and saved_fid:
+                if self._rename_one(fid=saved_fid, origin=name, target=target_name):
+                    final_name = target_name
+                    self._line(f"重命名: {name} → {target_name}")
+            dest_file_names.add(_normalize_name(final_name, ignore_extension))
+            self._line(
+                f"转存: {share_dir_name}/{name}" + (f" → {final_name}" if final_name != name else "")
+            )
+            target_parent = _ensure_dir_node()
             node_data = {
                 "fid": saved_fid,
                 "pdir_fid": str(cur_dest_fid or ""),
                 "file_name": name,
-                "file_name_re": name,
+                "file_name_re": final_name,
                 "is_dir": False,
                 "relative_dir": dest_relative_path,
             }
-            tree.create_node(f"{name} -> {name}", f"file-{dest_dir_name}-{fid}", parent=target_parent, data=node_data)
+            tree.create_node(
+                f"{name} -> {final_name}",
+                f"file-{dest_dir_name or 'root'}-{fid}",
+                parent=target_parent,
+                data=node_data,
+            )
 
     def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
         """子目录内容过滤规则：子目录内文件沿用任务 pattern（含魔法正则转换）过滤"""
@@ -1492,11 +1666,22 @@ class DramaTaskExecutor:
             for raw in root_files
         )
         selected_fids = self._selected_fid_set()
+        unwrap_single_wrapper = False
         if selected_fids is None and compiled_subdir is None and root_dirs and not has_root_media:
             compiled_subdir = re.compile(r".*")
-            self._line(
-                f"提示: 分享根目录无媒体文件且包含 {len(root_dirs)} 个子目录（未配置 update_subdir），自动递归转存子目录"
-            )
+            if len(root_dirs) == 1:
+                from app.services.monitor_organize.identify_normalizers import should_unwrap_single_wrapper_dir
+
+                unwrap_single_wrapper = should_unwrap_single_wrapper_dir(_get_name(root_dirs[0]), savepath=savepath)
+            if unwrap_single_wrapper:
+                self._line(
+                    f"提示: 分享根目录无媒体文件且仅含单壳子目录「{_get_name(root_dirs[0])}」，"
+                    f"自动递归转存子目录（脱壳直存至 {savepath or '/'}）"
+                )
+            else:
+                self._line(
+                    f"提示: 分享根目录无媒体文件且包含 {len(root_dirs)} 个子目录（未配置 update_subdir），自动递归转存子目录"
+                )
         if selected_fids is not None:
             # 一次性按选转存仅处理当前目录已勾选文件，不递归无关子目录
             compiled_subdir = None
@@ -1554,6 +1739,33 @@ class DramaTaskExecutor:
                 if not name or not fid:
                     continue
                 if not compiled_subdir.search(name):
+                    continue
+                if unwrap_single_wrapper:
+                    if mode == "delete_then_resave":
+                        probe_share_items = self._fetch_share_items(
+                            pwd_id=str(pwd_id), stoken=str(stoken), pdir_fid=fid
+                        )
+                        if not probe_share_items:
+                            self._line(f"跳过重存: 分享子目录 {name} 为空或读取失败，已保留本地旧目录")
+                            continue
+                    self._sync_share_dir(
+                        pwd_id=str(pwd_id),
+                        stoken=str(stoken),
+                        share_dir_fid=fid,
+                        share_dir_name=name,
+                        dest_dir_fid=dest_root_fid,
+                        dest_dir_name="",
+                        ignore_extension=ignore_extension,
+                        tree=tree,
+                        parent_node="root",
+                        depth=0,
+                        dest_relative_path="",
+                        file_pattern=subdir_file_pattern,
+                        subdir_pattern=re.compile(r".*"),
+                        dir_label=None,
+                        dir_node_id=None,
+                        bypass_library_dedup=(mode == "delete_then_resave"),
+                    )
                     continue
                 if mode == "delete_then_resave":
                     # P2-2 (M-24): delete_then_resave 先验证分享子目录可读且非空后再删旧目录，

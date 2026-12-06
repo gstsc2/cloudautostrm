@@ -1,5 +1,5 @@
 import { http } from '@/api/http'
-import type { Cloud189FamilyItem, DriveAccountItem, DriveAccountLsdirCacheRefreshResult, DriveAccountLsdirCacheStatus, DriveTypeItem, PluginItem } from '@/types/extensions'
+import type { Cloud189FamilyItem, DriveAccountItem, DriveAccountLsdirCacheRefreshResult, DriveAccountLsdirCacheStatus, DriveTypeItem, PluginItem, PluginTriggerType } from '@/types/extensions'
 
 export async function fetchDriveAccounts() {
   const { data } = await http.get<DriveAccountItem[]>('/drive-accounts')
@@ -97,6 +97,14 @@ export async function fetchDriveAccountLsdirCacheStatuses() {
     headers: { 'X-Silent-Toast': '1' },
   })
   return data.items || []
+}
+
+export async function fetchDriveScanProfiles() {
+  const { data } = await http.get<{ profiles: Record<string, import('@/types/extensions').DriveScanProfileItem> }>(
+    '/drive-accounts/scan-profiles',
+    { headers: { 'X-Silent-Toast': '1' } },
+  )
+  return data.profiles || {}
 }
 
 export async function signInDriveAccount(accountId: number, options?: { silentToast?: boolean }) {
@@ -279,6 +287,116 @@ export async function refreshDriveAccountProfiles() {
   return data
 }
 
+export interface Drive115LifeDeltaResult {
+  ok: boolean
+  account_id: number
+  begin_time: number
+  end_time: number
+  total_events: number
+  mutation_events: number
+  matched_dirs: string[]
+  refreshed_paths?: string[]
+  refreshed_dirs: number
+  cached_items: number
+  failed_dirs: number
+  cursor_ts: number
+  strm_triggered: boolean
+  message: string
+}
+
+export type Drive115LifeEventItem = {
+  id: string
+  behavior_type: number
+  label: string
+  file_id?: string
+  parent_id?: string
+  file_name: string
+  path?: string
+  pick_code?: string
+  is_dir?: boolean
+  action?: string
+  update_time: number
+}
+
+export type Drive115LifeStatus = {
+  ok: boolean
+  account_id: number
+  account_name: string
+  enabled?: boolean
+  has_cookie: boolean
+  life_delta_enabled: boolean
+  life_delta_interval_minutes: number
+  life_realtime_enabled?: boolean
+  life_realtime_interval_seconds?: number
+  life_delete_sync_strm?: boolean
+  fast_flat_scan_enabled?: boolean
+  realtime_daemon?: {
+    running: boolean
+    watched_count: number
+    total_polls: number
+    total_events_applied: number
+  }
+  life_option_enabled: boolean
+  active_channel: string
+  in_web_fallback: boolean
+  web_fallback_until: number
+  proapi_405_count: number
+  last_event_ts: number
+  last_event_id: number
+  updated_at: number
+  last_events: number
+  last_mutation_events: number
+  last_refreshed_dirs: number
+  last_direct_ops: number
+  last_strm_ops?: { added?: number; updated?: number; removed?: number }
+  recent_events: Drive115LifeEventItem[]
+}
+
+export type Drive115LifeCheckStep = {
+  step: string
+  label: string
+  ok: boolean
+  detail: string
+}
+
+export type Drive115LifeCheckResult = {
+  ok: boolean
+  account_id: number
+  account_name: string
+  channel?: string
+  lookback_hours?: number
+  steps: Drive115LifeCheckStep[]
+  sample_events: Drive115LifeEventItem[]
+  message: string
+}
+
+export async function fetchDriveAccount115LifeStatus(accountId: number) {
+  const { data } = await http.get<Drive115LifeStatus>(`/drive-accounts/${accountId}/115-life-status`)
+  return data
+}
+
+export async function checkDriveAccount115LifeHealth(
+  accountId: number,
+  payload?: { lookback_hours?: number; ensure_enable?: boolean },
+) {
+  const { data } = await http.post<Drive115LifeCheckResult>(
+    `/drive-accounts/${accountId}/115-life-check`,
+    payload || { lookback_hours: 24, ensure_enable: true },
+  )
+  return data
+}
+
+export async function triggerDriveAccount115LifeDelta(
+  accountId: number,
+  payload?: { since_ts?: number; lookback_hours?: number; reset_cursor?: boolean; trigger_strm?: boolean },
+) {
+  const { data } = await http.post<Drive115LifeDeltaResult>(
+    `/drive-accounts/${accountId}/115-life-delta`,
+    payload || { trigger_strm: true },
+  )
+  return data
+}
+
 export async function fetchPlugins() {
   const { data } = await http.get<PluginItem[]>('/plugins')
   return data
@@ -327,15 +445,23 @@ export async function fetchPluginUploadPolicy() {
   return data
 }
 
-export async function downloadPluginTemplate(kind: 'cas' | 'sync') {
-  const endpoint = kind === 'cas' ? '/plugins/template' : '/sync-plugins/template'
-  const res = await http.get<Blob>(endpoint, { responseType: 'blob' })
-  const filename = kind === 'cas' ? 'my_custom_webhook.py' : 'my_sync_webhook.py'
-  return { blob: res.data, filename }
+export async function downloadPluginTemplate(kind: PluginTriggerType) {
+  const endpoint = kind === 'sync' ? '/sync-plugins/template' : '/plugins/template'
+  const res = await http.get<Blob>(endpoint, {
+    params: kind === 'sync' ? undefined : { kind },
+    responseType: 'blob',
+  })
+  const filenameMap: Record<PluginTriggerType, string> = {
+    cas: 'my_custom_webhook.py',
+    sync: 'my_sync_webhook.py',
+    organize: 'my_organize_webhook.py',
+    schedule: 'my_scheduled_checkin.py',
+  }
+  return { blob: res.data, filename: filenameMap[kind] || 'my_custom_plugin.py' }
 }
 
-export async function uploadCustomPlugin(kind: 'cas' | 'sync', file: File, overwrite = false) {
-  const endpoint = kind === 'cas' ? '/plugins/upload' : '/sync-plugins/upload'
+export async function uploadCustomPlugin(kind: PluginTriggerType, file: File, overwrite = false) {
+  const endpoint = kind === 'sync' ? '/sync-plugins/upload' : '/plugins/upload'
   const form = new FormData()
   form.append('file', file)
   const { data } = await http.post<PluginItem>(endpoint, form, {
@@ -345,8 +471,8 @@ export async function uploadCustomPlugin(kind: 'cas' | 'sync', file: File, overw
   return data
 }
 
-export async function deleteCustomPlugin(kind: 'cas' | 'sync', pluginKey: string) {
-  const endpoint = kind === 'cas' ? `/plugins/${encodeURIComponent(pluginKey)}` : `/sync-plugins/${encodeURIComponent(pluginKey)}`
+export async function deleteCustomPlugin(kind: PluginTriggerType, pluginKey: string) {
+  const endpoint = kind === 'sync' ? `/sync-plugins/${encodeURIComponent(pluginKey)}` : `/plugins/${encodeURIComponent(pluginKey)}`
   const { data } = await http.delete<{ ok: boolean; plugin_key: string }>(endpoint)
   return data
 }
@@ -354,7 +480,7 @@ export async function deleteCustomPlugin(kind: 'cas' | 'sync', pluginKey: string
 export interface PluginDryRunResult {
   ok: boolean
   plugin_key: string
-  kind: 'cas' | 'sync'
+  kind: PluginTriggerType
   class_name?: string
   is_active: boolean
   hooks: string[]
@@ -362,6 +488,15 @@ export interface PluginDryRunResult {
   duration_ms: number
   message: string
   error: string | null
+}
+
+export interface PluginScheduleRunResult {
+  ok: boolean
+  plugin_key: string
+  triggered_by?: string
+  duration_ms: number
+  message: string
+  output?: any
 }
 
 export interface PluginRuntimeLogEntry {
@@ -382,19 +517,24 @@ export interface PluginRuntimeLogsResult {
   logs: PluginRuntimeLogEntry[]
 }
 
-export async function testCustomPlugin(kind: 'cas' | 'sync', pluginKey: string) {
-  const endpoint = kind === 'cas' ? `/plugins/${encodeURIComponent(pluginKey)}/test` : `/sync-plugins/${encodeURIComponent(pluginKey)}/test`
+export async function testCustomPlugin(kind: PluginTriggerType, pluginKey: string) {
+  const endpoint = kind === 'sync' ? `/sync-plugins/${encodeURIComponent(pluginKey)}/test` : `/plugins/${encodeURIComponent(pluginKey)}/test`
   const { data } = await http.post<PluginDryRunResult>(endpoint)
   return data
 }
 
-export async function fetchCustomPluginLogs(kind: 'cas' | 'sync', pluginKey: string) {
-  const endpoint = kind === 'cas' ? `/plugins/${encodeURIComponent(pluginKey)}/logs` : `/sync-plugins/${encodeURIComponent(pluginKey)}/logs`
+export async function runScheduledPlugin(pluginKey: string) {
+  const { data } = await http.post<PluginScheduleRunResult>(`/plugins/${encodeURIComponent(pluginKey)}/run`)
+  return data
+}
+
+export async function fetchCustomPluginLogs(kind: PluginTriggerType, pluginKey: string) {
+  const endpoint = kind === 'sync' ? `/sync-plugins/${encodeURIComponent(pluginKey)}/logs` : `/plugins/${encodeURIComponent(pluginKey)}/logs`
   const { data } = await http.get<PluginRuntimeLogsResult>(endpoint)
   return data
 }
 
-// ===== v2.40.0 扩展中心（插件市场源 + AST 权限审计 + AI 一句话生成插件） =====
+// ===== v2.40.0 / v2.46.0 扩展中心（插件市场源 + 6 大分类 + 4 种触发器 + AI 一句话生成插件） =====
 
 export interface PluginMarketSource {
   id?: string
@@ -414,7 +554,7 @@ export interface PluginMarketPermissions {
 
 export interface PluginMarketItem {
   id: string
-  kind: 'cas' | 'sync'
+  kind: PluginTriggerType
   plugin_key: string
   filename: string
   name: string
@@ -433,7 +573,7 @@ export interface PluginMarketItem {
 }
 
 export interface PluginMarketCatalogResult {
-  kind: 'cas' | 'sync'
+  kind: 'all' | PluginTriggerType
   items: PluginMarketItem[]
   sources_count: number
   source_errors: Array<{ source: string; error: string }>
@@ -463,7 +603,7 @@ export interface PluginMarketPreviewResult {
 
 export interface PluginAIGenerateResult {
   ok: boolean
-  kind: 'cas' | 'sync'
+  kind: PluginTriggerType
   filename: string
   plugin_key: string
   class_name: string
@@ -487,7 +627,7 @@ export async function savePluginMarketSources(sources: PluginMarketSource[]) {
   return data.sources || []
 }
 
-export async function fetchPluginMarketCatalog(kind: 'cas' | 'sync') {
+export async function fetchPluginMarketCatalog(kind: 'all' | PluginTriggerType = 'all') {
   const { data } = await http.get<PluginMarketCatalogResult>('/plugins/market/catalog', {
     params: { kind },
     headers: { 'X-Silent-Toast': '1' },
@@ -496,7 +636,7 @@ export async function fetchPluginMarketCatalog(kind: 'cas' | 'sync') {
 }
 
 export async function previewPluginMarketItem(payload: {
-  kind: 'cas' | 'sync'
+  kind: PluginTriggerType
   recipe_id?: string
   source_url?: string
   filename?: string
@@ -506,7 +646,7 @@ export async function previewPluginMarketItem(payload: {
 }
 
 export async function installPluginFromHub(payload: {
-  kind: 'cas' | 'sync'
+  kind: PluginTriggerType
   recipe_id?: string
   source_url?: string
   filename?: string
@@ -515,7 +655,7 @@ export async function installPluginFromHub(payload: {
 }) {
   const { data } = await http.post<{
     ok: boolean
-    kind: 'cas' | 'sync'
+    kind: PluginTriggerType
     plugin_key: string
     module_name: string
     version: string | null
@@ -525,7 +665,7 @@ export async function installPluginFromHub(payload: {
 }
 
 export async function generatePluginWithAI(payload: {
-  kind: 'cas' | 'sync'
+  kind: 'auto' | PluginTriggerType
   prompt: string
   plugin_key?: string
 }) {

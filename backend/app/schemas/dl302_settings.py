@@ -143,6 +143,9 @@ class DL302ConfigOut(BaseModel):
     strm_root_dir: str = "/strm"
     strm_prefix_url: str | None = None
     strm_include_cas_root_dir: bool = False
+    strm_embed_fid_anchor: bool = False
+    strm_mirror_sidecars: bool = False
+    strm_auto_refresh_media: bool = False
     strm_source_priority: Literal["video_first", "cas_first"] = "video_first"
     cas_root_dir: str | None = None
     cas_workers: int = 4
@@ -173,6 +176,9 @@ class DL302ConfigUpdateIn(BaseModel):
     strm_root_dir: str | None = Field(default=None)
     strm_prefix_url: str | None = Field(default=None)
     strm_include_cas_root_dir: bool | None = Field(default=None)
+    strm_embed_fid_anchor: bool | None = Field(default=None)
+    strm_mirror_sidecars: bool | None = Field(default=None)
+    strm_auto_refresh_media: bool | None = Field(default=None)
     strm_source_priority: Literal["video_first", "cas_first"] | None = Field(default=None)
     cas_root_dir: str | None = Field(default=None)
     cas_workers: int | None = Field(default=None)

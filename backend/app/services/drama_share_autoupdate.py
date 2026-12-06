@@ -20,7 +20,8 @@ from app.extensions.runtime.guessit_fallback import guessit_title_episode_number
 from app.models.drive_account import DriveAccount
 from app.schemas.task_browse import SharePreviewBatchIn, SharePreviewBatchItemOut
 from app.services.library_episode_dedup import extract_episode_signature
-from app.services.resource_search import fetch_task_suggestions
+from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+from app.services.resource_search import ensure_default_sources, fetch_task_suggestions
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import replace_active_link
 from app.services.title_match import extract_progress, title_matches_names
@@ -615,6 +616,8 @@ def _search_candidates(
     db_changed = False
     budget_exhausted = False
     fetch_timeout = False
+    all_sources_circuit_open = False
+    circuit_open_sources: list[str] = []
     clean_names = [str(x or "").strip() for x in names if str(x or "").strip()]
     total_kw = max(1, len(clean_names))
     per_fetch_limit_s = max(1.0, min(60.0, float(fetch_timeout_s or 12.0)))
@@ -723,10 +726,24 @@ def _search_candidates(
                 total=total_kw,
             )
 
-    # R2-81: 先走常规快速搜索（可命中 300s 内存缓存，数秒级返回）；无候选且未超时再补一次 deep=1 深搜
+    def _refresh_circuit_open_state() -> None:
+        nonlocal all_sources_circuit_open, circuit_open_sources
+        try:
+            src_rows = ensure_default_sources(db)
+            enabled_keys = [k for k, r in src_rows.items() if bool(getattr(r, "enabled", False))]
+        except Exception as exc:
+            logger.debug("refresh circuit open state skipped: %s", exc)
+            enabled_keys = []
+        open_keys = [k for k in enabled_keys if outbound_probe_coordinator.is_open(k)[0]]
+        circuit_open_sources = sorted(open_keys)
+        all_sources_circuit_open = bool(enabled_keys) and len(open_keys) == len(enabled_keys)
+
+    # R2-81: 先走常规快速搜索（可命中 300s 内存缓存，数秒级返回）；无候选且未超时且非全源熔断再补一次 deep=1 深搜
     _run_pass(int(deep), pass_label="search")
-    if not all_items and int(deep) == 0 and not budget_exhausted and not fetch_timeout:
+    _refresh_circuit_open_state()
+    if not all_items and int(deep) == 0 and not budget_exhausted and not fetch_timeout and not all_sources_circuit_open:
         _run_pass(1, pass_label="search_deep")
+        _refresh_circuit_open_state()
     _emit("filter", f"正在过滤候选（共采集 {len(all_items)} 条）", done=0, total=len(all_items))
     stats: dict[str, Any] = {
         "keywords": clean_names,
@@ -741,6 +758,8 @@ def _search_candidates(
         "limit_reached": False,
         "budget_exhausted": budget_exhausted,
         "fetch_timeout": fetch_timeout,
+        "circuit_open_sources": circuit_open_sources,
+        "all_sources_circuit_open": all_sources_circuit_open,
         "vector_fallback": [],
     }
     filtered: list[dict[str, Any]] = []
@@ -993,6 +1012,10 @@ def resolve_drama_shareurl_update(
         elif bool(search_stats.get("fetch_timeout")):
             reason_code = "fetch_timeout"
             progress_msg = "单次检索超时，暂未找到可更新候选"
+        elif bool(search_stats.get("all_sources_circuit_open")):
+            reason_code = "circuit_open"
+            open_srcs = ", ".join(search_stats.get("circuit_open_sources") or [])
+            progress_msg = f"全部搜索源处于熔断冷却中（{open_srcs}），已快速跳过"
         else:
             reason_code = "no_candidates"
             progress_msg = "未命中候选"
@@ -1647,6 +1670,8 @@ def trigger_async_auto_search_for_task(
                                 summary_text = f"{prefix}检索超预算（单次检索超时，已携带已有结果提前结束），后续将按计划继续追更"
                             elif reason_val == "fetch_timeout":
                                 summary_text = f"{prefix}单次检索超时（已跳过超时词并保留已有结果），后续将按计划继续追更"
+                            elif reason_val == "circuit_open":
+                                summary_text = f"{prefix}全部搜索源处于熔断冷却中（已快速跳过），冷却结束后自动恢复"
                             elif reason_val == "skip_downgrade":
                                 summary_text = f"{prefix}已拦截低质量降级候选，保持当前主链不变"
                             else:

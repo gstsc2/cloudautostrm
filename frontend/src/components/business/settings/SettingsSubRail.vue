@@ -49,8 +49,8 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
     class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6"
     :class="topDivider ? 'lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5' : ''"
   >
-    <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题） -->
-    <div class="flex items-center gap-2 border-b border-[hsl(var(--border)/0.8)] lg:hidden">
+    <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题，下滑吸顶固定） -->
+    <div class="sticky top-0 z-20 -mx-1 flex items-center gap-2 border-b border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.94)] px-1 backdrop-blur-md lg:hidden">
       <nav
         class="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         :aria-label="ariaLabel"
@@ -96,7 +96,7 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
       class="hidden lg:flex lg:w-[216px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[hsl(var(--border)/0.9)] lg:pr-4"
       :aria-label="ariaLabel"
     >
-      <nav class="flex flex-col gap-1.5">
+      <nav class="flex flex-col gap-1.5 lg:sticky lg:top-4">
         <button
           v-for="item in items"
           :key="item.key"

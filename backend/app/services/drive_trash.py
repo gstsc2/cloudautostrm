@@ -238,16 +238,14 @@ def list_drive_account_files(
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
 
     norm_p = _norm_path(path)
+    from app.extensions.runtime.drive_op import PRIORITY_INTERACTIVE, drive_op_priority
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile
+
+    prof = get_drive_scan_profile(account.drive_type)
     if use_cache and not fid:
-        stmt = select(DriveAccountLsdirCache).where(DriveAccountLsdirCache.account_id == int(account.id))
-        if norm_p != "/":
-            stmt = stmt.where(DriveAccountLsdirCache.full_path.like(f"{norm_p}/%"))
-        all_rows = list(
-            db.scalars(
-                stmt.order_by(DriveAccountLsdirCache.is_dir.desc(), DriveAccountLsdirCache.name.asc()).limit(2000)
-            ).all()
-        )
-        rows = [r for r in all_rows if _norm_path(posixpath.dirname(str(r.full_path or ""))) == norm_p][:500]
+        from app.services.file_manager import _cache_rows_for_dir
+
+        cached_items, _ = _cache_rows_for_dir(db, int(account.id), norm_p, drive_type=str(account.drive_type or ""))
         return {
             "ok": True,
             "account_id": int(account.id),
@@ -255,16 +253,17 @@ def list_drive_account_files(
             "drive_type": account.drive_type,
             "path": norm_p,
             "source": "cache",
+            "browse_profile": prof.to_browse_summary(),
             "items": [
                 {
-                    "fid": str(r.fid or ""),
-                    "name": str(r.name or ""),
-                    "path": str(r.full_path or ""),
-                    "is_dir": bool(r.is_dir),
-                    "size": int(r.size or 0),
-                    "updated_at": r.updated_at_remote.isoformat() if r.updated_at_remote else None,
+                    "fid": str(it.get("fid") or ""),
+                    "name": str(it.get("name") or ""),
+                    "path": str(it.get("path") or ""),
+                    "is_dir": bool(it.get("is_dir")),
+                    "size": int(it.get("size") or 0),
+                    "updated_at": it.get("updated_at"),
                 }
-                for r in rows
+                for it in cached_items[:500]
             ],
         }
 
@@ -275,6 +274,8 @@ def list_drive_account_files(
     if not dir_fid:
         if norm_p == "/":
             dir_fid = "0"
+        elif prof.dir_id_mode == "path":
+            dir_fid = norm_p
         else:
             cached_dir = db.execute(
                 select(DriveAccountLsdirCache.fid).where(
@@ -306,7 +307,9 @@ def list_drive_account_files(
         logger.debug("list_drive_account_files pre-commit rollback: %s", exc)
         db.rollback()
 
-    listing = adapter.ls_dir(dir_fid) or {}
+    browse_cap = max(100, int(prof.browse_max_items or 1000))
+    with drive_op_priority(PRIORITY_INTERACTIVE):
+        listing = adapter.ls_dir(dir_fid, max_items=browse_cap) or {}
     raw_items = ((listing.get("data") or {}).get("list")) or []
     items: list[dict[str, Any]] = []
     for raw in raw_items:
@@ -345,6 +348,138 @@ def list_drive_account_files(
         "path": norm_p,
         "dir_fid": dir_fid,
         "source": "live",
+        "items": items,
+    }
+
+
+def list_drive_account_files_short_session(
+    *,
+    account_id: int,
+    path: str = "/",
+    fid: str | None = None,
+    use_cache: bool = False,
+) -> dict[str, Any]:
+    """M-5: 短会话包装供 `/api/drive-accounts/{account_id}/files` 调用，避免持 Depends(get_db) 跨网盘 I/O。"""
+    from app.db.session import SessionLocal
+    from app.extensions.runtime.drive_op import PRIORITY_INTERACTIVE, drive_op_priority
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile
+
+    norm_p = _norm_path(path)
+    with SessionLocal() as db:
+        account = db.get(DriveAccount, int(account_id))
+        if account is None:
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+        prof = get_drive_scan_profile(account.drive_type)
+        acc_id = int(account.id)
+        acc_name = str(account.name or "")
+        acc_drive_type = str(account.drive_type or "")
+        if use_cache and not fid:
+            from app.services.file_manager import _cache_rows_for_dir
+
+            cached_items, _ = _cache_rows_for_dir(db, acc_id, norm_p, drive_type=acc_drive_type)
+            return {
+                "ok": True,
+                "account_id": acc_id,
+                "account_name": acc_name,
+                "drive_type": acc_drive_type,
+                "path": norm_p,
+                "source": "cache",
+                "browse_profile": prof.to_browse_summary(),
+                "items": [
+                    {
+                        "fid": str(it.get("fid") or ""),
+                        "name": str(it.get("name") or ""),
+                        "path": str(it.get("path") or ""),
+                        "is_dir": bool(it.get("is_dir")),
+                        "size": int(it.get("size") or 0),
+                        "updated_at": it.get("updated_at"),
+                    }
+                    for it in cached_items[:500]
+                ],
+            }
+
+        account, adapter = _load_account_and_adapter(db, account_id)
+        semantics = get_adapter_delete_semantics(adapter, acc_drive_type)
+        supports_recycle = get_adapter_supports_recycle(adapter, acc_drive_type)
+        soft_del_enabled = _is_soft_delete_enabled(adapter, semantics)
+        keep_days = get_soft_delete_keep_days(account)
+        dir_fid = str(fid or "").strip()
+        if not dir_fid:
+            if norm_p == "/":
+                dir_fid = "0"
+            elif prof.dir_id_mode == "path":
+                dir_fid = norm_p
+            else:
+                cached_dir = db.execute(
+                    select(DriveAccountLsdirCache.fid).where(
+                        DriveAccountLsdirCache.account_id == acc_id,
+                        DriveAccountLsdirCache.full_path == norm_p,
+                        DriveAccountLsdirCache.is_dir.is_(True),
+                    )
+                ).scalars().first()
+                if cached_dir:
+                    dir_fid = str(cached_dir)
+
+    # DB 连接已释放，安全执行网盘寻址与列目录 I/O
+    if not dir_fid:
+        if hasattr(adapter, "get_fids"):
+            try:
+                found = adapter.get_fids([norm_p]) or []
+                if found and isinstance(found[0], dict):
+                    dir_fid = str(found[0].get("fid") or found[0].get("file_id") or "")
+            except Exception as exc:
+                logger.debug("list_drive_account_files_short_session get_fids fallback path=%s: %s", norm_p, exc)
+                dir_fid = ""
+        if not dir_fid:
+            from app.services.monitor_organize import applier
+
+            dir_fid = str(applier.ensure_dir_path(adapter, norm_p, {}, create=False) or "")
+        if not dir_fid:
+            raise not_found("DRIVE_DIR_NOT_FOUND", f"未找到目录：{norm_p}")
+
+    browse_cap = max(100, int(prof.browse_max_items or 1000))
+    with drive_op_priority(PRIORITY_INTERACTIVE):
+        listing = adapter.ls_dir(dir_fid, max_items=browse_cap) or {}
+    raw_items = ((listing.get("data") or {}).get("list")) or []
+    items: list[dict[str, Any]] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        item_fid = str(raw.get("fid") or raw.get("fs_id") or raw.get("file_id") or raw.get("id") or "").strip()
+        name = str(raw.get("file_name") or raw.get("server_filename") or raw.get("fileName") or raw.get("name") or "").strip()
+        if not item_fid or not name:
+            continue
+        is_dir = bool(raw.get("dir") or raw.get("is_dir") or str(raw.get("isdir") or "") in ("1", "true", "True"))
+        full_path = posixpath.join(norm_p, name) if norm_p != "/" else f"/{name}"
+        try:
+            size = int(raw.get("size") or 0)
+        except Exception as exc:
+            logger.debug("list_drive_account_files_short_session parse size skipped: %s", exc)
+            size = 0
+        items.append(
+            {
+                "fid": item_fid,
+                "name": name,
+                "path": full_path,
+                "is_dir": is_dir,
+                "size": size,
+                "updated_at": raw.get("updated_at") or raw.get("update_time") or raw.get("mtime"),
+            }
+        )
+    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    return {
+        "ok": True,
+        "account_id": acc_id,
+        "account_name": acc_name,
+        "drive_type": acc_drive_type,
+        "delete_semantics": semantics,
+        "supports_recycle": supports_recycle,
+        "soft_delete_enabled": soft_del_enabled,
+        "keep_days": keep_days,
+        "path": norm_p,
+        "dir_fid": dir_fid,
+        "source": "live",
+        "browse_profile": prof.to_browse_summary(),
         "items": items,
     }
 

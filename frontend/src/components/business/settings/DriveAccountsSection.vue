@@ -40,6 +40,8 @@ import {
   ExternalLink,
   X,
   ChevronDown,
+  Zap,
+  Activity,
 } from 'lucide-vue-next'
 import { useDriveAccountsQuery, useDriveTypesQuery, useDriveAccountProbeSchedulerQuery, useDriveAccountLsdirCacheStatusQuery } from '@/hooks/queries/extensions'
 import {
@@ -58,6 +60,7 @@ import {
   setDriveAccountStatus,
   signInDriveAccount,
   startDriveAccountOpenToken,
+  triggerDriveAccount115LifeDelta,
 } from '@/api/extensions'
 import { fetchOperationLogs, type OperationLogItem } from '@/api/opsCenter'
 import { useQueryClient } from '@tanstack/vue-query'
@@ -71,6 +74,7 @@ import { validateCrontab5, validateTimezone } from '@/lib/cron'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
 import DriveAccountSheet from './DriveAccountSheet.vue'
 import DriveAccountAuthDialog from './DriveAccountAuthDialog.vue'
+import Cloud115LifeDialog from './Cloud115LifeDialog.vue'
 import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
 import type { DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
@@ -387,6 +391,64 @@ watch(
   { deep: true },
 )
 
+const expandedMoreCardIds = ref<Set<number>>(new Set())
+function toggleCardMoreActions(accountId: number) {
+  const next = new Set(expandedMoreCardIds.value)
+  if (next.has(accountId)) next.delete(accountId)
+  else next.add(accountId)
+  expandedMoreCardIds.value = next
+}
+
+function getAccountCapabilityPills(account: DriveAccountItem): Array<{ label: string; cls: string; title: string }> {
+  const pills: Array<{ label: string; cls: string; title: string }> = []
+  const cfg = (account.config || {}) as Record<string, any>
+  const dt = String(account.drive_type || '').trim().toLowerCase()
+  const hasOpenApi = Boolean(
+    String(cfg.open_access_token || '').trim() ||
+      String(cfg.open_client_id || '').trim() ||
+      String(cfg.open_client_secret || '').trim(),
+  )
+  if (hasOpenApi && (dt === '115' || dt === '123pan' || dt === 'aliyun')) {
+    pills.push({
+      label: 'OpenAPI',
+      cls: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+      title: '已配置开放平台凭据，列目录与取链优先走官方 OpenAPI 通道',
+    })
+  }
+  if (dt === '115') {
+    if (cfg.life_realtime_enabled) {
+      const sec = Number(cfg.life_realtime_interval_seconds) || 20
+      pills.push({
+        label: `实时 ${sec}s`,
+        cls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+        title: `115 生活事件高频实时守护已启用（每 ${sec} 秒）`,
+      })
+    } else if (cfg.life_delta_enabled) {
+      const min = Number(cfg.life_delta_interval_minutes) || 5
+      pills.push({
+        label: `定时增量 ${min}m`,
+        cls: 'border-teal-500/35 bg-teal-500/10 text-teal-700 dark:text-teal-300',
+        title: `115 生活事件定时增量已启用（每 ${min} 分钟）`,
+      })
+    }
+    if (cfg.fast_flat_scan_enabled) {
+      pills.push({
+        label: '扁平快扫',
+        cls: 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300',
+        title: '已启用 115 show_dir=0 扁平全量极速建库',
+      })
+    }
+  }
+  if (dt === 'baidu' && cfg.fast_listall_enabled) {
+    pills.push({
+      label: 'listall 极速',
+      cls: 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300',
+      title: '已启用百度网盘二级分治 listall 极速扫盘',
+    })
+  }
+  return pills
+}
+
 // --- Sheet ---
 function openCreateSheet() {
   editingAccount.value = null
@@ -440,7 +502,19 @@ async function handleSave(payload: {
       }
       const editingId = editingAccount.value.id
       const editingDriveType = editingAccount.value.drive_type
-      const hasCredentialChange = ['username', 'password', 'cookie', 'authorization', 'ssoncookie', 'refresh_token', 'phone_number'].some(
+      const hasCredentialChange = [
+        'username',
+        'password',
+        'cookie',
+        'authorization',
+        'ssoncookie',
+        'refresh_token',
+        'phone_number',
+        'open_access_token',
+        'open_refresh_token',
+        'open_client_id',
+        'open_client_secret',
+      ].some(
         (k) => {
           const val = String(payload.config?.[k] ?? '').trim()
           return val !== '' && !val.startsWith('***')
@@ -541,6 +615,47 @@ async function confirmDelete() {
 
 // --- R2-58: 天翼 302 令牌独立获取（触发短信二次校验闭环） ---
 const openTokenIds = ref<Set<number>>(new Set())
+const lifeDeltaIds = ref<Set<number>>(new Set())
+const lifeDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
+  open: false,
+  account: null,
+})
+
+function open115LifeDialog(account: DriveAccountItem) {
+  lifeDialog.account = account
+  lifeDialog.open = true
+}
+
+function formatLifeCursorTs(ts?: number | null): string {
+  if (!ts || ts <= 0) return ''
+  const d = new Date(ts * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+async function handle115LifeDelta(account: DriveAccountItem) {
+  if (lifeDeltaIds.value.has(account.id)) return
+  lifeDeltaIds.value = new Set(lifeDeltaIds.value).add(account.id)
+  try {
+    const res = await triggerDriveAccount115LifeDelta(account.id, { trigger_strm: true })
+    if (res.ok) {
+      toast.success(`账号「${account.name}」115 秒级增量同步完成`, {
+        description: res.message,
+      })
+      invalidateAccounts()
+    } else {
+      toast.error(`账号「${account.name}」115 秒级增量同步失败`, {
+        description: res.message,
+      })
+    }
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '触发 115 生活事件增量同步失败'))
+  } finally {
+    const next = new Set(lifeDeltaIds.value)
+    next.delete(account.id)
+    lifeDeltaIds.value = next
+  }
+}
 
 function needsCloud189OpenToken(account: DriveAccountItem): boolean {
   if (String(account.drive_type || '').toLowerCase() !== 'cloud189') return false
@@ -1020,6 +1135,17 @@ async function saveScheduler() {
                 <span>{{ account.profile?.nickname || account.profile?.username || '未命名账号' }}</span>
                 · {{ getDriveTypeName(account.drive_type) }}
               </div>
+              <div v-if="getAccountCapabilityPills(account).length" class="mt-1 flex flex-wrap items-center gap-1">
+                <span
+                  v-for="pill in getAccountCapabilityPills(account)"
+                  :key="pill.label"
+                  class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                  :class="pill.cls"
+                  :title="pill.title"
+                >
+                  {{ pill.label }}
+                </span>
+              </div>
             </div>
             <div class="flex shrink-0 flex-col items-end gap-1">
               <div class="flex items-center gap-1.5">
@@ -1114,8 +1240,17 @@ async function saveScheduler() {
           </div>
 
           <!-- footer meta -->
-          <div class="mt-2 flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[hsl(var(--muted-foreground))]">
             <span>最近刷新：{{ formatDateTime(account.profile_updated_at || account.last_checked_at) }}</span>
+            <span
+              v-if="account.drive_type === '115' && account.life_cursor_ts"
+              class="inline-flex items-center gap-1 text-[10px]"
+              :class="account.life_in_web_fallback ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'"
+              :title="`115 生活事件游标 · 通道：${account.life_in_web_fallback ? 'WebAPI 24h 兜底' : (account.life_active_channel === 'webapi' ? 'WebAPI' : 'ProAPI')}`"
+            >
+              <Activity class="h-3 w-3" />
+              生活游标 {{ formatLifeCursorTs(account.life_cursor_ts) }} · {{ account.life_in_web_fallback ? 'Web兜底' : (account.life_active_channel === 'webapi' ? 'WebAPI' : 'ProAPI') }}
+            </span>
             <span v-if="account.probe_fail_count" class="text-amber-600 dark:text-amber-400">失败 {{ account.probe_fail_count }} 次</span>
           </div>
 
@@ -1134,90 +1269,129 @@ async function saveScheduler() {
             </button>
           </div>
 
-          <!-- Actions -->
-          <div class="mt-3 flex flex-wrap items-center gap-1 border-t border-[hsl(var(--border))] pt-3">
-            <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="probingIds.has(account.id)" @click="handleProbe(account)">
-              <Radar class="mr-1 h-3 w-3" :class="{ 'animate-spin': probingIds.has(account.id) }" />
-              {{ probingIds.has(account.id) ? '探测中' : '探测' }}
-            </Button>
-            <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="signingIds.has(account.id)" @click="handleSignIn(account)">
-              <CalendarCheck class="mr-1 h-3 w-3" />
-              {{ signingIds.has(account.id) ? '签到中' : '签到' }}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2 text-xs"
-              title="查看该网盘账号最近的签到、探测、缓存与变更日志"
-              @click="openDiagLogs(account)"
+          <!-- Actions（UX-03：精简高频按钮，低频维护项收纳至「更多」展开条，避免 115 卡片按钮过载） -->
+          <div class="mt-3 space-y-1.5 border-t border-[hsl(var(--border))] pt-3">
+            <div class="flex flex-wrap items-center gap-1">
+              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="probingIds.has(account.id)" @click="handleProbe(account)">
+                <Radar class="mr-1 h-3 w-3" :class="{ 'animate-spin': probingIds.has(account.id) }" />
+                {{ probingIds.has(account.id) ? '探测中' : '探测' }}
+              </Button>
+              <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openAuth(account, supportsQrcodeAuth(account.drive_type) && account.drive_type !== 'cloud189', false)">
+                <component :is="supportsQrcodeAuth(account.drive_type) ? QrCode : ShieldCheck" class="mr-1 h-3 w-3" />
+                {{ supportsTvQrcodeAuth(account.drive_type) ? 'TV 扫码' : supportsFullQrcodeAuth(account.drive_type) ? '扫码/认证' : '认证' }}
+              </Button>
+              <Button
+                v-if="canWrite && needsCloud189OpenToken(account)"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs text-amber-600 hover:text-amber-700 dark:text-amber-400"
+                :disabled="openTokenIds.has(account.id)"
+                title="天翼 302 播放令牌待获取，点击通过独立短信二次校验获取且不影响扫码会话"
+                @click="handleStartOpenToken(account)"
+              >
+                <ShieldCheck class="mr-1 h-3 w-3" />
+                {{ openTokenIds.has(account.id) ? '获取中' : '302 令牌' }}
+              </Button>
+              <Button
+                v-if="canWrite && account.has_302_path"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs"
+                :disabled="isCacheRefreshing(account)"
+                @click="openCacheDialog(account)"
+              >
+                <Database class="mr-1 h-3 w-3" :class="{ 'animate-pulse': isCacheRefreshing(account) }" />
+                {{ isCacheRefreshing(account) ? '刷新中' : '刷新缓存' }}
+              </Button>
+              <Button
+                v-if="account.drive_type === '115'"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs text-teal-600 hover:text-teal-700 dark:text-teal-400"
+                title="打开 115 生活事件诊断与秒级增量控制台（支持一键体检、回溯补同步与实时流水）"
+                @click="open115LifeDialog(account)"
+              >
+                <Activity class="mr-1 h-3 w-3" />
+                生活事件
+              </Button>
+              <Button
+                v-if="account.enabled"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs"
+                title="浏览网盘文件、安全移入回收站或从回收站还原"
+                @click="openFileTrashDialog(account)"
+              >
+                <FolderOpen class="mr-1 h-3 w-3" />
+                文件
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs text-[hsl(var(--muted-foreground))]"
+                :title="expandedMoreCardIds.has(account.id) ? '收起更多操作' : '展开签到、日志、启停等更多操作'"
+                @click="toggleCardMoreActions(account.id)"
+              >
+                {{ expandedMoreCardIds.has(account.id) ? '收起' : '更多' }}
+              </Button>
+              <div class="flex-1" />
+              <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" title="编辑账号" @click="openEditSheet(account)">
+                <Pencil class="h-3 w-3" />
+              </Button>
+              <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs text-red-500 hover:text-red-600" title="删除账号" @click="openDeleteDialog(account)">
+                <Trash2 class="h-3 w-3" />
+              </Button>
+            </div>
+            <div
+              v-if="expandedMoreCardIds.has(account.id)"
+              class="flex flex-wrap items-center gap-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-1.5 py-1"
             >
-              <ScrollText class="mr-1 h-3 w-3" />
-              日志
-            </Button>
-            <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openAuth(account, supportsQrcodeAuth(account.drive_type) && account.drive_type !== 'cloud189', false)">
-              <component :is="supportsQrcodeAuth(account.drive_type) ? QrCode : ShieldCheck" class="mr-1 h-3 w-3" />
-              {{ supportsTvQrcodeAuth(account.drive_type) ? 'TV 扫码' : supportsFullQrcodeAuth(account.drive_type) ? '扫码/认证' : '认证' }}
-            </Button>
-            <Button
-              v-if="canWrite && supportsSmsLoginAuth(account.drive_type)"
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2 text-xs text-sky-600 hover:text-sky-700 dark:text-sky-400"
-              title="使用手机号 + 短信验证码一键登录（支持天翼 189 / 移动 139 / 光鸭）"
-              @click="openAuth(account, false, true)"
-            >
-              <Smartphone class="mr-1 h-3 w-3" />
-              短信登录
-            </Button>
-            <Button
-              v-if="canWrite && needsCloud189OpenToken(account)"
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2 text-xs text-amber-600 hover:text-amber-700 dark:text-amber-400"
-              :disabled="openTokenIds.has(account.id)"
-              title="天翼 302 播放令牌待获取，点击通过独立短信二次校验获取且不影响扫码会话"
-              @click="handleStartOpenToken(account)"
-            >
-              <ShieldCheck class="mr-1 h-3 w-3" />
-              {{ openTokenIds.has(account.id) ? '获取中' : '获取 302 令牌' }}
-            </Button>
-            <Button
-              v-if="canWrite && account.has_302_path"
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2 text-xs"
-              :disabled="isCacheRefreshing(account)"
-              @click="openCacheDialog(account)"
-            >
-              <Database class="mr-1 h-3 w-3" :class="{ 'animate-pulse': isCacheRefreshing(account) }" />
-              {{ isCacheRefreshing(account) ? '刷新中' : '刷新缓存' }}
-            </Button>
-            <Button
-              v-if="account.enabled"
-              variant="ghost"
-              size="sm"
-              class="h-7 px-2 text-xs"
-              title="浏览网盘文件、安全移入回收站或从回收站还原"
-              @click="openFileTrashDialog(account)"
-            >
-              <FolderOpen class="mr-1 h-3 w-3" />
-              文件/回收站
-            </Button>
-            <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="handleToggleStatus(account)">
-              <Power class="mr-1 h-3 w-3" />
-              {{ account.enabled ? '禁用' : '启用' }}
-            </Button>
-            <Button v-if="canWrite && !account.is_default" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="handleSetDefault(account)">
-              <Star class="mr-1 h-3 w-3" />
-              设为默认
-            </Button>
-            <div class="flex-1" />
-            <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openEditSheet(account)">
-              <Pencil class="h-3 w-3" />
-            </Button>
-            <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs text-red-500 hover:text-red-600" @click="openDeleteDialog(account)">
-              <Trash2 class="h-3 w-3" />
-            </Button>
+              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="signingIds.has(account.id)" @click="handleSignIn(account)">
+                <CalendarCheck class="mr-1 h-3 w-3" />
+                {{ signingIds.has(account.id) ? '签到中' : '签到' }}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs"
+                title="查看该网盘账号最近的签到、探测、缓存与变更日志"
+                @click="openDiagLogs(account)"
+              >
+                <ScrollText class="mr-1 h-3 w-3" />
+                日志
+              </Button>
+              <Button
+                v-if="canWrite && supportsSmsLoginAuth(account.drive_type)"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs text-sky-600 hover:text-sky-700 dark:text-sky-400"
+                title="使用手机号 + 短信验证码一键登录（支持天翼 189 / 移动 139 / 光鸭）"
+                @click="openAuth(account, false, true)"
+              >
+                <Smartphone class="mr-1 h-3 w-3" />
+                短信登录
+              </Button>
+              <Button
+                v-if="canWrite && account.enabled && account.drive_type === '115'"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
+                :disabled="lifeDeltaIds.has(account.id)"
+                title="立即拉取 115 生活事件增量并联动 STRM"
+                @click="handle115LifeDelta(account)"
+              >
+                <Zap class="mr-1 h-3 w-3" :class="{ 'animate-pulse': lifeDeltaIds.has(account.id) }" />
+                {{ lifeDeltaIds.has(account.id) ? '同步中' : '快捷增量' }}
+              </Button>
+              <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="handleToggleStatus(account)">
+                <Power class="mr-1 h-3 w-3" />
+                {{ account.enabled ? '禁用' : '启用' }}
+              </Button>
+              <Button v-if="canWrite && !account.is_default" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="handleSetDefault(account)">
+                <Star class="mr-1 h-3 w-3" />
+                设为默认
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -1314,7 +1488,7 @@ async function saveScheduler() {
         v-if="diagDialog.open"
         role="dialog"
         aria-modal="true"
-        class="fixed inset-0 z-[82] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="diagDialog.open = false"
       >
         <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
@@ -1477,6 +1651,17 @@ async function saveScheduler() {
       :drive-type="fileTrashDialog.account?.drive_type || ''"
       :can-write="canWrite"
       @close="fileTrashDialog.open = false"
+    />
+
+    <!-- v2.48.1: 115 Life Events Diagnostic & Event Stream Modal -->
+    <Cloud115LifeDialog
+      :open="lifeDialog.open"
+      :account-id="lifeDialog.account?.id ?? null"
+      :account-name="lifeDialog.account?.name || ''"
+      :can-write="canWrite"
+      @update:open="(v: boolean) => { lifeDialog.open = v; if (!v) lifeDialog.account = null }"
+      @synced="invalidateAccounts"
+      @open-edit="() => { const acc = lifeDialog.account; lifeDialog.open = false; if (acc) openEditSheet(acc) }"
     />
 
     <!-- Cache refresh dialog -->

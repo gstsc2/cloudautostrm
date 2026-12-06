@@ -98,9 +98,21 @@ RUN printf '%s\n' \
     '[supervisord]' \
     'nodaemon=true' \
     '' \
-    '[program:uvicorn]' \
+    '[program:uvicorn-control]' \
     'directory=/app/backend' \
+    'environment=APP_ROLE="control",DUAL_PROCESS_PLAYBACK="1"' \
     'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000' \
+    'autostart=true' \
+    'autorestart=true' \
+    'stdout_logfile=/dev/fd/1' \
+    'stdout_logfile_maxbytes=0' \
+    'stderr_logfile=/dev/fd/2' \
+    'stderr_logfile_maxbytes=0' \
+    '' \
+    '[program:uvicorn-playback]' \
+    'directory=/app/backend' \
+    'environment=APP_ROLE="playback",RUN_MIGRATIONS="0",SCHEDULER_ENABLED="0",DUAL_PROCESS_PLAYBACK="1",DB_POOL_SIZE="6",DB_MAX_OVERFLOW="10"' \
+    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8001' \
     'autostart=true' \
     'autorestart=true' \
     'stdout_logfile=/dev/fd/1' \
@@ -121,7 +133,8 @@ RUN printf '%s\n' \
     'serverurl=unix:///run/supervisor.sock' \
     > /etc/supervisord.conf
 
-ENV TZ="Asia/Shanghai"
+ENV TZ="Asia/Shanghai" \
+    DUAL_PROCESS_PLAYBACK="1"
 
 EXPOSE 5115 8097
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \

@@ -8,6 +8,7 @@ import type { StorageEntryItem } from '@/types/organizeHub'
 import {
   fetchCloud189Families,
   fetchDriveAccountReferences,
+  fetchDriveScanProfiles,
   pollPreCreateQrcodeAuth,
   sendDriveAccountSms,
   startPreCreateQrcodeAuth,
@@ -28,7 +29,7 @@ import {
   supportsSmsLoginAuth,
   supportsTvQrcodeAuth,
 } from '@/lib/driveAuth'
-import type { Cloud189FamilyItem, ConfigFieldItem, DriveAccountItem, DriveTypeItem } from '@/types/extensions'
+import type { Cloud189FamilyItem, ConfigFieldItem, DriveAccountItem, DriveScanProfileItem, DriveTypeItem } from '@/types/extensions'
 
 interface Props {
   open: boolean
@@ -63,6 +64,8 @@ const state = reactive({
   is_default: false,
   priority: 100,
   dl2_weight: 100,
+  scan_rps: '' as string | number,
+  scan_concurrency: '' as string | number,
   default_transfer_dir: '',
   default_library_root: '',
   capacity_warning_threshold: 85,
@@ -70,6 +73,21 @@ const state = reactive({
   driveKeyword: '',
 })
 const renameRefsHint = ref('')
+const driveScanProfiles = ref<Record<string, DriveScanProfileItem>>({})
+const activeDriveScanProfile = computed<DriveScanProfileItem | null>(() => {
+  const key = String(state.drive_type || '').trim().toLowerCase()
+  return driveScanProfiles.value[key] || null
+})
+let scanProfilesLoaded = false
+async function ensureScanProfilesLoaded() {
+  if (scanProfilesLoaded) return
+  scanProfilesLoaded = true
+  try {
+    driveScanProfiles.value = await fetchDriveScanProfiles()
+  } catch {
+    scanProfilesLoaded = false
+  }
+}
 
 // v2.41.3: 账号默认业务目录可视化点选器（编辑态直接零风控浏览本账号目录树）
 const dirPicker = reactive({
@@ -611,6 +629,8 @@ function buildFormSnapshot(): string {
     is_default: state.is_default,
     priority: Number(state.priority) || 100,
     dl2_weight: Number(state.dl2_weight) || 100,
+    scan_rps: String(state.scan_rps ?? '').trim(),
+    scan_concurrency: String(state.scan_concurrency ?? '').trim(),
     default_transfer_dir: state.default_transfer_dir,
     default_library_root: state.default_library_root,
     capacity_warning_threshold: Number(state.capacity_warning_threshold) || 85,
@@ -628,9 +648,37 @@ const hasCustomAdvancedOptions = computed(
     Number(state.priority) !== 100 ||
     Number(state.dl2_weight) !== 100 ||
     Number(state.capacity_warning_threshold) !== 85 ||
+    String(state.scan_rps ?? '').trim() !== '' ||
+    String(state.scan_concurrency ?? '').trim() !== '' ||
     state.enabled === false ||
     state.is_default === true,
 )
+
+const CLOUD115_ACCEL_FIELD_KEYS = new Set([
+  'life_delta_enabled',
+  'life_delta_interval_minutes',
+  'life_realtime_enabled',
+  'life_realtime_interval_seconds',
+  'life_delete_sync_strm',
+  'fast_flat_scan_enabled',
+])
+const OPENAPI_EXPERIMENTAL_FIELD_KEYS = new Set([
+  'open_access_token',
+  'open_refresh_token',
+  'open_client_id',
+  'open_client_secret',
+  'fast_listall_enabled',
+])
+const advanced115AccelOpen = ref(false)
+const advancedOpenApiOpen = ref(false)
+
+function is115AccelField(key: string): boolean {
+  return CLOUD115_ACCEL_FIELD_KEYS.has(String(key || '').trim())
+}
+
+function isOpenApiExperimentalField(key: string): boolean {
+  return OPENAPI_EXPERIMENTAL_FIELD_KEYS.has(String(key || '').trim())
+}
 
 watch(
   () => props.open,
@@ -638,14 +686,55 @@ watch(
     if (isOpen) {
       advancedPathsOpen.value = false
       advancedOptionsOpen.value = false
+      advanced115AccelOpen.value = false
+      advancedOpenApiOpen.value = false
       dirtyConfirmOpen.value = false
     }
   },
 )
 
 const nonPathDriveFields = computed(() =>
-  currentDriveFields.value.filter((field) => !isPathField(field.key)),
+  currentDriveFields.value.filter(
+    (field) => !isPathField(field.key) && !isOpenApiExperimentalField(field.key) && !is115AccelField(field.key),
+  ),
 )
+const cloud115AccelDriveFields = computed(() =>
+  currentDriveFields.value.filter((field) => is115AccelField(field.key)),
+)
+const hasCustom115AccelFields = computed(() =>
+  cloud115AccelDriveFields.value.some((field) => {
+    const val = state.configData[field.key]
+    if (typeof val === 'boolean') return val
+    return false
+  }),
+)
+const advancedOpenApiDriveFields = computed(() =>
+  currentDriveFields.value.filter((field) => isOpenApiExperimentalField(field.key)),
+)
+const hasCustomOpenApiFields = computed(() =>
+  advancedOpenApiDriveFields.value.some((field) => {
+    const val = state.configData[field.key]
+    if (field.input_type === 'switch') return Boolean(val)
+    return Boolean(String(val ?? '').trim())
+  }),
+)
+const openApiDriveTip = computed(() => {
+  const dt = String(state.drive_type || '').trim().toLowerCase()
+  if (dt === '115') return '纯 Cookie/扫码用户无需填写；配置 115 开放平台 OAuth 令牌后列目录与直链自动走 OpenAPI 降风控（建议同时保留网页 Cookie 以支持生活事件与容量查询）。'
+  if (dt === '123pan' || dt === 'pan123') return '纯账密/短信用户无需填写；配置 123 官方开放平台 Client ID/Secret 后自动切 OpenAPI V2 高速列目录与直链（系统自动加锁续期）。'
+  if (dt === 'aliyun') return '纯扫码用户无需填写；配置阿里云盘 OpenAPI Access Token 后开启 200 条/页列目录与 openFile/search 增量监控短路（注意 Access Token 有效期约 2 小时，建议配合外部刷新脚本更新）。'
+  if (dt === 'baidu') return '默认关闭；PB 级大库可按需开启二级分治 listall 极速扫盘（触及页数上限自动安全回退标准 BFS）。'
+  return '开放平台凭据与实验加速项均为可选，纯 Cookie/扫码用户可保持默认折叠。'
+})
+function is115FieldDimmed(key: string): boolean {
+  if (key === 'life_delta_interval_minutes') {
+    return !state.configData.life_delta_enabled || Boolean(state.configData.life_realtime_enabled)
+  }
+  if (key === 'life_realtime_interval_seconds') {
+    return !state.configData.life_realtime_enabled
+  }
+  return false
+}
 const advancedPathDriveFields = computed(() =>
   currentDriveFields.value.filter((field) => isPathField(field.key)),
 )
@@ -831,6 +920,12 @@ function syncState() {
     const rawW = loadedConfig.dl2_weight
     const parsedW = rawW === undefined || rawW === null || rawW === '' ? 100 : Number(rawW)
     state.dl2_weight = Number.isFinite(parsedW) ? Math.max(0, Math.min(100, Math.round(parsedW))) : 100
+    state.scan_rps = loadedConfig.scan_rps !== undefined && loadedConfig.scan_rps !== null && String(loadedConfig.scan_rps).trim() !== ''
+      ? String(loadedConfig.scan_rps)
+      : ''
+    state.scan_concurrency = loadedConfig.scan_concurrency !== undefined && loadedConfig.scan_concurrency !== null && String(loadedConfig.scan_concurrency).trim() !== ''
+      ? String(loadedConfig.scan_concurrency)
+      : ''
     state.default_transfer_dir = String(loadedConfig.default_transfer_dir || '').trim()
     state.default_library_root = String(loadedConfig.default_library_root || '').trim()
     state.capacity_warning_threshold = props.editAccount.capacity_warning_threshold || 85
@@ -845,6 +940,8 @@ function syncState() {
   state.is_default = false
   state.priority = 100
   state.dl2_weight = 100
+  state.scan_rps = ''
+  state.scan_concurrency = ''
   state.default_transfer_dir = ''
   state.default_library_root = ''
   state.capacity_warning_threshold = 85
@@ -860,6 +957,7 @@ watch(
       return
     }
     syncState()
+    void ensureScanProfilesLoaded()
     if (props.editAccount?.id && String(props.editAccount.drive_type || '').toLowerCase() === 'cloud189') {
       loadFamilyOptions()
     } else {
@@ -965,6 +1063,24 @@ function handleSubmit() {
   const dl2Weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 100
   const submitConfig = cloneConfig(state.configData)
   submitConfig.dl2_weight = dl2Weight
+  const rawScanRps = String(state.scan_rps ?? '').trim()
+  if (rawScanRps) {
+    const parsedRps = Number(rawScanRps)
+    if (Number.isFinite(parsedRps) && parsedRps > 0) {
+      submitConfig.scan_rps = parsedRps
+    }
+  } else {
+    delete submitConfig.scan_rps
+  }
+  const rawScanConc = String(state.scan_concurrency ?? '').trim()
+  if (rawScanConc) {
+    const parsedConc = Math.round(Number(rawScanConc))
+    if (Number.isFinite(parsedConc) && parsedConc >= 1) {
+      submitConfig.scan_concurrency = parsedConc
+    }
+  } else {
+    delete submitConfig.scan_concurrency
+  }
   submitConfig.default_transfer_dir = String(state.default_transfer_dir || '').trim()
   submitConfig.default_library_root = String(state.default_library_root || '').trim()
   for (const k of MULTI_ROOT_PATH_KEYS) {
@@ -995,7 +1111,7 @@ function handleSubmit() {
       <div v-if="open" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
         <!-- Overlay -->
         <div
-          class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
+          class="absolute inset-0 modal-backdrop transition-opacity"
           @click="handleClose"
         />
         <!-- Centered Modal Panel (F-065) -->
@@ -1189,6 +1305,56 @@ function handleSubmit() {
                       max="100"
                       placeholder="85"
                     />
+                  </div>
+                </div>
+
+                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] p-3 space-y-2.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                      大库扫盘速率与并发（按网盘独立适配）
+                    </div>
+                    <button
+                      v-if="String(state.scan_rps ?? '').trim() || String(state.scan_concurrency ?? '').trim()"
+                      type="button"
+                      class="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
+                      @click="state.scan_rps = ''; state.scan_concurrency = ''"
+                    >
+                      恢复本盘推荐
+                    </button>
+                  </div>
+                  <p v-if="activeDriveScanProfile" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    {{ activeDriveScanProfile.display_name }}默认推荐：<b>{{ activeDriveScanProfile.default_rps }} req/s</b> ·
+                    <b>{{ activeDriveScanProfile.default_concurrency }} 并发</b>（{{ activeDriveScanProfile.strategy_note }}）
+                  </p>
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <div class="space-y-1">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                        扫盘速率 req/s（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_rps}` : '' }}）
+                      </label>
+                      <Input
+                        v-model="state.scan_rps"
+                        type="number"
+                        step="0.1"
+                        :min="activeDriveScanProfile?.min_rps ?? 0.1"
+                        :max="activeDriveScanProfile?.max_rps ?? 6"
+                        :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_rps}（${activeDriveScanProfile.min_rps}–${activeDriveScanProfile.max_rps}）` : '留空自动'"
+                        class="h-8 text-xs"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                        单账号扫盘并发数（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_concurrency}` : '' }}）
+                      </label>
+                      <Input
+                        v-model="state.scan_concurrency"
+                        type="number"
+                        step="1"
+                        min="1"
+                        :max="activeDriveScanProfile?.max_concurrency ?? 4"
+                        :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_concurrency}（1–${activeDriveScanProfile.max_concurrency}）` : '留空自动'"
+                        class="h-8 text-xs"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1600,6 +1766,199 @@ function handleSubmit() {
                 </p>
               </div>
 
+              <!-- v2.48.0: 进阶 · 开放平台凭据与实验加速（默认折叠，保持纯 Cookie/扫码主表单紧凑） -->
+              <!-- U-2: 115 生活事件与极速建库独立分区（Cookie 即可用，不再深埋在开放平台凭据里） -->
+              <div
+                v-if="cloud115AccelDriveFields.length"
+                class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
+                  @click="advanced115AccelOpen = !advanced115AccelOpen"
+                >
+                  <div class="flex min-w-0 items-center gap-2">
+                    <ChevronDown v-if="advanced115AccelOpen" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <ChevronRight v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                        <span>115 生活事件与极速建库（无需开放平台，Cookie 即可用）</span>
+                        <span
+                          v-if="hasCustom115AccelFields"
+                          class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          已启用
+                        </span>
+                        <span
+                          v-else
+                          class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]"
+                        >
+                          按需开启
+                        </span>
+                      </div>
+                      <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                        配置秒级生活事件实时监听、删除事件是否同步清理本地 STRM，以及 show_dir=0 扁平全量极速扫盘。
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                <div v-if="advanced115AccelOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
+                  <div
+                    v-if="state.configData.life_realtime_enabled && state.configData.life_delta_enabled"
+                    class="rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300"
+                  >
+                    已开启高频实时监听：后台定时增量任务会自动让位给实时守护进程，避免重复拉取与游标冲突。
+                  </div>
+                  <div
+                    v-for="field in cloud115AccelDriveFields"
+                    :key="field.key"
+                    class="space-y-2 transition-opacity"
+                    :class="is115FieldDimmed(field.key) ? 'opacity-55' : ''"
+                  >
+                    <label class="flex items-center justify-between text-xs font-medium text-[hsl(var(--foreground))]">
+                      <span>{{ field.label || field.key }}</span>
+                    </label>
+                    <label
+                      v-if="field.input_type === 'switch'"
+                      class="flex items-center gap-2 text-sm cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        v-model="state.configData[field.key]"
+                        class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                      />
+                      <span class="text-xs text-[hsl(var(--foreground))]">{{ state.configData[field.key] ? '已开启' : '未开启' }}</span>
+                    </label>
+                    <Input
+                      v-else-if="field.input_type === 'number'"
+                      v-model="state.configData[field.key]"
+                      type="number"
+                      :disabled="is115FieldDimmed(field.key)"
+                      :placeholder="field.placeholder || ''"
+                    />
+                    <Input
+                      v-else
+                      v-model="state.configData[field.key]"
+                      type="text"
+                      :disabled="is115FieldDimmed(field.key)"
+                      :placeholder="field.placeholder || ''"
+                    />
+                    <p v-if="field.description" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      {{ field.description }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-if="advancedOpenApiDriveFields.length"
+                class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
+                  @click="advancedOpenApiOpen = !advancedOpenApiOpen"
+                >
+                  <div class="flex min-w-0 items-center gap-2">
+                    <ChevronDown v-if="advancedOpenApiOpen" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <ChevronRight v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                        <span>进阶：开放平台凭据与实验加速（可选）</span>
+                        <span
+                          v-if="hasCustomOpenApiFields"
+                          class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                        >
+                          已配置
+                        </span>
+                        <span
+                          v-else
+                          class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]"
+                        >
+                          选填
+                        </span>
+                      </div>
+                      <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                        {{ openApiDriveTip }}
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                <div v-if="advancedOpenApiOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.65)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+                    <span>
+                      提示：编辑时以 <code class="rounded bg-[hsl(var(--muted))] px-1">****</code> 展示的已保存密钥保持不改将自动保留原值，无需重复粘贴。
+                    </span>
+                    <a
+                      href="/docs#drive-openapi"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex shrink-0 items-center gap-1 font-medium text-[hsl(var(--primary))] hover:underline"
+                    >
+                      <BookOpen class="h-3 w-3" />
+                      凭据获取指引
+                    </a>
+                  </div>
+                  <div v-for="field in advancedOpenApiDriveFields" :key="field.key" class="space-y-2">
+                    <label class="flex items-center justify-between text-xs font-medium text-[hsl(var(--foreground))]">
+                      <span>{{ field.label || field.key }}</span>
+                    </label>
+
+                    <label
+                      v-if="field.input_type === 'switch'"
+                      class="flex items-center gap-2 text-sm cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        v-model="state.configData[field.key]"
+                        class="h-4 w-4 rounded border-[hsl(var(--input))] accent-[hsl(var(--primary))]"
+                      />
+                      <span class="text-xs text-[hsl(var(--foreground))]">{{ state.configData[field.key] ? '已开启' : '未开启' }}</span>
+                    </label>
+
+                    <Input
+                      v-else-if="field.input_type === 'number'"
+                      v-model="state.configData[field.key]"
+                      type="number"
+                      :placeholder="field.placeholder || ''"
+                    />
+
+                    <textarea
+                      v-else-if="field.input_type === 'textarea'"
+                      v-model="state.configData[field.key]"
+                      :placeholder="field.placeholder || ''"
+                      rows="2"
+                      class="flex w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-xs text-[hsl(var(--foreground))] ring-offset-[hsl(var(--background))] placeholder:text-[hsl(var(--muted-foreground))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-y"
+                    />
+
+                    <div v-else class="relative">
+                      <Input
+                        v-model="state.configData[field.key]"
+                        :type="field.input_type === 'password' && !isSecretFieldRevealed(field.key) ? 'password' : 'text'"
+                        :placeholder="field.placeholder || ''"
+                        :class="field.input_type === 'password' ? 'pr-10' : ''"
+                      />
+                      <button
+                        v-if="field.input_type === 'password'"
+                        type="button"
+                        class="absolute right-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))]"
+                        :aria-label="isSecretFieldRevealed(field.key) ? '隐藏' : '显示'"
+                        @click="toggleSecretField(field.key)"
+                      >
+                        <EyeOff v-if="isSecretFieldRevealed(field.key)" class="h-4 w-4" />
+                        <Eye v-else class="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <p v-if="field.description" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      {{ field.description }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
               <!-- v2.45.5: 高级自定义扫盘与 STRM 路径（默认折叠，留空自动沿用上方默认业务目录） -->
               <div
                 v-if="advancedPathDriveFields.length"
@@ -1742,7 +2101,7 @@ function handleSubmit() {
     <!-- v2.41.3: 账号默认目录可视化点选弹窗（严格限定在当前账号内） -->
     <div
       v-if="dirPicker.open"
-      class="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+      class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
       @click.self="dirPicker.open = false"
     >
       <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
@@ -1837,7 +2196,7 @@ function handleSubmit() {
     <!-- Batch UX-5: 表单脏态防误关确认框（居中毛玻璃弹窗） -->
     <div
       v-if="dirtyConfirmOpen"
-      class="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+      class="fixed inset-0 z-[95] flex items-center justify-center modal-backdrop p-4 "
       @click.self="dirtyConfirmOpen = false"
     >
       <div class="modal-surface w-full max-w-sm rounded-[24px] sm:rounded-[28px] p-5 space-y-4">

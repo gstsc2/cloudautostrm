@@ -1215,7 +1215,7 @@ onBeforeUnmount(() => {
       v-if="dirtyConfirmOpen"
       role="alertdialog"
       aria-modal="true"
-      class="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+      class="fixed inset-0 z-[95] flex items-center justify-center modal-backdrop p-4 "
       @click.self="dirtyConfirmOpen = false"
     >
       <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">

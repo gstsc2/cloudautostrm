@@ -526,7 +526,7 @@ onMounted(loadTab)
             <Button size="sm" @click="handleCreateKeyword"><Plus class="mr-1 h-3.5 w-3.5" />新建关键词订阅</Button>
           </div>
           <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-            按周期从已启用的网盘搜索源（CloudSaver / PanSou）自动匹配关键词、画质与网盘类型，并支持一键或自动创建追剧任务。
+            按周期从已启用的网盘搜索源（CloudSaver / PanSou / TG 频道）自动匹配关键词、画质与网盘类型，并支持一键或自动创建追剧任务。
           </p>
         </div>
         <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">

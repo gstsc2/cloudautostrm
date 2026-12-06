@@ -167,6 +167,20 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
     return merged
 
 
+def _upgrade_socks_remote_dns(url: str) -> str:
+    """v2.46.3: 将 socks5:// / socks4:// 透明升级为 socks5h:// / socks4a://，强制走代理远端 DNS 解析，根治 Telegram / TMDB 本地 DNS 污染报错。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "socks5":
+        return urlunparse(parsed._replace(scheme="socks5h"))
+    if scheme == "socks4":
+        return urlunparse(parsed._replace(scheme="socks4a"))
+    return text
+
+
 def _inject_auth_into_proxy_url(url: str, username: str, password: str) -> str:
     if not username and not password:
         return url
@@ -236,10 +250,12 @@ def build_proxies(
         return None
     if target_url and is_no_proxy_target(target_url, cfg.get("no_proxy")):
         return None
-    eff_url = _inject_auth_into_proxy_url(
-        str(cfg["url"]),
-        str(cfg.get("username") or ""),
-        str(cfg.get("password") or ""),
+    eff_url = _upgrade_socks_remote_dns(
+        _inject_auth_into_proxy_url(
+            str(cfg["url"]),
+            str(cfg.get("username") or ""),
+            str(cfg.get("password") or ""),
+        )
     )
     return {"http": eff_url, "https": eff_url}
 
@@ -365,10 +381,12 @@ def test_outbound_proxy(
     use_proxy = bool(eff_cfg.get("enabled") and eff_cfg.get("url"))
     proxies = None
     if use_proxy:
-        proxy_url = _inject_auth_into_proxy_url(
-            str(eff_cfg["url"]),
-            str(eff_cfg.get("username") or ""),
-            str(eff_cfg.get("password") or ""),
+        proxy_url = _upgrade_socks_remote_dns(
+            _inject_auth_into_proxy_url(
+                str(eff_cfg["url"]),
+                str(eff_cfg.get("username") or ""),
+                str(eff_cfg.get("password") or ""),
+            )
         )
         proxies = {"http": proxy_url, "https": proxy_url}
 

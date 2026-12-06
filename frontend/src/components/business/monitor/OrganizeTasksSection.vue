@@ -42,18 +42,21 @@ import {
   pollText,
 } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
-import type {
-  MonitorDirLayout,
-  MonitorDedupePolicy,
-  MonitorPostAction,
-  MonitorSourceItem,
-  MonitorSourcePayload,
-  MonitorSourceType,
-  OrganizeTaskItem,
-  OrganizeTaskPayload,
-  ScanPreviewResult,
-  VarietyEpisodeMode,
-  VarietyExtraPolicy,
+import {
+  MONITOR_MODE_META,
+  getMonitorModeMeta,
+  type MonitorDirLayout,
+  type MonitorDedupePolicy,
+  type MonitorMode,
+  type MonitorPostAction,
+  type MonitorSourceItem,
+  type MonitorSourcePayload,
+  type MonitorSourceType,
+  type OrganizeTaskItem,
+  type OrganizeTaskPayload,
+  type ScanPreviewResult,
+  type VarietyEpisodeMode,
+  type VarietyExtraPolicy,
 } from '@/types/monitorOrganize'
 
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -70,11 +73,92 @@ const { data: magicRegexData } = useMagicRegexRulesQuery()
 const availableDriveAccounts = computed(() =>
   (driveAccounts.value || []).filter((acc) => acc.enabled !== false),
 )
+// v2.46.3: 仅支持离线下载功能的网盘才出现在「离线磁力目录」下拉列表（排除不支持离线的夸克 / UC / 阿里 / 光鸭 / 移动 139）
+const OFFLINE_CAPABLE_DRIVE_TYPES = new Set(['115', '123pan', 'baidu', 'xunlei', 'cloud189'])
+const offlineCapableDriveAccounts = computed(() =>
+  availableDriveAccounts.value.filter((acc) =>
+    OFFLINE_CAPABLE_DRIVE_TYPES.has(String(acc.drive_type || '').trim().toLowerCase()),
+  ),
+)
+const selectableDriveAccounts = computed(() =>
+  isOfflineSourceForm.value ? offlineCapableDriveAccounts.value : availableDriveAccounts.value,
+)
 const SOURCE_TYPE_OPTIONS: { value: MonitorSourceType; label: string }[] = [
   { value: 'account', label: '网盘账号' },
   { value: 'offline', label: '离线磁力目录' },
   { value: 'local', label: '本地目录' },
 ]
+
+const MONITOR_MODE_OPTIONS = MONITOR_MODE_META
+
+function inferInlineDriveMismatchWarning(sourceType: MonitorSourceType, accountName: string, mode: MonitorMode): string {
+  if (mode === 'auto' || mode === 'full_poll' || mode === 'recent_poll') return ''
+  if (mode === 'local_watch' && sourceType !== 'local') {
+    return '当前选的是网盘账号，不支持本地实时监听，保存后运行时会自动回落为该网盘最优策略。'
+  }
+  if (sourceType === 'local' && mode !== 'local_watch') {
+    return '当前选的是本地目录，建议改用「自动按网盘择优」或「本地实时监听」。'
+  }
+  const acc = availableDriveAccounts.value.find((item) => item.name === accountName)
+  const dt = String(acc?.drive_type || '').trim().toLowerCase()
+  if (!dt) return ''
+  if (mode === 'life_event' && dt !== '115') {
+    return `当前账号是 ${acc?.name || dt}（非 115），不支持 115 生活事件，运行时会自动回落为该网盘最优策略。`
+  }
+  if (mode === 'fast_listall' && dt !== 'baidu') {
+    return `当前账号是 ${acc?.name || dt}（非百度网盘），不支持百度 listall，运行时会自动回落为该网盘最优策略。`
+  }
+  if (mode === 'mtime_prune' && !['cloud189', 'cloud139', 'aliyun'].includes(dt)) {
+    return `当前账号是 ${acc?.name || dt}，其目录修改时间不一定可靠，建议保持「自动按网盘择优」。`
+  }
+  return ''
+}
+
+function inferInlineAutoStrategyText(sourceType: MonitorSourceType, accountName: string): { label: string; hint: string } {
+  if (sourceType === 'local') {
+    return {
+      label: '本地实时监听 (inotify)',
+      hint: '新落盘视频实时感知并防抖触发，同时保留低频 mtime 剪枝轮询兜底（兼容 SMB/NFS/FUSE）。',
+    }
+  }
+  const acc = availableDriveAccounts.value.find((item) => item.name === accountName)
+  const dt = String(acc?.drive_type || '').trim().toLowerCase()
+  if (dt === '115') {
+    return {
+      label: '115 生活事件 + 站内直推',
+      hint: '通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次列目录（需 115 App 开启「最近操作」，异常自动回退）。',
+    }
+  }
+  if (dt === 'cloud189' || dt === 'cloud139' || dt === 'aliyun') {
+    return {
+      label: '目录时间剪枝 + 站内直推',
+      hint: '自动跳过未变动子目录节省 70%+ API 配额；已配开放平台 Token 的阿里云盘额外启用 openFile/search 无变更短路。',
+    }
+  }
+  if (dt === 'baidu') {
+    const cleanDir = String(taskDialog.sourceForm.dir_path || '').trim().replace(/\/+$/, '') || '/'
+    if (cleanDir === '/') {
+      return {
+        label: '倒序轮询 + 站内直推（根目录跳过 listall）',
+        hint: '监控目录为百度根目录 / 时为防全盘触顶自动回退倒序轮询；指向具体子目录（如 /待整理）即可启用 xpan listall 极速拉取。',
+      }
+    }
+    return {
+      label: '百度 listall 极速 + 站内直推',
+      hint: '非根目录监控源优先走 xpan listall 按时间倒序批量拉取子树，触顶自动 Fail-Closed 回退标准遍历。',
+    }
+  }
+  if (dt === 'quark' || dt === 'uc' || dt === '123pan' || dt === 'pan123' || dt === 'xunlei' || dt === 'guangya') {
+    return {
+      label: '倒序轮询 + 站内直推',
+      hint: '该网盘无官方事件推送；站内追剧转存/离线完成后 8 秒自动直推唤醒整理，定时轮询仅作外部上传兜底。',
+    }
+  }
+  return {
+    label: '自动按网盘择优',
+    hint: '创建后由后端按所选网盘协议自动启用最优增量监控策略。',
+  }
+}
 const OFFLINE_DEFAULT_EXCLUDES = '.td,.!qb,.!ut,.part,.downloading,.tmp,.bt.td,.xltd,.aria2,.cfg,.torrent,.bc!,.___'
 const availableMagicRules = computed(() =>
   (magicRegexData.value?.rules || []).filter((r) => r.built_in || r.enabled),
@@ -159,8 +243,8 @@ function applyScenarioPreset(presetId: TaskScenarioPresetId) {
     taskDialog.sourceMode = 'inline'
     selectInlineSourceType('offline')
     taskDialog.sourceForm.recursive = true
-    if (!taskDialog.sourceForm.account_name && availableDriveAccounts.value[0]?.name) {
-      taskDialog.sourceForm.account_name = availableDriveAccounts.value[0].name
+    if (!taskDialog.sourceForm.account_name && offlineCapableDriveAccounts.value[0]?.name) {
+      taskDialog.sourceForm.account_name = offlineCapableDriveAccounts.value[0].name
     }
     if (!taskDialog.sourceForm.dir_path.trim()) {
       taskDialog.sourceForm.dir_path = '/离线下载'
@@ -454,6 +538,7 @@ const taskDialog = reactive({
     dir_path: '',
     recursive: true,
     poll_seconds: 600,
+    monitor_mode: 'auto' as MonitorMode,
     settle_scans: 0,
     exclude_keywords: '',
   },
@@ -503,6 +588,13 @@ const boundSourceSharedCount = computed(() => {
 function selectInlineSourceType(nextType: MonitorSourceType) {
   taskDialog.sourceForm.source_type = nextType
   if (nextType === 'offline') {
+    // 切换至离线磁力目录时自动踢掉不支持离线的网盘（如夸克），切到首个支持离线的账号
+    const currentValid = offlineCapableDriveAccounts.value.some(
+      (acc) => acc.name === taskDialog.sourceForm.account_name,
+    )
+    if (!currentValid) {
+      taskDialog.sourceForm.account_name = offlineCapableDriveAccounts.value[0]?.name || ''
+    }
     if (!taskDialog.sourceForm.poll_seconds || taskDialog.sourceForm.poll_seconds === 600) {
       taskDialog.sourceForm.poll_seconds = 300
     }
@@ -512,6 +604,8 @@ function selectInlineSourceType(nextType: MonitorSourceType) {
     if (!taskDialog.sourceForm.exclude_keywords.trim()) {
       taskDialog.sourceForm.exclude_keywords = OFFLINE_DEFAULT_EXCLUDES
     }
+  } else if (nextType === 'account' && !taskDialog.sourceForm.account_name && availableDriveAccounts.value[0]?.name) {
+    taskDialog.sourceForm.account_name = availableDriveAccounts.value[0].name
   }
 }
 
@@ -692,6 +786,7 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.sourceForm.dir_path = boundSource?.dir_path || accDefaults.transferDir || ''
   taskDialog.sourceForm.recursive = boundSource ? Boolean(boundSource.recursive) : true
   taskDialog.sourceForm.poll_seconds = boundSource ? Number(boundSource.poll_seconds) : 600
+  taskDialog.sourceForm.monitor_mode = (boundSource?.monitor_mode as MonitorMode) || 'auto'
   taskDialog.sourceForm.settle_scans = boundSource ? Number(boundSource.settle_scans ?? 0) : 0
   taskDialog.sourceForm.exclude_keywords = boundSource?.exclude_keywords || ''
 
@@ -779,8 +874,11 @@ async function submitTask() {
         dir_path: sform.dir_path.trim(),
         recursive: Boolean(sform.recursive),
         poll_seconds: Number(sform.poll_seconds) || 0,
+        monitor_mode: (sform.monitor_mode || 'auto') as MonitorMode,
         settle_scans: Math.max(0, Number(sform.settle_scans) || 0),
-        video_exts: null,
+        video_exts: (taskDialog.isEdit && resolvedSourceId)
+          ? (sourceById(resolvedSourceId)?.video_exts ?? null)
+          : null,
         exclude_keywords: sform.exclude_keywords.trim() || null,
         enabled: Boolean(form.enabled),
       }
@@ -1291,6 +1389,13 @@ defineExpose({
                 <span class="rounded-full px-2 py-0.5 font-medium" :class="row.mode === 'apply' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'">
                   {{ modeText(row.mode) }}
                 </span>
+                <span
+                  v-if="sourceById(row.source_id)?.effective_strategy_label"
+                  class="rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
+                  :title="sourceById(row.source_id)?.effective_strategy_hint || ''"
+                >
+                  {{ sourceById(row.source_id)?.effective_strategy_label }}
+                </span>
                 <span v-if="sourceById(row.source_id)?.poll_seconds">
                   每 {{ pollText(sourceById(row.source_id)?.poll_seconds || 0) }}
                 </span>
@@ -1435,6 +1540,7 @@ defineExpose({
     <MonitorModal
       :open="taskDialog.visible"
       :title="taskDialog.isEdit ? '编辑监控与整理任务' : '新建监控与整理任务'"
+      :icon="Radar"
       width="max-w-4xl"
       @close="requestCloseTaskDialog"
     >
@@ -1528,7 +1634,7 @@ defineExpose({
         </div>
 
         <!-- 一体化监控来源配置区：默认直接填账号/源目录/轮询，也可切到「复用已有监控源」 -->
-        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3.5 space-y-3">
+        <div class="modal-inset rounded-2xl p-3.5 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--foreground))]">
               <Radar class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
@@ -1587,21 +1693,27 @@ defineExpose({
 
             <div class="grid gap-3 sm:grid-cols-12">
               <label v-if="!isLocalSourceForm" class="block sm:col-span-4">
-                <span class="field-label">网盘账号</span>
+                <span class="field-label">{{ isOfflineSourceForm ? '支持离线的网盘账号' : '网盘账号' }}</span>
                 <select
-                  v-if="availableDriveAccounts.length && (availableDriveAccounts.some(a => a.name === taskDialog.sourceForm.account_name) || !taskDialog.sourceForm.account_name)"
+                  v-if="selectableDriveAccounts.length && (selectableDriveAccounts.some(a => a.name === taskDialog.sourceForm.account_name) || !taskDialog.sourceForm.account_name)"
                   v-model="taskDialog.sourceForm.account_name"
                   :class="selectClass"
                 >
-                  <option value="" disabled>选择网盘账号</option>
-                  <option v-for="acc in availableDriveAccounts" :key="acc.id" :value="acc.name">
+                  <option value="" disabled>{{ isOfflineSourceForm ? '选择支持离线的网盘账号' : '选择网盘账号' }}</option>
+                  <option v-for="acc in selectableDriveAccounts" :key="acc.id" :value="acc.name">
                     {{ acc.name }}（{{ acc.drive_type }}）
                   </option>
                 </select>
+                <div
+                  v-else-if="isOfflineSourceForm && !selectableDriveAccounts.length"
+                  class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                >
+                  暂无支持离线下载的已启用网盘（支持 115 / 123 / 百度 / 迅雷 / 天翼；夸克 / UC / 阿里不支持离线）
+                </div>
                 <Input
                   v-else
                   v-model="taskDialog.sourceForm.account_name"
-                  placeholder="例如：夸克 / 115_main"
+                  placeholder="例如：115_main"
                 />
               </label>
 
@@ -1670,6 +1782,48 @@ defineExpose({
                   placeholder="留空用默认（自动排除预告/花絮）"
                 />
               </label>
+            </div>
+
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.6)] p-2.5 space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-medium text-[hsl(var(--foreground))]">
+                  分网盘监控策略
+                </span>
+                <select
+                  v-model="taskDialog.sourceForm.monitor_mode"
+                  class="h-7 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                >
+                  <option v-for="opt in MONITOR_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                <span class="font-medium text-emerald-700 dark:text-emerald-300">
+                  {{
+                    taskDialog.sourceForm.monitor_mode === 'auto'
+                      ? inferInlineAutoStrategyText(taskDialog.sourceForm.source_type, taskDialog.sourceForm.account_name).label
+                      : getMonitorModeMeta(taskDialog.sourceForm.monitor_mode).label
+                  }}：
+                </span>
+                {{
+                  taskDialog.sourceForm.monitor_mode === 'auto'
+                    ? inferInlineAutoStrategyText(taskDialog.sourceForm.source_type, taskDialog.sourceForm.account_name).hint
+                    : getMonitorModeMeta(taskDialog.sourceForm.monitor_mode).plainHint
+                }}
+              </p>
+              <p
+                v-if="taskDialog.sourceForm.monitor_mode !== 'auto'"
+                class="text-[10px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+              >
+                适用范围：<span class="font-medium text-[hsl(var(--foreground))]">{{ getMonitorModeMeta(taskDialog.sourceForm.monitor_mode).suitable }}</span>
+              </p>
+              <p
+                v-if="inferInlineDriveMismatchWarning(taskDialog.sourceForm.source_type, taskDialog.sourceForm.account_name, taskDialog.sourceForm.monitor_mode)"
+                class="text-[10px] leading-relaxed text-amber-600 dark:text-amber-400"
+              >
+                提示：{{ inferInlineDriveMismatchWarning(taskDialog.sourceForm.source_type, taskDialog.sourceForm.account_name, taskDialog.sourceForm.monitor_mode) }}
+              </p>
             </div>
           </template>
 
@@ -2082,7 +2236,7 @@ defineExpose({
         v-if="taskDirtyConfirmOpen"
         role="alertdialog"
         aria-modal="true"
-        class="fixed inset-0 z-[105] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[4px]"
+        class="fixed inset-0 z-[105] flex items-center justify-center modal-backdrop p-4 "
         @click.self="taskDirtyConfirmOpen = false"
       >
         <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
@@ -2173,7 +2327,7 @@ defineExpose({
       <Transition name="fade">
         <div
           v-if="taskDirPicker.open"
-          class="fixed inset-0 z-[95] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          class="fixed inset-0 z-[95] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="taskDirPicker.open = false"
         >
           <div class="modal-surface flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">

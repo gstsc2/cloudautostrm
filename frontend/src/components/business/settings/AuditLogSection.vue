@@ -329,7 +329,7 @@ loadData()
           v-if="detailOpen"
           role="dialog"
           aria-modal="true"
-          class="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="closeDetail"
         >
           <div class="modal-surface flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">

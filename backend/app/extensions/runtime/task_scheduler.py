@@ -239,6 +239,11 @@ class TaskSchedulerManager:
                 self.apply_static_library_probe_job(_pcfg)
             except Exception as _sp_err:
                 logger.warning("加载静态大库父目录轻探针定时任务失败: %s", _sp_err)
+            # v2.46.0: 自定义独立定时（schedule）插件热加载
+            try:
+                self.apply_scheduled_plugin_jobs()
+            except Exception as _pl_err:
+                logger.warning("加载独立定时插件任务失败: %s", _pl_err)
         except Exception as e:
             logger.error(f"系统内建周期调度加载失败: {e}")
     def shutdown(self) -> None:
@@ -342,6 +347,42 @@ class TaskSchedulerManager:
             jitter=45,
         )
 
+    def apply_scheduled_plugin_jobs(self) -> None:
+        """v2.46.0: 热重载所有已启用的独立定时（schedule）自定义插件任务。"""
+        if self.scheduler is None:
+            return
+        from app.services.plugin_triggers import list_scheduled_plugin_jobs
+
+        # 先清理旧的 plugin_schedule:* 任务
+        for existing_job in list(self.scheduler.get_jobs()):
+            if str(existing_job.id or "").startswith("plugin_schedule:"):
+                self.scheduler.remove_job(existing_job.id)
+        try:
+            with SessionLocal() as pdb:
+                jobs = list_scheduled_plugin_jobs(pdb)
+        except Exception as exc:
+            logger.warning("查询独立定时插件列表失败: %s", exc)
+            return
+        for item in jobs:
+            pkey = str(item["plugin_key"])
+            cron_expr = str(item["cron"])
+            job_id = f"plugin_schedule:{pkey}"
+            try:
+                trig = CronTrigger.from_crontab(cron_expr, timezone="Asia/Shanghai")
+                self.scheduler.add_job(
+                    run_scheduled_plugin_job,
+                    trigger=trig,
+                    args=[pkey],
+                    id=job_id,
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=300,
+                    jitter=15,
+                )
+            except Exception as exc:
+                logger.warning("注册独立定时插件失败 key=%s cron=%s err=%s", pkey, cron_expr, exc)
+
     def reload(self) -> None:
         if self.scheduler is None:
             return
@@ -383,7 +424,33 @@ class TaskSchedulerManager:
             try:
                 apply_monitor_organize_jobs(self.scheduler)
             except Exception as e:
-                logger.warning(f"监控整理调度应用失败: {e}")
+                logger.warning("监控整理调度重载失败: %s", e)
+            # v2.48.0: 115 生活事件秒级增量轮询守护 Job（仅对开启 life_delta_enabled 的 115 账号生效）
+            try:
+                self._apply_115_life_delta_job()
+            except Exception as e:
+                logger.warning("115 生活事件增量调度注册失败: %s", e)
+            # v2.46.0: 自定义独立定时（schedule）插件热重载
+            try:
+                self.apply_scheduled_plugin_jobs()
+            except Exception as e:
+                logger.warning("独立定时插件调度重载失败: %s", e)
+
+    def _apply_115_life_delta_job(self) -> None:
+        if self.scheduler is None:
+            return
+        from apscheduler.triggers.interval import IntervalTrigger
+        from app.services.lsdir_engine.delta_115 import poll_enabled_115_life_delta_accounts
+
+        self.scheduler.add_job(
+            poll_enabled_115_life_delta_accounts,
+            trigger=IntervalTrigger(minutes=2, jitter=20),
+            id="life_delta_115_poll",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=60,
+        )
 
     def _apply_setting(self, setting: Any) -> None:
         if self.scheduler is None:
@@ -1277,6 +1344,37 @@ def run_cas_auto_reconcile_job() -> None:
         logger.info("CAS 自动补漏任务执行完成: %s", res.get("summary") or res)
     except Exception as exc:
         logger.warning("CAS 自动补漏定时任务执行失败: %s", exc)
+
+
+def run_scheduled_plugin_job(plugin_key: str) -> None:
+    """v2.46.0: APScheduler 定时触发单个 schedule 自定义插件（受全局暂停开关、心跳与沙箱保护）。"""
+    try:
+        from app.services.quota_scheduler import is_scheduler_paused
+
+        with SessionLocal() as _db:
+            if is_scheduler_paused(_db):
+                logger.info("全局调度已暂停，跳过独立定时插件 key=%s", plugin_key)
+                return
+    except Exception as exc:
+        logger.debug("check scheduler pause for scheduled plugin key=%s failed: %s", plugin_key, exc)
+
+    from app.services import task_heartbeat
+    from app.services.plugin_triggers import run_scheduled_plugin_now
+
+    with task_heartbeat.start_task(
+        f"plugin_schedule:{plugin_key}",
+        kind="scheduler",
+        module="plugins",
+        action="scheduled_plugin",
+        name=f"定时插件：{plugin_key}",
+        stage="running",
+        timeout_seconds=120.0,
+    ):
+        try:
+            res = run_scheduled_plugin_now(plugin_key, triggered_by="scheduler")
+            logger.info("定时插件执行完毕 key=%s ok=%s msg=%s", plugin_key, res.get("ok"), res.get("message"))
+        except Exception as exc:
+            logger.warning("定时插件执行异常 key=%s err=%s", plugin_key, exc)
 
 
 task_scheduler_manager = TaskSchedulerManager()

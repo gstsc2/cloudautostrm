@@ -221,7 +221,7 @@ onMounted(() => {
     <Teleport to="body">
       <div
         v-if="detailModal"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="detailModal = null"
       >
         <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-3 sm:rounded-[28px]">
@@ -240,7 +240,7 @@ onMounted(() => {
     <Teleport to="body">
       <div
         v-if="instantiateModal.open && instantiateModal.tpl"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="instantiateModal.open = false"
       >
         <div class="modal-surface max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-[24px] p-5 space-y-4 sm:rounded-[28px]">

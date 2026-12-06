@@ -20,6 +20,7 @@ import {
   fetchStrmPrefixAudit,
   fetchStrmSyncJob,
   fetchStrmSyncState,
+  pauseStrmAccountScan,
   pauseStrmSyncJob,
   reconcileStrmOrphans,
   rewriteStrmPrefix,
@@ -32,6 +33,7 @@ import {
   type StrmPrefixAuditResult,
   type StrmReconcileResult,
   type StrmRewriteResult,
+  type StrmRunningBackgroundScanItem,
   type StrmScanCheckpointItem,
   type StrmSyncJobState,
   type StrmSyncResult,
@@ -43,6 +45,10 @@ import {
   fetchDL302Config,
   patchDL302Config,
   generateDL302Strm,
+  runDL302SidecarMirror,
+  fetchDL302SidecarMirrorStatus,
+  type DL302SidecarMirrorResult,
+  type DL302SidecarMirrorStatus,
   submitDL302CasTask,
   fetchDL302CasTask,
   fetchDL302CasEngine,
@@ -60,6 +66,7 @@ import {
   type DL302CasLegacyMigrateResult,
 } from '@/api/dl302'
 import { useToast } from '@/composables/useToast'
+import { fetchMediaTargets } from '@/api/mediaTargets'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -584,6 +591,9 @@ export function useDl302State(props: Dl302SectionProps) {
     strm_root_dir: '/strm',
     strm_prefix_url: '',
     strm_include_cas_root_dir: false,
+    strm_embed_fid_anchor: false,
+    strm_mirror_sidecars: false,
+    strm_auto_refresh_media: false,
     strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
   })
 
@@ -705,6 +715,69 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   const savingStrm = ref(false)
   const generatingStrm = ref(false)
+  const mirroringSidecars = ref(false)
+  const sidecarMirrorAccountId = ref<number | ''>('')
+  const sidecarMirrorMaxFiles = ref(200)
+  const sidecarMirrorStatus = ref<DL302SidecarMirrorStatus | null>(null)
+  const lastSidecarMirrorResult = ref<DL302SidecarMirrorResult | null>(null)
+  const enabledEmbyTargetCount = ref<number | null>(null)
+  const savedEmbedFidAnchor = ref<boolean>(false)
+  let sidecarPollTimer: ReturnType<typeof setTimeout> | null = null
+  let sidecarPollInFlight = false
+
+  function clearSidecarMirrorResult() {
+    lastSidecarMirrorResult.value = null
+  }
+
+  function stopSidecarPoll() {
+    if (sidecarPollTimer) {
+      clearTimeout(sidecarPollTimer)
+      sidecarPollTimer = null
+    }
+  }
+
+  async function loadEnabledEmbyTargetCount() {
+    try {
+      const list = await fetchMediaTargets()
+      enabledEmbyTargetCount.value = list.filter((t) => t.enabled && t.kind === 'emby').length
+    } catch {
+      // ignore optional check failure
+    }
+  }
+
+  async function pollSidecarMirrorStatus(notifyOnFinish = false) {
+    if (sidecarPollInFlight || strmJobDisposed) return
+    sidecarPollInFlight = true
+    try {
+      const st = await fetchDL302SidecarMirrorStatus()
+      sidecarMirrorStatus.value = st
+      if (st.last_result) {
+        lastSidecarMirrorResult.value = st.last_result
+      }
+      if (st.running) {
+        stopSidecarPoll()
+        sidecarPollTimer = setTimeout(() => {
+          void pollSidecarMirrorStatus(true)
+        }, 2000)
+      } else {
+        stopSidecarPoll()
+        mirroringSidecars.value = false
+        if (notifyOnFinish && st.last_result) {
+          const r = st.last_result
+          if (!r.ok || (r.failed_files ?? 0) > 0) {
+            toast.info('伴随元数据镜像已结束（存在部分失败）', { description: r.message })
+          } else {
+            toast.success('伴随元数据镜像完成', { description: r.message })
+          }
+        }
+      }
+    } catch {
+      stopSidecarPoll()
+      mirroringSidecars.value = false
+    } finally {
+      sidecarPollInFlight = false
+    }
+  }
 
   // --- Proxy Targets ---
   const PROXY_TYPE_OPTIONS = [
@@ -837,6 +910,10 @@ export function useDl302State(props: Dl302SectionProps) {
     form.strm_root_dir = String(data.strm_root_dir || '/strm')
     form.strm_prefix_url = String(data.strm_prefix_url || '')
     form.strm_include_cas_root_dir = Boolean(data.strm_include_cas_root_dir)
+    form.strm_embed_fid_anchor = Boolean(data.strm_embed_fid_anchor)
+    savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
+    form.strm_mirror_sidecars = Boolean(data.strm_mirror_sidecars)
+    form.strm_auto_refresh_media = Boolean(data.strm_auto_refresh_media)
     form.strm_source_priority = data.strm_source_priority === 'cas_first' ? 'cas_first' : 'video_first'
     const s = data.strm_summary
     strmSummary.enabled = Boolean(s?.enabled)
@@ -865,16 +942,28 @@ export function useDl302State(props: Dl302SectionProps) {
     stopPoller()
     loading.value = true
     try {
-      const [driverData, configData] = await Promise.all([fetchDL302SupportedDrivers(), fetchDL302Config()])
-      drivers.value = driverData
-      applyConfig(configData)
-      void loadReverseProxyStatus()
-      if (!strmSummary.enabled && !String(route.query.sub || '').trim()) {
+      // v2.46.2: allSettled 防单个子接口慢/超时连坐整个配置页空白
+      const [driverRes, configRes] = await Promise.allSettled([
+        fetchDL302SupportedDrivers(),
+        fetchDL302Config(),
+      ])
+      if (driverRes.status === 'fulfilled') {
+        drivers.value = driverRes.value
+      } else {
+        toast.error(extractErrorMessage(driverRes.reason, '加载网盘驱动列表失败'))
+      }
+      if (configRes.status === 'fulfilled') {
+        applyConfig(configRes.value)
+      } else {
+        toast.error(extractErrorMessage(configRes.reason, '加载 302 配置失败'))
+      }
+      if (props.mode === 'policy' || props.mode === 'full') {
+        void loadReverseProxyStatus()
+      }
+      if (props.mode !== 'policy' && !strmSummary.enabled && !String(route.query.sub || '').trim()) {
         selectStrmSubTab('config')
       }
       startPoller()
-    } catch (e) {
-      toast.error(extractErrorMessage(e, '加载失败'))
     } finally {
       loading.value = false
     }
@@ -1248,6 +1337,7 @@ export function useDl302State(props: Dl302SectionProps) {
   async function saveStrm() {
     if (!canWrite.value) return
     savingStrm.value = true
+    const anchorChanged = Boolean(form.strm_embed_fid_anchor) !== savedEmbedFidAnchor.value
     try {
       const data = await patchDL302Config({
         strm_enabled: Boolean(form.strm_enabled),
@@ -1256,10 +1346,20 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_root_dir: form.strm_root_dir.trim() || '/strm',
         strm_prefix_url: form.strm_prefix_url ? form.strm_prefix_url.trim() : null,
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
+        strm_embed_fid_anchor: form.strm_mode === 'independent' ? Boolean(form.strm_embed_fid_anchor) : false,
+        strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
+        strm_auto_refresh_media: Boolean(form.strm_auto_refresh_media),
         strm_source_priority: form.strm_source_priority,
       })
       applyConfig(data)
-      toast.success('STRM 设置已保存')
+      savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
+      if (anchorChanged && data.strm_mode === 'independent') {
+        toast.success('STRM 设置已保存', {
+          description: '锚点开关已更新，系统正在后台 0-API 静默重写现有 .strm 文件以注入/移除防篡改签名锚点。',
+        })
+      } else {
+        toast.success('STRM 设置已保存')
+      }
     } catch (e) {
       toast.error(extractErrorMessage(e, '保存失败'))
     } finally {
@@ -1278,6 +1378,9 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_root_dir: form.strm_root_dir.trim() || '/strm',
         strm_prefix_url: autoPrefix || null,
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
+        strm_embed_fid_anchor: Boolean(form.strm_embed_fid_anchor),
+        strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
+        strm_auto_refresh_media: Boolean(form.strm_auto_refresh_media),
         strm_source_priority: form.strm_source_priority,
       })
       applyConfig(data)
@@ -1288,6 +1391,44 @@ export function useDl302State(props: Dl302SectionProps) {
       toast.error(extractErrorMessage(e, '开启 STRM 失败'))
     } finally {
       savingStrm.value = false
+    }
+  }
+  async function handleMirrorSidecars(dryRun = false) {
+    if (!canWrite.value || mirroringSidecars.value) return
+    mirroringSidecars.value = true
+    const effMax = Math.max(10, Math.min(2000, Number(sidecarMirrorMaxFiles.value) || 200))
+    const accId = sidecarMirrorAccountId.value === '' ? null : Number(sidecarMirrorAccountId.value)
+    try {
+      const res = await runDL302SidecarMirror({
+        account_id: accId,
+        dry_run: dryRun,
+        max_files: effMax,
+      })
+      if (res.queued) {
+        toast.info('伴随元数据镜像已转入后台异步执行', {
+          description: res.message || '正在后台限速镜像字幕/NFO/海报，完成后自动刷新结果。',
+        })
+        void pollSidecarMirrorStatus(true)
+        return
+      }
+      lastSidecarMirrorResult.value = res
+      if (!res.ok) {
+        toast.error(dryRun ? '伴随元数据镜像预演存在异常' : '伴随元数据镜像存在异常', {
+          description: res.message,
+        })
+      } else if ((res.failed_files ?? 0) > 0) {
+        toast.info('伴随元数据镜像完成（存在部分失败）', {
+          description: res.message,
+        })
+      } else {
+        toast.success(dryRun ? '伴随元数据镜像预演完成' : '伴随元数据镜像完成', {
+          description: res.message,
+        })
+      }
+      mirroringSidecars.value = false
+    } catch (e) {
+      toast.error(extractErrorMessage(e, '伴随元数据镜像失败'))
+      mirroringSidecars.value = false
     }
   }
   async function handleGenerateStrm() {
@@ -1439,12 +1580,63 @@ export function useDl302State(props: Dl302SectionProps) {
   const strmSyncResult = ref<StrmSyncResult | null>(null)
   const strmSyncJob = ref<StrmSyncJobState | null>(null)
   const strmCheckpoints = ref<StrmScanCheckpointItem[]>([])
+  const strmRunningScans = ref<StrmRunningBackgroundScanItem[]>([])
+  const pausingAccountIds = reactive<Record<number, boolean>>({})
   const strmSyncAccounts = ref<Array<{ id: number; name: string; drive_type: string }>>([])
   const strmPausing = ref(false)
   let strmJobPollTimer: number | null = null
   let strmJobDisposed = false
   let strmJobAbortController: AbortController | null = null
   let strmJobPollFailures = 0
+  let bgScanPollTimer: number | null = null
+  let bgScanPollInFlight = false
+  let bgScanAbortController: AbortController | null = null
+
+  function stopBgScanPoll() {
+    if (bgScanPollTimer !== null) {
+      window.clearTimeout(bgScanPollTimer)
+      bgScanPollTimer = null
+    }
+    if (bgScanAbortController !== null) {
+      bgScanAbortController.abort()
+      bgScanAbortController = null
+    }
+    bgScanPollInFlight = false
+  }
+
+  function scheduleBgScanPoll(delayMs = 3000) {
+    stopBgScanPoll()
+    if (strmJobDisposed || strmSyncing.value || strmRunningScans.value.length === 0) return
+    bgScanPollTimer = window.setTimeout(async () => {
+      if (strmJobDisposed || strmSyncing.value || bgScanPollInFlight) return
+      bgScanPollInFlight = true
+      const ctrl = new AbortController()
+      bgScanAbortController = ctrl
+      try {
+        const res = await fetchActiveStrmSyncJob(ctrl.signal)
+        if (strmJobDisposed) return
+        strmCheckpoints.value = res.checkpoints || []
+        strmRunningScans.value = res.running_scans || []
+        strmSyncAccounts.value = res.accounts || []
+        if (res.active_job && !res.active_job.finished) {
+          strmSyncJob.value = res.active_job
+          strmSyncing.value = true
+          scheduleStrmJobPoll(res.active_job.job_id)
+          return
+        }
+      } catch {
+        // 忽略轮询瞬时错误，下周期重试
+      } finally {
+        bgScanPollInFlight = false
+        if (bgScanAbortController === ctrl) {
+          bgScanAbortController = null
+        }
+      }
+      if (!strmJobDisposed && !strmSyncing.value && strmRunningScans.value.length > 0) {
+        scheduleBgScanPoll(3000)
+      }
+    }, delayMs)
+  }
 
   const globalSyncState = computed(() => {
     const list = strmSyncState.value?.states || []
@@ -1522,18 +1714,43 @@ export function useDl302State(props: Dl302SectionProps) {
     try {
       const res = await fetchActiveStrmSyncJob()
       strmCheckpoints.value = res.checkpoints || []
+      strmRunningScans.value = res.running_scans || []
       strmSyncAccounts.value = res.accounts || []
       if (res.active_job && !res.active_job.finished) {
+        stopBgScanPoll()
         strmSyncJob.value = res.active_job
         strmSyncing.value = true
         scheduleStrmJobPoll(res.active_job.job_id)
-      } else if (res.latest_job) {
-        strmSyncJob.value = res.latest_job
-        if (res.latest_job.result) strmSyncResult.value = res.latest_job.result
+      } else {
+        if (res.latest_job) {
+          strmSyncJob.value = res.latest_job
+          if (res.latest_job.result) strmSyncResult.value = res.latest_job.result
+        }
         strmSyncing.value = false
+        if (strmRunningScans.value.length > 0) {
+          scheduleBgScanPoll(3000)
+        } else {
+          stopBgScanPoll()
+        }
       }
     } catch {
       // 忽略初始化前
+    }
+  }
+
+  async function handlePauseAccountScan(accountId: number) {
+    if (!canWrite.value || pausingAccountIds[accountId]) return
+    pausingAccountIds[accountId] = true
+    try {
+      const res = await pauseStrmAccountScan(accountId)
+      toast.info(res.message || '已发送安全暂停信号，正在落盘断点...')
+      window.setTimeout(() => {
+        if (!strmJobDisposed) void loadActiveStrmSyncJob()
+      }, 1500)
+    } catch (e) {
+      toast.error(extractErrorMessage(e, '暂停后台扫盘失败'))
+    } finally {
+      pausingAccountIds[accountId] = false
     }
   }
 
@@ -1591,16 +1808,25 @@ export function useDl302State(props: Dl302SectionProps) {
   onMounted(() => {
     applyRouteTab(route.query.tab)
     void loadPage()
-    void runPrefixAudit(false)
-    void loadStrmSyncState()
-    void loadActiveStrmSyncJob()
-    void loadDl2Stats()
-    strmLongJob.restoreIfActive()
+    // v2.46.2: 按页面模式精准加载，严禁在「系统设置 → 播放与 302」(mode=policy) 触发重型 STRM 扫盘/前缀审计请求
+    if (props.mode === 'strm' || props.mode === 'full') {
+      void loadStrmSyncState()
+      void loadActiveStrmSyncJob()
+      void runPrefixAudit(false)
+      void loadEnabledEmbyTargetCount()
+      void pollSidecarMirrorStatus(false)
+      strmLongJob.restoreIfActive()
+    }
+    if (props.mode === 'analytics' || props.mode === 'full') {
+      void loadDl2Stats()
+    }
   })
   onBeforeUnmount(() => {
     strmJobDisposed = true
     stopPoller()
     stopStrmJobPoll()
+    stopBgScanPoll()
+    stopSidecarPoll()
   })
 
   return {
@@ -1697,6 +1923,14 @@ export function useDl302State(props: Dl302SectionProps) {
     saveCas,
     saveStrm,
     quickEnableStrm,
+    mirroringSidecars,
+    sidecarMirrorAccountId,
+    sidecarMirrorMaxFiles,
+    sidecarMirrorStatus,
+    lastSidecarMirrorResult,
+    clearSidecarMirrorResult,
+    handleMirrorSidecars,
+    enabledEmbyTargetCount,
     handleGenerateStrm,
     prefixAudit,
     rewriteLoading,
@@ -1716,11 +1950,14 @@ export function useDl302State(props: Dl302SectionProps) {
     strmSyncResult,
     strmSyncJob,
     strmCheckpoints,
+    strmRunningScans,
+    pausingAccountIds,
     strmSyncAccounts,
     strmPausing,
     globalSyncState,
     handleStrmSync,
     handlePauseStrmSync,
+    handlePauseAccountScan,
     formatTime,
     formatBytes,
     casStatusText,

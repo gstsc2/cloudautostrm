@@ -46,12 +46,45 @@ _BACKUP_FILENAME_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}(?:-[A
 
 _DECLARATIVE_CONFIG_SECTIONS: tuple[str, ...] = (
     "system_configs",
+    "dl302_settings",
     "quota_scheduler",
     "monitor_sources",
     "monitor_organize_tasks",
     "category_rules",
     "media_targets",
     "notification_channels",
+)
+
+# v2.50.0 (M-19): 声明式导出/导入允许的 DL302/STRM 配置白名单（含新字段并自动脱敏 dl2_url_token）
+_DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
+    "proxy_url",
+    "proxy_path_offset",
+    "intranet_cidrs",
+    "auto_balance",
+    "copy_download_mode",
+    "strm_enabled",
+    "strm_mode",
+    "strm_layout",
+    "strm_root_dir",
+    "strm_prefix_url",
+    "strm_include_cas_root_dir",
+    "strm_embed_fid_anchor",
+    "strm_mirror_sidecars",
+    "strm_auto_refresh_media",
+    "strm_source_priority",
+    "cas_root_dir",
+    "cas_workers",
+    "dl2_strm_drives",
+    "dl2_route_strategy",
+    "dl2_prefer_cached_account",
+    "quark_download_api",
+    "quark_intranet_transport",
+    "quark_play_mode",
+    "quark_wan_streaming_enabled",
+    "quark_lan_default_quality",
+    "quark_wan_default_quality",
+    "quark_streaming_fallback",
+    "dl2_url_token",
 )
 
 # P0-6 / M-06: 声明式配置导入允许的 SystemConfig 白名单（阻断未知键或敏感会话/VAPID 私钥键注入）
@@ -404,6 +437,19 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         for r in db.scalars(select(SystemConfig).order_by(SystemConfig.config_key.asc())).all()
     }
 
+    from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
+    dl302_raw = load_dl302_config(get_or_create_dl302_setting(db))
+    dl302_export: dict[str, Any] = {}
+    for dk in _DECLARATIVE_DL302_KEYS:
+        if dk not in dl302_raw:
+            continue
+        val = dl302_raw.get(dk)
+        if dk == "dl2_url_token" and not include_secrets:
+            dl302_export[dk] = "***" if val else ""
+        else:
+            dl302_export[dk] = val
+
     return {
         "schema_version": 1,
         "app": APP_BRAND,
@@ -411,6 +457,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "include_secrets": bool(include_secrets),
         "system_configs": sys_cfgs,
+        "dl302_settings": dl302_export,
         "quota_scheduler": quota_scheduler.load_quota_config(db),
         "monitor_sources": [
             {
@@ -418,6 +465,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
                 "source_type": s.source_type,
                 "account_name": s.account_name,
                 "dir_path": s.dir_path,
+                "monitor_mode": getattr(s, "monitor_mode", "auto") or "auto",
                 "enabled": bool(s.enabled),
             }
             for s in sources
@@ -460,6 +508,11 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
                 "url": mt.url,
                 "library_id_or_path": mt.library_id_or_path,
                 "path_prefix": mt.path_prefix,
+                "extra_config_json": (
+                    mt.extra_config_json
+                    if include_secrets
+                    else _redact_system_config_value("media_target_extra", mt.extra_config_json)
+                ),
                 "enabled": bool(mt.enabled),
                 "token": mt.token if include_secrets else ("***" if mt.token else None),
             }
@@ -539,6 +592,34 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                 if not dry_run:
                     db.add(SystemConfig(config_key=key, config_json=val_str))
 
+    # 0.5 v2.50.0 (M-19): DL302 / STRM 全局配置（白名单导入 + 保留脱敏 dl2_url_token）
+    dl302_changed = False
+    if isinstance(config.get("dl302_settings"), dict):
+        from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config, update_dl302_setting
+
+        cur_dl = load_dl302_config(get_or_create_dl302_setting(db))
+        incoming_dl: dict[str, object] = {}
+        for dk in _DECLARATIVE_DL302_KEYS:
+            if dk not in config["dl302_settings"]:
+                continue
+            val = config["dl302_settings"][dk]
+            if dk == "dl2_url_token":
+                if val is None or is_masked_secret_placeholder(val):
+                    continue
+            if dk in {"strm_prefix_url", "proxy_url"} and isinstance(val, str) and val.strip():
+                _validate_declarative_url_value(val, field_label=f"dl302_settings.{dk}")
+            if dk == "strm_root_dir" and isinstance(val, str) and val.strip():
+                validate_strm_root_path(val)
+            if cur_dl.get(dk) != val:
+                incoming_dl[dk] = val
+        if incoming_dl:
+            diff["dl302_settings"]["update"] = len(incoming_dl)
+            dl302_changed = True
+            if not dry_run:
+                update_dl302_setting(db, payload=incoming_dl)
+        else:
+            diff["dl302_settings"]["unchanged"] = 1
+
     # 1. 配额中心配置
     if isinstance(config.get("quota_scheduler"), dict):
         cur_q = quota_scheduler.load_quota_config(db)
@@ -550,28 +631,37 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         else:
             diff["quota_scheduler"]["unchanged"] = 1
 
-    # 2. 监控源（按 name 幂等合并；local 类型强校验本地目录白名单）
+    # 2. 监控源（按 name 幂等合并；local 类型强校验本地目录白名单；monitor_mode 严格枚举校验）
+    from app.services.monitor_organize.strategies import VALID_MONITOR_MODES
+
     existing_sources = {s.name: s for s in db.scalars(select(MonitorSource)).all()}
     for item in config.get("monitor_sources") or []:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
             continue
         name = str(item["name"]).strip()
+        raw_mode = str(item.get("monitor_mode") or "").strip().lower()
+        if raw_mode and raw_mode not in VALID_MONITOR_MODES:
+            raise ValueError(f"监控源 {name} 的 monitor_mode 不合法：{raw_mode}")
         if name in existing_sources:
             row = existing_sources[name]
             eff_type = str(item.get("source_type") or row.source_type or "account").strip().lower()
             next_dir = str(item.get("dir_path") or row.dir_path or "/")
             if eff_type == "local":
                 validate_local_organize_path(next_dir, field_name="dir_path")
+            next_mode = raw_mode or str(getattr(row, "monitor_mode", "auto") or "auto").strip().lower() or "auto"
+            next_account_name = str(item["account_name"]) if "account_name" in item and item["account_name"] is not None else row.account_name
             changed = (
                 row.dir_path != next_dir
-                or row.account_name != str(item.get("account_name") or row.account_name)
+                or row.account_name != next_account_name
+                or str(getattr(row, "monitor_mode", "auto") or "auto") != next_mode
                 or bool(row.enabled) != bool(item.get("enabled", True))
             )
             if changed:
                 diff["monitor_sources"]["update"] += 1
                 if not dry_run:
                     row.dir_path = next_dir
-                    row.account_name = str(item.get("account_name") or "")
+                    row.account_name = next_account_name
+                    row.monitor_mode = next_mode
                     row.enabled = bool(item.get("enabled", True))
             else:
                 diff["monitor_sources"]["unchanged"] += 1
@@ -588,6 +678,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                         source_type=src_type,
                         account_name=str(item.get("account_name") or ""),
                         dir_path=dir_path,
+                        monitor_mode=raw_mode or "auto",
                         enabled=bool(item.get("enabled", True)),
                     )
                 )
@@ -782,11 +873,19 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                         has_in_node=has_in_extra,
                         context_label=f"media_targets.{tname}.extra_config",
                     )
+            next_extra_json = row.extra_config_json
+            if "extra_config_json" in item and item["extra_config_json"] is not None:
+                raw_ex = item["extra_config_json"]
+                if isinstance(raw_ex, dict):
+                    next_extra_json = json.dumps(raw_ex, ensure_ascii=False)
+                elif isinstance(raw_ex, str) and not is_masked_secret_placeholder(raw_ex):
+                    next_extra_json = raw_ex
             changed = (
                 row.kind != tkind
                 or row.url != turl
                 or row.library_id_or_path != tlib
                 or row.path_prefix != tprefix
+                or row.extra_config_json != next_extra_json
                 or bool(row.enabled) != tenabled
                 or (tok_valid is not None and row.token != tok_valid)
             )
@@ -797,12 +896,19 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     row.url = turl
                     row.library_id_or_path = tlib
                     row.path_prefix = tprefix
+                    row.extra_config_json = next_extra_json
                     row.enabled = tenabled
                     if tok_valid is not None:
                         row.token = tok_valid
             else:
                 diff["media_targets"]["unchanged"] += 1
         else:
+            raw_ex_new = item.get("extra_config_json")
+            new_extra_json = (
+                json.dumps(raw_ex_new, ensure_ascii=False)
+                if isinstance(raw_ex_new, dict)
+                else (raw_ex_new if isinstance(raw_ex_new, str) and not is_masked_secret_placeholder(raw_ex_new) else None)
+            )
             diff["media_targets"]["create"] += 1
             if not dry_run:
                 db.add(
@@ -812,6 +918,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                         url=turl,
                         library_id_or_path=tlib,
                         path_prefix=tprefix,
+                        extra_config_json=new_extra_json,
                         enabled=tenabled,
                         token=tok_valid,
                     )
@@ -854,6 +961,26 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
             summary=f"声明式配置导入完成：{json.dumps(diff, ensure_ascii=False)}",
             detail=diff,
         )
+        # v2.50.0 (M-19): 导入生效后自动热同步监控源索引、本地实时监听、调度器与播放面缓存
+        ms_changed = (diff["monitor_sources"]["create"] + diff["monitor_sources"]["update"]) > 0
+        if ms_changed:
+            try:
+                from app.extensions.runtime.task_scheduler import task_scheduler_manager
+                from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
+                from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+                invalidate_monitor_source_index()
+                local_monitor_watch_manager.sync_watches()
+                task_scheduler_manager.reload()
+            except Exception as exc:
+                logger.debug("config_import post-hook monitor reload skipped err=%s", exc)
+        if dl302_changed:
+            try:
+                from app.services.playback_sync import notify_playback_sync
+
+                notify_playback_sync(clear_dl2_cache=True)
+            except Exception as exc:
+                logger.debug("config_import post-hook playback sync skipped err=%s", exc)
     return {"ok": True, "dry_run": bool(dry_run), "diff": diff, "applied": {} if dry_run else diff}
 
 

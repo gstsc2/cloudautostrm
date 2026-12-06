@@ -700,7 +700,7 @@ onBeforeUnmount(() => {
         class="fixed inset-0 z-[100] flex items-center justify-center"
       >
         <!-- Overlay -->
-        <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="close" />
+        <div class="absolute inset-0 modal-backdrop" @click="close" />
 
         <!-- Panel -->
         <div class="modal-surface relative z-10 flex h-[85vh] w-[92vw] max-w-5xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">

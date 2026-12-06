@@ -6,7 +6,7 @@
 
 行为约定：
 - token 只入不出：响应里一律 `***`（有值）或 `null`（无值）；PATCH 时传 `***` 表示「保持原值」。
-- `/test` 与 `/refresh` 会**真调** `app.extensions.plugins.{emby,plex,fnv}` 的类，并把结果写进
+- `/test` 与 `/refresh` 会**真调** `app.services.media_post.drivers.{emby,plex,fnv,fnv_refresh_v2}` 的类，并把结果写进
   `media_refresh_logs`；插件抛异常翻译成 `success=False` + `last_error`，HTTP 仍返回 200（不 500）。
 """
 

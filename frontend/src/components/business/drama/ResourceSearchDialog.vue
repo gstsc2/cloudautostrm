@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
-import { Search, Loader2, X, History, Trash2, CheckCircle2, XCircle, HelpCircle, Eye, Square, CheckSquare } from 'lucide-vue-next'
+import { Search, Loader2, X, History, Trash2, CheckCircle2, XCircle, HelpCircle, Eye, Square, CheckSquare, RefreshCw } from 'lucide-vue-next'
 import { previewShare } from '@/api/tasks'
 import { fetchTaskSuggestions, verifyTaskSuggestions } from '@/api/resourceSearch'
 import { fetchResourceSearchHealth, type ResourceSearchHealthResult } from '@/api/opsCenter'
@@ -83,12 +83,17 @@ const selectedDrive = ref<string>('all')
 const visibleCount = ref(PAGE_SIZE)
 const history = ref<string[]>(loadHistory())
 const sourceHealth = ref<ResourceSearchHealthResult | null>(null)
+const probingHealth = ref(false)
 
-async function loadSourceHealth() {
+async function loadSourceHealth(force = false) {
+  if (probingHealth.value) return
+  probingHealth.value = true
   try {
-    sourceHealth.value = await fetchResourceSearchHealth()
+    sourceHealth.value = await fetchResourceSearchHealth(force)
   } catch {
-    sourceHealth.value = null
+    if (!force) sourceHealth.value = null
+  } finally {
+    probingHealth.value = false
   }
 }
 
@@ -613,19 +618,55 @@ watch(
               v-for="src in sourceHealth.items"
               :key="src.key"
               class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2 py-0.5"
-              :title="src.message"
+              :title="src.cooldown_reason || src.message"
             >
               <span
                 class="h-1.5 w-1.5 rounded-full"
-                :class="!src.enabled ? 'bg-slate-400' : src.ok ? 'bg-emerald-500' : 'bg-amber-500'"
+                :class="!src.enabled
+                  ? 'bg-slate-400'
+                  : (src.circuit_state === 'open' || (src.cooldown_remaining_s ?? 0) > 0)
+                    ? 'bg-rose-500'
+                    : src.ok
+                      ? 'bg-emerald-500'
+                      : 'bg-amber-500'"
               />
               <span>{{ src.display_name }}</span>
-              <span class="text-[hsl(var(--muted-foreground))]">
-                {{ !src.enabled ? '未启用' : src.ok ? `${src.latency_ms}ms` : '异常' }}
+              <span
+                :class="(src.circuit_state === 'open' || (src.cooldown_remaining_s ?? 0) > 0)
+                  ? 'font-medium text-rose-600 dark:text-rose-400'
+                  : 'text-[hsl(var(--muted-foreground))]'"
+              >
+                {{
+                  !src.enabled
+                    ? '未启用'
+                    : (src.circuit_state === 'open' || (src.cooldown_remaining_s ?? 0) > 0)
+                      ? `熔断冷却中 · 剩余 ${Math.max(1, Number(src.cooldown_remaining_s || 0))}s`
+                      : src.ok
+                        ? (src.mode === 'reused_online' ? `复用在线 · ${src.latency_ms}ms` : `${src.latency_ms}ms`)
+                        : src.mode === 'no_channels'
+                          ? '未选频道'
+                          : src.mode === 'session_revoked'
+                            ? '会话失效'
+                            : src.mode === 'flood_wait'
+                              ? '限流退避'
+                              : src.mode === 'not_logged_in'
+                                ? '未绑定'
+                                : '异常'
+                }}
               </span>
             </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))] transition hover:text-[hsl(var(--foreground))] cursor-pointer disabled:opacity-50"
+              title="强制试探恢复熔断中的搜索源"
+              :disabled="probingHealth"
+              @click="loadSourceHealth(true)"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': probingHealth }" />
+              <span>重试探活</span>
+            </button>
             <span v-if="sourceHealth.healthy_count === 0" class="text-amber-600 dark:text-amber-300">
-              当前无可用搜索源，请前往「系统设置 → 资源搜索」配置 CloudSaver 或 PanSou
+              当前无可用搜索源，请前往「系统设置 → 资源搜索」配置 CloudSaver / PanSou / TG 频道
             </span>
           </div>
         </div>

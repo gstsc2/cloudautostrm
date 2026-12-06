@@ -142,12 +142,15 @@ onMounted(() => void loadConfig())
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="sm:col-span-2">
-              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">代理地址（HTTP / SOCKS5）</label>
+              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">代理地址（HTTP / SOCKS5 / SOCKS5H）</label>
               <Input
                 v-model="form.url"
-                placeholder="例如：http://192.168.9.123:7890 或 socks5://192.168.9.123:7891"
+                placeholder="例如：http://192.168.9.123:7890 或 socks5h://192.168.9.123:7891"
                 :disabled="!canWrite"
               />
+              <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                填写 <code class="font-mono">socks5://</code> 时系统会自动以 <code class="font-mono">socks5h://</code> 走代理远端 DNS 解析，防止 Telegram / TMDB 遭遇本地 DNS 污染。
+              </p>
             </div>
             <div>
               <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">用户名（可选）</label>

@@ -1327,17 +1327,31 @@ def _run_scan_and_plan_stage(
     stop_event: threading.Event | None,
     stats: dict[str, Any],
     log: list[str],
+    trigger: str = "manual",
+    dirty_rel_dirs: set[str] | None = None,
 ) -> tuple[list[MonitorOrganizePlanItem], bool]:
     """Stage 2：网盘扫描 → 纯规划器 `planner.scan_and_plan` → 批量落库与洗版/质量预检。"""
-    outcome = scanner.scan_source(db, ctx.source, ctx.adapter, root_fid=ctx.root_fid)
+    outcome = scanner.scan_source(
+        db,
+        ctx.source,
+        ctx.adapter,
+        root_fid=ctx.root_fid,
+        trigger=trigger,
+        dirty_rel_dirs=dirty_rel_dirs,
+    )
     stats["scanned_files"] = outcome.scanned_files
     stats["new_files"] = len(outcome.new_files)
     stats["changed_files"] = len(outcome.changed_files)
     stats["dirs_scanned"] = outcome.dirs_scanned
+    stats["strategy_used"] = outcome.strategy_used
+    stats["strategy_detail"] = outcome.strategy_detail
+    stats["pruned_dirs"] = outcome.pruned_dirs
+    stats["fast_skipped"] = bool(outcome.fast_skipped)
     stats["errors"].extend(outcome.errors)
+    strat_suffix = f"｜策略：{outcome.strategy_detail or outcome.strategy_used}" if outcome.strategy_used else ""
     log.append(
         f"处理批次 #1: {ctx.source.dir_path} 发现 {outcome.scanned_files} 个媒体文件"
-        f"（累计扫描 {outcome.dirs_scanned} 目录 / {outcome.scanned_files} 文件）"
+        f"（累计扫描 {outcome.dirs_scanned} 目录 / 剪枝跳过 {outcome.pruned_dirs} 目录{strat_suffix}）"
     )
     log.append(f"新增 {len(outcome.new_files)} 个、变化 {len(outcome.changed_files)} 个、未变 {outcome.unchanged} 个")
 
@@ -1783,6 +1797,7 @@ def run_task(
     run: MonitorOrganizeRun | None = None,
     lock_held: bool = False,
     skip_post_actions: bool = False,
+    dirty_rel_dirs: set[str] | None = None,
 ) -> MonitorOrganizeRun:
     """执行一次整理：4 阶段流水线（load_context → scan_and_plan → execute_plan → post_actions）。
 
@@ -1863,7 +1878,16 @@ def run_task(
             ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
             hb.beat(stage="scan_and_plan", progress="扫描目录并生成识别整理计划")
             renew_task_lock(task_id, run_id, db=db)
-            items, stopped = _run_scan_and_plan_stage(db, ctx, run=run, stop_event=stop_event, stats=stats, log=log)
+            items, stopped = _run_scan_and_plan_stage(
+                db,
+                ctx,
+                run=run,
+                stop_event=stop_event,
+                stats=stats,
+                log=log,
+                trigger=trigger,
+                dirty_rel_dirs=dirty_rel_dirs,
+            )
 
             if stopped:
                 log.append("已在执行前收到停止信号，跳过后续落盘")

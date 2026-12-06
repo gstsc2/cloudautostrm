@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import threading
 from typing import Any, Literal
@@ -16,15 +15,16 @@ from sqlalchemy.orm import Session
 from app.db.session import SessionLocal, is_lock_error
 from app.models.task import Task
 from app.models.tmdb_media_cache import TMDBMediaCache
+from app.services.background_jobs import BackgroundJobExecutorProxy, background_job_manager
+from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.tmdb_client import TMDBClient
 
 
 MediaType = Literal["movie", "tv"]
 
-_executors_lock = threading.Lock()
-_executor = ThreadPoolExecutor(max_workers=4)
-_touch_executor = ThreadPoolExecutor(max_workers=1)
+_REFRESH_EXECUTOR_PROXY = BackgroundJobExecutorProxy("tmdb_refresh", 4)
+_TOUCH_EXECUTOR_PROXY = BackgroundJobExecutorProxy("tmdb_touch", 1, ephemeral=True)
 _lock_timeout = timedelta(minutes=10)
 _touch_min_interval = timedelta(minutes=10)
 _touch_state_lock = threading.Lock()
@@ -32,34 +32,18 @@ _touch_inflight_row_ids: set[int] = set()
 _touch_latest_requested_at: dict[int, datetime] = {}
 
 
-def _get_refresh_executor() -> ThreadPoolExecutor:
-    global _executor
-    with _executors_lock:
-        if _executor is None or getattr(_executor, "_shutdown", False):
-            _executor = ThreadPoolExecutor(max_workers=4)
-        return _executor
+def _get_refresh_executor() -> BackgroundJobExecutorProxy:
+    return _REFRESH_EXECUTOR_PROXY
 
 
-def _get_touch_executor() -> ThreadPoolExecutor:
-    global _touch_executor
-    with _executors_lock:
-        if _touch_executor is None or getattr(_touch_executor, "_shutdown", False):
-            _touch_executor = ThreadPoolExecutor(max_workers=1)
-        return _touch_executor
+def _get_touch_executor() -> BackgroundJobExecutorProxy:
+    return _TOUCH_EXECUTOR_PROXY
 
 
 def shutdown_tmdb_cache_executors(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭 TMDB 缓存刷新与访问时间更新线程池（幂等，关后提交自动懒重建）。"""
-    global _executor, _touch_executor
-    with _executors_lock:
-        refresh_pool = _executor
-        touch_pool = _touch_executor
-        _executor = None  # type: ignore[assignment]
-        _touch_executor = None  # type: ignore[assignment]
-    if refresh_pool is not None:
-        refresh_pool.shutdown(wait=wait, cancel_futures=True)
-    if touch_pool is not None:
-        touch_pool.shutdown(wait=wait, cancel_futures=True)
+    """兼容性停机垫片：线程池已统一收口至 BackgroundJobManager 与 OutboundProbeCoordinator。"""
+    _REFRESH_EXECUTOR_PROXY.shutdown(wait=wait, cancel_futures=True)
+    _TOUCH_EXECUTOR_PROXY.shutdown(wait=wait, cancel_futures=True)
 
 
 def _now() -> datetime:
@@ -103,7 +87,16 @@ def _schedule_last_accessed_at_touch(*, row_id: int, accessed_at: datetime) -> N
             _touch_inflight_row_ids.add(int(row_id))
             should_submit = True
     if should_submit:
-        _get_touch_executor().submit(_drain_last_accessed_at_touch, int(row_id))
+        rid_int = int(row_id)
+        fut = background_job_manager.submit_ephemeral(
+            lambda rid=rid_int: _drain_last_accessed_at_touch(rid),
+            name=f"tmdb_touch:{rid_int}",
+            ignore_errors=True,
+        )
+        if fut is None:
+            with _touch_state_lock:
+                _touch_inflight_row_ids.discard(rid_int)
+                _touch_latest_requested_at.pop(rid_int, None)
 
 
 def _drain_last_accessed_at_touch(row_id: int) -> None:
@@ -387,10 +380,15 @@ def _get_runtime_tmdb_config(db: Session) -> tuple[bool, str, str, str]:
 
 
 def _new_tmdb_client(*, api_key: str, language: str) -> TMDBClient:
-    return TMDBClient(api_key, language=language)
+    try:
+        client = TMDBClient(api_key, language=language, raise_on_error=True)
+    except TypeError:
+        client = TMDBClient(api_key, language=language)
+        client.raise_on_error = True
+    return client
 
 
-def _fetch_tmdb_detail(
+def _fetch_tmdb_detail_raw(
     client: TMDBClient,
     *,
     media_type: MediaType,
@@ -448,6 +446,30 @@ def _fetch_tmdb_detail(
         update_weekdays = infer_tv_update_weekdays(tmdb_id, details, client)
         episode_weekdays = infer_tv_episode_weekdays_from_details(details)
     return details, update_weekdays, episode_weekdays
+
+
+def _fetch_tmdb_detail(
+    client: TMDBClient,
+    *,
+    media_type: MediaType,
+    tmdb_id: int,
+    language: str,
+    poster_language: str,
+) -> tuple[dict[str, Any] | None, list[int], list[int]]:
+    req_key = f"detail:{media_type}:{int(tmdb_id)}:{language}:{poster_language}"
+    return outbound_probe_coordinator.execute(
+        domain="tmdb",
+        source_key="tmdb",
+        request_key=req_key,
+        single_flight=True,
+        fn=lambda: _fetch_tmdb_detail_raw(
+            client,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            language=language,
+            poster_language=poster_language,
+        ),
+    )
 
 
 def _get_cache_row(db: Session, *, media_type: MediaType, tmdb_id: int, language: str, poster_language: str) -> TMDBMediaCache | None:
@@ -633,7 +655,17 @@ def trigger_refresh_async(db: Session, *, media_type: MediaType, tmdb_id: int, l
     now = _now()
     if row.refresh_in_progress and row.refresh_started_at and row.refresh_started_at > (now - _lock_timeout):
         return
-    _get_refresh_executor().submit(_refresh_tmdb_detail_background, media_type, tmdb_id, language, poster_language)
+    try:
+        background_job_manager.submit(
+            "tmdb_refresh",
+            lambda _ctx: _refresh_tmdb_detail_background(media_type, tmdb_id, language, poster_language),
+            name=f"TMDB 缓存刷新:{media_type}:{tmdb_id}",
+            dedup_key=f"{media_type}:{tmdb_id}:{language}:{poster_language}",
+            max_concurrency=4,
+            stoppable=False,
+        )
+    except RuntimeError as exc:
+        logger.debug("trigger_refresh_async skipped during shutdown: %s", exc)
 
 
 def get_tmdb_detail_cached(

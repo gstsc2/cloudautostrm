@@ -1075,7 +1075,7 @@ onBeforeUnmount(() => {
               aria-label="运行日志明细"
             >
               <div
-                class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
+                class="absolute inset-0 modal-backdrop transition-opacity"
                 @click="closeLogDrawer"
               />
               <aside

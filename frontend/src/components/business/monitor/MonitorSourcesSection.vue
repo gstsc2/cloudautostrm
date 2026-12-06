@@ -17,16 +17,20 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
+import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime, pollText } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
-import type {
-  MonitorSourceItem,
-  MonitorSourcePayload,
-  MonitorSourceType,
-  ScanPreviewResult,
+import {
+  MONITOR_MODE_META,
+  getMonitorModeMeta,
+  type MonitorMode,
+  type MonitorSourceItem,
+  type MonitorSourcePayload,
+  type MonitorSourceType,
+  type ScanPreviewResult,
 } from '@/types/monitorOrganize'
 
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -43,6 +47,8 @@ const SOURCE_TYPE_OPTIONS: { value: MonitorSourceType; label: string }[] = [
   { value: 'offline', label: '离线磁力目录' },
   { value: 'local', label: '本地目录' },
 ]
+
+const MONITOR_MODE_OPTIONS = MONITOR_MODE_META
 
 const OFFLINE_DEFAULT_EXCLUDES = '.td,.!qb,.!ut,.part,.downloading,.tmp,.bt.td,.xltd,.aria2,.cfg,.torrent,.bc!,.___'
 
@@ -62,12 +68,109 @@ const sourceDialog = reactive({
     dir_path: '',
     recursive: true,
     poll_seconds: 600,
+    monitor_mode: 'auto' as MonitorMode,
     settle_scans: 0,
     video_exts: '',
     exclude_keywords: '',
     enabled: true,
   },
 })
+
+const { data: driveAccountsData } = useDriveAccountsQuery()
+const availableDriveAccounts = computed(() => driveAccountsData.value || [])
+const OFFLINE_CAPABLE_DRIVE_TYPES = new Set(['115', '123pan', 'baidu', 'xunlei', 'cloud189'])
+const selectableDriveAccounts = computed(() =>
+  sourceDialog.form.source_type === 'offline'
+    ? availableDriveAccounts.value.filter((a) => OFFLINE_CAPABLE_DRIVE_TYPES.has(String(a.drive_type || '').trim().toLowerCase()))
+    : availableDriveAccounts.value,
+)
+const selectedAccountObj = computed(() =>
+  availableDriveAccounts.value.find((a) => a.name === sourceDialog.form.account_name.trim()) || null,
+)
+const selectedAccountMissing = computed(() => {
+  const name = sourceDialog.form.account_name.trim()
+  if (!name) return false
+  return !selectableDriveAccounts.value.some((a) => a.name === name)
+})
+
+const autoStrategyPreview = computed(() => {
+  if (sourceDialog.form.source_type === 'local') {
+    return {
+      label: '本地实时监听 (inotify) + 兜底剪枝',
+      hint: '优先使用操作系统文件系统事件秒级唤醒，SMB/NFS 等网络挂载自动由低频剪枝兜底。',
+    }
+  }
+  const dt = String(selectedAccountObj.value?.drive_type || '').trim().toLowerCase()
+  if (dt === '115') {
+    return {
+      label: '115 生活事件 + 站内直推',
+      hint: '通过 115 behavior/detail 秒级感知上传/转存/改名/移动，无变更时 0 次翻目录。',
+    }
+  }
+  if (['cloud189', 'cloud139', 'aliyun'].includes(dt)) {
+    return {
+      label: '目录时间剪枝 + 站内直推',
+      hint: '比对目录修改时间跳过未变更叶子子树；配置 OpenAPI Token 的阿里云盘额外启用 openFile/search 短路。',
+    }
+  }
+  if (dt === 'baidu') {
+    const cleanDir = String(sourceDialog.form.dir_path || '').trim().replace(/\/+$/, '') || '/'
+    if (cleanDir === '/') {
+      return {
+        label: '倒序轮询 + 站内直推（根目录跳过 listall）',
+        hint: '百度根目录 / 自动跳过 listall 避免全盘触顶；改为子目录（如 /待整理）即可启用 listall 极速拉取。',
+      }
+    }
+    return {
+      label: '百度 listall 极速 + 站内直推',
+      hint: '非根目录优先走 xpan listall 按时间倒序批量拉取子树，触顶自动回退标准遍历。',
+    }
+  }
+  return {
+    label: '倒序轮询 + 站内直推',
+    hint: '站内转存/离线/同步完成后经统一变更中枢秒级直推唤醒，定时轮询负责外部上传兜底。',
+  }
+})
+
+const strategyMismatchWarning = computed(() => {
+  const mode = sourceDialog.form.monitor_mode
+  if (!mode || mode === 'auto' || mode === 'full_poll') return ''
+  if (sourceDialog.form.source_type === 'local') {
+    if (mode !== 'local_watch' && mode !== 'mtime_prune') {
+      return '本地目录仅支持「本地实时监听」或「目录时间剪枝」，保存后运行时将自动回落。'
+    }
+    return ''
+  }
+  if (mode === 'local_watch') return '网盘监控源不支持本地 inotify，运行时会自动回落为该网盘最优策略。'
+  const dt = String(selectedAccountObj.value?.drive_type || '').trim().toLowerCase()
+  if (!dt) return ''
+  if (mode === 'life_event' && dt !== '115') {
+    return `所选账号「${selectedAccountObj.value?.name}」为 ${dt}（非 115），不支持 115 生活事件，将自动回落。`
+  }
+  if (mode === 'fast_listall' && dt !== 'baidu') {
+    return `所选账号「${selectedAccountObj.value?.name}」为 ${dt}（非百度网盘），不支持 listall 极速拉取。`
+  }
+  if (mode === 'fast_listall' && dt === 'baidu' && (String(sourceDialog.form.dir_path || '').trim().replace(/\/+$/, '') || '/') === '/') {
+    return '百度网盘根目录 / 不启用 listall 极速拉取，请填写具体子目录（如 /待整理）。'
+  }
+  if (mode === 'mtime_prune' && !['cloud189', 'cloud139', 'aliyun'].includes(dt)) {
+    return `账号「${selectedAccountObj.value?.name}」所属网盘的目录修改时间不一定可靠，建议保持「自动按网盘择优」。`
+  }
+  return ''
+})
+
+function formatReconcileShort(ts?: number | null): string {
+  if (!ts || ts <= 0) return ''
+  const d = new Date(ts * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function sourceTypeBadge(sourceType?: string | null): { label: string; cls: string } {
+  if (sourceType === 'local') return { label: '本地目录', cls: 'pill--teal' }
+  if (sourceType === 'offline') return { label: '离线磁力目录', cls: 'pill--warning' }
+  return { label: '网盘账号', cls: 'pill--muted' }
+}
 
 /** 本地目录：不需要网盘账号，路径是容器内绝对路径 */
 const isLocalSource = computed(() => sourceDialog.form.source_type === 'local')
@@ -125,6 +228,7 @@ function openSourceDialog(row?: MonitorSourceItem) {
   sourceDialog.form.dir_path = row?.dir_path || ''
   sourceDialog.form.recursive = row ? Boolean(row.recursive) : true
   sourceDialog.form.poll_seconds = row ? Number(row.poll_seconds) : 600
+  sourceDialog.form.monitor_mode = (row?.monitor_mode as MonitorMode) || 'auto'
   sourceDialog.form.settle_scans = row ? Number(row.settle_scans ?? 0) : 0
   sourceDialog.form.video_exts = row?.video_exts || ''
   sourceDialog.form.exclude_keywords = row?.exclude_keywords || ''
@@ -157,6 +261,7 @@ async function submitSource() {
     dir_path: form.dir_path.trim(),
     recursive: Boolean(form.recursive),
     poll_seconds: Number(form.poll_seconds) || 0,
+    monitor_mode: (form.monitor_mode || 'auto') as MonitorMode,
     settle_scans: Math.max(0, Number(form.settle_scans) || 0),
     video_exts: form.video_exts.trim() || null,
     exclude_keywords: form.exclude_keywords.trim() || null,
@@ -308,9 +413,34 @@ onMounted(() => {
               <td class="px-3 py-2.5 text-[hsl(var(--muted-foreground))]">{{ row.id }}</td>
               <td class="max-w-[200px] truncate px-3 py-2.5 font-medium" :title="row.name">{{ row.name }}</td>
               <td class="px-3 py-2.5">
-                <span class="pill" :class="row.source_type === 'local' ? 'pill--teal' : 'pill--muted'">
-                  {{ row.source_type === 'local' ? '本地目录' : '网盘账号' }}
-                </span>
+                <div class="flex flex-col gap-1">
+                  <span class="pill w-fit" :class="sourceTypeBadge(row.source_type).cls">
+                    {{ sourceTypeBadge(row.source_type).label }}
+                  </span>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span
+                      v-if="row.effective_strategy_label"
+                      class="w-fit rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      :title="row.effective_strategy_hint || ''"
+                    >
+                      {{ row.effective_strategy_label }}
+                    </span>
+                    <span
+                      v-if="row.local_watch_active"
+                      class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                      title="操作系统 inotify 实时监听已挂载"
+                    >
+                      <span class="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+                      inotify
+                    </span>
+                    <span
+                      v-else-if="row.life_active_channel"
+                      class="rounded-full bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300"
+                    >
+                      {{ row.life_active_channel === 'webapi' ? 'WebAPI' : 'ProAPI' }}
+                    </span>
+                  </div>
+                </div>
               </td>
               <td class="max-w-[160px] truncate px-3 py-2.5" :title="row.account_name || ''">
                 {{ row.source_type === 'local' ? '—' : row.account_name || '—' }}
@@ -334,6 +464,20 @@ onMounted(() => {
                 <div class="text-xs">{{ formatTime(row.last_scan_at) }}</div>
                 <div v-if="row.last_scan_summary" class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
                   {{ row.last_scan_summary }}
+                </div>
+                <div
+                  v-if="row.last_strategy_detail || row.last_pruned_dirs || row.last_fast_skipped || row.next_full_reconcile_at"
+                  class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[hsl(var(--muted-foreground))]"
+                >
+                  <span v-if="row.last_fast_skipped" class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+                    无变更短路
+                  </span>
+                  <span v-else-if="(row.last_pruned_dirs || 0) > 0" class="rounded bg-sky-500/12 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
+                    剪枝跳过 {{ row.last_pruned_dirs }} 目录
+                  </span>
+                  <span v-if="row.next_full_reconcile_at" :title="'每 6 小时自动全量安全对账一次'">
+                    下次全量对账 {{ formatReconcileShort(row.next_full_reconcile_at) }}
+                  </span>
                 </div>
                 <span v-if="row.last_error" class="pill pill--danger mt-1" :title="row.last_error">
                   <TriangleAlert class="h-3 w-3" />
@@ -411,8 +555,19 @@ onMounted(() => {
           </p>
         </div>
         <label v-if="!isLocalSource" class="block">
-          <span class="field-label">网盘账号（account_name，必须是已配置的账号）</span>
-          <Input v-model="sourceDialog.form.account_name" placeholder="例如：115_main" />
+          <span class="field-label">网盘账号（下拉选择已配置的网盘账号）</span>
+          <select
+            v-model="sourceDialog.form.account_name"
+            class="flex h-9 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-1 text-sm text-[hsl(var(--foreground))]"
+          >
+            <option value="">请选择网盘账号…</option>
+            <option v-if="selectedAccountMissing" :value="sourceDialog.form.account_name">
+              {{ sourceDialog.form.account_name }}（当前已填，不在列表中）
+            </option>
+            <option v-for="acc in selectableDriveAccounts" :key="acc.id" :value="acc.name">
+              {{ acc.name }}（{{ acc.drive_type }}{{ acc.enabled ? '' : ' · 已禁用' }}）
+            </option>
+          </select>
         </label>
         <label class="block">
           <span class="field-label">{{ isLocalSource ? '本地绝对路径' : isOfflineSource ? '离线下载目录（网盘内绝对路径）' : '监控目录（网盘内绝对路径）' }}</span>
@@ -453,6 +608,33 @@ onMounted(() => {
             <ToggleSwitch v-model="sourceDialog.form.enabled" />
           </div>
         </div>
+        <label class="block">
+          <span class="field-label">监控策略（默认按网盘自动择优）</span>
+          <select
+            v-model="sourceDialog.form.monitor_mode"
+            class="flex h-9 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-1 text-sm text-[hsl(var(--foreground))]"
+          >
+            <option v-for="opt in MONITOR_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+          <p class="mt-1.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+            <span class="font-medium text-[hsl(var(--foreground))]">适用：{{ getMonitorModeMeta(sourceDialog.form.monitor_mode).suitable }}</span>
+            ｜{{ getMonitorModeMeta(sourceDialog.form.monitor_mode).plainHint }}
+          </p>
+          <div
+            v-if="sourceDialog.form.monitor_mode === 'auto'"
+            class="mt-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/8 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300"
+          >
+            <strong>自动择优预览：{{ autoStrategyPreview.label }}</strong> — {{ autoStrategyPreview.hint }}
+          </div>
+          <div
+            v-if="strategyMismatchWarning"
+            class="mt-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            ⚠️ {{ strategyMismatchWarning }}
+          </div>
+        </label>
         <label class="block">
           <span class="field-label">视频扩展名（可选，逗号分隔，留空用默认）</span>
           <Input v-model="sourceDialog.form.video_exts" placeholder="例如：mp4,mkv,ts,iso" />

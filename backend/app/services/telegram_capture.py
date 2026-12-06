@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import logging
@@ -28,6 +27,7 @@ from app.models.drive_account import DriveAccount
 from app.services.system_config_store import read_config_raw, write_config_raw
 from app.models.task import Task
 from app.services import operation_logs
+from app.services.background_jobs import BackgroundJobExecutorProxy, background_job_manager
 from app.services.offline_downloads import extract_info_hash, submit_offline_task
 from app.services.tasks import create_task
 
@@ -244,21 +244,21 @@ def _pick_share_account(db: Session, drive_type: str, account_map: dict[str, str
     return accounts[0]
 
 
-# v2.37.1: Telegram 捕获转存改单通道有界队列 + 任务间节流 + 去重，防止群组刷屏触发线程风暴与网盘风控
-_TG_SHARE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-share-worker")
+# v2.37.1 / v2.50.0: Telegram 捕获转存改单通道有界队列 + 任务间节流 + 去重（归口 BackgroundJobManager）
+_TG_SHARE_EXECUTOR = BackgroundJobExecutorProxy(namespace="tg_share_capture", max_workers=1)
 _TG_QUEUE_LOCK = threading.Lock()
 
 
-def _get_tg_share_executor() -> ThreadPoolExecutor:
+def _get_tg_share_executor() -> BackgroundJobExecutorProxy:
     global _TG_SHARE_EXECUTOR
     with _TG_QUEUE_LOCK:
         if _TG_SHARE_EXECUTOR is None or getattr(_TG_SHARE_EXECUTOR, "_shutdown", False):
-            _TG_SHARE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-share-worker")
+            _TG_SHARE_EXECUTOR = BackgroundJobExecutorProxy(namespace="tg_share_capture", max_workers=1)
         return _TG_SHARE_EXECUTOR
 
 
 def shutdown_telegram_capture_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭 Telegram 捕获转存单通道线程池（幂等，关后提交自动懒重建）。"""
+    """服务退出时优雅关闭 Telegram 捕获转存单通道兼容代理（幂等，关后提交自动懒重建）。"""
     global _TG_SHARE_EXECUTOR
     with _TG_QUEUE_LOCK:
         pool = _TG_SHARE_EXECUTOR
@@ -333,7 +333,25 @@ def _run_share_task_async(task_id: int) -> bool:
             with _TG_QUEUE_LOCK:
                 _TG_PENDING_TASK_IDS.discard(tid)
 
-    _get_tg_share_executor().submit(_worker)
+    def _on_queued_cancel() -> None:
+        with _TG_QUEUE_LOCK:
+            _TG_PENDING_TASK_IDS.discard(tid)
+
+    try:
+        background_job_manager.submit(
+            "tg_share_capture",
+            lambda _ctx: _worker(),
+            name=f"TG 捕获转存 #{tid}",
+            dedup_key=f"tg_share:{tid}",
+            on_duplicate="return_existing",
+            max_concurrency=1,
+            on_cancel=_on_queued_cancel,
+            stoppable=False,
+        )
+    except Exception:
+        with _TG_QUEUE_LOCK:
+            _TG_PENDING_TASK_IDS.discard(tid)
+        raise
     return True
 
 

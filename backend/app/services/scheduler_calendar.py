@@ -229,7 +229,11 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
         jid = str(getattr(job, "id", "") or "").strip()
         if not jid:
             continue
-        friendly, mod_key = _JOB_FRIENDLY_NAMES.get(jid, (jid, "workflow" if jid.startswith("workflow:") else "scheduler"))
+        if jid.startswith("plugin_schedule:"):
+            pkey = jid.split(":", 1)[1]
+            friendly, mod_key = f"定时插件：{pkey}", "plugins"
+        else:
+            friendly, mod_key = _JOB_FRIENDLY_NAMES.get(jid, (jid, "workflow" if jid.startswith("workflow:") else "scheduler"))
         nxt = getattr(job, "next_run_time", None)
         trig = getattr(job, "trigger", None)
         jitter = getattr(trig, "jitter", None)
@@ -237,7 +241,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
         jobs_by_id[jid] = {
             "id": jid,
             "name": friendly,
-            "category": "workflow" if jid.startswith("workflow:") else ("monitor" if jid.startswith("monitor") else "system"),
+            "category": "plugin" if jid.startswith("plugin_schedule:") else ("workflow" if jid.startswith("workflow:") else ("monitor" if jid.startswith("monitor") else "system")),
             "module": mod_key,
             "trigger": str(trig),
             "func": getattr(job, "func_ref", None) or getattr(getattr(job, "func", None), "__name__", ""),
@@ -288,6 +292,37 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
                 triggers_by_id[jid] = trig
 
     # 3. 补充所有内置周期任务（调度器未启动时）
+    try:
+        from app.services.plugin_triggers import list_scheduled_plugin_jobs
+
+        for sp in list_scheduled_plugin_jobs(db):
+            sp_jid = f"plugin_schedule:{sp['plugin_key']}"
+            if sp_jid in jobs_by_id:
+                continue
+            sp_trig = _build_trigger_from_cron(sp["cron"])
+            sp_nxt = sp_trig.get_next_fire_time(None, now_local) if sp_trig else None
+            jobs_by_id[sp_jid] = {
+                "id": sp_jid,
+                "name": f"定时插件：{sp['plugin_key']}",
+                "category": "plugin",
+                "module": "plugins",
+                "trigger": f"cron[{sp['cron']}]",
+                "func": sp_jid,
+                "next_run_time": sp_nxt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if sp_nxt else None,
+                "jitter_seconds": 15,
+                "enabled": True,
+                "source": "db_config",
+                "last_run_at": None,
+                "last_duration_ms": None,
+                "last_status": None,
+                "fail_count": 0,
+                "total_runs": 0,
+            }
+            if sp_trig is not None:
+                triggers_by_id[sp_jid] = sp_trig
+    except Exception as sp_exc:
+        logger.debug("scheduler_calendar collect scheduled plugins skipped: %s", sp_exc)
+
     for item in _BUILTIN_JOB_CATALOG:
         jid = item["id"]
         if jid in jobs_by_id:

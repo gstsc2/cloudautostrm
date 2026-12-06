@@ -48,7 +48,7 @@ const { toast } = useToast()
 const confirm = useConfirm()
 
 const KIND_META: Record<string, { label: string; pill: string }> = {
-  emby: { label: 'Emby', pill: 'pill--accent' },
+  emby: { label: 'Emby / Jellyfin', pill: 'pill--accent' },
   plex: { label: 'Plex', pill: 'pill--warning' },
   fnv: { label: 'fnv', pill: 'pill--teal' },
 }
@@ -141,8 +141,17 @@ async function handleTest(row: MediaTargetItem) {
   acting[row.id] = 'test'
   try {
     const result = await testMediaTarget(row.id)
-    if (result.ok) toast.success('连接成功', { description: result.message || '' })
-    else toast.error('连接失败', { description: result.message || '' })
+    if (result.ok) {
+      if (result.mapping_warning) {
+        toast.info('连接成功（路径映射提醒）', {
+          description: `${result.message || ''}；${result.mapping_warning}`,
+        })
+      } else {
+        toast.success('连接成功', { description: result.message || '' })
+      }
+    } else {
+      toast.error('连接失败', { description: result.message || '' })
+    }
     await loadTargets()
   } catch (error) {
     toast.error(extractErrorMessage(error, '测试连接失败'))

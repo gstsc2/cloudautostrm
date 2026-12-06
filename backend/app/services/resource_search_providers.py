@@ -524,6 +524,39 @@ class CloudSaverClient:
         return links
 
 
+def _extract_retry_after_from_response(resp: Any) -> float | None:
+    hdrs = getattr(resp, "headers", None)
+    if not hdrs:
+        return None
+    raw = hdrs.get("Retry-After") if hasattr(hdrs, "get") else None
+    if raw is None and hasattr(hdrs, "get"):
+        raw = hdrs.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return max(1.0, float(str(raw).strip()))
+    except (TypeError, ValueError) as exc:
+        logger.debug("parse Retry-After header failed value=%r: %s", raw, exc)
+        return None
+
+
+def _extract_http_error_meta(exc: BaseException) -> tuple[int | None, float | None]:
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        try:
+            code = int(getattr(resp, "status_code", 0) or 0) or None
+        except (TypeError, ValueError):
+            code = None
+        ra = _extract_retry_after_from_response(resp)
+        if code == 429 and ra is None:
+            ra = 60.0
+        return code, ra
+    msg = str(exc)
+    if "429" in msg:
+        return 429, 60.0
+    return None, None
+
+
 class PanSouClient:
     def __init__(self, server: str):
         self.server = server.rstrip("/")
@@ -536,6 +569,7 @@ class PanSouClient:
         *,
         drive_type: str | None = None,
         drive_types: list[str] | None = None,
+        raise_on_error: bool = False,
     ) -> list[dict[str, Any]]:
         """按指定网盘类型搜索。
 
@@ -554,8 +588,13 @@ class PanSouClient:
                 "refresh": bool(refresh),
             }
             res = self.session.get(url, params=params, timeout=EXTERNAL_TIMEOUT)
+            if raise_on_error:
+                res.raise_for_status()
             data = res.json()
             if data.get("code") != 0:
+                if raise_on_error:
+                    msg = str(data.get("message") or data.get("msg") or f"code={data.get('code')}")
+                    raise RuntimeError(f"PanSou 返回异常: {msg}")
                 return []
             merged = (data.get("data") or {}).get("merged_by_type") or {}
             if not isinstance(merged, dict):
@@ -570,6 +609,8 @@ class PanSouClient:
             return self.format_search_results(items)
         except Exception as exc:
             logger.debug("format_search_results failed: %s", exc)
+            if raise_on_error:
+                raise
             return []
 
     def format_search_results(self, search_results: Any) -> list[dict[str, Any]]:
@@ -613,6 +654,8 @@ class ProviderResult:
     error_class: str | None = None
     detail_debug: str | None = None
     elapsed_ms: int | None = None
+    status_code: int | None = None
+    retry_after_seconds: float | None = None
 
 
 class SearchProvider(abc.ABC):
@@ -716,8 +759,16 @@ class NetSearchProvider(SearchProvider):
             )
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg,
+                error_class=err_cls,
+                detail_debug=dbg,
+                elapsed_ms=elapsed,
+                status_code=sc,
+                retry_after_seconds=ra,
+            )
 
 
 class CloudSaverProvider(SearchProvider):
@@ -763,8 +814,16 @@ class CloudSaverProvider(SearchProvider):
             return ProviderResult(items=results, new_token=new_token, elapsed_ms=elapsed)
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg,
+                error_class=err_cls,
+                detail_debug=dbg,
+                elapsed_ms=elapsed,
+                status_code=sc,
+                retry_after_seconds=ra,
+            )
 
 
 class PanSouProvider(SearchProvider):
@@ -792,13 +851,27 @@ class PanSouProvider(SearchProvider):
             if not server:
                 return ProviderResult(error="未配置 PanSou 服务地址", elapsed_ms=0)
             ps = PanSouClient(server)
-            items = ps.search(keyword.lower(), refresh=deep == 1, drive_type=drive_type, drive_types=drive_types)
+            items = ps.search(
+                keyword.lower(),
+                refresh=deep == 1,
+                drive_type=drive_type,
+                drive_types=drive_types,
+                raise_on_error=True,
+            )
             elapsed = int((_t.monotonic() - started) * 1000)
             return ProviderResult(items=items, elapsed_ms=elapsed)
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg,
+                error_class=err_cls,
+                detail_debug=dbg,
+                elapsed_ms=elapsed,
+                status_code=sc,
+                retry_after_seconds=ra,
+            )
 
 
 _MAGNET_LINK_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s\"'<>]*", re.IGNORECASE)
@@ -1045,8 +1118,16 @@ class TorznabProvider(SearchProvider):
             return ProviderResult(items=items, elapsed_ms=elapsed)
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg,
+                error_class=err_cls,
+                detail_debug=dbg,
+                elapsed_ms=elapsed,
+                status_code=sc,
+                retry_after_seconds=ra,
+            )
 
 
 class MagnetRssProvider(SearchProvider):
@@ -1083,6 +1164,8 @@ class MagnetRssProvider(SearchProvider):
 
         merged: list[dict[str, Any]] = []
         errors: list[str] = []
+        last_status_code: int | None = None
+        last_retry_after: float | None = None
         seen: set[str] = set()
         encoded_q = quote_plus(str(keyword or "").strip())
 
@@ -1115,6 +1198,11 @@ class MagnetRssProvider(SearchProvider):
                         seen.add(ck)
                         merged.append(it)
             except Exception as exc:
+                sc, ra = _extract_http_error_meta(exc)
+                if sc is not None:
+                    last_status_code = sc
+                if ra is not None:
+                    last_retry_after = ra
                 errors.append(f"{target_url[:60]}: {type(exc).__name__}")
                 logger.debug("magnet_rss feed failed url=%s err=%s", target_url[:80], exc)
 
@@ -1125,6 +1213,8 @@ class MagnetRssProvider(SearchProvider):
                 error=f"磁力 RSS 拉取失败（{len(errors)}/{len(feed_urls)}）：{errors[0]}",
                 error_class="FeedFetchError",
                 elapsed_ms=elapsed,
+                status_code=last_status_code,
+                retry_after_seconds=last_retry_after,
             )
         return ProviderResult(items=merged, elapsed_ms=elapsed)
 
@@ -1280,10 +1370,13 @@ class JuyingProvider(SearchProvider):
                     allow_redirects=False,
                 )
                 if r.status_code == 429:
+                    ra = _extract_retry_after_from_response(r) or 60.0
                     return ProviderResult(
                         error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索",
                         error_class="RateLimited",
                         elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        status_code=429,
+                        retry_after_seconds=ra,
                     )
                 if r.status_code in (401, 403):
                     return ProviderResult(
@@ -1330,10 +1423,13 @@ class JuyingProvider(SearchProvider):
                         allow_redirects=False,
                     )
                     if r.status_code == 429:
+                        ra = _extract_retry_after_from_response(r) or 60.0
                         return ProviderResult(
                             error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索",
                             error_class="RateLimited",
                             elapsed_ms=int((_t.monotonic() - started) * 1000),
+                            status_code=429,
+                            retry_after_seconds=ra,
                         )
                     if r.status_code == 401:
                         return ProviderResult(
@@ -1564,10 +1660,13 @@ class Re0Provider(SearchProvider):
                         elapsed_ms=int((_t.monotonic() - started) * 1000),
                     )
                 if r.status_code == 429:
+                    ra = _extract_retry_after_from_response(r) or 60.0
                     return ProviderResult(
                         error="RE0 接口触发频率限制（HTTP 429），已自动暂停本次检索",
                         error_class="RateLimited",
                         elapsed_ms=int((_t.monotonic() - started) * 1000),
+                        status_code=429,
+                        retry_after_seconds=ra,
                     )
                 if r.status_code in (401, 403):
                     return ProviderResult(
@@ -1619,10 +1718,13 @@ class Re0Provider(SearchProvider):
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
                 )
             if r.status_code == 429:
+                ra = _extract_retry_after_from_response(r) or 60.0
                 return ProviderResult(
                     error="RE0 触发频率限制（HTTP 429），已自动暂停本次检索",
                     error_class="RateLimited",
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
+                    status_code=429,
+                    retry_after_seconds=ra,
                 )
             if r.status_code in (401, 403):
                 return ProviderResult(
@@ -1673,6 +1775,77 @@ class Re0Provider(SearchProvider):
             return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
 
 
+class TelegramUserSearchProvider(SearchProvider):
+    """v2.48.0: 使用已绑定的 Telegram 个人账号（MTProto）在已关注频道/对话中检索网盘与磁力资源。"""
+
+    key = "tg_user"
+    display_name = "Telegram 频道（已绑定账号）"
+    default_enabled = False
+    config_fields = ("server",)
+    public_fields = ("server",)
+
+    def search(
+        self,
+        keyword: str,
+        deep: int,
+        *,
+        drive_type: str | None = None,
+        drive_types: list[str] | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> ProviderResult:
+        started = time.monotonic()
+        cfg = config or {}
+        raw_scope = str(cfg.get("server") or "monitored").strip().lower()
+        scope = "all" if raw_scope == "all" else "monitored"
+        try:
+            from app.db.session import SessionLocal
+            from app.services.telegram_user_monitor import search_user_messages
+
+            with SessionLocal() as db:
+                res = search_user_messages(
+                    db,
+                    keyword=keyword,
+                    limit=40 if deep else 25,
+                    scope=scope,
+                )
+            elapsed = int((time.monotonic() - started) * 1000)
+            if not isinstance(res, dict) or not res.get("ok"):
+                err_msg = str((res or {}).get("error") or "Telegram 频道搜索失败")
+                flood_s = (res or {}).get("flood_wait_seconds")
+                if flood_s is not None:
+                    return ProviderResult(
+                        error=err_msg,
+                        error_class="RateLimited",
+                        elapsed_ms=elapsed,
+                        retry_after_seconds=float(flood_s),
+                    )
+                if "未绑定" in err_msg or "尚未勾选" in err_msg:
+                    return ProviderResult(error=err_msg, error_class="InvalidConfig", elapsed_ms=elapsed)
+                return ProviderResult(error=err_msg, error_class="TelegramSearchError", elapsed_ms=elapsed)
+
+            wanted: set[str] | None = None
+            if drive_type:
+                norm = _normalize_drive_type(drive_type)
+                if norm:
+                    wanted = {norm}
+            elif drive_types:
+                wanted = {n for n in (_normalize_drive_type(x) for x in drive_types) if n}
+
+            items_out: list[dict[str, Any]] = []
+            for item in list(res.get("items") or []):
+                if not isinstance(item, dict):
+                    continue
+                dt = _normalize_drive_type(item.get("drive_type"))
+                if wanted and dt and dt not in wanted:
+                    continue
+                items_out.append(item)
+            return ProviderResult(items=items_out, elapsed_ms=elapsed)
+        except Exception as exc:
+            elapsed = int((time.monotonic() - started) * 1000)
+            err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
+            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+
+
 _PROVIDERS: dict[str, SearchProvider] = {}
 
 
@@ -1702,3 +1875,4 @@ register_provider(JuyingProvider())
 register_provider(Re0Provider())
 register_provider(TorznabProvider())
 register_provider(MagnetRssProvider())
+register_provider(TelegramUserSearchProvider())

@@ -132,8 +132,17 @@ def _run_step(
         if "task" in sig.parameters:
             kwargs["task"] = task
             kwargs["items"] = items
-        if "skip_async_nfo_backfill" in sig.parameters and actions and (NFO in actions):
+        has_nfo = bool(actions and (NFO in actions))
+        has_refresh = bool(actions and (REFRESH in actions))
+        if "skip_async_nfo_backfill" in sig.parameters and has_nfo:
             kwargs["skip_async_nfo_backfill"] = True
+        if "skip_post_hooks" in sig.parameters and (has_nfo or has_refresh):
+            kwargs["skip_post_hooks"] = True
+        if has_nfo or has_refresh:
+            from app.services.dl302_strm import suppress_strm_post_hooks
+
+            with suppress_strm_post_hooks(skip_nfo=has_nfo, skip_refresh=has_refresh):
+                return strm_module.generate_strm(db, log, **kwargs)
         return strm_module.generate_strm(db, log, **kwargs)
     if step == NFO:
         is_local, acc_name = _resolve_source_context(db, task)
@@ -266,6 +275,47 @@ def run_post_actions(
         logger.warning("后处理链 flush 失败：%s", exc, exc_info=True)
         results["ok"] = False
         errors.append(f"flush: {exc}")
+
+    # v2.46.0: 整理入库成功后触发已启用的 organize 自定义插件（异常严格隔离，绝不拖垮整理主流程）
+    if applied_cnt > 0:
+        try:
+            from app.services.plugin_triggers import dispatch_organize_plugins
+
+            applied_items_summary = []
+            for it in items_list:
+                if str(getattr(it, "status", "") or "").lower() != "applied":
+                    continue
+                applied_items_summary.append(
+                    {
+                        "title": getattr(it, "title", None) or getattr(it, "tmdb_title", None) or "",
+                        "media_type": getattr(it, "media_type", None) or "",
+                        "season": getattr(it, "season", None),
+                        "episode": getattr(it, "episode", None),
+                        "tmdb_id": getattr(it, "tmdb_id", None),
+                        "source_path": getattr(it, "source_path", None) or "",
+                        "dest_path": getattr(it, "dest_path", None) or "",
+                        "size": int(getattr(it, "size", 0) or 0),
+                    }
+                )
+            plugin_res = dispatch_organize_plugins(
+                {
+                    "event": "organize_done",
+                    "task_id": getattr(task, "id", None),
+                    "task_name": str(getattr(task, "name", "") or ""),
+                    "target_root": str(getattr(task, "target_root", "") or ""),
+                    "applied_count": applied_cnt,
+                    "failed_count": failed_cnt,
+                    "items": applied_items_summary[:100],
+                },
+                db=db,
+            )
+            if plugin_res.get("ran"):
+                results["organize_plugins"] = plugin_res
+                log_lines.append(
+                    f"后处理整理插件：执行 {plugin_res.get('ran', 0)} 个（成功 {plugin_res.get('ok', 0)} / 失败 {plugin_res.get('failed', 0)}）"
+                )
+        except Exception as plug_exc:
+            logger.warning("触发 organize 自定义插件失败: %s", plug_exc)
 
     return results
 

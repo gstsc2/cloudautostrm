@@ -60,7 +60,7 @@ _CURATED_RECIPES: list[dict[str, Any]] = [
         "name": "Bark 推送通知",
         "version": "1.0.0",
         "author": "cloudautostrm",
-        "category": "消息通知",
+        "category": "通知与播报",
         "description": "追剧转存完成后向 iOS Bark 客户端推送自定义分组与铃声提醒。",
         "tags": ["iOS", "推送", "转存钩子"],
         "source_name": "官方精选",
@@ -125,7 +125,7 @@ class BarkNotifier:
         "name": "Discord Webhook 通知",
         "version": "1.0.0",
         "author": "cloudautostrm",
-        "category": "消息通知",
+        "category": "通知与播报",
         "description": "转存完成后向 Discord 频道发送卡片式 Embed 更新提醒。",
         "tags": ["Discord", "Webhook", "转存钩子"],
         "source_name": "官方精选",
@@ -191,7 +191,7 @@ class DiscordWebhook:
         "name": "同步完成通用 Webhook",
         "version": "1.0.0",
         "author": "cloudautostrm",
-        "category": "联动扩展",
+        "category": "联动与工具",
         "description": "网盘同步 / STRM 生成完成后，向外发 JSON 事件触发下游脚本或自动化平台。",
         "tags": ["同步钩子", "Webhook", "n8n"],
         "source_name": "官方精选",
@@ -244,6 +244,141 @@ class SyncWebhookBridge:
         except Exception as exc:
             logger.warning("[%s] 同步 Webhook 回调失败: %s", self.plugin_name, exc)
         return task
+''',
+    },
+    {
+        "id": "curated:organize_ledger_webhook",
+        "kind": "organize",
+        "plugin_key": "organize_ledger_webhook",
+        "filename": "organize_ledger_webhook.py",
+        "name": "整理入库账本 Webhook",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "账本与记录",
+        "description": "监控整理或手动整理成功入库后，将作品名、季集、TMDB ID 与路径推送到 Notion / 飞书多维表格网关或自建 Webhook。",
+        "tags": ["整理入库", "账本", "Notion", "Webhook"],
+        "source_name": "官方精选",
+        "code": '''"""整理入库账本 Webhook 插件（监控/手动整理成功后自动推送作品明细）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class OrganizeLedgerWebhook:
+    plugin_name = "organize_ledger_webhook"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "账本与记录"
+
+    default_config = {
+        "webhook_url": "",  # 整理入库账本接收地址（如 n8n / 飞书多维表格 / Notion 网关，留空不激活）
+        "api_token": "",  # 可选鉴权令牌（自动脱敏存储）
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.webhook_url = str(kwargs.get("webhook_url") or "").strip()
+        self.api_token = str(kwargs.get("api_token") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.webhook_url:
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        if not isinstance(task, dict):
+            return task
+        headers = {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
+        try:
+            requests.post(self.webhook_url, json=task, headers=headers, timeout=self.timeout)
+            logger.info("[%s] 已推送入库账本 count=%s", self.plugin_name, task.get("applied_count", 0))
+        except Exception as exc:
+            logger.warning("[%s] 入库账本推送失败: %s", self.plugin_name, exc)
+        return task
+''',
+    },
+    {
+        "id": "curated:daily_http_checkin",
+        "kind": "schedule",
+        "plugin_key": "daily_http_checkin",
+        "filename": "daily_http_checkin.py",
+        "name": "每日定时 HTTP 签到与巡检",
+        "version": "1.0.0",
+        "author": "cloudautostrm",
+        "category": "定时与签到",
+        "description": "脱离追剧与同步任务，按 Cron 每天定时调用自定义 HTTP 签到/保活接口，并可将签到结果转发到通知 Webhook。",
+        "tags": ["独立定时", "Cron", "每日签到", "巡检"],
+        "source_name": "官方精选",
+        "code": '''"""每日定时 HTTP 签到与巡检插件（按 Cron 独立定时运行）。"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class DailyHttpCheckin:
+    plugin_name = "daily_http_checkin"
+    plugin_version = "1.0.0"
+    plugin_trigger = "schedule"
+    plugin_category = "定时与签到"
+    default_cron = "30 8 * * *"
+
+    default_config = {
+        "cron": "30 8 * * *",  # 5 段 crontab 定时表达式（默认每天 08:30）
+        "checkin_url": "",  # 签到或巡检目标 URL（留空不激活）
+        "method": "POST",  # HTTP 请求方法（GET 或 POST）
+        "cookie": "",  # 可选站点 Cookie（自动脱敏存储）
+        "auth_token": "",  # 可选 Authorization Bearer Token（自动脱敏存储）
+        "notify_webhook": "",  # 可选结果汇报 Webhook 地址
+        "timeout": 15,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.cron = str(kwargs.get("cron") or self.default_cron).strip()
+        self.checkin_url = str(kwargs.get("checkin_url") or "").strip()
+        self.method = str(kwargs.get("method") or "POST").strip().upper()
+        self.cookie = str(kwargs.get("cookie") or "").strip()
+        self.auth_token = str(kwargs.get("auth_token") or "").strip()
+        self.notify_webhook = str(kwargs.get("notify_webhook") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 15)
+        if self.checkin_url:
+            self.is_active = True
+
+    def run(self, context=None, **kwargs):
+        headers = {"User-Agent": "cloudautostrm-checkin/1.0"}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        try:
+            resp = requests.request(self.method, self.checkin_url, headers=headers, timeout=self.timeout)
+            summary = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            logger.info("[%s] 定时签到完成 %s", self.plugin_name, summary)
+            result = {"ok": 200 <= resp.status_code < 300, "status_code": resp.status_code, "preview": resp.text[:160]}
+        except Exception as exc:
+            logger.warning("[%s] 定时签到失败: %s", self.plugin_name, exc)
+            result = {"ok": False, "error": str(exc)}
+        if self.notify_webhook:
+            try:
+                requests.post(
+                    self.notify_webhook,
+                    json={"event": "daily_checkin", "plugin": self.plugin_name, "result": result},
+                    timeout=10,
+                )
+            except Exception as notify_exc:
+                logger.warning("[%s] 签到结果通知发送失败: %s", self.plugin_name, notify_exc)
+        return result
 ''',
     },
 ]
@@ -523,9 +658,16 @@ def _safe_fetch_text(
     raise bad_request("PLUGIN_DOWNLOAD_FAILED", f"远程地址重定向超过 {max_redirects} 次上限")
 
 
-def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, Any]:
+def fetch_market_catalog(db: Session, *, kind: str = "all") -> dict[str, Any]:
     """汇总官方精选 + 已启用 GitHub 市场源插件清单，并与本地已装插件比对版本状态。"""
-    installed_rows = list_plugins(db) if kind == "cas" else list_sync_plugins(db)
+    from app.services.plugin_triggers import infer_plugin_category
+
+    want_all = kind == "all"
+    installed_rows = []
+    if want_all or kind != "sync":
+        installed_rows.extend(list_plugins(db))
+    if want_all or kind == "sync":
+        installed_rows.extend(list_sync_plugins(db))
     installed_map = {
         str(row.plugin_key): {
             "version": str(row.version or ""),
@@ -546,20 +688,21 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
 
     # 1. 官方精选安全配方（立即可用）
     for recipe in _CURATED_RECIPES:
-        if recipe["kind"] != kind:
+        recipe_kind = str(recipe["kind"])
+        if not want_all and recipe_kind != kind:
             continue
         inst = installed_map.get(recipe["plugin_key"])
         has_update = bool(inst and _version_tuple(recipe["version"]) > _version_tuple(inst["version"]))
-        audit_info = inspect_plugin_source(recipe["filename"], recipe["code"], kind=kind)
+        audit_info = inspect_plugin_source(recipe["filename"], recipe["code"], kind=recipe_kind)  # type: ignore[arg-type]
         items.append({
             "id": recipe["id"],
-            "kind": kind,
+            "kind": recipe_kind,
             "plugin_key": recipe["plugin_key"],
             "filename": recipe["filename"],
             "name": recipe["name"],
             "version": recipe["version"],
             "author": recipe["author"],
-            "category": recipe["category"],
+            "category": infer_plugin_category(recipe["plugin_key"], trigger_type=recipe_kind, declared_category=recipe["category"]),
             "description": recipe["description"],
             "tags": recipe["tags"],
             "source_name": recipe["source_name"],
@@ -596,7 +739,9 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
                 if not isinstance(entry, dict):
                     continue
                 entry_kind = str(entry.get("kind") or "cas").strip().lower()
-                if entry_kind != kind:
+                if entry_kind not in ("cas", "sync", "organize", "schedule"):
+                    entry_kind = "cas"
+                if not want_all and entry_kind != kind:
                     continue
                 pkey = str(entry.get("plugin_key") or entry.get("id") or "").strip()
                 fname = str(entry.get("filename") or (f"{pkey}.py" if pkey else "")).strip()
@@ -608,13 +753,13 @@ def fetch_market_catalog(db: Session, *, kind: PluginKind = "cas") -> dict[str, 
                 has_update = bool(inst and _version_tuple(ver) > _version_tuple(inst["version"]))
                 items.append({
                     "id": f"{src['id']}:{pkey}",
-                    "kind": kind,
+                    "kind": entry_kind,
                     "plugin_key": pkey,
                     "filename": fname,
                     "name": str(entry.get("name") or pkey),
                     "version": ver,
                     "author": str(entry.get("author") or src["name"]),
-                    "category": str(entry.get("category") or "社区扩展"),
+                    "category": infer_plugin_category(pkey, trigger_type=entry_kind, declared_category=entry.get("category")),
                     "description": str(entry.get("description") or ""),
                     "tags": [str(t) for t in (entry.get("tags") or [])[:5]],
                     "source_name": src["name"],
@@ -783,17 +928,30 @@ def _sandbox_dry_run_code(kind: PluginKind, filename: str, code: str) -> tuple[b
     )
 
 
+def _infer_ai_plugin_kind(prompt: str) -> PluginKind:
+    text = str(prompt or "").lower()
+    if any(k in text for k in ("每天", "每日", "定时", "签到", "保活", "cron", "每隔", "几点", "每周", "巡检", "日报")):
+        return "schedule"
+    if any(k in text for k in ("整理", "入库", "刮削", "notion", "多维表格", "账本", "监控整理")):
+        return "organize"
+    if any(k in text for k in ("跨盘", "同步完成", "同步后", "sync")):
+        return "sync"
+    return "cas"
+
+
 def generate_plugin_with_ai(
     db: Session,
     *,
     prompt: str,
-    kind: PluginKind = "cas",
+    kind: str = "auto",
     plugin_key: str | None = None,
 ) -> dict[str, Any]:
     """根据用户自然语言需求生成合规 cloudautostrm 插件，自动 AST 安全与结构预检 + 1 轮自修复（不主进程执行）。"""
     user_prompt = str(prompt or "").strip()
     if len(user_prompt) < 4:
         raise bad_request("AI_PLUGIN_PROMPT_TOO_SHORT", "请用一句话描述您希望插件完成的功能（至少 4 个字符）")
+
+    resolved_kind: PluginKind = _infer_ai_plugin_kind(user_prompt) if kind == "auto" or kind not in ("cas", "sync", "organize", "schedule") else kind  # type: ignore[assignment]
 
     cfg = load_ai_config(db)
     # 读完 AI 配置后立即释放读事务，避免在 30~60s LLM 网络调用期间持有 DB 连接
@@ -811,20 +969,42 @@ def generate_plugin_with_ai(
     camel = "".join(part.capitalize() for part in stem.split("_") if part)
     filename = f"{stem}.py"
 
+    extra_trigger_rule = ""
+    if resolved_kind == "schedule":
+        extra_trigger_rule = (
+            "9. 该插件为独立定时任务：类属性必须包含 `plugin_trigger = \"schedule\"`、`default_cron = \"30 8 * * *\"`，"
+            "且 `default_config` 首项必须是 `\"cron\": \"30 8 * * *\"`（标准 5 段 crontab），"
+            "`def run(self, context=None, **kwargs):` 返回结果字典；\n"
+        )
+    elif resolved_kind == "organize":
+        extra_trigger_rule = (
+            "9. 该插件为整理入库后置钩子：类属性必须包含 `plugin_trigger = \"organize\"`，"
+            "`def run(self, task, **kwargs):` 接收整理汇总字典（含 `event`/`task_name`/`target_root`/`applied_count`/`items`）并最终 `return task`；\n"
+        )
+    else:
+        extra_trigger_rule = f"9. 类属性包含 `plugin_trigger = \"{resolved_kind}\"`；\n"
+
     system_prompt = (
         "你是 cloudautostrm 的 Python 插件开发专家。请严格只输出一段完整的 ```python ... ``` 源码，不要输出额外解释。\n"
         f"约束规范（必须全部满足，否则 AST 安全白名单门禁会拦截）：\n"
         f"1. 文件名为 `{filename}`，顶层主类必须命名为 `class {camel}:`；\n"
-        f"2. 类属性必须包含 `plugin_name = \"{stem}\"`、`plugin_version = \"1.0.0\"`、`is_active = False`；\n"
-        "3. `default_config` 为纯字面量字典，每一项行尾写 `# 中文说明` 注释（供前端零代码渲染配置表单），密钥字段用 token/secret/password/key 命名；\n"
-        "4. `default_task_config = {\"enable\": True}`；\n"
+        f"2. 类属性必须包含 `plugin_name = \"{stem}\"`、`plugin_version = \"1.0.0\"`、`is_active = False` 以及 `plugin_category`（必须从以下 6 个之一选择：整理与清洗 / 通知与播报 / 媒体库与挂载 / 账本与记录 / 定时与签到 / 联动与工具）；\n"
+        "3. `default_config` 为纯字面量字典，每一项行尾写 `# 中文说明` 注释（供前端零代码渲染配置表单），密钥字段用 token/secret/password/key/cookie 命名；\n"
+        "4. `default_task_config = {\"enable\": True}`（schedule / organize 可为 `{}`）；\n"
         "5. `__init__(self, **kwargs)` 用 `kwargs.get(...)` 读取配置，并在必要配置非空时将 `self.is_active = True`；无配置实例化时不得报错也不得发网络请求；\n"
-        "6. 至少实现 `def run(self, task, **kwargs):` 钩子（必须捕获网络异常写 `logger.warning`，并最终 `return task`）；\n"
-        "7. 仅允许导入白名单模块（logging/json/re/datetime/time/math/hashlib/hmac/urllib/requests/typing/dataclasses/collections/itertools/functools/base64），严禁导入 os/sys/builtins/app/asyncio/subprocess/pathlib/shutil 等；\n"
-        "8. 严禁使用双下划线属性及 eval/exec/compile/open/getattr/setattr/delattr/vars/globals/locals/type/__import__。"
+        "6. 至少实现 `def run(self, task=None, **kwargs):` 钩子（必须捕获网络异常写 `logger.warning`）；\n"
+        "7. 仅允许导入白名单模块（logging/json/re/datetime/time/math/hashlib/hmac/urllib.parse/requests/typing/dataclasses/collections/itertools/functools/base64），严禁导入 os/sys/builtins/app/asyncio/subprocess/pathlib/shutil 等；\n"
+        "8. 严禁使用双下划线属性及 eval/exec/compile/open/getattr/setattr/delattr/vars/globals/locals/type/__import__；\n"
+        f"{extra_trigger_rule}"
     )
 
-    kind_desc = "追剧转存后置插件（cas，task 含 taskname/savepath/shareurl/addition）" if kind == "cas" else "网盘同步后置插件（sync，task 含 name/addition）"
+    kind_desc_map = {
+        "cas": "追剧转存后置插件（cas，task 含 taskname/savepath/shareurl/addition）",
+        "sync": "网盘同步后置插件（sync，task 含 name/addition）",
+        "organize": "整理入库后置插件（organize，task 含 event/task_name/target_root/applied_count/items）",
+        "schedule": "独立定时任务插件（schedule，按 Cron 表达式定时运行，如每日签到/巡检/外部同步）",
+    }
+    kind_desc = kind_desc_map[resolved_kind]
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {
@@ -856,10 +1036,10 @@ def generate_plugin_with_ai(
         return code_text
 
     code = _call_llm(messages)
-    inspect_report = inspect_plugin_source(filename, code, kind=kind)
+    inspect_report = inspect_plugin_source(filename, code, kind=resolved_kind)
     dry_ok, dry_msg = (False, inspect_report.get("error") or "AST 校验未通过")
     if inspect_report["ok"]:
-        dry_ok, dry_msg = _sandbox_dry_run_code(kind, filename, code)
+        dry_ok, dry_msg = _sandbox_dry_run_code(resolved_kind, filename, code)
 
     repaired = False
     if not inspect_report["ok"] or not dry_ok:
@@ -875,10 +1055,10 @@ def generate_plugin_with_ai(
         ]
         try:
             fixed_code = _call_llm(repair_messages)
-            fixed_inspect = inspect_plugin_source(filename, fixed_code, kind=kind)
+            fixed_inspect = inspect_plugin_source(filename, fixed_code, kind=resolved_kind)
             fixed_dry_ok, fixed_dry_msg = (False, fixed_inspect.get("error") or "AST 校验未通过")
             if fixed_inspect["ok"]:
-                fixed_dry_ok, fixed_dry_msg = _sandbox_dry_run_code(kind, filename, fixed_code)
+                fixed_dry_ok, fixed_dry_msg = _sandbox_dry_run_code(resolved_kind, filename, fixed_code)
             code = fixed_code
             inspect_report = fixed_inspect
             dry_ok = fixed_dry_ok
@@ -889,7 +1069,7 @@ def generate_plugin_with_ai(
 
     return {
         "ok": bool(inspect_report["ok"] and dry_ok),
-        "kind": kind,
+        "kind": resolved_kind,
         "filename": filename,
         "plugin_key": inspect_report.get("plugin_key") or stem,
         "class_name": inspect_report.get("class_name") or camel,

@@ -55,6 +55,7 @@ import type {
   ManualOrganizeJobSnapshot,
   OrganizeBatchItem,
   StorageActiveWriteLease,
+  StorageBrowseProfileSummary,
   StorageEntryItem,
   StorageSourceItem,
 } from '@/types/organizeHub'
@@ -130,10 +131,14 @@ const activeWrites = ref<StorageActiveWriteLease[]>([])
 const cacheZone = ref<'hot' | 'cold' | 'normal' | 'local'>('normal')
 const cacheAgeSeconds = ref<number | null>(null)
 const cacheStale = ref(false)
+const browseProfile = ref<StorageBrowseProfileSummary | null>(null)
+const browseTruncated = ref(false)
+const browseCooldownSec = ref(0)
 const liveBrowseMode = ref(false)
 const silentRefreshing = ref(false)
 const lastSilentRefreshAt = new Map<string, number>()
 let writeWatchTimer: ReturnType<typeof setTimeout> | null = null
+let bgRereadTimer: ReturnType<typeof setTimeout> | null = null
 let writeWatchInFlight = false
 let pageDisposed = false
 let loadDirSeq = 0
@@ -145,6 +150,10 @@ function stopWriteWatch() {
   if (writeWatchTimer !== null) {
     clearTimeout(writeWatchTimer)
     writeWatchTimer = null
+  }
+  if (bgRereadTimer !== null) {
+    clearTimeout(bgRereadTimer)
+    bgRereadTimer = null
   }
 }
 
@@ -179,6 +188,35 @@ const cacheZoneLabel = computed(() => {
   if (cacheZone.value === 'hot') return '高频变动区'
   if (cacheZone.value === 'cold') return '媒体库冷区'
   return ''
+})
+
+const browseRiskBadge = computed(() => {
+  const p = browseProfile.value
+  if (!p) return null
+  if (p.risk_level === 'strict') {
+    return { label: '严防风控', cls: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300' }
+  }
+  if (p.risk_level === 'relaxed') {
+    return { label: '高速直览', cls: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300' }
+  }
+  return { label: '均衡策略', cls: 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] text-[hsl(var(--muted-foreground))]' }
+})
+
+const cacheBadgeTooltip = computed(() => {
+  const parts: string[] = []
+  parts.push(cachedAt.value ? `最近缓存时间：${formatTime(cachedAt.value)}` : '本地目录缓存（0 网络请求 / 0 风控）')
+  const p = browseProfile.value
+  if (p) {
+    const modeLabel = p.dir_id_mode === 'path' ? '路径直寻' : `ID 索引直查(根=${p.root_fid})`
+    parts.push(
+      `${p.display_name}：${modeLabel} · 热区 ${Math.round(p.hot_ttl_sec / 60)}m / 冷区 ${Math.round(p.cold_ttl_sec / 60)}m · 刷新冷却 ${p.min_refresh_interval_sec}s · 单次上限 ${p.max_items} 项`,
+    )
+    if (p.browse_note) parts.push(p.browse_note)
+  }
+  if (browseCooldownSec.value > 0) {
+    parts.push(`风控冷静保护中（剩余约 ${Math.ceil(browseCooldownSec.value)}s），已优先秒返本地缓存`)
+  }
+  return parts.join('\n')
 })
 
 function toggleLiveBrowseMode() {
@@ -427,12 +465,19 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
     cacheZone.value = res.cache_zone || 'normal'
     cacheAgeSeconds.value = typeof res.cache_age_seconds === 'number' ? res.cache_age_seconds : null
     cacheStale.value = Boolean(res.cache_stale)
+    browseProfile.value = res.browse_profile || null
+    browseTruncated.value = Boolean(res.truncated)
+    browseCooldownSec.value = Number(res.cooldown_remaining_sec || 0)
     activeWrites.value = Array.isArray(res.active_writes) ? res.active_writes : []
     entries.value = res.items || []
     syncWriteWatch()
 
     if (refresh && !silent) {
-      toast.success('已单层刷新当前目录并清理过期幽灵缓存')
+      toast.success(
+        res.truncated
+          ? `已刷新当前目录（已按 ${res.browse_profile?.display_name || '网盘'} 上限展示前 ${entries.value.length} 项）`
+          : '已单层刷新当前目录并清理过期幽灵缓存',
+      )
     } else if (prevHadWrites && activeWrites.value.length === 0) {
       // 后台写锁刚释放：自动静默刷新一次最新云端单层列表
       if (activeSource.value?.storage_kind === 'cloud') {
@@ -443,15 +488,24 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
       && !effectiveRefresh
       && res.storage_kind === 'cloud'
       && res.from_cache
-      && res.cache_stale
+      && res.freshness_action === 'bg_refresh_queued'
       && activeWrites.value.length === 0
     ) {
-      // 第十区 B-5：超过分区软 TTL 且无写锁冲突时，后台静默执行一次单层刷新（同目录 60 秒冷却防循环）
+      // v2.49.0: 后端已启动 Single-Flight 后台静默刷新，前端不再重复发 refresh=true（防双倍请求），仅 1.8s 后轻读一次本地缓存更新界面
       const key = `${activeSourceKey.value}:${res.path}`
       const nowMs = Date.now()
-      if (nowMs - (lastSilentRefreshAt.get(key) || 0) >= 60_000) {
+      const minGapMs = Math.max(30_000, Number(res.browse_profile?.min_refresh_interval_sec || 20) * 1000)
+      if (nowMs - (lastSilentRefreshAt.get(key) || 0) >= minGapMs) {
         lastSilentRefreshAt.set(key, nowMs)
-        void loadDir(true, res.path, { silent: true })
+        const targetPathForReread = res.path
+        const targetSrcForReread = activeSourceKey.value
+        if (bgRereadTimer !== null) clearTimeout(bgRereadTimer)
+        bgRereadTimer = setTimeout(() => {
+          bgRereadTimer = null
+          if (!pageDisposed && activeSourceKey.value === targetSrcForReread && currentPath.value === targetPathForReread) {
+            void loadDir(false, targetPathForReread, { silent: true })
+          }
+        }, 1800)
       }
     }
   } catch (err: any) {
@@ -710,11 +764,12 @@ onUnmounted(() => {
                       ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                       : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] text-[hsl(var(--muted-foreground))]'
                 "
-                :title="cachedAt ? `最近缓存时间：${formatTime(cachedAt)}` : '本地目录缓存（0 网络请求 / 0 风控）'"
+                :title="cacheBadgeTooltip"
               >
                 <Loader2 v-if="silentRefreshing" class="h-3 w-3 animate-spin" />
                 <Clock v-else class="h-3 w-3" />
                 <span v-if="silentRefreshing">后台静默刷新中...</span>
+                <span v-else-if="browseCooldownSec > 0">冷却保护 · 缓存</span>
                 <span v-else-if="!fromCache">实时 · 刚刚</span>
                 <span v-else>
                   缓存{{ formatCacheAgeLabel(cacheAgeSeconds) ? ` · ${formatCacheAgeLabel(cacheAgeSeconds)}` : '（0 风控）' }}
@@ -725,6 +780,15 @@ onUnmounted(() => {
                 >
                   {{ cacheZoneLabel }}
                 </span>
+              </span>
+
+              <span
+                v-if="activeSource?.storage_kind === 'cloud' && browseRiskBadge"
+                class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                :class="browseRiskBadge.cls"
+                :title="cacheBadgeTooltip"
+              >
+                {{ browseRiskBadge.label }}
               </span>
 
               <button
@@ -879,10 +943,20 @@ onUnmounted(() => {
             <span>{{ deepSearchMessage }}</span>
             <button type="button" class="font-medium underline cursor-pointer" @click="exitDeepSearch">返回当前目录</button>
           </div>
+
+          <!-- U-5: 超过当前网盘单次交互上限时的常驻温和提示 -->
+          <div
+            v-if="browseTruncated && !deepSearchMode"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            <span>
+              当前目录条目较多，已按 {{ browseProfile?.display_name || '网盘' }} 防风控单次上限展示前 {{ entries.length }} 项；可使用上方「缓存全盘搜」精准直达深层文件。
+            </span>
+          </div>
         </div>
 
-        <!-- 文件列表 -->
-        <div v-if="loading" class="flex items-center justify-center py-16 text-xs text-[hsl(var(--muted-foreground))]">
+        <!-- 文件列表（切目录加载且已有内容时保留旧态半透明过渡，避免整页闪白） -->
+        <div v-if="loading && !displayEntries.length" class="flex items-center justify-center py-16 text-xs text-[hsl(var(--muted-foreground))]">
           <Loader2 class="mr-2 h-4 w-4 animate-spin" />
           加载目录中...
         </div>
@@ -1056,7 +1130,7 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-label="整理冗余区"
-        class="fixed inset-0 z-[84] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[84] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="closeRedundantDrawer"
       >
         <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">
@@ -1106,7 +1180,7 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-label="整理历史与一键回滚"
-        class="fixed inset-0 z-[82] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="historyDrawerOpen = false"
       >
         <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88vh] sm:rounded-[28px]">

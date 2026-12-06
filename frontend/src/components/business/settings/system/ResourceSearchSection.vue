@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,7 +10,8 @@ import HdhiveAccountSection from '@/components/business/settings/system/HdhiveAc
 import { useToast } from '@/composables/useToast'
 import { useResourceSearchSourcesQuery } from '@/hooks/queries/settings'
 import { usePatchResourceSearchSourceMutation } from '@/hooks/mutations/settings'
-import { checkinJuyingSource, checkinRe0Source } from '@/api/resourceSearch'
+import { checkinJuyingSource, checkinRe0Source, testTgUserSearch, type TgUserSearchTestResult } from '@/api/resourceSearch'
+import { fetchResourceSearchHealth, type ResourceSearchHealthItem } from '@/api/opsCenter'
 import type { ResourceSearchSourceKey } from '@/types/resourceSearch'
 
 const route = useRoute()
@@ -39,6 +40,77 @@ const mutation = usePatchResourceSearchSourceMutation()
 const checkingInJuying = ref(false)
 const checkingInRe0 = ref(false)
 const refreshing = ref(false)
+const probingHealth = ref(false)
+const sourceHealthMap = ref<Record<string, ResourceSearchHealthItem>>({})
+const tgTestKeyword = ref('')
+const tgTesting = ref(false)
+const tgTestResult = ref<TgUserSearchTestResult | null>(null)
+
+function healthFor(key: string): ResourceSearchHealthItem | null {
+  return sourceHealthMap.value[key] || null
+}
+
+function isCoolingDown(key: string): boolean {
+  const item = healthFor(key)
+  if (!item) return false
+  return item.circuit_state === 'open' || Number(item.cooldown_remaining_s || 0) > 0
+}
+
+function cooldownLabel(key: string): string {
+  const item = healthFor(key)
+  const rem = Math.max(1, Number(item?.cooldown_remaining_s || 0))
+  return `熔断冷却中 · 剩余 ${rem}s`
+}
+
+async function loadSourceHealth(force = false) {
+  if (probingHealth.value) return
+  probingHealth.value = true
+  try {
+    const res = await fetchResourceSearchHealth(force)
+    const nextMap: Record<string, ResourceSearchHealthItem> = {}
+    for (const item of res?.items || []) {
+      if (item?.key) nextMap[item.key] = item
+    }
+    sourceHealthMap.value = nextMap
+    if (force) {
+      toast.success(`已完成搜索源探活（可用 ${res.healthy_count}/${res.enabled_count}）`)
+    }
+  } catch (err: any) {
+    if (force) {
+      toast.error(err?.response?.data?.message || '搜索源探活失败')
+    }
+  } finally {
+    probingHealth.value = false
+  }
+}
+
+onMounted(() => {
+  void loadSourceHealth(false)
+})
+
+async function handleTestTgUserSearch() {
+  const kw = tgTestKeyword.value.trim()
+  if (!kw || tgTesting.value) return
+  tgTesting.value = true
+  tgTestResult.value = null
+  try {
+    const res = await testTgUserSearch({
+      keyword: kw,
+      limit: 15,
+      scope: form.tg_user.server === 'all' ? 'all' : 'monitored',
+    })
+    tgTestResult.value = res
+    if (res.ok) {
+      toast.success(`TG 测试检索完成：命中 ${res.count} 条（${res.latency_ms}ms）`)
+    } else {
+      toast.error(res.error || 'TG 频道检索测试失败')
+    }
+  } catch (err: any) {
+    toast.error(err?.response?.data?.message || 'TG 频道检索测试失败')
+  } finally {
+    tgTesting.value = false
+  }
+}
 
 const DRIVE_SCOPE_OPTIONS: Array<{ key: string; label: string }> = [
   { key: '115', label: '115 网盘' },
@@ -67,6 +139,16 @@ const form = reactive({
     drive_scopes_source: 'default' as string,
   },
   pansou: { enabled: false, server: '', drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' as string },
+  tg_user: {
+    enabled: false,
+    server: 'monitored',
+    configured: false,
+    monitoredChatsCount: 0,
+    monitorConnected: false,
+    drive_scopes: [] as string[],
+    default_drive_scopes: [] as string[],
+    drive_scopes_source: 'default' as string,
+  },
   juying: {
     enabled: false,
     checkin_enabled: true,
@@ -98,7 +180,7 @@ const form = reactive({
   },
 })
 
-function toggleDriveScope(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0', driveKey: string) {
+function toggleDriveScope(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user', driveKey: string) {
   const list = form[sourceKey].drive_scopes
   const idx = list.indexOf(driveKey)
   if (idx >= 0) list.splice(idx, 1)
@@ -106,12 +188,12 @@ function toggleDriveScope(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' 
   form[sourceKey].drive_scopes_source = 'explicit'
 }
 
-function clearDriveScopes(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0') {
+function clearDriveScopes(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user') {
   form[sourceKey].drive_scopes = []
   form[sourceKey].drive_scopes_source = 'explicit'
 }
 
-function resetDriveScopesToDefault(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0') {
+function resetDriveScopesToDefault(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user') {
   form[sourceKey].drive_scopes = [...form[sourceKey].default_drive_scopes]
   form[sourceKey].drive_scopes_source = 'default'
   mutation.mutate(
@@ -181,6 +263,17 @@ function syncFormFromSources(d: typeof rsData.value) {
     form.re0.last_checkin_at = r0.last_checkin_at || null
     form.re0.last_checkin_result = r0.last_checkin_result || null
   }
+  const tg = d.sources.find((s) => s.key === 'tg_user')
+  if (tg) {
+    form.tg_user.enabled = tg.enabled
+    form.tg_user.server = tg.server === 'all' ? 'all' : 'monitored'
+    form.tg_user.configured = Boolean(tg.configured)
+    form.tg_user.monitoredChatsCount = Number(tg.tg_monitored_chats_count || 0)
+    form.tg_user.monitorConnected = Boolean(tg.tg_monitor_connected)
+    form.tg_user.drive_scopes = Array.isArray(tg.drive_scopes) ? [...tg.drive_scopes] : []
+    form.tg_user.default_drive_scopes = Array.isArray(tg.default_drive_scopes) ? [...tg.default_drive_scopes] : []
+    form.tg_user.drive_scopes_source = tg.drive_scopes_source || 'default'
+  }
 }
 
 watch(rsData, (d) => syncFormFromSources(d), { immediate: true })
@@ -195,6 +288,7 @@ async function handleRefresh() {
       return
     }
     syncFormFromSources(res.data || rsData.value)
+    void loadSourceHealth(false)
     toast.success('已刷新资源搜索配置')
   } finally {
     refreshing.value = false
@@ -214,6 +308,8 @@ function saveSource(key: ResourceSearchSourceKey) {
   if (key === 'net') payload = { enabled: form.net.enabled, drive_scopes: [...form.net.drive_scopes] }
   else if (key === 'pansou') {
     payload = { enabled: form.pansou.enabled, server: form.pansou.server.trim(), drive_scopes: [...form.pansou.drive_scopes] }
+  } else if (key === 'tg_user') {
+    payload = { enabled: form.tg_user.enabled, server: form.tg_user.server === 'all' ? 'all' : 'monitored', drive_scopes: [...form.tg_user.drive_scopes] }
   } else if (key === 'juying') {
     const tk = form.juying.tokenInput.trim()
     const autoEnable = Boolean(tk && !form.juying.tokenConfigured)
@@ -320,6 +416,17 @@ async function handleRe0Checkin() {
           v-if="activeSubTab === 'sources'"
           variant="outline"
           size="sm"
+          title="强制试探恢复搜索源状态"
+          :disabled="probingHealth"
+          @click="loadSourceHealth(true)"
+        >
+          <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': probingHealth }" />
+          探活
+        </Button>
+        <Button
+          v-if="activeSubTab === 'sources'"
+          variant="outline"
+          size="sm"
           title="刷新资源搜索配置"
           :disabled="refreshing || isFetching"
           @click="handleRefresh"
@@ -339,7 +446,16 @@ async function handleRe0Checkin() {
       <!-- Net -->
       <SettingCard title="网络搜索 (net)" description="内置聚合网络资源搜索" :icon="Search">
         <template #actions>
-          <ToggleSwitch v-model="form.net.enabled" />
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('net')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('net')?.cooldown_reason || healthFor('net')?.message"
+            >
+              {{ cooldownLabel('net') }}
+            </span>
+            <ToggleSwitch v-model="form.net.enabled" />
+          </div>
         </template>
         <div class="space-y-1.5">
           <div class="flex items-center justify-between text-xs">
@@ -380,7 +496,16 @@ async function handleRe0Checkin() {
       <!-- CloudSaver -->
       <SettingCard title="CloudSaver" description="对接自建 CloudSaver 服务">
         <template #actions>
-          <ToggleSwitch v-model="form.cloudsaver.enabled" />
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('cloudsaver')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('cloudsaver')?.cooldown_reason || healthFor('cloudsaver')?.message"
+            >
+              {{ cooldownLabel('cloudsaver') }}
+            </span>
+            <ToggleSwitch v-model="form.cloudsaver.enabled" />
+          </div>
         </template>
         <div>
           <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">服务器地址</label>
@@ -442,7 +567,16 @@ async function handleRe0Checkin() {
         description="115 及多网盘影视资源站（填入个人 X-API-Key 即用；也支持开发者 X-App-Id + X-App-Key）"
       >
         <template #actions>
-          <ToggleSwitch v-model="form.juying.enabled" />
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('juying')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('juying')?.cooldown_reason || healthFor('juying')?.message"
+            >
+              {{ cooldownLabel('juying') }}
+            </span>
+            <ToggleSwitch v-model="form.juying.enabled" />
+          </div>
         </template>
         <div>
           <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">站点地址</label>
@@ -571,7 +705,16 @@ async function handleRe0Checkin() {
         description="115 及多网盘影视资源站（支持浏览器 Cookie 或兼容 OpenAPI Key；因站点限制大陆 IP 与 Cloudflare，建议启用出站代理）"
       >
         <template #actions>
-          <ToggleSwitch v-model="form.re0.enabled" />
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('re0')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('re0')?.cooldown_reason || healthFor('re0')?.message"
+            >
+              {{ cooldownLabel('re0') }}
+            </span>
+            <ToggleSwitch v-model="form.re0.enabled" />
+          </div>
         </template>
         <div>
           <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">站点地址</label>
@@ -700,7 +843,16 @@ async function handleRe0Checkin() {
       <!-- Pansou -->
       <SettingCard title="盘搜 (pansou)" description="对接 pansou 搜索服务">
         <template #actions>
-          <ToggleSwitch v-model="form.pansou.enabled" />
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('pansou')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('pansou')?.cooldown_reason || healthFor('pansou')?.message"
+            >
+              {{ cooldownLabel('pansou') }}
+            </span>
+            <ToggleSwitch v-model="form.pansou.enabled" />
+          </div>
         </template>
         <div>
           <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">服务器地址</label>
@@ -737,6 +889,151 @@ async function handleRe0Checkin() {
         </div>
         <template #footer>
           <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('pansou')">
+            <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
+          </Button>
+        </template>
+      </SettingCard>
+
+      <!-- v2.48.0 / v2.50.0 (UX-08): Telegram 个人账号频道搜索源 -->
+      <SettingCard
+        title="Telegram 频道（已绑定个人号 · tg_user）"
+        description="复用已绑定的 TG 个人账号（MTProto）按关键词实时检索群组/频道中的网盘分享与磁力链接，新建追剧与自动搜源通用（自动排除 1对1 私聊）"
+      >
+        <template #actions>
+          <div class="flex items-center gap-2">
+            <span
+              v-if="isCoolingDown('tg_user')"
+              class="rounded-full border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+              :title="healthFor('tg_user')?.cooldown_reason || healthFor('tg_user')?.message"
+            >
+              {{ cooldownLabel('tg_user') }}
+            </span>
+            <ToggleSwitch
+              v-model="form.tg_user.enabled"
+              :disabled="!form.tg_user.configured && !form.tg_user.enabled"
+              :title="!form.tg_user.configured ? '请先绑定 Telegram 个人账号后再启用' : ''"
+            />
+          </div>
+        </template>
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+          :class="form.tg_user.configured ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'"
+        >
+          <span>
+            <template v-if="form.tg_user.configured">
+              已检测到绑定的 Telegram 个人账号会话（已选 {{ form.tg_user.monitoredChatsCount }} 个监控频道 · {{ form.tg_user.monitorConnected ? '监听在线，自动复用同一连接防踢号' : '按需单飞短连接' }}）
+            </template>
+            <template v-else>
+              尚未绑定 Telegram 个人账号，请先完成登录后再开启
+            </template>
+          </span>
+          <button
+            type="button"
+            class="font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+            @click="router.push('/settings?section=notifications&channel=telegram#tg-user-monitor')"
+          >
+            前往 TG 绑定 →
+          </button>
+        </div>
+        <div
+          v-if="form.tg_user.configured && form.tg_user.server !== 'all' && form.tg_user.monitoredChatsCount === 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <span>隐私护栏提醒：当前选择了「仅已选监控频道」，但尚未勾选任何监控频道（为保护私聊隐私不会自动回退全局搜索）。请勾选频道或显式切至「全部已加入群组/频道」。</span>
+          <button
+            type="button"
+            class="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+            @click="router.push('/settings?section=notifications&channel=telegram#tg-user-monitor')"
+          >
+            去勾选频道 →
+          </button>
+        </div>
+        <div>
+          <label class="mb-1.5 block text-xs text-[hsl(var(--muted-foreground))]">检索范围</label>
+          <div class="inline-flex rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 p-1 text-xs">
+            <button
+              type="button"
+              class="rounded-md px-3 py-1 font-medium transition cursor-pointer"
+              :class="form.tg_user.server !== 'all' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+              @click="form.tg_user.server = 'monitored'"
+            >
+              仅已选监控频道（推荐）
+            </button>
+            <button
+              type="button"
+              class="rounded-md px-3 py-1 font-medium transition cursor-pointer"
+              :class="form.tg_user.server === 'all' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+              @click="form.tg_user.server = 'all'"
+            >
+              全部已加入群组/频道（排除私聊）
+            </button>
+          </div>
+        </div>
+        <!-- UX-08: 即时测试检索 -->
+        <div v-if="form.tg_user.configured" class="space-y-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-3 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <Input
+              v-model="tgTestKeyword"
+              placeholder="输入片名关键词测试 TG 频道检索，如：沙丘"
+              class="h-8 flex-1 text-xs"
+              @keyup.enter="handleTestTgUserSearch"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-8 shrink-0 text-xs"
+              :disabled="tgTesting || !tgTestKeyword.trim()"
+              @click="handleTestTgUserSearch"
+            >
+              <Loader2 v-if="tgTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Search v-else class="mr-1 h-3.5 w-3.5" />
+              立即测试检索
+            </Button>
+          </div>
+          <div v-if="tgTestResult" class="space-y-1.5 rounded-md bg-[hsl(var(--background)/0.7)] px-2.5 py-2 text-[11px]">
+            <div class="flex flex-wrap items-center gap-2 font-medium" :class="tgTestResult.ok ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-300'">
+              <span>{{ tgTestResult.ok ? `命中 ${tgTestResult.count} 条` : (tgTestResult.error || '测试失败') }}</span>
+              <span class="text-[hsl(var(--muted-foreground))]">
+                检索频道 {{ tgTestResult.searched_chats }}{{ tgTestResult.truncated_chats ? `（另有 ${tgTestResult.truncated_chats} 个超出上限未扫）` : '' }} · {{ tgTestResult.reused_session ? '复用在线连接' : '单飞短连' }} · {{ tgTestResult.latency_ms }}ms
+              </span>
+            </div>
+            <div v-for="(it, idx) in (tgTestResult.items || []).slice(0, 5)" :key="idx" class="truncate text-[hsl(var(--foreground))]/85">
+              <span v-if="it.channel" class="mr-1 rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px]">{{ it.channel }}</span>
+              <span>{{ it.taskname || it.shareurl }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="text-[hsl(var(--muted-foreground))]">适用网盘范围（留空表示不限）</span>
+            <button
+              v-if="form.tg_user.drive_scopes.length"
+              type="button"
+              class="text-[11px] text-primary hover:underline cursor-pointer"
+              @click="clearDriveScopes('tg_user')"
+            >
+              清空（不限）
+            </button>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="opt in DRIVE_SCOPE_OPTIONS"
+              :key="'tg-' + opt.key"
+              type="button"
+              class="rounded-full border px-2.5 py-0.5 text-[11px] transition cursor-pointer"
+              :class="
+                form.tg_user.drive_scopes.includes(opt.key)
+                  ? 'border-primary bg-primary/10 font-medium text-primary'
+                  : 'border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:border-primary/50'
+              "
+              @click="toggleDriveScope('tg_user', opt.key)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+        <template #footer>
+          <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('tg_user')">
             <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
           </Button>
         </template>

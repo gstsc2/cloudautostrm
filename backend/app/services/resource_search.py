@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
@@ -21,6 +22,10 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.resource_search_source import ResourceSearchSource
 from app.services.invalid_share_links import list_invalid_shareurls
+from app.services.outbound_probe_coordinator import (
+    CircuitOpenError,
+    outbound_probe_coordinator,
+)
 from app.services.resource_grouping import group_suggestions
 from app.services.resource_search_providers import (  # noqa: F401  向后兼容再导出
     EXTERNAL_TIMEOUT,
@@ -48,19 +53,61 @@ logger = logging.getLogger(__name__)
 # 搜索源 key 列表由插件注册表驱动，新增搜索源只需注册 SearchProvider 插件
 SOURCE_KEYS = provider_keys()
 
-# R2-51: 搜索结果 300s TTL 缓存 + 单源连续失败 3 次熔断 10 分钟
+# R2-51 / P2: 搜索结果 300s TTL 缓存 + 熔断统一收口至 outbound_probe_coordinator
 _SUGGESTIONS_CACHE: TTLCache[tuple[Any, ...], tuple[list[dict[str, Any]], str | None, str]] = TTLCache(
     maxsize=256, ttl=300
 )
 _SUGGESTIONS_CACHE_LOCK = threading.Lock()
-_CIRCUIT_BREAKER_LOCK = threading.Lock()
-_CIRCUIT_FAIL_COUNTS: dict[str, int] = {}
-_CIRCUIT_OPEN_UNTIL: dict[str, float] = {}
 _CIRCUIT_FAIL_THRESHOLD = 3
-_CIRCUIT_OPEN_SECONDS = 600.0
-_SELF_HOSTED_PROVIDER_KEYS = {"cloudsaver", "pansou"}
+_CIRCUIT_OPEN_SECONDS = 180.0
+_SELF_HOSTED_PROVIDER_KEYS = {"cloudsaver", "pansou", "tg_user"}
 _SELF_HOSTED_CIRCUIT_OPEN_SECONDS = 60.0
 _LAST_HEALTH_SNAPSHOT: dict[str, Any] | None = None
+
+
+class _SearchProbeFailure(RuntimeError):
+    """内部探测失败包装异常：携带 ProviderResult / status_code / retry_after_seconds 供协调器记账。"""
+
+    def __init__(
+        self,
+        result: ProviderResult,
+        *,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(str(result.error or "search provider failed"))
+        self.result = result
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _extract_provider_failure_meta(result: ProviderResult) -> tuple[int | None, float | None]:
+    sc = getattr(result, "status_code", None)
+    ra = getattr(result, "retry_after_seconds", None)
+    err_txt = str(result.error or "")
+    err_cls = str(result.error_class or "")
+    if ra is None and (err_cls == "RateLimited" or "429" in err_txt or "FloodWait" in err_txt):
+        m = re.search(r"(\d+)\s*s", err_txt)
+        if m:
+            try:
+                ra = float(m.group(1))
+            except (TypeError, ValueError):
+                ra = 60.0
+        else:
+            ra = 60.0
+    if sc is None and "429" in err_txt:
+        sc = 429
+    return sc, ra
+
+
+def _is_non_circuit_provider_error(result: ProviderResult) -> bool:
+    err_cls = str(result.error_class or "")
+    err_txt = str(result.error or "")
+    if err_cls in {"InvalidConfig", "AuthFailed"}:
+        return True
+    if any(tok in err_txt for tok in ("未配置", "尚未勾选", "未绑定", "站点地址不合法")):
+        return True
+    return False
 
 
 def clear_suggestions_cache() -> None:
@@ -69,9 +116,10 @@ def clear_suggestions_cache() -> None:
 
 
 def reset_search_circuit_breakers() -> None:
-    with _CIRCUIT_BREAKER_LOCK:
-        _CIRCUIT_FAIL_COUNTS.clear()
-        _CIRCUIT_OPEN_UNTIL.clear()
+    for k in provider_keys():
+        outbound_probe_coordinator.reset_source(k)
+    for k in _SELF_HOSTED_PROVIDER_KEYS:
+        outbound_probe_coordinator.reset_source(k)
 
 
 def get_last_health_snapshot() -> dict[str, Any] | None:
@@ -109,6 +157,8 @@ def ensure_default_sources(db: Session) -> dict[str, ResourceSearchSource]:
             default_cfg["server"] = "https://www.jying.top"
         elif key == "re0":
             default_cfg["server"] = "https://re0.me"
+        elif key == "tg_user":
+            default_cfg["server"] = "monitored"
         row = ResourceSearchSource(key=key, enabled=bool(provider.default_enabled), config_json=_dumps(default_cfg))
         db.add(row)
         db.flush()
@@ -129,7 +179,7 @@ def _is_secret_mask(value: str) -> bool:
     return (not s) or (s in _MASKED_SECRET_VALUES) or is_masked_secret_placeholder(s)
 
 
-def _source_configured(key: str, cfg: dict[str, Any]) -> bool:
+def _source_configured(key: str, cfg: dict[str, Any], db: Session | None = None) -> bool:
     server = str(cfg.get("server") or "").strip()
     token = str(cfg.get("token") or "").strip()
     username = str(cfg.get("username") or "").strip()
@@ -142,6 +192,10 @@ def _source_configured(key: str, cfg: dict[str, Any]) -> bool:
         return bool((server or "https://re0.me") and token)
     if key == "torznab":
         return bool(server and token)
+    if key == "tg_user":
+        from app.services.telegram_user_monitor import is_user_monitor_logged_in
+
+        return is_user_monitor_logged_in(db)
     if key == "net":
         return True
     return bool(server)
@@ -176,7 +230,7 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
         item: dict[str, Any] = {
             "key": row.key,
             "enabled": bool(row.enabled),
-            "configured": _source_configured(row.key, cfg),
+            "configured": _source_configured(row.key, cfg, db=db),
             "token_configured": token_set,
             "password_configured": password_set,
             "checkin_enabled": (
@@ -205,6 +259,18 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
             item["server"] = "https://www.jying.top"
         elif row.key == "re0" and not item.get("server"):
             item["server"] = "https://re0.me"
+        elif row.key == "tg_user":
+            if not item.get("server"):
+                item["server"] = "monitored"
+            try:
+                from app.services.telegram_user_monitor import telegram_user_monitor_manager
+
+                tg_st = telegram_user_monitor_manager.get_status(db)
+                item["tg_monitored_chats_count"] = int(tg_st.get("monitored_count") or 0)
+                item["tg_monitor_connected"] = bool(tg_st.get("connected"))
+                item["tg_monitor_running"] = bool(tg_st.get("running"))
+            except Exception as exc:
+                logger.debug("read tg_user status meta skipped err=%s", exc)
         # 敏感字段一律脱敏，绝不将 JWT / API Key / 密码明文返给前端
         for sf in provider.secret_fields:
             if str(cfg.get(sf) or "").strip():
@@ -256,7 +322,12 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
             old_val = str(cfg.get(f) or "").strip()
             cleaned = str(payload[f] or "").strip()
             if f in ("server", "rss_url") and cleaned:
-                if key == "magnet_rss":
+                if key == "tg_user":
+                    norm_scope = cleaned.lower()
+                    if norm_scope not in {"monitored", "all"}:
+                        raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", "tg_user 搜索范围仅支持 monitored（已选监控频道）或 all（全部对话）")
+                    cleaned = norm_scope
+                elif key == "magnet_rss":
                     feed_urls = [
                         u.strip()
                         for u in cleaned.replace(",", "\n").replace(";", "\n").splitlines()
@@ -277,7 +348,7 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
                         ).rstrip("/")
                     except ValueError as exc:
                         raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
-                if old_val and key != "magnet_rss" and not is_same_origin(cleaned, old_val):
+                if old_val and key not in ("magnet_rss", "tg_user") and not is_same_origin(cleaned, old_val):
                     origin_changed = True
             if cleaned:
                 cfg[f] = cleaned
@@ -523,86 +594,94 @@ def fetch_task_suggestions(
     def _run_provider(provider: SearchProvider) -> tuple[str, ProviderResult]:
         from app.core.net_safety import humanize_adapter_error
 
-        now_mono = time.monotonic()
-        with _CIRCUIT_BREAKER_LOCK:
-            open_until = _CIRCUIT_OPEN_UNTIL.get(provider.key, 0.0)
-        if not refresh and open_until > now_mono:
-            remain_sec = max(1.0, open_until - now_mono)
-            if remain_sec < 60.0:
-                return (provider.key, ProviderResult(error=f"连续失败已熔断跳过（约 {int(round(remain_sec))} 秒后重试）"))
-            remain_min = max(1, int(remain_sec / 60) + 1)
-            return (provider.key, ProviderResult(error=f"连续失败已熔断跳过（约 {remain_min} 分钟后重试）"))
+        req_key = (
+            f"q={keyword.lower()}&d={int(deep)}&dt={dt_filter or ''}"
+            f"&dts={','.join(sorted(effective_target_drives))}&f={int(force_bypass_scopes)}"
+        )
+        result_box: dict[str, ProviderResult] = {}
 
-        try:
+        def _invoke() -> ProviderResult:
             call_cfg = dict(configs.get(provider.key) or {})
             if force_bypass_scopes:
                 call_cfg["drive_scopes"] = []
-            result = provider.search(
+            res = provider.search(
                 keyword,
                 deep,
                 drive_type=dt_filter,
                 drive_types=sorted(effective_target_drives),
                 config=call_cfg,
             )
-        except Exception as exc:
-            result = ProviderResult(error=humanize_adapter_error(exc))
+            result_box["res"] = res
+            if res.error and not _is_non_circuit_provider_error(res):
+                sc, ra = _extract_provider_failure_meta(res)
+                raise _SearchProbeFailure(res, status_code=sc, retry_after_seconds=ra)
+            return res
 
-        with _CIRCUIT_BREAKER_LOCK:
-            if result.error:
-                cnt = int(_CIRCUIT_FAIL_COUNTS.get(provider.key, 0)) + 1
-                _CIRCUIT_FAIL_COUNTS[provider.key] = cnt
-                if cnt >= _CIRCUIT_FAIL_THRESHOLD:
-                    open_secs = (
-                        _SELF_HOSTED_CIRCUIT_OPEN_SECONDS
-                        if provider.key in _SELF_HOSTED_PROVIDER_KEYS
-                        else _CIRCUIT_OPEN_SECONDS
-                    )
-                    _CIRCUIT_OPEN_UNTIL[provider.key] = time.monotonic() + open_secs
-                    logger.warning("搜索源 %s 连续失败 %d 次，已触发 %ds 熔断", provider.key, cnt, int(open_secs))
+        try:
+            res = outbound_probe_coordinator.execute(
+                domain="search_provider",
+                source_key=provider.key,
+                request_key=req_key,
+                single_flight=True,
+                failure_threshold=_CIRCUIT_FAIL_THRESHOLD,
+                force_half_open=bool(force),
+                fn=_invoke,
+            )
+            return (provider.key, res)
+        except CircuitOpenError as ce:
+            remain_sec = max(1.0, ce.remaining_seconds)
+            if remain_sec < 60.0:
+                msg = f"连续失败已熔断跳过（约 {int(round(remain_sec))} 秒后重试）"
             else:
-                _CIRCUIT_FAIL_COUNTS[provider.key] = 0
-                _CIRCUIT_OPEN_UNTIL.pop(provider.key, None)
-        return (provider.key, result)
+                remain_min = max(1, int(remain_sec / 60) + 1)
+                msg = f"连续失败已熔断跳过（约 {remain_min} 分钟后重试）"
+            return (provider.key, ProviderResult(error=msg, error_class="CircuitOpen"))
+        except _SearchProbeFailure as pf:
+            return (provider.key, result_box.get("res") or pf.result)
+        except Exception as exc:
+            return (provider.key, ProviderResult(error=humanize_adapter_error(exc)))
 
     search_results: list[dict[str, Any]] = []
     new_tokens: dict[str, str] = {}
     provider_errors_by_source: dict[str, str] = {}
     if active_providers:
-        with ThreadPoolExecutor(max_workers=max(1, len(active_providers))) as executor:
-            futures = [executor.submit(_run_provider, p) for p in active_providers]
-            for fut in as_completed(futures):
-                try:
-                    key, result = fut.result()
-                except Exception as fut_exc:
-                    logger.debug("资源搜索并发任务异常跳过: %s", fut_exc)
+        outcomes = outbound_probe_coordinator.map_bounded(
+            domain="search_provider",
+            tasks=[(p.key, lambda prov=p: _run_provider(prov)) for p in active_providers],
+            wrap_execute=False,
+        )
+        for _idx, val, fut_exc in outcomes:
+            if fut_exc is not None or val is None:
+                logger.debug("资源搜索并发任务异常跳过: %s", fut_exc)
+                continue
+            key, result = val
+            provider = get_provider(key)
+            if result.error:
+                label = provider.display_name if provider else key
+                # R2-62: 同一来源合并归并，仅保留干净人话短句；技术细节仅打 debug/warning 日志
+                clean_err = str(result.error).strip()
+                if clean_err.startswith(label):
+                    entry_err = clean_err
+                else:
+                    entry_err = f"{label} 失败（{clean_err}）"
+                provider_errors_by_source.setdefault(label, entry_err)
+                logger.warning(
+                    "资源搜索源异常 source=%s keyword=%s error_class=%s err=%s",
+                    key,
+                    keyword,
+                    result.error_class or "",
+                    clean_err,
+                )
+                if result.detail_debug:
+                    logger.debug("资源搜索源调试详情 source=%s %s", key, result.detail_debug)
+            if result.new_token:
+                new_tokens[key] = str(result.new_token)
+            for item in result.items:
+                if not isinstance(item, dict):
                     continue
-                provider = get_provider(key)
-                if result.error:
-                    label = provider.display_name if provider else key
-                    # R2-62: 同一来源合并归并，仅保留干净人话短句；技术细节仅打 debug/warning 日志
-                    clean_err = str(result.error).strip()
-                    if clean_err.startswith(label):
-                        entry_err = clean_err
-                    else:
-                        entry_err = f"{label} 失败（{clean_err}）"
-                    provider_errors_by_source.setdefault(label, entry_err)
-                    logger.warning(
-                        "资源搜索源异常 source=%s keyword=%s error_class=%s err=%s",
-                        key,
-                        keyword,
-                        result.error_class or "",
-                        clean_err,
-                    )
-                    if result.detail_debug:
-                        logger.debug("资源搜索源调试详情 source=%s %s", key, result.detail_debug)
-                if result.new_token:
-                    new_tokens[key] = str(result.new_token)
-                for item in result.items:
-                    if not isinstance(item, dict):
-                        continue
-                    item.setdefault("source", provider.display_name if provider else key)
-                    item["source_key"] = key
-                    search_results.append(item)
+                item.setdefault("source", provider.display_name if provider else key)
+                item["source_key"] = key
+                search_results.append(item)
 
     provider_errors = list(provider_errors_by_source.values())
 
@@ -703,11 +782,31 @@ def fetch_task_suggestions(
     return (grouped, token_updated, message)
 
 
-def probe_resource_search_health(db: Session) -> dict[str, Any]:
-    """R2-37: 逐源探活资源搜索渠道（CloudSaver / PanSou / 内置聚合），返回状态与延迟。"""
+def _attach_circuit_fields(entry: dict[str, Any], source_key: str) -> None:
+    st = outbound_probe_coordinator.get_source_status(source_key)
+    entry["circuit_state"] = st["state"]
+    entry["cooldown_remaining_s"] = st["cooldown_remaining_s"]
+    entry["consecutive_failures"] = st["consecutive_failures"]
+    entry["cooldown_reason"] = st["cooldown_reason"]
+
+
+def _probe_retry_after(resp: Any) -> float:
+    hdrs = getattr(resp, "headers", None)
+    if hdrs and hasattr(hdrs, "get"):
+        raw = hdrs.get("Retry-After") or hdrs.get("retry-after")
+        if raw is not None:
+            try:
+                return max(1.0, float(str(raw).strip()))
+            except (TypeError, ValueError):
+                return 60.0
+    return 60.0
+
+
+def probe_resource_search_health(db: Session, *, force: bool = False) -> dict[str, Any]:
+    """R2-37 / P2: 逐源探活资源搜索渠道，默认观察真实熔断冷却并 <5ms 快速跳过，传 force=True 触发半开恢复试探。"""
     import base64 as _b64
     import time as _t
-    from app.core.net_safety import humanize_adapter_error, validate_outbound_url
+    from app.core.net_safety import validate_outbound_url
 
     rows = ensure_default_sources(db)
     items: list[dict[str, Any]] = []
@@ -726,34 +825,74 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
         }
         if not enabled:
             entry["error"] = "已停用"
+            _attach_circuit_fields(entry, provider.key)
             items.append(entry)
             continue
 
-        started = _t.monotonic()
-        try:
+        # 缺失配置项在进入熔断/探测前先行快速返回
+        if provider.key in ("cloudsaver", "pansou") and not str(cfg.get("server") or "").strip().rstrip("/"):
+            entry["configured"] = False
+            entry["error"] = "未配置服务地址"
+            _attach_circuit_fields(entry, provider.key)
+            items.append(entry)
+            continue
+        if provider.key == "juying" and not str(cfg.get("token") or "").strip():
+            entry["configured"] = False
+            entry["error"] = "未配置聚影 API Key"
+            _attach_circuit_fields(entry, provider.key)
+            items.append(entry)
+            continue
+        if provider.key == "re0" and not str(cfg.get("token") or "").strip():
+            entry["configured"] = False
+            entry["error"] = "未配置 RE0 Cookie 或 API Key"
+            _attach_circuit_fields(entry, provider.key)
+            items.append(entry)
+            continue
+        if provider.key == "torznab" and not str(cfg.get("server") or "").strip().rstrip("/"):
+            entry["configured"] = False
+            entry["error"] = "未配置 Torznab 服务地址"
+            _attach_circuit_fields(entry, provider.key)
+            items.append(entry)
+            continue
+        if provider.key == "magnet_rss":
+            raw_feeds = str(cfg.get("server") or "").strip()
+            first_url = next(
+                (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().lower().startswith(("http://", "https://"))),
+                "",
+            )
+            if not first_url:
+                entry["configured"] = False
+                entry["error"] = "未配置磁力 RSS 地址"
+                _attach_circuit_fields(entry, provider.key)
+                items.append(entry)
+                continue
+
+        def _probe_one() -> None:
             if provider.key == "cloudsaver":
                 server = str(cfg.get("server") or "").strip().rstrip("/")
-                if not server:
-                    entry["configured"] = False
-                    entry["error"] = "未配置服务地址"
-                    items.append(entry)
-                    continue
                 from app.core.net_safety import safe_http_request_bounded
 
                 resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/api/health", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
+                if resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="CloudSaver 触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
             elif provider.key == "pansou":
                 server = str(cfg.get("server") or "").strip().rstrip("/")
-                if not server:
-                    entry["configured"] = False
-                    entry["error"] = "未配置服务地址"
-                    items.append(entry)
-                    continue
                 from app.core.net_safety import safe_http_request_bounded
 
                 resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
+                if resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="PanSou 触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
@@ -761,11 +900,6 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                 server = str(cfg.get("server") or "https://www.jying.top").strip().rstrip("/") or "https://www.jying.top"
                 token = str(cfg.get("token") or "").strip()
                 app_id = str(cfg.get("username") or "").strip()
-                if not token:
-                    entry["configured"] = False
-                    entry["error"] = "未配置聚影 API Key"
-                    items.append(entry)
-                    continue
                 validate_outbound_url(server, resolve_dns=True)
                 hdrs = (
                     {"X-App-Id": app_id, "X-App-Key": token}
@@ -786,6 +920,12 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                 if resp.status_code in (401, 403):
                     entry["ok"] = False
                     entry["error"] = "聚影 API Key 无效或已撤销"
+                elif resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="聚影触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 elif resp.status_code >= 500:
                     resp.raise_for_status()
                 else:
@@ -800,11 +940,6 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
 
                 server = str(cfg.get("server") or "https://re0.me").strip().rstrip("/") or "https://re0.me"
                 token = str(cfg.get("token") or "").strip()
-                if not token:
-                    entry["configured"] = False
-                    entry["error"] = "未配置 RE0 Cookie 或 API Key"
-                    items.append(entry)
-                    continue
                 validate_outbound_url(server, resolve_dns=True)
                 proxies = _resolve_re0_proxies(server)
                 hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -821,6 +956,12 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                 elif resp.status_code in (401, 403):
                     entry["ok"] = False
                     entry["error"] = "RE0 凭据无效或已过期"
+                elif resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="RE0 触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 elif resp.status_code >= 500:
                     resp.raise_for_status()
                 else:
@@ -828,17 +969,18 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     entry["message"] = "连接正常"
             elif provider.key == "torznab":
                 server = str(cfg.get("server") or "").strip().rstrip("/")
-                if not server:
-                    entry["configured"] = False
-                    entry["error"] = "未配置 Torznab 服务地址"
-                    items.append(entry)
-                    continue
                 from app.core.net_safety import safe_http_request_bounded
 
                 params = {"t": "caps"}
                 if str(cfg.get("token") or "").strip():
                     params["apikey"] = str(cfg.get("token") or "").strip()
                 resp, _ = safe_http_request_bounded(requests, "GET", server, max_bytes=10 * 1024 * 1024, max_redirects=0, params=params, timeout=6)
+                if resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="Torznab 触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
@@ -849,19 +991,44 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().lower().startswith(("http://", "https://"))),
                     "",
                 )
-                if not first_url:
-                    entry["configured"] = False
-                    entry["error"] = "未配置磁力 RSS 地址"
-                    items.append(entry)
-                    continue
                 from app.core.net_safety import safe_http_request_bounded
 
                 test_url = first_url.replace("{q}", "1080p")
                 resp, _ = safe_http_request_bounded(requests, "GET", test_url, max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=6)
+                if resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error="磁力 RSS 触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 entry["ok"] = True
                 entry["message"] = "连接正常"
+            elif provider.key == "tg_user":
+                from app.services.telegram_user_monitor import probe_user_monitor_connectivity
+
+                scope_mode = str(cfg.get("server") or "monitored").strip().lower()
+                probe_res = probe_user_monitor_connectivity(db, scope=scope_mode, force=bool(force))
+                entry["configured"] = bool(probe_res.get("configured", True))
+                entry["ok"] = bool(probe_res.get("ok"))
+                entry["mode"] = probe_res.get("mode")
+                entry["monitored_count"] = int(probe_res.get("monitored_count") or 0)
+                if entry["ok"]:
+                    entry["message"] = str(probe_res.get("message") or "已就绪")
+                else:
+                    mode_val = str(probe_res.get("mode") or "")
+                    err_val = str(probe_res.get("error") or "Telegram 个人号检索不可用")
+                    if mode_val == "flood_wait":
+                        raise _SearchProbeFailure(
+                            ProviderResult(error=err_val, error_class="RateLimited"),
+                            retry_after_seconds=float(probe_res.get("flood_wait_seconds") or 60.0),
+                        )
+                    if mode_val == "connect_error":
+                        raise _SearchProbeFailure(
+                            ProviderResult(error=err_val, error_class="TelegramConnectError"),
+                        )
+                    entry["error"] = err_val
             else:
                 # R2-41 / R2-61 / R2-62: 内置聚合兼容裸数组及常见包装列表，校验真实 JSON 结构，不把响应体泄露进 UI
                 from app.core.net_safety import safe_http_request_bounded
@@ -876,6 +1043,12 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                     params={"q": "沙丘", "d": "0"},
                     timeout=5,
                 )
+                if resp.status_code == 429:
+                    raise _SearchProbeFailure(
+                        ProviderResult(error=f"{provider.display_name}触发频率限制（HTTP 429）", error_class="RateLimited"),
+                        status_code=429,
+                        retry_after_seconds=_probe_retry_after(resp),
+                    )
                 resp.raise_for_status()
                 body_text = raw_body.decode("utf-8", errors="replace")
                 try:
@@ -888,26 +1061,43 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
                         raw_snippet=body_text[:300] or str(exc),
                         error_class="InvalidJsonResponse",
                     )
-                    entry["ok"] = False
-                    entry["error"] = err_msg
-                    entry["error_class"] = err_cls
-                else:
-                    parsed_items = extract_net_search_items(body)
-                    if parsed_items is None:
-                        err_msg, err_cls, _dbg = _sanitize_provider_error(
-                            provider.display_name,
-                            f"{provider.display_name}响应格式异常",
-                            key=provider.key,
-                            raw_snippet=body_text[:300] or type(body).__name__,
-                            error_class="InvalidResponseSchema",
-                        )
-                        entry["ok"] = False
-                        entry["error"] = err_msg
-                        entry["error_class"] = err_cls
-                    else:
-                        entry["ok"] = True
-                        entry["item_count"] = len(parsed_items)
-                        entry["message"] = f"连接正常（{len(parsed_items)} 条）"
+                    raise _SearchProbeFailure(ProviderResult(error=err_msg, error_class=err_cls)) from exc
+                parsed_items = extract_net_search_items(body)
+                if parsed_items is None:
+                    err_msg, err_cls, _dbg = _sanitize_provider_error(
+                        provider.display_name,
+                        f"{provider.display_name}响应格式异常",
+                        key=provider.key,
+                        raw_snippet=body_text[:300] or type(body).__name__,
+                        error_class="InvalidResponseSchema",
+                    )
+                    raise _SearchProbeFailure(ProviderResult(error=err_msg, error_class=err_cls))
+                entry["ok"] = True
+                entry["item_count"] = len(parsed_items)
+                entry["message"] = f"连接正常（{len(parsed_items)} 条）"
+
+        started = _t.monotonic()
+        try:
+            outbound_probe_coordinator.execute(
+                domain="search_provider",
+                source_key=provider.key,
+                request_key=f"health:{provider.key}",
+                single_flight=False,
+                failure_threshold=_CIRCUIT_FAIL_THRESHOLD,
+                force_half_open=bool(force),
+                fn=_probe_one,
+            )
+        except CircuitOpenError as ce:
+            rem_s = max(1, int(math.ceil(ce.remaining_seconds)))
+            entry["ok"] = False
+            entry["error"] = f"熔断冷却中 · 剩余 {rem_s}s"
+            entry["message"] = f"熔断冷却中 · 剩余 {rem_s}s"
+            entry["error_class"] = "CircuitOpen"
+        except _SearchProbeFailure as pf:
+            entry["ok"] = False
+            entry["error"] = pf.result.error
+            if pf.result.error_class:
+                entry["error_class"] = pf.result.error_class
         except Exception as exc:
             entry["ok"] = False
             err_msg, err_cls, _dbg = _sanitize_provider_error(provider.display_name, exc, key=provider.key)
@@ -915,6 +1105,7 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
             entry["error_class"] = err_cls
         entry["latency_ms"] = int((_t.monotonic() - started) * 1000)
         entry.setdefault("message", entry.get("error") or ("连接正常" if entry["ok"] else "不可用"))
+        _attach_circuit_fields(entry, provider.key)
         items.append(entry)
     for it in items:
         it.setdefault("message", it.get("error") or ("连接正常" if it.get("ok") else "未启用"))
@@ -924,9 +1115,48 @@ def probe_resource_search_health(db: Session) -> dict[str, Any]:
         "items": items,
         "enabled_count": sum(1 for x in items if x.get("enabled")),
         "healthy_count": sum(1 for x in items if x.get("enabled") and x.get("ok")),
+        "outbound_probes": outbound_probe_coordinator.stats(),
     }
     _LAST_HEALTH_SNAPSHOT = snapshot
     return snapshot
+
+
+def test_tg_user_search_for_api(
+    *,
+    keyword: str,
+    limit: int = 15,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """v2.50.0 (UX-08): 供设置页测试 TG 个人号频道关键词检索的独立短会话封装（不持 FastAPI Depends(get_db) 跨 MTProto I/O）。"""
+    import time as _t
+    from app.db.session import SessionLocal
+    from app.services.telegram_user_monitor import search_user_messages
+
+    t0 = _t.monotonic()
+    eff_scope = str(scope or "").strip().lower()
+    with SessionLocal() as db:
+        if not eff_scope:
+            sources = list_sources(db)
+            tg_src = next((s for s in sources if str(s.get("key") or "") == "tg_user"), None)
+            eff_scope = str((tg_src or {}).get("server") or "monitored").strip().lower()
+        res = search_user_messages(
+            db,
+            keyword=keyword,
+            limit=max(1, min(int(limit or 15), 50)),
+            scope=eff_scope or "monitored",
+        )
+    return {
+        "ok": bool(res.get("ok")),
+        "error": res.get("error"),
+        "keyword": keyword,
+        "scope": res.get("scope") or eff_scope or "monitored",
+        "searched_chats": int(res.get("searched_chats") or 0),
+        "truncated_chats": int(res.get("truncated_chats") or 0),
+        "reused_session": bool(res.get("reused_session")),
+        "count": len(res.get("items") or []),
+        "items": (res.get("items") or [])[:10],
+        "latency_ms": int((_t.monotonic() - t0) * 1000),
+    }
 
 
 def verify_task_suggestions(

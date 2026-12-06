@@ -349,6 +349,7 @@ def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, 
         "pending_dirs": max(pending_dirs, len(queue_shards) if has_queue_shards else 0),
         "cached_items": int(cp.get("cached_items") or 0),
         "failed_dirs": int(cp.get("failed_dirs") or 0),
+        "last_error": str(state.get("last_error") or "").strip() or None,
     }
 
 

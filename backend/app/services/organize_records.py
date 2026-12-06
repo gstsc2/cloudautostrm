@@ -1590,6 +1590,41 @@ def _apply_manual_organize_locked(
     }
     if scrape_summary is not None:
         out["scrape"] = scrape_summary
+    if succeeded > 0:
+        try:
+            from app.services.plugin_triggers import dispatch_organize_plugins
+
+            plug_items = [
+                {
+                    "title": str(r.get("title") or ""),
+                    "media_type": str(r.get("media_type") or ""),
+                    "season": r.get("season"),
+                    "episode": r.get("episode"),
+                    "tmdb_id": r.get("tmdb_id"),
+                    "source_path": str(r.get("source_path") or ""),
+                    "dest_path": str(r.get("dest_path") or ""),
+                    "size": int(r.get("size") or 0),
+                }
+                for r in results
+                if isinstance(r, dict) and r.get("ok") and not r.get("skipped")
+            ]
+            plug_res = dispatch_organize_plugins(
+                {
+                    "event": "manual_organize_done",
+                    "batch_id": batch_id,
+                    "storage_kind": storage_kind,
+                    "account_name": resolved_acc_name or "",
+                    "target_root": target_root,
+                    "applied_count": succeeded,
+                    "failed_count": failed,
+                    "items": plug_items[:100],
+                },
+                db=db,
+            )
+            if plug_res.get("ran"):
+                out["organize_plugins"] = plug_res
+        except Exception as plug_exc:
+            logger.warning("手动整理后触发 organize 插件失败: %s", plug_exc)
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync
     return out

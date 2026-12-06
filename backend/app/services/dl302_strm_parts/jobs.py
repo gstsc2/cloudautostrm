@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import logging
 import threading
@@ -12,6 +11,8 @@ import uuid
 
 from fastapi import Request
 from sqlalchemy.orm import Session
+
+from app.services.background_jobs import BackgroundJobExecutorProxy, JobContext, background_job_manager
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +25,17 @@ def _facade():
 _STRM_SYNC_JOBS_LOCK = threading.Lock()
 _STRM_SYNC_JOBS: dict[str, dict[str, Any]] = {}
 _STRM_SYNC_CANCEL_EVENTS: dict[str, threading.Event] = {}
-_STRM_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="strm-sync-job")
+# 兼容代理：底层已统一归口 BackgroundJobManager("strm_sync", max_concurrency=2)
+_STRM_SYNC_EXECUTOR = BackgroundJobExecutorProxy("strm_sync", max_workers=2)
 _MAX_RETAINED_STRM_SYNC_JOBS = 20
 
 
 def shutdown_strm_sync_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭 STRM 后台同步线程池并通知运行中任务取消。"""
+    """服务退出时优雅通知运行中 STRM 同步任务取消（执行池已归口 BackgroundJobManager）。"""
+    _ = wait
     with _STRM_SYNC_JOBS_LOCK:
         for ev in _STRM_SYNC_CANCEL_EVENTS.values():
             ev.set()
-    _STRM_SYNC_EXECUTOR.shutdown(wait=wait, cancel_futures=True)
 
 
 def _now_utc_z() -> str:
@@ -78,16 +80,83 @@ def _update_strm_sync_job(job_id: str, **updates: Any) -> None:
 
 
 def list_strm_scan_checkpoints(db: Session) -> list[dict[str, Any]]:
-    """汇总全部启用网盘账号尚未完成的扫盘断点，供前端展示「从断点继续」横幅。"""
+    """汇总全部启用网盘账号已暂停/中断（非当前运行中）的扫盘断点，供前端展示「从断点继续」横幅。"""
+    from app.services.drive_account_lsdir_scan import get_running_scan_account_ids
     from app.services.drive_account_lsdir_static_state import get_lsdir_checkpoint_summary
 
+    running_ids = get_running_scan_account_ids()
     items: list[dict[str, Any]] = []
     for acc in _facade().list_strm_source_accounts(db):
-        cp = get_lsdir_checkpoint_summary(int(acc.id), str(acc.drive_type or ""))
+        acc_id = int(acc.id)
+        if acc_id in running_ids:
+            # v2.46.2: 正在后台活跃扫盘的账号绝不误报为“中断断点”，由 running_scans 通道展示实时进度
+            continue
+        cp = get_lsdir_checkpoint_summary(acc_id, str(acc.drive_type or ""))
         if cp:
             cp["account_name"] = str(acc.name or f"#{acc.id}")
+            if str(cp.get("status") or "").strip().lower() == "running":
+                # 进程重启/异常退出后残余的 running 断点归为可续扫中断态
+                cp["status"] = "interrupted"
             items.append(cp)
     return items
+
+
+def list_running_strm_background_scans(db: Session) -> list[dict[str, Any]]:
+    """v2.46.2: 汇总当前后台正在实时扫盘的账号进度（含开机续扫/账号重建触发），供 STRM 运维页展示与一键安全暂停。"""
+    from app.services import drive_account_lsdir_refresh_status as refresh_status
+    from app.services.drive_account_lsdir_scan import get_running_scan_account_ids
+    from app.services.drive_account_lsdir_static_state import get_lsdir_checkpoint_summary
+
+    running_ids = get_running_scan_account_ids()
+    if not running_ids:
+        return []
+    out: list[dict[str, Any]] = []
+    for acc in _facade().list_strm_source_accounts(db):
+        acc_id = int(acc.id)
+        if acc_id not in running_ids:
+            continue
+        st = refresh_status.get_status(acc_id) or {}
+        cp = get_lsdir_checkpoint_summary(acc_id, str(acc.drive_type or "")) or {}
+        scanned_dirs = max(int(st.get("scanned_dirs") or 0), int(cp.get("scanned_dirs") or 0))
+        cached_items = max(int(st.get("cached_items") or 0), int(cp.get("cached_items") or 0))
+        pending_dirs = int(st.get("pending_dirs") or 0) or int(cp.get("pending_dirs") or 0)
+        out.append(
+            {
+                "account_id": acc_id,
+                "account_name": str(acc.name or f"#{acc_id}"),
+                "drive_type": str(acc.drive_type or ""),
+                "status": "running",
+                "base_path": str(st.get("savepath") or cp.get("base_path") or "/"),
+                "current_path": str(st.get("current_path") or ""),
+                "source": str(st.get("source") or "background"),
+                "scanned_dirs": scanned_dirs,
+                "pending_dirs": pending_dirs,
+                "cached_items": cached_items,
+                "updated_at": str(st.get("updated_at") or cp.get("saved_at") or "") or None,
+            }
+        )
+    return out
+
+
+def pause_strm_account_scan(account_id: int) -> dict[str, Any]:
+    """v2.46.2: 安全暂停指定账号正在运行的后台目录缓存扫盘并保留断点。"""
+    from app.services.drive_account_lsdir_scan import is_account_scan_running, request_account_scan_pause
+
+    aid = int(account_id)
+    if not is_account_scan_running(aid):
+        return {
+            "ok": True,
+            "account_id": aid,
+            "running": False,
+            "message": "该账号当前未在后台扫盘",
+        }
+    request_account_scan_pause(aid)
+    return {
+        "ok": True,
+        "account_id": aid,
+        "running": True,
+        "message": "已发送安全暂停信号，当前目录批次落库后将自动保留断点并停止",
+    }
 
 
 def get_strm_sync_job(job_id: str) -> dict[str, Any]:
@@ -128,6 +197,7 @@ def get_active_strm_sync_job(db: Session) -> dict[str, Any]:
         "active_job": active,
         "latest_job": latest,
         "checkpoints": list_strm_scan_checkpoints(db),
+        "running_scans": list_running_strm_background_scans(db),
         "accounts": accounts_meta,
     }
 
@@ -205,6 +275,19 @@ def submit_strm_sync_job(
     else:
         selected_ids = [int(a.id) for a in all_accounts]
 
+    # v2.46.2: 若所选账号已全部在后台扫盘中，直接友好返回而非卡住 60s 等待锁超时
+    if bool(refresh_first) and selected_ids:
+        from app.services.drive_account_lsdir_scan import get_running_scan_account_ids
+
+        running_ids = get_running_scan_account_ids()
+        if running_ids and all(aid in running_ids for aid in selected_ids):
+            return {
+                "ok": False,
+                "mode": sync_mode,
+                "reason": "account_scan_running",
+                "message": "所选网盘账号正在后台扫盘中，无需重复点击继续（可在实时进度条查看或先安全暂停）",
+            }
+
     eff_interval: float | None = None
     if request_interval_sec is not None:
         eff_interval = round(max(0.2, min(30.0, float(request_interval_sec))), 2)
@@ -274,11 +357,17 @@ def submit_strm_sync_job(
             _STRM_SYNC_CANCEL_EVENTS[job_id] = cancel_event
             _prune_old_strm_sync_jobs_locked()
 
-    def _on_progress(payload: dict[str, Any]) -> None:
-        if isinstance(payload, dict):
-            _update_strm_sync_job(job_id, **payload)
+    def _runner(ctx: JobContext) -> None:
+        def _on_progress(payload: dict[str, Any]) -> None:
+            if isinstance(payload, dict):
+                _update_strm_sync_job(job_id, **payload)
+                ctx.heartbeat.beat(
+                    str(payload.get("stage") or "sync"),
+                    progress=str(payload.get("message") or ""),
+                    done=payload.get("write_done"),
+                    total=payload.get("write_total"),
+                )
 
-    def _runner() -> None:
         try:
             with SessionLocal() as bg_db:
                 res = _facade().run_strm_sync(
@@ -301,6 +390,7 @@ def submit_strm_sync_job(
                 bg_db.commit()
             is_paused = bool(res.get("paused"))
             ok = bool(res.get("ok"))
+            final_msg = str(res.get("message") or ("已暂停" if is_paused else ("同步完成" if ok else "同步失败")))
             _update_strm_sync_job(
                 job_id,
                 status="paused" if is_paused else ("success" if ok else "failed"),
@@ -311,11 +401,21 @@ def submit_strm_sync_job(
                 scanned_dirs=int(res.get("scanned_dirs", job_record.get("scanned_dirs", 0)) or 0),
                 pending_dirs=int(res.get("pending_dirs", 0) or 0),
                 cached_items=int(res.get("scanned_files", job_record.get("cached_items", 0)) or 0),
-                message=str(res.get("message") or ("已暂停" if is_paused else ("同步完成" if ok else "同步失败"))),
+                message=final_msg,
                 error=None if (ok or is_paused) else str(res.get("message") or "同步失败"),
                 result=res,
                 finished_at=_now_utc_z(),
             )
+            if is_paused:
+                ctx.finish(status="paused", stage="paused", message=final_msg, result=res)
+            elif not ok:
+                ctx.finish(
+                    status="failed",
+                    stage="done",
+                    message=final_msg,
+                    error=str(res.get("message") or "同步失败")[:500],
+                    result=res,
+                )
         except Exception as exc:
             logger.exception("async strm sync job failed job_id=%s", job_id)
             _update_strm_sync_job(
@@ -327,12 +427,39 @@ def submit_strm_sync_job(
                 error=str(exc),
                 finished_at=_now_utc_z(),
             )
+            raise
         finally:
             with _facade()._strm_sync_guard_lock:
                 _facade()._active_strm_sync_keys.discard(root_lock_key)
 
+    def _on_queued_cancel() -> None:
+        with _STRM_SYNC_JOBS_LOCK:
+            with _facade()._strm_sync_guard_lock:
+                _facade()._active_strm_sync_keys.discard(root_lock_key)
+            job = _STRM_SYNC_JOBS.get(job_id)
+            if job is not None and not job.get("finished"):
+                now_iso = _now_utc_z()
+                job.update(
+                    status="cancelled",
+                    finished=True,
+                    stage="cancelled",
+                    message="STRM 同步任务在排队阶段已取消",
+                    finished_at=now_iso,
+                    updated_at=now_iso,
+                    _finished_mono=time.monotonic(),
+                )
+
     try:
-        _STRM_SYNC_EXECUTOR.submit(_runner)
+        background_job_manager.submit(
+            "strm_sync",
+            _runner,
+            name=f"STRM {'全量' if sync_mode == 'full' else '增量'}同步",
+            max_concurrency=2,
+            job_id=job_id,
+            cancel_event=cancel_event,
+            on_cancel=_on_queued_cancel,
+            stoppable=True,
+        )
     except Exception as exc:
         with _STRM_SYNC_JOBS_LOCK:
             with _facade()._strm_sync_guard_lock:

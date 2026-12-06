@@ -1000,14 +1000,44 @@ def submit(
             _NATIVE_CANCEL_EVENTS[job_id] = cancel_event
         detail["stage"] = "copying"
         _update_job(db, job_id, detail=detail)
-        t = threading.Thread(
-            target=_run_native_migrate_job,
-            args=(job_id,),
-            kwargs={"files": files_for_native, "cancel_event": cancel_event},
-            name=f"library-migrate-native-{job_id}",
-            daemon=True,
-        )
-        t.start()
+
+        def _on_queued_cancel() -> None:
+            with _NATIVE_LOCK:
+                _NATIVE_CANCEL_EVENTS.pop(job_id, None)
+            try:
+                with SessionLocal() as cancel_db:
+                    row = cancel_db.get(OperationLog, job_id)
+                    if row is not None and str(row.status or "") not in {"success", "failed", "cancelled"}:
+                        det = _job_detail(row)
+                        det["stage"] = "cancelled"
+                        _update_job(
+                            cancel_db,
+                            job_id,
+                            status="cancelled",
+                            detail=det,
+                            summary="入库搬迁在排队阶段已取消",
+                            finished=True,
+                        )
+            except Exception as exc:
+                logger.debug("library_migrate on_cancel cleanup failed job=%s err=%s", job_id, exc)
+
+        try:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit(
+                "library_migrate",
+                lambda _ctx: _run_native_migrate_job(job_id, files=files_for_native, cancel_event=cancel_event),
+                name=f"库内搬迁 #{job_id}",
+                dedup_key=f"migrate:{job_id}",
+                max_concurrency=2,
+                job_id=f"migrate_{job_id}",
+                cancel_event=cancel_event,
+                on_cancel=_on_queued_cancel,
+            )
+        except Exception:
+            with _NATIVE_LOCK:
+                _NATIVE_CANCEL_EVENTS.pop(job_id, None)
+            raise
         return {
             "ok": True,
             "job_id": job_id,
@@ -1321,6 +1351,12 @@ def cancel_job(db: Session, job_id: int) -> dict[str, Any]:
         ev = _NATIVE_CANCEL_EVENTS.get(int(job_id))
         if ev is not None:
             ev.set()
+    try:
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.cancel("library_migrate", f"migrate_{int(job_id)}", message="入库搬迁已取消")
+    except Exception as exc:
+        logger.debug("cancel library_migrate in background_job_manager ignored job=%s err=%s", job_id, exc)
     task_id = str(detail.get("dl302_task_id") or "")
     if task_id:
         try:

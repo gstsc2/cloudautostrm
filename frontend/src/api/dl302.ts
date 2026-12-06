@@ -29,6 +29,9 @@ export async function patchDL302Config(payload: {
   strm_root_dir?: string | null
   strm_prefix_url?: string | null
   strm_include_cas_root_dir?: boolean | null
+  strm_embed_fid_anchor?: boolean | null
+  strm_mirror_sidecars?: boolean | null
+  strm_auto_refresh_media?: boolean | null
   strm_source_priority?: 'video_first' | 'cas_first' | null
   cas_workers?: number | null
   dl2_strm_drives?: string[] | null
@@ -143,6 +146,61 @@ export type NativeCasEngineInfo = {
   local_cas_files: number
   total_tasks: number
   active_tasks: number
+}
+
+export type DL302SidecarMirrorSample = {
+  rel_path: string
+  drive?: string
+  size?: number
+  account_name?: string
+}
+
+export type DL302SidecarMirrorResult = {
+  ok: boolean
+  dry_run: boolean
+  queued?: boolean
+  running?: boolean
+  partial_failed?: boolean
+  trigger: string
+  candidates: number
+  mirrored_files: number
+  skipped_existing: number
+  skipped_no_strm_dir: number
+  skipped_cooldown?: number
+  skipped_too_large?: number
+  failed_files: number
+  total_bytes: number
+  duration_ms?: number
+  budget_reached: boolean
+  mirrored_dirs: string[]
+  samples?: DL302SidecarMirrorSample[]
+  errors?: string[]
+  message: string
+}
+
+export type DL302SidecarMirrorStatus = {
+  running: boolean
+  pending_dirs: number
+  last_started_at?: number | null
+  last_finished_at?: number | null
+  last_result?: DL302SidecarMirrorResult | null
+}
+
+export async function runDL302SidecarMirror(payload?: {
+  account_id?: number | null
+  dry_run?: boolean
+  max_files?: number
+  sync?: boolean
+}) {
+  const { data } = await http.post<DL302SidecarMirrorResult>('/dl302/strm/mirror-sidecars', payload || {})
+  return data
+}
+
+export async function fetchDL302SidecarMirrorStatus() {
+  const { data } = await http.get<DL302SidecarMirrorStatus>('/dl302/strm/mirror-sidecars/status', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
 }
 
 export async function fetchDL302CasEngine() {

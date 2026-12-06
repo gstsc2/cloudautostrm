@@ -76,7 +76,11 @@ from app.services.dl2_redirect_parts.primitives import (
     normalize_dl2_path,
     probe_redirect_head_meta,
     resolve_effective_quark_quality,
+    resolve_dl2_drive_key,
+    sanitize_dl2_anchor_param,
     should_force_quark_windowed_proxy,
+    sign_dl2_anchor,
+    verify_dl2_anchor,
 )
 from app.services.dl2_redirect_parts.router import (
     _AUTH_ALERT_LOCK,
@@ -168,14 +172,15 @@ def _candidate_drive_paths(account: DriveAccount, clean_path: str) -> list[str]:
     return candidates
 
 
-def _lookup_cached_meta(db: Session, account_id: int, candidates: list[str]) -> tuple[str | None, bool, int]:
-    """只读查现有 lsdir 缓存作 fid/size 提示；返回 (fid, is_dir, size)。"""
+def _lookup_cached_meta_full(db: Session, account_id: int, candidates: list[str]) -> tuple[str | None, bool, int, str]:
+    """只读查现有 lsdir 缓存作 fid/size/pick_code 提示；返回 (fid, is_dir, size, pick_code)。"""
     row = (
         db.execute(
             select(
                 DriveAccountLsdirCache.fid,
                 DriveAccountLsdirCache.is_dir,
                 DriveAccountLsdirCache.size,
+                DriveAccountLsdirCache.pick_code,
             ).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
                 DriveAccountLsdirCache.full_path.in_(candidates),
@@ -184,9 +189,20 @@ def _lookup_cached_meta(db: Session, account_id: int, candidates: list[str]) -> 
         .first()
     )
     if row is None:
-        return None, False, 0
-    fid, is_dir, size = row
-    return (str(fid).strip() if fid else None), bool(is_dir), int(size or 0)
+        return None, False, 0, ""
+    fid, is_dir, size, pick_code = row
+    return (
+        (str(fid).strip() if fid else None),
+        bool(is_dir),
+        int(size or 0),
+        str(pick_code or "").strip(),
+    )
+
+
+def _lookup_cached_meta(db: Session, account_id: int, candidates: list[str]) -> tuple[str | None, bool, int]:
+    """只读查现有 lsdir 缓存作 fid/size 提示；返回 (fid, is_dir, size)。"""
+    fid, is_dir, size, _pc = _lookup_cached_meta_full(db, account_id, candidates)
+    return fid, is_dir, size
 
 
 def _format_exc(exc: Exception) -> str:
@@ -393,6 +409,8 @@ def _resolve_drive_link(
     user_agent: str = "",
     cached_fid: str | None = None,
     cached_size: int = 0,
+    cached_pick_code: str = "",
+    fid_from_hint: bool = False,
     candidates: list[str] | None = None,
     _retry_after_evict: bool = True,
     quality: str = "",
@@ -407,9 +425,11 @@ def _resolve_drive_link(
     cand_list = candidates if candidates is not None else _candidate_drive_paths(account, clean_path)
 
     if cached_fid is None:
-        cached_fid, is_dir, found_size = _lookup_cached_meta(db, account_id, cand_list)
+        cached_fid, is_dir, found_size, found_pc = _lookup_cached_meta_full(db, account_id, cand_list)
         if not cached_size and found_size:
             cached_size = found_size
+        if not cached_pick_code and found_pc:
+            cached_pick_code = found_pc
         if is_dir:
             raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
 
@@ -463,10 +483,15 @@ def _resolve_drive_link(
             api_source=str(api_source_val or ""),
         )
 
-    # 123pan 的 download_info 需要 etag/s3KeyFlag/size，优先通过路径解析拿完整元数据；其余盘支持 fid 直取加速
+    # 123pan Web download_info 需要 etag/s3KeyFlag/size，但 123 OpenAPI V2 与其余 ID 型网盘支持 fid 直取 O(1) 加速
+    pan123_openapi_fast = bool(
+        drive_key == "123"
+        and hasattr(adapter, "_has_openapi_credentials")
+        and adapter._has_openapi_credentials()
+    )
     can_fast_fid = bool(
         cached_fid
-        and drive_key != "123"
+        and (drive_key != "123" or pan123_openapi_fast)
         and (hasattr(adapter, "get_download_info_by_fid") or hasattr(adapter, "get_download_url_by_fid"))
     )
     if can_fast_fid and cached_fid:
@@ -512,6 +537,14 @@ def _resolve_drive_link(
                         ).strip()
                     except TypeError:
                         raw_url = str(adapter.get_download_url_by_fid(cached_fid, user_agent=user_agent) or "").strip()
+                elif drive_key == "115" and cached_pick_code:
+                    # v2.46.1 / v2.47.0: 直传缓存或 URL 锚点 pick_code 跳过 /files/get_info，省掉 50% 115 上游起播 API
+                    try:
+                        raw_url = str(
+                            adapter.get_download_url_by_fid(cached_fid, user_agent=user_agent, pickcode=cached_pick_code) or ""
+                        ).strip()
+                    except TypeError:
+                        raw_url = str(adapter.get_download_url_by_fid(cached_fid, user_agent=user_agent) or "").strip()
                 else:
                     raw_url = str(adapter.get_download_url_by_fid(cached_fid, user_agent=user_agent) or "").strip()
             resolve_ms = round((time.monotonic() - t_resolve) * 1000.0, 2)
@@ -536,18 +569,64 @@ def _resolve_drive_link(
                     user_agent=user_agent,
                     cached_fid=cached_fid,
                     cached_size=cached_size,
+                    cached_pick_code=cached_pick_code,
+                    fid_from_hint=fid_from_hint,
                     candidates=cand_list,
                     _retry_after_evict=False,
                     quality=quality,
                     quark_download_api=quark_download_api,
                     quark_allow_raw_fallback=quark_allow_raw_fallback,
                 )
+            elif fid_from_hint:
+                # v2.50.0 (M-13): 适配器返回空串而非抛异常时，同样触发 DB 最新 fid/pick_code 自愈重查
+                db_fid, db_is_dir, db_size, db_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                if db_is_dir:
+                    raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
+                if db_fid and (db_fid != cached_fid or (db_pc and db_pc != cached_pick_code)):
+                    return _resolve_drive_link(
+                        db,
+                        account,
+                        drive_key,
+                        clean_path,
+                        user_agent=user_agent,
+                        cached_fid=db_fid,
+                        cached_size=db_size or cached_size,
+                        cached_pick_code=db_pc,
+                        fid_from_hint=False,
+                        candidates=cand_list,
+                        _retry_after_evict=_retry_after_evict,
+                        quality=quality,
+                        quark_download_api=quark_download_api,
+                        quark_allow_raw_fallback=quark_allow_raw_fallback,
+                    )
         except Exception as exc:
             if type(exc).__name__ == "QuarkStreamingUnavailableError":
                 raise Dl2QuarkStreamingUnavailableError(str(exc)) from exc
             if _should_evict_adapter_on_error(exc):
                 dl2_adapter_cache.pop(account_id)
-            logger.debug("dl2/%s 缓存 fid=%s 直取失败，降级路径遍历: %s", drive_key, cached_fid, _format_exc(exc))
+            logger.debug("dl2/%s 缓存/锚点 fid=%s 直取失败，降级查找: %s", drive_key, cached_fid, _format_exc(exc))
+            if fid_from_hint:
+                # v2.47.0: URL 锚点 ?fid= 失效（如文件被移走或重建）时回查 DB 缓存最新 fid 兜底一次
+                db_fid, db_is_dir, db_size, db_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                if db_is_dir:
+                    raise Dl2PathNotFoundError("目标路径为目录，非可播放文件") from exc
+                if db_fid and (db_fid != cached_fid or (db_pc and db_pc != cached_pick_code)):
+                    return _resolve_drive_link(
+                        db,
+                        account,
+                        drive_key,
+                        clean_path,
+                        user_agent=user_agent,
+                        cached_fid=db_fid,
+                        cached_size=db_size or cached_size,
+                        cached_pick_code=db_pc,
+                        fid_from_hint=False,
+                        candidates=cand_list,
+                        _retry_after_evict=_retry_after_evict,
+                        quality=quality,
+                        quark_download_api=quark_download_api,
+                        quark_allow_raw_fallback=quark_allow_raw_fallback,
+                    )
 
     # 完整遍历所有候选路径（含同步根目录前缀拼接），再汇总定最终错误类型
     for cand in cand_list:
@@ -678,8 +757,8 @@ def _resolve_drive_link(
                     # P1-1 (B-02): 外部独立会话刷完缓存后先结束旧事务快照再回查，防止 MySQL MVCC 读旧快照
                     db.rollback()
                     db.expire_all()
-                    new_fid, new_is_dir, new_size = _lookup_cached_meta(db, account_id, cand_list)
-                    if new_fid and not new_is_dir and new_fid != cached_fid:
+                    new_fid, new_is_dir, new_size, new_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                    if new_fid and not new_is_dir and (new_fid != cached_fid or (new_pc and new_pc != cached_pick_code)):
                         return _resolve_drive_link(
                             db,
                             account,
@@ -688,6 +767,7 @@ def _resolve_drive_link(
                             user_agent=user_agent,
                             cached_fid=new_fid,
                             cached_size=new_size or cached_size,
+                            cached_pick_code=new_pc,
                             candidates=cand_list,
                             _retry_after_evict=False,
                             quality=quality,
@@ -708,6 +788,7 @@ def _resolve_189_link(
     user_agent: str = "",
     cached_fid: str | None = None,
     cached_size: int = 0,
+    fid_from_hint: bool = False,
     candidates: list[str] | None = None,
     _retry_after_evict: bool = True,
 ) -> DirectLink:
@@ -720,6 +801,7 @@ def _resolve_189_link(
         user_agent=user_agent,
         cached_fid=cached_fid,
         cached_size=cached_size,
+        fid_from_hint=fid_from_hint,
         candidates=candidates,
         _retry_after_evict=_retry_after_evict,
     )
@@ -904,6 +986,14 @@ def resolve_for_redirect(
     from_prewarm: bool = False,
     quality: str = "",
     already_decoded: bool = False,
+    hint_fid: str | None = None,
+    hint_pick_code: str = "",
+    hint_account_id: int | None = None,
+    hint_size: int = 0,
+    hint_sig: str | None = None,
+    hint_trusted: bool = False,
+    strict_account_id: int | None = None,
+    priority_override: int | None = None,
 ) -> tuple[DirectLink, str, float, float]:
     """统一入口：查缓存（115 自动按 UA 分桶，支持 .cas 多源故障转移与 /dl/auto 智能匹配），未命中走 single-flight 并发去重。
 
@@ -970,19 +1060,73 @@ def resolve_for_redirect(
     if not raw_accounts:
         raise Dl2NoAccountError(drive_key)
 
-    # v2.38.1: 预查各同盘账号的 lsdir 本地缓存元数据，用于「缓存精准命中优先」与大文件会员限速避让
-    meta_by_account: dict[int, tuple[list[str], str | None, bool, int]] = {}
+    playback_opts = get_dl2_playback_options(db)
+    expected_url_token = str(playback_opts.get("dl2_url_token") or "").strip()
+
+    # v2.50.0 (B-01/B-02/M-03/M-04): 强制锚点必须通过 HMAC 验签（或内部可信调用显式 hint_trusted=True），
+    # 杜绝未签名 ?fid= IDOR 越权任意文件与多账号串号；同时透传签名内的 account_id 与 file_size。
+    verified_hint_fid: str | None = None
+    verified_hint_pc: str = ""
+    verified_hint_aid: int | None = None
+    verified_hint_size: int = 0
+    if hint_fid and drive_key not in {"baidu", "local"}:
+        if hint_trusted:
+            verified_hint_fid = sanitize_dl2_anchor_param(hint_fid)
+            verified_hint_pc = sanitize_dl2_anchor_param(hint_pick_code) or "" if drive_key == "115" else ""
+            verified_hint_aid = int(hint_account_id) if (hint_account_id and int(hint_account_id) > 0) else None
+            verified_hint_size = max(0, int(hint_size or 0))
+        elif hint_sig:
+            v_fid, v_pc, v_aid, v_sz, v_ok = verify_dl2_anchor(
+                drive_key=drive_key,
+                clean_path=clean_path,
+                fid=hint_fid,
+                pick_code=hint_pick_code,
+                account_id=hint_account_id,
+                file_size=hint_size,
+                sig=hint_sig,
+                url_token=expected_url_token,
+            )
+            if v_ok:
+                verified_hint_fid = v_fid
+                verified_hint_pc = v_pc
+                verified_hint_aid = v_aid
+                verified_hint_size = v_sz
+
+    # M-03: 精准锁定目标账号（strict_account_id 优先；签名锚点含 aid 且存在于启用账号池时亦锁定优先）
+    effective_strict_aid: int | None = None
+    if strict_account_id is not None and int(strict_account_id) > 0:
+        effective_strict_aid = int(strict_account_id)
+    if effective_strict_aid is not None:
+        filtered = [a for a in raw_accounts if int(a.id) == effective_strict_aid]
+        if not filtered:
+            raise Dl2NoAccountError(f"{drive_key}#account={effective_strict_aid}")
+        raw_accounts = filtered
+
+    use_anchor_fast_path = bool(verified_hint_fid and drive_key not in {"baidu", "local"})
+    anchor_target_aid: int | None = effective_strict_aid or verified_hint_aid
+    # 若多同盘账号存在但签名锚点指定了 aid，仅给该 aid 注入锚点快路，其他账号走正常 DB 元数据防串号
+    anchor_aid_present = bool(anchor_target_aid and any(int(a.id) == anchor_target_aid for a in raw_accounts))
+
+    meta_by_account: dict[int, tuple[list[str], str | None, bool, int, str]] = {}
     cached_hit_ids: set[int] = set()
-    file_size_hint = 0
+    file_size_hint = verified_hint_size if use_anchor_fast_path else 0
     for acc in raw_accounts:
         aid = int(acc.id)
         cands = _candidate_drive_paths(acc, clean_path)
-        c_fid, c_is_dir, c_size = _lookup_cached_meta(db, aid, cands)
-        meta_by_account[aid] = (cands, c_fid, c_is_dir, int(c_size or 0))
-        if c_fid and not c_is_dir:
+        apply_anchor_to_acc = use_anchor_fast_path and (
+            (anchor_aid_present and aid == anchor_target_aid)
+            or (not anchor_aid_present and len(raw_accounts) == 1)
+        )
+        if apply_anchor_to_acc:
+            meta_by_account[aid] = (cands, verified_hint_fid, False, verified_hint_size, verified_hint_pc)
             cached_hit_ids.add(aid)
-        if c_size and int(c_size) > file_size_hint:
-            file_size_hint = int(c_size)
+        else:
+            c_fid, c_is_dir, c_size, c_pc = _lookup_cached_meta_full(db, aid, cands)
+            meta_by_account[aid] = (cands, c_fid, c_is_dir, int(c_size or 0), c_pc)
+            if c_fid and not c_is_dir:
+                cached_hit_ids.add(aid)
+            if c_size and int(c_size) > file_size_hint:
+                file_size_hint = int(c_size)
 
     ua_bucket = ""
     if spec.ua_bound:
@@ -992,16 +1136,17 @@ def resolve_for_redirect(
     eff_quality = str(quality or "").strip().lower() if drive_key == "quark" else ""
     if eff_quality in {"original", "raw", "source"}:
         eff_quality = ""
-    playback_opts = get_dl2_playback_options(db)
     quark_download_api = str(playback_opts.get("quark_download_api") or "auto").strip().lower()
     quark_streaming_fallback = str(playback_opts.get("quark_streaming_fallback") or "fallback_raw").strip().lower()
     quark_allow_raw_fallback = quark_streaming_fallback != "strict"
 
-    def _make_cache_key(aid: int, size_val: int) -> tuple[Any, ...]:
+    def _make_cache_key(aid: int, fid_val: str | None = None) -> tuple[Any, ...]:
+        """v2.50.0 (B-02/M-04): 纳入 fid 防跨文件缓存投毒/洗版陈旧链，移除 size_val 消除预热与锚点播放失配。"""
+        fid_slot = str(fid_val or "").strip()
         base = (
-            (int(aid), clean_path, int(size_val or 0), ua_bucket)
+            (int(aid), clean_path, fid_slot, ua_bucket)
             if spec.ua_bound
-            else (int(aid), clean_path, int(size_val or 0))
+            else (int(aid), clean_path, fid_slot)
         )
         if drive_key == "quark":
             return base + (f"api:{quark_download_api}", f"q:{eff_quality or 'raw'}", f"fb:{quark_streaming_fallback}")
@@ -1022,10 +1167,10 @@ def resolve_for_redirect(
         cooling_fallback: tuple[DirectLink, str] | None = None
         for cand_acc in probe_order:
             cand_id = int(cand_acc.id)
-            _, _, cand_is_dir, cand_size = meta_by_account[cand_id]
+            _, cand_fid, cand_is_dir, _, _ = meta_by_account[cand_id]
             if cand_is_dir:
                 continue
-            cand_key = _make_cache_key(cand_id, cand_size)
+            cand_key = _make_cache_key(cand_id, cand_fid)
             hit_link, hit_state = dl2_link_cache.get_with_state(
                 cand_key,
                 consume_prewarm=(not is_head and not from_prewarm),
@@ -1050,41 +1195,74 @@ def resolve_for_redirect(
         file_size_hint=file_size_hint,
         record_selection=(not from_prewarm),
     )
+    if anchor_aid_present and anchor_target_aid is not None:
+        accounts = [a for a in accounts if int(a.id) == anchor_target_aid] + [
+            a for a in accounts if int(a.id) != anchor_target_aid
+        ]
     account = accounts[0]
 
     account_id = int(account.id)
-    candidates, cached_fid, is_dir, cached_size = meta_by_account[account_id]
+    candidates, cached_fid, is_dir, cached_size, cached_pick_code = meta_by_account[account_id]
     if is_dir:
         # 仅当所有候选账号在本地缓存中均明确为目录时才提前 404；尚未建缓存的备选号仍需放行探测
         if all(bool(meta_by_account[int(a.id)][2]) for a in accounts):
             raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
 
-    cache_key: tuple[Any, ...] = _make_cache_key(account_id, int(cached_size or 0))
+    cache_key: tuple[Any, ...] = _make_cache_key(account_id, cached_fid)
 
-    def _resolve_for_single_account(acc: DriveAccount, acc_cands: list[str], acc_fid: str | None, acc_size: int) -> DirectLink:
-        if drive_key == "189":
-            return _resolve_189_link(
-                db,
-                acc,
-                clean_path,
-                user_agent=user_agent,
-                cached_fid=acc_fid,
-                cached_size=int(acc_size or 0),
-                candidates=acc_cands,
-            )
-        return _resolve_drive_link(
-            db,
-            acc,
-            drive_key,
-            clean_path,
-            user_agent=user_agent,
-            cached_fid=acc_fid,
-            cached_size=int(acc_size or 0),
-            candidates=acc_cands,
-            quality=eff_quality,
-            quark_download_api=quark_download_api,
-            quark_allow_raw_fallback=quark_allow_raw_fallback,
+    def _resolve_for_single_account(
+        acc: DriveAccount,
+        acc_cands: list[str],
+        acc_fid: str | None,
+        acc_size: int,
+        acc_pick_code: str = "",
+        acc_used_hint: bool = False,
+    ) -> DirectLink:
+        from app.extensions.runtime.drive_op import (
+            PRIORITY_BACKGROUND,
+            PRIORITY_PLAYBACK,
+            drive_op_priority,
+            get_current_drive_priority,
+            playback_probe_shield,
         )
+
+        with playback_probe_shield.guard_if_probe(drive_key=drive_key, user_agent=user_agent) as is_probe:
+            # v2.50.0 (M-05): 尊重调用方显式 priority_override 及外层更低优先级（如后台伴随镜像 PRIORITY_BACKGROUND），
+            # 绝不把后台任务反覆提升回 PRIORITY_PLAYBACK 抢占真人播放车道。
+            if priority_override is not None:
+                prio = int(priority_override)
+            elif from_prewarm or is_probe:
+                prio = PRIORITY_BACKGROUND
+            else:
+                outer_prio = get_current_drive_priority()
+                prio = outer_prio if outer_prio >= PRIORITY_BACKGROUND else PRIORITY_PLAYBACK
+            with drive_op_priority(prio):
+                if drive_key == "189":
+                    return _resolve_189_link(
+                        db,
+                        acc,
+                        clean_path,
+                        user_agent=user_agent,
+                        cached_fid=acc_fid,
+                        cached_size=int(acc_size or 0),
+                        fid_from_hint=acc_used_hint,
+                        candidates=acc_cands,
+                    )
+                return _resolve_drive_link(
+                    db,
+                    acc,
+                    drive_key,
+                    clean_path,
+                    user_agent=user_agent,
+                    cached_fid=acc_fid,
+                    cached_size=int(acc_size or 0),
+                    cached_pick_code=acc_pick_code,
+                    fid_from_hint=acc_used_hint,
+                    candidates=acc_cands,
+                    quality=eff_quality,
+                    quark_download_api=quark_download_api,
+                    quark_allow_raw_fallback=quark_allow_raw_fallback,
+                )
 
     def _do_resolve() -> DirectLink:
         if not nocache:
@@ -1094,11 +1272,24 @@ def resolve_for_redirect(
         primary_exc: Exception | None = None
         link: DirectLink | None = None
         resolved_account_id = account_id
-        resolved_size = int(cached_size or 0)
+        resolved_fid = str(cached_fid or "")
+        primary_used_hint = bool(
+            use_anchor_fast_path
+            and ((anchor_aid_present and account_id == anchor_target_aid) or (not anchor_aid_present and len(raw_accounts) == 1))
+        )
         try:
             if is_dir:
                 raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
-            link = _resolve_for_single_account(account, candidates, cached_fid, int(cached_size or 0))
+            link = _resolve_for_single_account(
+                account,
+                candidates,
+                cached_fid,
+                int(cached_size or 0),
+                cached_pick_code,
+                acc_used_hint=primary_used_hint,
+            )
+            if link and link.fid:
+                resolved_fid = str(link.fid)
             record_dl2_auth_success(account_id)
             dl2_account_router.record_outcome(
                 account_id,
@@ -1124,18 +1315,26 @@ def resolve_for_redirect(
             # v2.35.0 / v2.38.1: 同类型存在备用启用账号时按选路排序依次自动故障切换
             for backup_acc in accounts[1:]:
                 b_id = int(backup_acc.id)
-                b_cands, b_fid, b_is_dir, b_size = meta_by_account.get(b_id) or (
+                b_cands, b_fid, b_is_dir, b_size, b_pc = meta_by_account.get(b_id) or (
                     _candidate_drive_paths(backup_acc, clean_path),
                     None,
                     False,
                     0,
+                    "",
                 )
                 if b_is_dir:
                     continue
                 try:
-                    link = _resolve_for_single_account(backup_acc, b_cands, b_fid, int(b_size or 0))
+                    link = _resolve_for_single_account(
+                        backup_acc,
+                        b_cands,
+                        b_fid,
+                        int(b_size or 0),
+                        b_pc,
+                        acc_used_hint=False,
+                    )
                     resolved_account_id = b_id
-                    resolved_size = int(b_size or 0)
+                    resolved_fid = str((link.fid if link else "") or b_fid or "")
                     record_dl2_auth_success(b_id)
                     dl2_account_router.record_outcome(
                         b_id,
@@ -1175,10 +1374,14 @@ def resolve_for_redirect(
         eff_cache_ttl = float(cache_ttl)
         if link.expires_at > 0:
             eff_cache_ttl = min(eff_cache_ttl, max(5.0, link.expires_at - time.time()))
-        # v2.38.2 P1-1: 始终按实际解析成功的账号 ID 写缓存键，避免 Failover 写入主选账号错误键导致死链无法逐出
+        # v2.38.2 P1-1 / v2.50.0 (B-02/M-04): 按实际解析成功的 (account_id, fid) 写缓存键；
+        # 若请求初始无缓存 fid（""），同步写入 "" 槽与实际 fid 槽以便后续同路径命中。
         actual_account_id = int(link.account_id or resolved_account_id)
-        actual_cache_key = _make_cache_key(actual_account_id, resolved_size)
+        actual_fid = str(link.fid or resolved_fid or "").strip()
+        actual_cache_key = _make_cache_key(actual_account_id, actual_fid)
         dl2_link_cache.set(actual_cache_key, link, ttl_seconds=eff_cache_ttl, from_prewarm=from_prewarm)
+        if not cached_fid and actual_fid:
+            dl2_link_cache.set(_make_cache_key(actual_account_id, ""), link, ttl_seconds=eff_cache_ttl, from_prewarm=from_prewarm)
         if from_prewarm:
             dl2_stats.record_prewarm_populated(1)
         return link
@@ -1207,6 +1410,14 @@ def resolve_for_redirect_in_fresh_session(
     is_head: bool = False,
     quality: str = "",
     already_decoded: bool = False,
+    hint_fid: str | None = None,
+    hint_pick_code: str = "",
+    hint_account_id: int | None = None,
+    hint_size: int = 0,
+    hint_sig: str | None = None,
+    hint_trusted: bool = False,
+    strict_account_id: int | None = None,
+    priority_override: int | None = None,
 ):
     """在独立短事务中解析直链（支持传入 bind 保持多库/测试引擎隔离，替代路由层裸 SessionLocal）。"""
     from app.db.session import session_scope
@@ -1221,4 +1432,12 @@ def resolve_for_redirect_in_fresh_session(
             is_head=is_head,
             quality=quality,
             already_decoded=already_decoded,
+            hint_fid=hint_fid,
+            hint_pick_code=hint_pick_code,
+            hint_account_id=hint_account_id,
+            hint_size=hint_size,
+            hint_sig=hint_sig,
+            hint_trusted=hint_trusted,
+            strict_account_id=strict_account_id,
+            priority_override=priority_override,
         )

@@ -15,6 +15,7 @@ TaskActionType = Literal["move", "rename"]
 TaskDirLayout = Literal["auto", "flat", "source", "keep_category"]
 DedupePolicy = Literal["off", "keep_best"]
 MonitorSourceType = Literal["account", "local", "offline"]
+MonitorMode = Literal["auto", "life_event", "local_watch", "mtime_prune", "fast_listall", "recent_poll", "full_poll"]
 CategoryMediaType = Literal["movie", "tv"]
 PostActionName = Literal["strm", "nfo", "refresh", "notify"]
 
@@ -41,6 +42,7 @@ class MonitorSourceBase(BaseModel):
     dir_path: str = Field(min_length=1)
     recursive: bool = True
     poll_seconds: int = Field(default=600, ge=0, le=86400)
+    monitor_mode: MonitorMode = "auto"
     settle_scans: int = Field(default=0, ge=0, le=20)
     video_exts: str | None = None
     exclude_keywords: str | None = None
@@ -81,6 +83,7 @@ class MonitorSourceUpdateIn(BaseModel):
     dir_path: str | None = Field(default=None, min_length=1)
     recursive: bool | None = None
     poll_seconds: int | None = Field(default=None, ge=0, le=86400)
+    monitor_mode: MonitorMode | None = None
     settle_scans: int | None = Field(default=None, ge=0, le=20)
     video_exts: str | None = None
     exclude_keywords: str | None = None
@@ -95,6 +98,19 @@ class MonitorSourceOut(_Out):
     dir_path: str
     recursive: bool
     poll_seconds: int
+    monitor_mode: str = "auto"
+    drive_type: str | None = None
+    effective_strategy: str = "full_poll"
+    effective_strategy_label: str = "标准全树轮询"
+    effective_strategy_hint: str = ""
+    # v2.50.0 (UX-06): 单源增量策略实时运行遥测（由 strategy_state 与本地/115监听器动态拼装）
+    last_strategy_used: str | None = None
+    last_strategy_detail: str | None = None
+    last_pruned_dirs: int = 0
+    last_fast_skipped: bool = False
+    next_full_reconcile_at: int | None = None
+    local_watch_active: bool = False
+    life_active_channel: str | None = None
     settle_scans: int = 0
     video_exts: str | None = None
     exclude_keywords: str | None = None
@@ -118,6 +134,10 @@ class ScanPreviewOut(BaseModel):
     source_id: int
     scanned_files: int = 0
     dirs_scanned: int = 0
+    strategy_used: str = "full_poll"
+    strategy_detail: str = ""
+    pruned_dirs: int = 0
+    fast_skipped: bool = False
     truncated: bool = False
     max_walk_dirs: int = 2000
     new_files: list[ScanPreviewFile] = Field(default_factory=list)

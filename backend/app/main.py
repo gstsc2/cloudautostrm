@@ -90,7 +90,18 @@ class _NormalizeApiTrailingSlashMiddleware:
         await self.app(scope, receive, send)
 
 
-def create_app() -> FastAPI:
+def create_app(app_role: str | None = None) -> FastAPI:
+    from app.services.playback_sync import (
+        get_app_role,
+        is_dual_process_enabled,
+        playback_state_watcher,
+    )
+
+    role = str(app_role or get_app_role()).strip().lower()
+    if role not in {"all", "control", "playback"}:
+        role = "all"
+    split_playback = role == "control" and is_dual_process_enabled()
+
     setup_logging()
     _prepare_db_environment()
     _ensure_proxy_image_cache_dir()
@@ -99,6 +110,44 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if role == "playback":
+            # v2.46.1: 纯播放数据面（:8001）不跑迁移/定时调度/扫盘/STRM，仅等待 DB 就绪并启动播放反代与 5s 轻量配置监听
+            import time as _time
+            from sqlalchemy import text as _sa_text
+
+            deadline = _time.monotonic() + 15.0
+            while _time.monotonic() < deadline:
+                try:
+                    with SessionLocal() as _pdb:
+                        _pdb.execute(_sa_text("SELECT 1"))
+                    break
+                except Exception as _wait_exc:
+                    logger.debug("playback role waiting for DB ready: %s", _wait_exc)
+                    _time.sleep(0.5)
+            try:
+                from app.services import dl2_reverse_proxy
+
+                if dl2_reverse_proxy.is_reverse_proxy_enabled():
+                    dl2_reverse_proxy.reload_reverse_proxy()
+            except Exception as e:
+                logger.warning("播放面反代 302 插件启动失败: %s", e)
+            playback_state_watcher.start()
+            yield
+            playback_state_watcher.stop()
+            try:
+                from app.services import dl2_reverse_proxy
+
+                dl2_reverse_proxy.stop_reverse_proxy()
+            except Exception as e:
+                logger.debug("播放面反代 302 插件关闭异常: %s", e)
+            try:
+                from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
+
+                await shutdown_stream_proxy_client()
+            except Exception as e:
+                logger.debug("播放面流式代理异步客户端关闭异常: %s", e)
+            return
+
         _run_db_migrations_if_needed()
         try:
             with SessionLocal() as db:
@@ -141,19 +190,45 @@ def create_app() -> FastAPI:
         except Exception as e:
             logger.warning("Telegram 个人账号群组监控器启动失败: %s", e)
         try:
-            from app.services import dl2_reverse_proxy
+            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
 
-            if dl2_reverse_proxy.is_reverse_proxy_enabled():
-                dl2_reverse_proxy.reload_reverse_proxy()
+            local_monitor_watch_manager.sync_watches()
         except Exception as e:
-            logger.warning("可选纯 Python 反代 302 插件启动失败: %s", e)
-        yield
+            logger.warning("本地监控源实时监听器启动失败: %s", e)
         try:
-            from app.services import dl2_reverse_proxy
+            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
 
-            dl2_reverse_proxy.stop_reverse_proxy()
+            life_115_realtime_daemon.start()
         except Exception as e:
-            logger.debug("可选纯 Python 反代 302 插件关闭异常: %s", e)
+            logger.warning("115 生活事件高频实时监听器启动失败: %s", e)
+        if not split_playback:
+            try:
+                from app.services import dl2_reverse_proxy
+
+                if dl2_reverse_proxy.is_reverse_proxy_enabled():
+                    dl2_reverse_proxy.reload_reverse_proxy()
+            except Exception as e:
+                logger.warning("可选纯 Python 反代 302 插件启动失败: %s", e)
+        yield
+        if not split_playback:
+            try:
+                from app.services import dl2_reverse_proxy
+
+                dl2_reverse_proxy.stop_reverse_proxy()
+            except Exception as e:
+                logger.debug("可选纯 Python 反代 302 插件关闭异常: %s", e)
+        try:
+            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+            life_115_realtime_daemon.stop()
+        except Exception as e:
+            logger.debug("115 生活事件高频实时监听器关闭异常: %s", e)
+        try:
+            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+            local_monitor_watch_manager.stop(shutdown_executor=True)
+        except Exception as e:
+            logger.debug("本地监控源实时监听器关闭异常: %s", e)
         try:
             from app.services.telegram_user_monitor import telegram_user_monitor_manager
 
@@ -170,6 +245,18 @@ def create_app() -> FastAPI:
         except Exception as e:
             logger.debug("活跃扫盘协作暂停异常: %s", e)
         try:
+            from app.services.post_ingest_pipeline import post_ingest_pipeline
+
+            post_ingest_pipeline.shutdown(wait_seconds=5.0)
+        except Exception as e:
+            logger.debug("入库后处理编排管线关闭异常: %s", e)
+        try:
+            from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+            outbound_probe_coordinator.shutdown(wait=False)
+        except Exception as e:
+            logger.debug("出网探测调度协调器关闭异常: %s", e)
+        try:
             from app.services.cache_freshness_coordinator import shutdown_coordinator
 
             shutdown_coordinator()
@@ -181,6 +268,18 @@ def create_app() -> FastAPI:
             await shutdown_stream_proxy_client()
         except Exception as e:
             logger.debug("流式代理异步客户端关闭异常: %s", e)
+        for _shutdown_label, _mod_path, _fn_name in (
+            ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
+            ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
+            ("native_cas", "app.services.native_cas", "shutdown_native_cas_executor"),
+        ):
+            try:
+                import importlib
+
+                _mod = importlib.import_module(_mod_path)
+                getattr(_mod, _fn_name)(wait=False)
+            except Exception as _sd_exc:
+                logger.debug("后台任务协作取消钩子异常 (%s): %s", _shutdown_label, _sd_exc)
         try:
             from app.services.background_jobs import background_job_manager
 
@@ -189,16 +288,8 @@ def create_app() -> FastAPI:
             logger.debug("后台异步作业管理器关闭异常: %s", e)
         for _shutdown_label, _mod_path, _fn_name in (
             ("monitor_organize", "app.services.monitor_organize.runner", "shutdown_organize_executor"),
-            ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
-            ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
-            ("sync_task_triggers", "app.services.sync_task_triggers", "shutdown_sync_trigger_executor"),
-            ("drive_signin", "app.services.drive_account_signin_jobs", "shutdown_drive_signin_executor"),
-            ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
-            ("native_cas", "app.services.native_cas", "shutdown_native_cas_executor"),
-            ("tmdb_cache", "app.services.tmdb_cache", "shutdown_tmdb_cache_executors"),
-            ("media_discovery", "app.services.media_discovery", "shutdown_media_discovery_executor"),
             ("custom_plugins", "app.services.custom_plugins", "shutdown_custom_plugin_executor"),
-            ("telegram_capture", "app.services.telegram_capture", "shutdown_telegram_capture_executor"),
+            ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
         ):
             try:
                 import importlib
@@ -225,6 +316,7 @@ def create_app() -> FastAPI:
         default_response_class=UTCJSONResponse,
         lifespan=lifespan,
     )
+    app.state.app_role = role
 
     # BUG-027: 默认关闭公开 /api/docs 与 /api/redoc，但保留需管理员/user:read 鉴权的 /api/openapi.json
     # 既防止未登录接口信息暴露，又支持 F-012 B-1 持 token 导出 OpenAPI 契约
@@ -260,10 +352,19 @@ def create_app() -> FastAPI:
         write_gate as _ensure_write_gate,
     )
 
-    app.include_router(api_router, prefix=settings.api_prefix)
-    from app.api.routes.dl2 import router as dl2_router
+    from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
+    from app.api.routes.health import router as health_router
     from app.api.routes.webdav import router as webdav_router
 
+    if role == "playback":
+        # v2.46.1: 独立播放数据面仅挂载健康探针、/api/dl2/*、/dl2/*、/dl/* 与 /dav/*
+        app.include_router(health_router, prefix=settings.api_prefix)
+        app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2")
+        app.include_router(dl2_router)
+        app.include_router(webdav_router)
+        return app
+
+    app.include_router(api_router, prefix=settings.api_prefix)
     app.include_router(dl2_router)
     app.include_router(webdav_router)
     return app

@@ -57,6 +57,7 @@ from app.services.dl302_strm import (
     get_strm_sync_job,
     get_strm_sync_states,
     invalidate_strm_prefix_audit_cache,
+    pause_strm_account_scan,
     pause_strm_sync_job,
     preview_strm_directory,
     preview_strm_file,
@@ -130,6 +131,12 @@ def patch_dl302_config(
     ok, msg = reload_dl302()
     if not ok:
         logger.warning("dl302 reload failed after config update: %s", msg)
+    from app.services.playback_sync import notify_playback_sync
+
+    notify_playback_sync(
+        reload_reverse_proxy=True,
+        clear_dl2_cache=("dl2_url_token" in payload.model_fields_set),
+    )
     config = load_dl302_config(item)
     # CAS 生成目录改动必须在 STRM 重建之前收尾：旧目录的残留缓存行会被 STRM 生成按前缀读到，
     # 新目录则要等刷新落库后才有内容，刷新完成时 _trigger_dl302_strm_after_scan 会再自动重建一次。
@@ -159,29 +166,39 @@ def patch_dl302_config(
                 "strm_root_dir",
                 "strm_prefix_url",
                 "strm_include_cas_root_dir",
+                "strm_embed_fid_anchor",
                 "strm_source_priority",
                 "cas_root_dir",
                 "dl2_url_token",
             }
         )
-        if strm_config_changed and (
-            str(previous_config.get("strm_root_dir") or "") != str(config.get("strm_root_dir") or "")
-            or str(previous_config.get("strm_mode") or "auto") != str(config.get("strm_mode") or "auto")
-        ):
-            cleanup_dl302_strm_outputs(
-                root_dir=str(previous_config.get("strm_root_dir") or "/strm"),
-                mode=str(previous_config.get("strm_mode") or "auto"),
-            )
-        result = rebuild_dl302_strm(
-            db,
-            request=request,
-            trigger="config_update",
-            persist_prefix_if_empty=True,
-        )
-        db.commit()
-        db.refresh(item)
-        if not bool(result.get("ok")):
-            logger.warning("dl302 strm rebuild skipped after config update: %s", result.get("message"))
+        if strm_config_changed:
+            if (
+                str(previous_config.get("strm_root_dir") or "") != str(config.get("strm_root_dir") or "")
+                or str(previous_config.get("strm_mode") or "auto") != str(config.get("strm_mode") or "auto")
+            ):
+                cleanup_dl302_strm_outputs(
+                    root_dir=str(previous_config.get("strm_root_dir") or "/strm"),
+                    mode=str(previous_config.get("strm_mode") or "auto"),
+                )
+            # v2.46.1 / v2.50.0 (M-08): 仅当 STRM 核心配置项真实变动时触发后台重建，避免切开关/改无关项误重建全库
+            import os as _os
+            from app.core.settings import settings as _app_settings
+            from app.services.dl302_strm import schedule_async_strm_rebuild
+
+            if _app_settings.environment == "test" or _os.environ.get("PYTEST_CURRENT_TEST"):
+                result = rebuild_dl302_strm(
+                    db,
+                    request=request,
+                    trigger="config_update",
+                    persist_prefix_if_empty=True,
+                )
+                db.commit()
+                db.refresh(item)
+                if not bool(result.get("ok")):
+                    logger.warning("dl302 strm rebuild skipped after config update: %s", result.get("message"))
+            else:
+                schedule_async_strm_rebuild(trigger="config_update", persist_prefix_if_empty=True)
     return _build_dl302_config_out(db, item)
 
 
@@ -671,6 +688,30 @@ def post_dl302_strm_sync_job_pause(
         action="dl302.strm.sync.job.pause",
         target_type="dl302_setting",
         target_id=str(job_id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
+    )
+    db.commit()
+    return res
+
+
+@router.post("/strm/sync/accounts/{account_id}/pause", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_sync_account_pause(
+    request: Request,
+    account_id: int,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.46.2: 安全暂停指定账号正在后台运行的目录缓存扫盘并保留断点。"""
+    res = pause_strm_account_scan(account_id)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.sync.account.pause",
+        target_type="drive_account",
+        target_id=str(account_id),
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
@@ -1194,3 +1235,39 @@ def post_dl302_static_probe_run(
         success=bool(res.get("ok", True)),
     )
     return res
+
+
+class DL302SidecarMirrorRunIn(BaseModel):
+    account_id: int | None = None
+    dry_run: bool = False
+    max_files: int = Field(default=200, ge=1, le=2000)
+    sync: bool = False
+
+
+@router.get("/strm/mirror-sidecars/status", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_mirror_sidecars_status() -> dict[str, object]:
+    """v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。"""
+    from app.services.dl302_strm_parts.sidecar_mirror import get_sidecar_mirror_status
+
+    return get_sidecar_mirror_status()
+
+
+@router.post("/strm/mirror-sidecars", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_mirror_sidecars(
+    request: Request,
+    payload: DL302SidecarMirrorRunIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+) -> dict[str, object]:
+    """v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。"""
+    from app.services.dl302_strm_parts.sidecar_mirror import run_sidecar_mirror_for_api
+
+    body = payload or DL302SidecarMirrorRunIn()
+    return run_sidecar_mirror_for_api(
+        account_id=body.account_id,
+        dry_run=bool(body.dry_run),
+        max_files=int(body.max_files or 200),
+        sync=bool(body.sync),
+        actor_user_id=current.user.id,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )

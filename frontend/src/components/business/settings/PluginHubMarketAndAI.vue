@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
 import {
-  CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw,
+  CheckCircle2, Clock, Download, Globe, HardDrive, Loader2, Plus, RefreshCw,
   ShieldAlert, ShieldCheck, Sparkles, Store, Trash2, X,
 } from 'lucide-vue-next'
 import {
@@ -22,9 +22,10 @@ import {
   type PluginMarketSource,
 } from '@/api/extensions'
 import { useToast } from '@/composables/useToast'
+import { PLUGIN_CATEGORIES, type PluginTriggerType } from '@/types/extensions'
 
 const props = defineProps<{
-  kind: 'cas' | 'sync'
+  kind: 'all' | PluginTriggerType
   showMarket: boolean
   aiModalOpen: boolean
   sourcesModalOpen: boolean
@@ -38,10 +39,29 @@ const emit = defineEmits<{
 
 const { toast } = useToast()
 
+const MARKET_TRIGGER_LABELS: Record<PluginTriggerType, { label: string; cls: string }> = {
+  cas: { label: '追剧转存', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
+  sync: { label: '跨盘同步', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300' },
+  organize: { label: '整理入库', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  schedule: { label: '独立定时', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+}
+
 // ===== 市场清单 =====
 const catalogLoading = ref(false)
 const catalog = ref<PluginMarketCatalogResult | null>(null)
 const marketSearch = ref('')
+const marketCategory = ref<string>('全部')
+
+const marketCategoryCounts = computed<Record<string, number>>(() => {
+  const list = catalog.value?.items || []
+  const counts: Record<string, number> = { 全部: list.length }
+  for (const c of PLUGIN_CATEGORIES) counts[c] = 0
+  for (const it of list) {
+    const cat = it.category || '联动与工具'
+    counts[cat] = (counts[cat] || 0) + 1
+  }
+  return counts
+})
 
 async function loadCatalog() {
   catalogLoading.value = true
@@ -63,11 +83,14 @@ watch(
 )
 
 function filteredItems(): PluginMarketItem[] {
-  const list = catalog.value?.items || []
+  let list = catalog.value?.items || []
+  if (marketCategory.value !== '全部') {
+    list = list.filter((it) => (it.category || '联动与工具') === marketCategory.value)
+  }
   const kw = marketSearch.value.trim().toLowerCase()
   if (!kw) return list
   return list.filter((it) =>
-    `${it.name} ${it.plugin_key} ${it.description} ${it.category} ${(it.tags || []).join(' ')}`
+    `${it.name} ${it.plugin_key} ${it.description} ${it.category} ${it.kind} ${(it.tags || []).join(' ')}`
       .toLowerCase()
       .includes(kw),
   )
@@ -87,7 +110,7 @@ async function openInstallPreview(item: PluginMarketItem) {
   previewLoading.value = true
   try {
     previewResult.value = await previewPluginMarketItem({
-      kind: props.kind,
+      kind: item.kind,
       recipe_id: item.has_inline_code ? item.id : undefined,
       source_url: item.has_inline_code ? undefined : item.source_url,
       filename: item.filename,
@@ -105,7 +128,7 @@ async function confirmMarketInstall() {
   installing.value = true
   try {
     const res = await installPluginFromHub({
-      kind: props.kind,
+      kind: previewItem.value.kind,
       filename: previewResult.value.filename,
       code: previewResult.value.code,
       overwrite: true,
@@ -173,7 +196,7 @@ async function handleSaveSources() {
 }
 
 // ===== AI 一句话生成插件弹窗 =====
-const aiKind = ref<'cas' | 'sync'>(props.kind)
+const aiKind = ref<'auto' | PluginTriggerType>('auto')
 const aiPrompt = ref('')
 const aiPluginKey = ref('')
 const aiGenerating = ref(false)
@@ -182,16 +205,17 @@ const aiEditableCode = ref('')
 const aiInstalling = ref(false)
 
 const AI_PROMPT_EXAMPLES = [
-  '当追剧转存完成后，向企业微信群机器人 Webhook 发送包含剧名和保存路径的 Markdown 消息',
-  '转存成功后如果保存路径包含「4K」，向指定 HTTP 接口上报一条 JSON 统计事件',
-  '同步任务完成后，调用 n8n Webhook 并携带 Bearer Token 与任务名称',
+  '每天早上 8:30 定时向指定站点接口发送 POST 签到请求（携带 Cookie），并把签到结果推送到 Webhook',
+  '当监控或手动整理入库完成后，把作品名、季集与路径推送到 Home Assistant Webhook 触发客厅音箱播报',
+  '当追剧转存完成后，向企业微信/钉钉或 Discord 机器人发送包含剧名和保存路径的通知',
+  '跨盘同步任务完成后，调用 n8n Webhook 并携带 Bearer Token 与任务名称',
 ]
 
 watch(
   () => props.aiModalOpen,
   (open) => {
     if (open) {
-      aiKind.value = props.kind
+      aiKind.value = props.kind === 'all' ? 'auto' : props.kind
     }
   },
 )
@@ -258,7 +282,7 @@ async function handleInstallAICode() {
           <Store class="h-4 w-4 text-[hsl(var(--primary))] shrink-0" />
           <Input
             v-model="marketSearch"
-            placeholder="搜索市场插件名称、分类或标签..."
+            placeholder="搜索市场插件名称、分类、触发时机或标签..."
             class="h-8 max-w-sm text-xs"
           />
         </div>
@@ -272,6 +296,22 @@ async function handleInstallAICode() {
             刷新清单
           </Button>
         </div>
+      </div>
+      <!-- 6 大业务场景分类胶囊筛选 -->
+      <div class="flex flex-wrap items-center gap-1.5 pt-1">
+        <button
+          v-for="cat in (['全部', ...PLUGIN_CATEGORIES] as const)"
+          :key="cat"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer"
+          :class="marketCategory === cat
+            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
+            : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="marketCategory = cat"
+        >
+          <span>{{ cat }}</span>
+          <span class="opacity-75">{{ marketCategoryCounts[cat] ?? 0 }}</span>
+        </button>
       </div>
     </div>
 
@@ -307,6 +347,13 @@ async function handleInstallAICode() {
                 <CardTitle class="text-sm font-semibold">{{ item.name }}</CardTitle>
                 <Badge variant="outline" class="text-[10px]">v{{ item.version }}</Badge>
                 <Badge variant="secondary" class="text-[10px]">{{ item.category }}</Badge>
+                <span
+                  class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                  :class="MARKET_TRIGGER_LABELS[item.kind]?.cls || 'bg-[hsl(var(--muted))]'"
+                >
+                  <Clock v-if="item.kind === 'schedule'" class="h-2.5 w-2.5" />
+                  {{ MARKET_TRIGGER_LABELS[item.kind]?.label || item.kind }}
+                </span>
               </div>
               <CardDescription class="mt-0.5 text-xs">
                 {{ item.plugin_key }} · {{ item.source_name }} · 作者 {{ item.author }}
@@ -358,7 +405,7 @@ async function handleInstallAICode() {
   <!-- 安装前 AST 权限审计弹窗 -->
   <Teleport to="body">
     <div v-if="previewOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="previewOpen = false" />
+      <div class="absolute inset-0 modal-backdrop" @click="previewOpen = false" />
       <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
@@ -420,7 +467,7 @@ async function handleInstallAICode() {
   <!-- GitHub 插件源管理弹窗 -->
   <Teleport to="body">
     <div v-if="sourcesModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('update:sourcesModalOpen', false)" />
+      <div class="absolute inset-0 modal-backdrop" @click="emit('update:sourcesModalOpen', false)" />
       <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div>
@@ -474,7 +521,7 @@ async function handleInstallAICode() {
   <!-- AI 一句话生成插件弹窗 -->
   <Teleport to="body">
     <div v-if="aiModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('update:aiModalOpen', false)" />
+      <div class="absolute inset-0 modal-backdrop" @click="emit('update:aiModalOpen', false)" />
       <div class="modal-surface relative z-10 flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
@@ -488,13 +535,16 @@ async function handleInstallAICode() {
         <div class="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block font-medium">插件类型</label>
+              <label class="mb-1 block font-medium">触发时机</label>
               <select
                 v-model="aiKind"
                 class="h-9 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
               >
-                <option value="cas">追剧转存插件（cas）</option>
-                <option value="sync">网盘同步插件（sync）</option>
+                <option value="auto">✨ 智能识别触发时机（推荐）</option>
+                <option value="cas">追剧转存后置（cas）</option>
+                <option value="organize">整理入库后置（organize）</option>
+                <option value="schedule">独立定时任务（schedule · Cron）</option>
+                <option value="sync">跨盘同步后置（sync）</option>
               </select>
             </div>
             <div>

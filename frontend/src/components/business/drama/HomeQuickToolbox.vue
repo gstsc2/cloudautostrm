@@ -155,7 +155,7 @@ const tiles = [
     <Teleport to="body">
       <div
         v-if="testModalOpen"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="testModalOpen = false"
       >
         <div class="modal-surface w-full max-w-lg rounded-[24px] p-5 space-y-3 text-xs sm:rounded-[28px]">

@@ -34,6 +34,66 @@ export type MonitorPostAction = 'strm' | 'nfo' | 'refresh' | 'notify'
 /** 监控源类型：account 网盘账号 / local 本地目录（容器内路径） / offline 离线磁力目录 */
 export type MonitorSourceType = 'account' | 'local' | 'offline'
 
+/** v2.48.0: 分网盘自适应监控策略模式 */
+export type MonitorMode = 'auto' | 'life_event' | 'local_watch' | 'mtime_prune' | 'fast_listall' | 'recent_poll' | 'full_poll'
+
+export type MonitorModeOptionMeta = {
+  value: MonitorMode
+  label: string
+  suitable: string
+  plainHint: string
+}
+
+/** v2.48.2: 全站统一的监控策略大白话说明（含适用网盘，供新建/编辑弹窗共用） */
+export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
+  {
+    value: 'auto',
+    label: '自动按网盘择优（推荐 · 省心首选）',
+    suitable: '全部网盘 & 本地目录',
+    plainHint: '自动按当前选的网盘匹配最快、最防风控的监控方式，一般直接选这个就行。',
+  },
+  {
+    value: 'life_event',
+    label: '115 生活事件（仅 115 网盘）',
+    suitable: '仅 115 网盘（需开启「最近操作」）',
+    plainHint: '只查 115「最近操作」动态，目录没变动时 0 次翻文件夹，最省请求防风控。',
+  },
+  {
+    value: 'local_watch',
+    label: '本地实时监听（仅本地目录）',
+    suitable: '仅本地硬盘 / NAS 挂载目录',
+    plainHint: '系统实时盯住文件夹，新片刚落盘几秒内立刻触发整理（网络共享盘自动用时间比对兜底）。',
+  },
+  {
+    value: 'mtime_prune',
+    label: '目录时间剪枝（适合天翼 / 移动 / 阿里）',
+    suitable: '天翼 189 / 移动 139 / 阿里云盘',
+    plainHint: '先看文件夹最后修改时间，没变过的旧目录直接跳过不翻，可省 70% 以上请求；阿里配了 OpenAPI 还会先查最近变动短路。',
+  },
+  {
+    value: 'fast_listall',
+    label: '百度极速整树拉取（仅百度非根目录）',
+    suitable: '仅百度网盘（非根目录）',
+    plainHint: '用百度专属 listall 接口按时间倒序一次拉完整棵子目录，不用一层层翻文件夹。',
+  },
+  {
+    value: 'recent_poll',
+    label: '倒序轮询 + 站内直推（适合夸克 / UC / 123 / 迅雷 / 光鸭）',
+    suitable: '夸克 / UC / 123 云盘 / 迅雷 / 光鸭',
+    plainHint: '这类网盘官方无事件推送：本系统转存/离线完会 8 秒直推唤醒整理，平时靠定时轮询兜底手动上传的文件。',
+  },
+  {
+    value: 'full_poll',
+    label: '标准全树轮询（全网盘通用兼容兜底）',
+    suitable: '所有网盘 & 本地目录通用',
+    plainHint: '每次定时老老实实把全部子目录全翻一遍；最稳不漏文件但请求最多，仅异常排查兜底使用。',
+  },
+]
+
+export function getMonitorModeMeta(mode?: string | null): MonitorModeOptionMeta {
+  return MONITOR_MODE_META.find((m) => m.value === mode) || MONITOR_MODE_META[0]
+}
+
 /** 分类规则所属媒体类型 */
 export type CategoryMediaType = 'movie' | 'tv'
 
@@ -48,6 +108,18 @@ export type MonitorSourceItem = {
   dir_path: string
   recursive: boolean
   poll_seconds: number
+  monitor_mode?: MonitorMode
+  drive_type?: string | null
+  effective_strategy?: string
+  effective_strategy_label?: string
+  effective_strategy_hint?: string
+  last_strategy_used?: string | null
+  last_strategy_detail?: string | null
+  last_pruned_dirs?: number
+  last_fast_skipped?: boolean
+  next_full_reconcile_at?: number | null
+  local_watch_active?: boolean
+  life_active_channel?: string | null
   settle_scans?: number
   video_exts: string | null
   exclude_keywords: string | null
@@ -67,6 +139,7 @@ export type MonitorSourcePayload = {
   dir_path: string
   recursive: boolean
   poll_seconds: number
+  monitor_mode?: MonitorMode
   settle_scans?: number
   video_exts: string | null
   exclude_keywords: string | null
@@ -91,6 +164,10 @@ export type ScanPreviewResult = {
   source_id: number
   scanned_files: number
   dirs_scanned: number
+  strategy_used?: string
+  strategy_detail?: string
+  pruned_dirs?: number
+  fast_skipped?: boolean
   truncated?: boolean
   max_walk_dirs?: number
   new_files: ScanPreviewFile[]

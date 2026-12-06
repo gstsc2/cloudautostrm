@@ -308,6 +308,7 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
             write_through_done=False,
             invalidate_adapter_cache=False,
             source=f"offline_download:submit:{task.id}",
+            wake_monitor=False,
         )
         info_hash = str(res.get("task_id") or _extract_info_hash(task.shareurl) or "").strip()
         state.update(
@@ -430,6 +431,20 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
                         state["linked_organize_triggered"] = True
                         state["linked_source_id"] = handoff.get("source_id")
                         organize_woken += 1
+                # v2.50.0 (M-14): 离线下载完成后经统一变更协调中枢广播，唤醒全部匹配的监控源并刷新目录缓存
+                try:
+                    from app.services.cache_freshness_coordinator import notify_mutation
+
+                    notify_mutation(
+                        account,
+                        [str(task.savepath or "/离线下载").strip() or "/离线下载"],
+                        write_through_done=False,
+                        invalidate_adapter_cache=True,
+                        source=f"offline_download:completed:{task.id}",
+                        wake_monitor=True,
+                    )
+                except Exception as hook_exc:
+                    logger.debug("offline completed unified hub notify skipped task=%s err=%s", task.id, hook_exc)
                 operation_logs.write_operation_log(
                     db,
                     module="offline_download",

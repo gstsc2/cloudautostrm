@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import SettingsSubRail, { type SettingsSubRailItem } from '../SettingsSubRail.vue'
-import { Save, FolderOpen, FolderOutput, Play, Pause, RefreshCw, Zap, Globe, FileCode2, Trash2, BookOpen, History, ShieldAlert, GitCompareArrows, AlertTriangle } from 'lucide-vue-next'
+import { Save, Eye, FolderOpen, FolderOutput, Play, Pause, RefreshCw, Zap, Globe, FileCode2, Trash2, BookOpen, History, ShieldAlert, GitCompareArrows, AlertTriangle, ChevronDown, ChevronRight, SlidersHorizontal } from 'lucide-vue-next'
 import ThreeWayReconcileCard from '../ThreeWayReconcileCard.vue'
 import StrmDirectoryPreviewCard from '../StrmDirectoryPreviewCard.vue'
 import { useDl302Context } from './useDl302State'
@@ -33,8 +33,16 @@ const {
   strmSummary,
   savingStrm,
   generatingStrm,
+  mirroringSidecars,
+  sidecarMirrorAccountId,
+  sidecarMirrorMaxFiles,
+  sidecarMirrorStatus,
+  lastSidecarMirrorResult,
+  clearSidecarMirrorResult,
+  enabledEmbyTargetCount,
   saveStrm,
   quickEnableStrm,
+  handleMirrorSidecars,
   handleGenerateStrm,
   prefixAudit,
   rewriteLoading,
@@ -54,11 +62,14 @@ const {
   strmSyncResult,
   strmSyncJob,
   strmCheckpoints,
+  strmRunningScans,
+  pausingAccountIds,
   strmSyncAccounts,
   strmPausing,
   globalSyncState,
   handleStrmSync,
   handlePauseStrmSync,
+  handlePauseAccountScan,
   formatTime,
   formatBytes,
 } = useDl302Context()
@@ -67,7 +78,7 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
   {
     key: 'ops_group',
     label: '同步与巡检',
-    description: '全量/增量同步、预览、死链与对账',
+    description: '同页直达：同步、死链、预览与对账',
     icon: RefreshCw,
   },
   {
@@ -83,6 +94,38 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
     dot: !loading.value && (!strmSummary.enabled || prefixAudit.value?.mismatch) ? 'warn' : 'ok',
   },
 ])
+
+// v2.49.1 方案 A：单页三层工作台（取消「同步与巡检」二级分栏，重型预览/对账按需折叠懒加载）
+const advancedSyncParamsOpen = ref(false)
+const sidecarErrorsOpen = ref(false)
+const previewCardOpen = ref(strmSubTab.value === 'preview')
+const reconcileCardOpen = ref(strmSubTab.value === 'reconcile')
+const previewSectionRef = ref<HTMLElement | null>(null)
+const reconcileSectionRef = ref<HTMLElement | null>(null)
+const healthSectionRef = ref<HTMLElement | null>(null)
+
+function openAndScrollTo(target: 'preview' | 'reconcile' | 'health') {
+  if (target === 'preview') previewCardOpen.value = true
+  if (target === 'reconcile') reconcileCardOpen.value = true
+  void nextTick(() => {
+    const el =
+      target === 'preview'
+        ? previewSectionRef.value
+        : target === 'reconcile'
+          ? reconcileSectionRef.value
+          : healthSectionRef.value
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+watch(
+  () => strmSubTab.value,
+  (sub) => {
+    if (sub === 'preview') openAndScrollTo('preview')
+    else if (sub === 'reconcile') openAndScrollTo('reconcile')
+    else if (sub === 'health') openAndScrollTo('health')
+  },
+)
 </script>
 
 <template>
@@ -181,56 +224,11 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
       @update:model-value="selectStrmGroup($event as 'ops_group' | 'config_group')"
     >
       <div class="space-y-4">
-        <!-- 「同步与巡检」子视图切换（STRM 开关与配置已整合为单页，无需二级切换） -->
-        <div v-if="activeStrmGroup === 'ops_group'" class="inline-flex flex-wrap items-center gap-1 rounded-2xl bg-[hsl(var(--muted)/0.7)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="strmSubTab === 'sync' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectStrmSubTab('sync')"
-          >
-            <RefreshCw class="h-3 w-3" />
-            全量 / 增量同步
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="strmSubTab === 'preview' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectStrmSubTab('preview')"
-          >
-            <FolderOpen class="h-3 w-3" />
-            目录预览与缓存
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="strmSubTab === 'health' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectStrmSubTab('health')"
-          >
-            <ShieldAlert class="h-3 w-3" />
-            死链巡检与自愈
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="strmSubTab === 'reconcile' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectStrmSubTab('reconcile')"
-          >
-            <GitCompareArrows class="h-3 w-3" />
-            三方差集对账
-          </button>
-        </div>
+        <!-- v2.49.1 方案 A：彻底移除二级子分栏，同页三层呈现：同步主卡 → 死链/孤儿并排 → 预览/三方对账按需折叠懒加载 -->
 
-    <!-- 子卡 0：STRM 生成目录预览与缓存刷新对照 -->
-    <StrmDirectoryPreviewCard
-      v-if="strmSubTab === 'preview'"
-      @jump-sync="selectStrmSubTab('sync')"
-      @jump-config="selectStrmSubTab('config')"
-    />
-
-    <!-- 子卡 2：全量 / 增量同步 -->
+    <!-- 第一层（常驻主工作区）：全量 / 增量同步 -->
     <SettingCard
-      v-show="strmSubTab === 'sync'"
+      v-show="activeStrmGroup === 'ops_group'"
       title="STRM 全量 / 增量同步（后台异步 · 断点续扫）"
       description="首次大库建库用「全量同步」（后台运行不超时，支持手动安全暂停保留断点）；日常新增用「增量同步」（默认跳过已扫完的静态归档库）"
       :icon="RefreshCw"
@@ -242,14 +240,57 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
           <span>上次增量：{{ globalSyncState?.last_incremental_at ? formatTime(globalSyncState.last_incremental_at) : '尚未执行' }}</span>
         </div>
 
-        <!-- 未完成断点提示横幅 -->
+        <!-- 后台实时扫盘进度面板（开机自动续扫 / 网盘缓存重建等非手动同步作业触发的活跃扫盘） -->
+        <div
+          v-if="strmRunningScans.length > 0 && !strmSyncing"
+          class="rounded-xl border border-sky-500/35 bg-sky-500/8 p-3 space-y-2"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-300">
+              <RefreshCw class="h-3.5 w-3.5 animate-spin" />
+              <span>{{ strmRunningScans.length }} 个网盘正在后台持续扫盘（实时自动续扫中，无需重复点击继续）</span>
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div
+              v-for="rs in strmRunningScans"
+              :key="`running-${rs.account_id}-${rs.base_path}`"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[hsl(var(--background)/0.75)] px-2.5 py-1.5"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5 text-[11px] text-[hsl(var(--foreground))]">
+                <div>
+                  <span class="font-semibold">{{ rs.account_name }}</span>
+                  <span class="mx-1 text-[hsl(var(--muted-foreground))]">({{ rs.base_path }})</span>
+                  <span class="tabular-nums">
+                    已扫 {{ rs.scanned_dirs }} 目录 · 队列剩 {{ rs.pending_dirs }} 目录 · 已缓存 {{ rs.cached_items }} 项
+                  </span>
+                </div>
+                <div v-if="rs.current_path" class="truncate text-[10px] text-[hsl(var(--muted-foreground))]" :title="rs.current_path">
+                  当前扫描：{{ rs.current_path }}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-6 px-2 text-[11px] border-amber-500/40 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+                :disabled="!canWrite || Boolean(pausingAccountIds[rs.account_id])"
+                @click="handlePauseAccountScan(rs.account_id)"
+              >
+                <Pause class="mr-1 h-3 w-3" />
+                {{ pausingAccountIds[rs.account_id] ? '暂停中...' : '安全暂停' }}
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 已暂停/中断的可续扫断点提示横幅（仅展示已停止且可续扫的断点，绝不误报运行中扫盘） -->
         <div
           v-if="strmCheckpoints.length > 0 && !strmSyncing"
           class="rounded-xl border border-amber-500/35 bg-amber-500/8 p-3 space-y-2"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="font-medium text-amber-700 dark:text-amber-300">
-              检测到 {{ strmCheckpoints.length }} 个网盘存在未完成的扫盘断点（可从暂停/中断处直接继续）
+              检测到 {{ strmCheckpoints.length }} 个网盘存在已暂停/中断的扫盘断点（可从中断处直接续扫）
             </div>
           </div>
           <div class="space-y-1.5">
@@ -258,10 +299,15 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
               :key="`${cp.account_id}-${cp.base_path}`"
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[hsl(var(--background)/0.7)] px-2.5 py-1.5"
             >
-              <div class="min-w-0 flex-1 text-[11px] text-[hsl(var(--foreground))]">
-                <span class="font-semibold">{{ cp.account_name }}</span>
-                <span class="mx-1 text-[hsl(var(--muted-foreground))]">({{ cp.base_path }})</span>
-                <span>已扫 {{ cp.scanned_dirs }} 目录 · 待续扫 {{ cp.pending_dirs }} 目录 · 已缓存 {{ cp.cached_items }} 项</span>
+              <div class="min-w-0 flex-1 space-y-0.5 text-[11px] text-[hsl(var(--foreground))]">
+                <div>
+                  <span class="font-semibold">{{ cp.account_name }}</span>
+                  <span class="mx-1 text-[hsl(var(--muted-foreground))]">({{ cp.base_path }})</span>
+                  <span class="tabular-nums">已扫 {{ cp.scanned_dirs }} 目录 · 待续扫 {{ cp.pending_dirs }} 目录 · 已缓存 {{ cp.cached_items }} 项</span>
+                </div>
+                <div v-if="cp.last_error" class="truncate text-[10px] text-amber-700 dark:text-amber-300" :title="cp.last_error">
+                  上次中断原因：{{ cp.last_error }}
+                </div>
               </div>
               <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('full', cp.account_id)">
                 <Play class="mr-1 h-3 w-3" />
@@ -373,50 +419,67 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
           </div>
         </div>
 
-        <!-- 扫盘范围、节奏间隔与跨账号并发配置 -->
-        <div class="grid gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-3 sm:grid-cols-3">
-          <label class="space-y-1">
-            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">同步账号范围</span>
-            <select
-              v-model="strmSyncAccountId"
-              :disabled="!canWrite || strmSyncing"
-              class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
-            >
-              <option value="">全部启用网盘账号</option>
-              <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
-                {{ acc.name }} ({{ acc.drive_type }})
-              </option>
-            </select>
-          </label>
-          <label class="space-y-1">
-            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">单账号请求间隔（秒，防风控）</span>
-            <Input
-              v-model="strmScanIntervalSec"
-              type="number"
-              min="0.2"
-              max="30"
-              step="0.2"
-              placeholder="留空按网盘默认（115 为 2.0s）"
-              class="h-8 text-xs"
-              :disabled="!canWrite || strmSyncing"
-            />
-          </label>
-          <label class="space-y-1">
-            <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">跨账号并发线程数（1~4）</span>
-            <select
-              v-model.number="strmScanConcurrency"
-              :disabled="!canWrite || strmSyncing"
-              class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
-            >
-              <option :value="1">1 线程（逐账号串行，最稳）</option>
-              <option :value="2">2 线程（默认，双盘并行）</option>
-              <option :value="3">3 线程（多网盘同时扫）</option>
-              <option :value="4">4 线程（上限）</option>
-            </select>
-          </label>
-          <p class="sm:col-span-3 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-            防风控说明：单账号内部严格串行扫描（115 不建议并发，建议间隔 ≥ 1.5~2.0s，遇限流自动降速并每 20 目录保存断点）；跨账号并发仅在同时同步多个不同网盘时生效。
-          </p>
+        <!-- 扫盘范围、节奏间隔与跨账号并发配置（默认折叠收紧首屏，按需展开调优） -->
+        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+            @click="advancedSyncParamsOpen = !advancedSyncParamsOpen"
+          >
+            <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--foreground))]">
+              <SlidersHorizontal class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+              高级扫盘参数（账号范围 / 请求间隔 / 并发）
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-normal text-[hsl(var(--muted-foreground))]">
+                {{ strmSyncAccountId ? '指定单账号' : '全部启用账号' }} · {{ strmScanIntervalSec ? `${strmScanIntervalSec}s` : '各盘自动最优' }} · {{ strmScanConcurrency }} 线程
+              </span>
+            </span>
+            <ChevronDown v-if="advancedSyncParamsOpen" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            <ChevronRight v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+          </button>
+          <div v-if="advancedSyncParamsOpen" class="grid gap-2.5 border-t border-[hsl(var(--border)/0.7)] p-3 sm:grid-cols-3">
+            <label class="space-y-1">
+              <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">同步账号范围</span>
+              <select
+                v-model="strmSyncAccountId"
+                :disabled="!canWrite || strmSyncing"
+                class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+              >
+                <option value="">全部启用网盘账号</option>
+                <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
+                  {{ acc.name }} ({{ acc.drive_type }})
+                </option>
+              </select>
+            </label>
+            <label class="space-y-1">
+              <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">单账号请求间隔（秒，防风控）</span>
+              <Input
+                v-model="strmScanIntervalSec"
+                type="number"
+                min="0.2"
+                max="30"
+                step="0.2"
+                placeholder="留空按网盘默认（115 为 2.0s）"
+                class="h-8 text-xs"
+                :disabled="!canWrite || strmSyncing"
+              />
+            </label>
+            <label class="space-y-1">
+              <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">跨账号并发线程数（1~4）</span>
+              <select
+                v-model.number="strmScanConcurrency"
+                :disabled="!canWrite || strmSyncing"
+                class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+              >
+                <option :value="1">1 线程（逐账号串行，最稳）</option>
+                <option :value="2">2 线程（默认，双盘并行）</option>
+                <option :value="3">3 线程（多网盘同时扫）</option>
+                <option :value="4">4 线程（上限）</option>
+              </select>
+            </label>
+            <p class="sm:col-span-3 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              防风控说明：单账号内部严格串行扫描（115 不建议并发，建议间隔 ≥ 1.5~2.0s，遇限流自动降速并每 20 目录保存断点）；跨账号并发仅在同时同步多个不同网盘时生效。
+            </p>
+          </div>
         </div>
 
         <div class="space-y-1.5">
@@ -465,9 +528,9 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
           <Zap class="mr-1 h-4 w-4" />
           增量同步（日常新增）
         </Button>
-        <Button size="sm" variant="ghost" @click="strmSubTab = 'preview'">
+        <Button size="sm" variant="ghost" @click="openAndScrollTo('preview')">
           <FolderOpen class="mr-1 h-4 w-4" />
-          查看目录预览与缓存对照
+          {{ previewCardOpen ? '定位到目录预览' : '展开目录预览与缓存' }}
         </Button>
       </template>
     </SettingCard>
@@ -509,6 +572,68 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
         </div>
         <ToggleSwitch v-model="form.strm_include_cas_root_dir" :disabled="!canWrite" />
       </div>
+      <div
+        class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3"
+        :class="form.strm_mode !== 'independent' ? 'opacity-65' : ''"
+      >
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2 text-sm font-medium text-[hsl(var(--foreground))]">
+            <span>直链内嵌签名文件 ID 锚点（?fid= / ?pc= / ?sig=）</span>
+            <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+              PB 级 O(1) 秒播 · 防篡改签名
+            </span>
+            <span
+              v-if="form.strm_mode !== 'independent'"
+              class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+            >
+              仅独立模式生效
+            </span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            默认关闭。开启后独立模式生成的 .strm 将在 URL 尾部附带 HMAC-SHA256 签名的 ?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig= 锚点，播放器起播时校验签名后直接 0 查表取链；文件移动导致锚点失效时自动回退路径查找。（切换保存后会后台 0-API 重写存量 .strm；仅 ID 型网盘生效，百度网盘自动跳过）
+          </p>
+        </div>
+        <ToggleSwitch
+          v-model="form.strm_embed_fid_anchor"
+          :disabled="!canWrite || form.strm_mode !== 'independent'"
+          :title="form.strm_mode !== 'independent' ? '自动模式合并输出 /dl/auto，需切换为「独立」模式后方可开启锚点' : ''"
+        />
+      </div>
+      <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2 text-sm font-medium text-[hsl(var(--foreground))]">
+            <span>顺带镜像网盘外挂字幕与 NFO / 海报</span>
+            <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+              限速去重 · ≤20MB
+            </span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">默认关闭。开启后 STRM 同步完成时将在后台按限速队列自动把网盘同目录现成的 .ass/.srt/.vtt/.sup 字幕、.nfo 与 poster/fanart 海报镜像到本地 .strm 旁（已有同名同大小自动跳过，单批上限 200 项防风控，并自动串行衔接 Emby/Jellyfin 局部刷库）。</p>
+        </div>
+        <ToggleSwitch v-model="form.strm_mirror_sidecars" :disabled="!canWrite" />
+      </div>
+      <div class="space-y-2 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+        <div class="flex items-start justify-between gap-4">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2 text-sm font-medium text-[hsl(var(--foreground))]">
+              <span>STRM 变动后自动精准局部刷新 Emby / Jellyfin</span>
+              <span class="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                目录级局部刷库
+              </span>
+            </div>
+            <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">默认关闭。开启后仅针对本次新增/变更/删除的 .strm 所在目录自动折叠去重并通知已启用的 Emby / Jellyfin（/Library/Media/Updated），绝不触发 PB 级全库扫描。</p>
+          </div>
+          <ToggleSwitch v-model="form.strm_auto_refresh_media" :disabled="!canWrite" />
+        </div>
+        <div
+          v-if="form.strm_auto_refresh_media && enabledEmbyTargetCount === 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+        >
+          <span>当前尚未启用任何 Emby / Jellyfin 媒体库目标，开启后不会有刷库目标生效。</span>
+          <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" @click="router.push('/media-targets')">
+            前往配置媒体库目标
+          </Button>
+        </div>
+      </div>
 
       <!-- Apple Segmented options -->
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -535,7 +660,7 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
         </div>
       </div>
       <p class="text-xs text-[hsl(var(--muted-foreground))]">
-        自动：合并所有账号指向 /dl/auto；独立 + 含账号目录：落成 /strm/&lt;账号名&gt;/电影/…；独立 + 扁平目录：直接落成 /strm/电影/…（多账号同名冲突时自动回退账号子目录避免覆盖）。
+        自动：合并所有账号指向 /dl/auto；独立 + 含账号目录：落成 /strm/&lt;账号名&gt;/电影/…；独立 + 扁平目录：直接落成 /strm/电影/…（多账号同路径同名冲突时自动按优先级保留首个文件并记录告警，绝不私自创建账号子目录）。
       </p>
 
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -551,6 +676,68 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
         </div>
       </div>
 
+      <div
+        v-if="lastSidecarMirrorResult"
+        class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 p-3 text-xs space-y-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2 font-medium text-[hsl(var(--foreground))]">
+            <span>{{ lastSidecarMirrorResult.dry_run ? '伴随元数据预演结果（未落盘）' : '最近一次伴随元数据镜像结果' }}</span>
+            <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+              候选 {{ lastSidecarMirrorResult.candidates ?? 0 }}
+            </span>
+            <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+              {{ lastSidecarMirrorResult.dry_run ? '将镜像' : '已镜像' }} {{ lastSidecarMirrorResult.mirrored_files ?? 0 }}
+            </span>
+            <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+              已存在跳过 {{ lastSidecarMirrorResult.skipped_existing ?? 0 }}
+            </span>
+            <span
+              v-if="(lastSidecarMirrorResult.failed_files ?? 0) > 0"
+              class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-700 dark:text-rose-300"
+            >
+              失败 {{ lastSidecarMirrorResult.failed_files }}
+            </span>
+            <span class="text-[10px] text-[hsl(var(--muted-foreground))]">
+              {{ lastSidecarMirrorResult.duration_ms ?? 0 }}ms
+            </span>
+          </div>
+          <button
+            type="button"
+            class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            @click="clearSidecarMirrorResult"
+          >
+            收起
+          </button>
+        </div>
+        <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ lastSidecarMirrorResult.message }}</p>
+        <div v-if="(lastSidecarMirrorResult.samples || []).length" class="space-y-1 border-t border-[hsl(var(--border))]/60 pt-2">
+          <div class="text-[10px] font-medium text-[hsl(var(--muted-foreground))]">命中示例（前 {{ Math.min(8, (lastSidecarMirrorResult.samples || []).length) }} 项）：</div>
+          <div
+            v-for="(item, idx) in (lastSidecarMirrorResult.samples || []).slice(0, 8)"
+            :key="idx"
+            class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--foreground))]/85"
+          >
+            <span class="truncate">{{ item.rel_path }}</span>
+            <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">{{ item.drive }}</span>
+          </div>
+        </div>
+        <div v-if="(lastSidecarMirrorResult.errors || []).length" class="space-y-1 border-t border-rose-500/30 pt-2">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-300 hover:underline cursor-pointer"
+            @click="sidecarErrorsOpen = !sidecarErrorsOpen"
+          >
+            <ChevronDown v-if="sidecarErrorsOpen" class="h-3 w-3" />
+            <ChevronRight v-else class="h-3 w-3" />
+            查看 {{ lastSidecarMirrorResult.errors?.length }} 条失败详情
+          </button>
+          <div v-if="sidecarErrorsOpen" class="max-h-36 overflow-auto rounded-lg bg-rose-500/8 p-2 font-mono text-[10px] text-rose-700 dark:text-rose-200 space-y-1">
+            <div v-for="(errLine, eIdx) in lastSidecarMirrorResult.errors" :key="eIdx" class="break-all">{{ errLine }}</div>
+          </div>
+        </div>
+      </div>
+
       <template #footer>
         <Button size="sm" :disabled="!canWrite || savingStrm" @click="saveStrm">
           <Save class="mr-1 h-4 w-4" />
@@ -559,6 +746,14 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
         <Button variant="outline" size="sm" :disabled="!canWrite || generatingStrm" @click="handleGenerateStrm">
           <FolderOutput class="mr-1 h-4 w-4" />
           {{ generatingStrm ? '生成中...' : '立即生成 STRM' }}
+        </Button>
+        <Button variant="outline" size="sm" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(true)">
+          <Eye class="mr-1 h-4 w-4" />
+          {{ mirroringSidecars ? '预演中...' : '预演镜像' }}
+        </Button>
+        <Button variant="outline" size="sm" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(false)">
+          <RefreshCw class="mr-1 h-4 w-4" :class="mirroringSidecars ? 'animate-spin' : ''" />
+          {{ mirroringSidecars ? '镜像中...' : '立即镜像字幕/NFO' }}
         </Button>
         <Button variant="ghost" size="sm" @click="selectStrmSubTab('preview')">
           <FolderOpen class="mr-1 h-4 w-4" />
@@ -647,96 +842,298 @@ const strmRailItems = computed<SettingsSubRailItem[]>(() => [
       </template>
     </SettingCard>
 
-    <!-- 子卡 4：STRM 死链巡检与一键自愈 -->
-    <SettingCard v-show="strmSubTab === 'health'" title="STRM 死链巡检与一键自愈" description="【日常快速排查】仅校验本地 .strm 是否为空、URL 无效或网盘缓存已失效，并支持一键重建修复（耗时短）；如需核对网盘 / STRM / Emby 三方漏缺请切右侧「三方对账」" :icon="ShieldAlert">
-      <div v-if="strmHealthResult" class="space-y-2 text-xs">
-        <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3">
-          {{ strmHealthResult.message }}（检查 {{ strmHealthResult.checked }} / 健康 {{ strmHealthResult.healthy }} / 异常 {{ strmHealthResult.broken }}）
-        </div>
-        <div v-if="strmHealthResult.broken_items.length" class="max-h-44 overflow-auto rounded-xl border border-rose-500/30 bg-rose-500/5 p-2.5 space-y-1">
-          <div v-for="bi in strmHealthResult.broken_items" :key="bi.rel_path" class="flex justify-between gap-2">
-            <span class="truncate font-mono">{{ bi.rel_path }}</span>
-            <span class="shrink-0 text-rose-500">{{ bi.reason }}</span>
-          </div>
-        </div>
-      </div>
-      <template #footer>
-        <Button size="sm" variant="outline" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(false)">
-          <RefreshCw class="mr-1 h-4 w-4" :class="healthChecking ? 'animate-spin' : ''" />
-          {{ healthChecking ? '巡检中...' : '扫描死链' }}
-        </Button>
-        <Button size="sm" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(true)">
-          巡检并一键自愈重建
-        </Button>
-      </template>
-    </SettingCard>
-
-    <!-- 子卡 4b：R2-52 孤儿 STRM 对账与 .trash/ 安全回收 -->
-    <SettingCard
-      v-show="strmSubTab === 'health'"
-      title="孤儿 STRM 对账与安全回收"
-      description="比对磁盘 .strm 与当前网盘目录缓存差集，将网盘已删/移走的孤儿文件安全移入 <STRM目录>/.trash/（绝不硬删）；系统每日 04:17 自动执行"
-      :icon="Trash2"
+    <!-- 第二层（左右双栏并排）：死链巡检与一键自愈 | 孤儿 STRM 安全回收 -->
+    <div
+      v-show="activeStrmGroup === 'ops_group'"
+      ref="healthSectionRef"
+      class="grid grid-cols-1 gap-4 xl:grid-cols-2"
     >
-      <div v-if="strmReconcileResult" class="space-y-2.5 text-xs">
-        <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">缓存应有</div>
-            <div class="mt-0.5 text-sm font-bold tabular-nums">{{ strmReconcileResult.expected_count }}</div>
+      <SettingCard
+        title="STRM 死链巡检与一键自愈"
+        description="快速校验本地 .strm 是否为空、URL 无效或缓存失效，并支持一键重建修复（耗时短）"
+        :icon="ShieldAlert"
+      >
+        <div v-if="strmHealthResult" class="space-y-2 text-xs">
+          <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3">
+            {{ strmHealthResult.message }}（检查 {{ strmHealthResult.checked }} / 健康 {{ strmHealthResult.healthy }} / 异常 {{ strmHealthResult.broken }}）
           </div>
-          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">磁盘实有</div>
-            <div class="mt-0.5 text-sm font-bold tabular-nums">{{ strmReconcileResult.disk_count }}</div>
-          </div>
-          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">发现孤儿</div>
-            <div class="mt-0.5 text-sm font-bold tabular-nums text-amber-600 dark:text-amber-400">
-              {{ strmReconcileResult.orphan_count }}
+          <div v-if="strmHealthResult.broken_items.length" class="max-h-44 overflow-auto rounded-xl border border-rose-500/30 bg-rose-500/5 p-2.5 space-y-1">
+            <div v-for="bi in strmHealthResult.broken_items" :key="bi.rel_path" class="flex justify-between gap-2">
+              <span class="truncate font-mono">{{ bi.rel_path }}</span>
+              <span class="shrink-0 text-rose-500">{{ bi.reason }}</span>
             </div>
           </div>
-          <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已移入 .trash/</div>
-            <div class="mt-0.5 text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-              {{ strmReconcileResult.trashed_count }}
+        </div>
+        <template #footer>
+          <Button size="sm" variant="outline" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(false)">
+            <RefreshCw class="mr-1 h-4 w-4" :class="healthChecking ? 'animate-spin' : ''" />
+            {{ healthChecking ? '巡检中...' : '扫描死链' }}
+          </Button>
+          <Button size="sm" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(true)">
+            巡检并一键自愈重建
+          </Button>
+        </template>
+      </SettingCard>
+
+      <SettingCard
+        title="孤儿 STRM 对账与安全回收"
+        description="比对磁盘 .strm 与网盘缓存差集，将源端已删/移走文件安全移入 .trash/（绝不硬删，每日 04:17 自动执行）"
+        :icon="Trash2"
+      >
+        <div v-if="strmReconcileResult" class="space-y-2.5 text-xs">
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">缓存应有</div>
+              <div class="mt-0.5 text-sm font-bold tabular-nums">{{ strmReconcileResult.expected_count }}</div>
+            </div>
+            <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">磁盘实有</div>
+              <div class="mt-0.5 text-sm font-bold tabular-nums">{{ strmReconcileResult.disk_count }}</div>
+            </div>
+            <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">发现孤儿</div>
+              <div class="mt-0.5 text-sm font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                {{ strmReconcileResult.orphan_count }}
+              </div>
+            </div>
+            <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已移入 .trash/</div>
+              <div class="mt-0.5 text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {{ strmReconcileResult.trashed_count }}
+              </div>
+            </div>
+          </div>
+
+          <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 text-[hsl(var(--foreground))]">
+            {{ strmReconcileResult.message }}
+            <span v-if="strmReconcileResult.trash_dir" class="ml-1 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+              （{{ strmReconcileResult.trash_dir }}）
+            </span>
+          </div>
+
+          <div
+            v-if="strmReconcileResult.orphans.length"
+            class="max-h-40 overflow-auto rounded-xl border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-1"
+          >
+            <div
+              v-for="op in strmReconcileResult.orphans"
+              :key="op"
+              class="truncate font-mono text-[11px] text-amber-800 dark:text-amber-200"
+            >
+              {{ op }}
             </div>
           </div>
         </div>
 
-        <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 text-[hsl(var(--foreground))]">
-          {{ strmReconcileResult.message }}
-          <span v-if="strmReconcileResult.trash_dir" class="ml-1 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
-            （{{ strmReconcileResult.trash_dir }}）
-          </span>
+        <template #footer>
+          <Button size="sm" variant="outline" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(true)">
+            <RefreshCw class="mr-1 h-4 w-4" :class="reconcilingOrphans ? 'animate-spin' : ''" />
+            {{ reconcilingOrphans ? '对账中...' : '预览孤儿文件（Dry-Run）' }}
+          </Button>
+          <Button size="sm" variant="destructive" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(false)">
+            <Trash2 class="mr-1 h-4 w-4" />
+            移入 .trash/ 回收区
+          </Button>
+        </template>
+      </SettingCard>
+    </div>
+
+    <!-- 第二层 B（UX-01）：伴随外挂字幕 / NFO / 海报一键镜像工作卡（同页直达，无需切去配置页） -->
+    <SettingCard
+      v-show="activeStrmGroup === 'ops_group'"
+      title="伴随外挂字幕 / NFO / 海报镜像（限速 · 后台异步）"
+      description="从网盘目录缓存中挑选同目录 .ass/.srt/.vtt/.sup 字幕、.nfo 与 poster/fanart 海报镜像到本地 .strm 旁，已有同名同大小自动跳过"
+      :icon="FileCode2"
+    >
+      <div class="space-y-3 text-xs">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="block">
+            <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">目标账号范围</span>
+            <select
+              v-model="sidecarMirrorAccountId"
+              class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+              :disabled="!canWrite || mirroringSidecars"
+            >
+              <option value="">全部启用网盘账号</option>
+              <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="acc.id">
+                {{ acc.name }}（{{ acc.drive_type }}）
+              </option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单批最多镜像文件数（10–2000）</span>
+            <Input
+              v-model.number="sidecarMirrorMaxFiles"
+              type="number"
+              min="10"
+              max="2000"
+              step="50"
+              class="h-9 text-xs"
+              :disabled="!canWrite || mirroringSidecars"
+            />
+          </label>
         </div>
 
         <div
-          v-if="strmReconcileResult.orphans.length"
-          class="max-h-40 overflow-auto rounded-xl border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-1"
+          v-if="sidecarMirrorStatus?.running"
+          class="flex items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-sky-700 dark:text-sky-300"
         >
-          <div
-            v-for="op in strmReconcileResult.orphans"
-            :key="op"
-            class="truncate font-mono text-[11px] text-amber-800 dark:text-amber-200"
-          >
-            {{ op }}
+          <RefreshCw class="h-3.5 w-3.5 animate-spin shrink-0" />
+          <span>后台正在限速镜像伴随字幕与元数据（待处理目录：{{ sidecarMirrorStatus.pending_dirs ?? 0 }}），完成后将自动刷新结果…</span>
+        </div>
+
+        <div
+          v-if="lastSidecarMirrorResult"
+          class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 p-3 space-y-2"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2 font-medium text-[hsl(var(--foreground))]">
+              <span>{{ lastSidecarMirrorResult.dry_run ? '伴随元数据预演结果（未落盘）' : '最近一次伴随元数据镜像结果' }}</span>
+              <span class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+                候选 {{ lastSidecarMirrorResult.candidates ?? 0 }}
+              </span>
+              <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                {{ lastSidecarMirrorResult.dry_run ? '将镜像' : '已镜像' }} {{ lastSidecarMirrorResult.mirrored_files ?? 0 }}
+              </span>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                已存在跳过 {{ lastSidecarMirrorResult.skipped_existing ?? 0 }}
+              </span>
+              <span
+                v-if="(lastSidecarMirrorResult.failed_files ?? 0) > 0"
+                class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-700 dark:text-rose-300"
+              >
+                失败 {{ lastSidecarMirrorResult.failed_files }}
+              </span>
+              <span class="text-[10px] text-[hsl(var(--muted-foreground))]">
+                {{ lastSidecarMirrorResult.duration_ms ?? 0 }}ms
+              </span>
+            </div>
+            <button
+              type="button"
+              class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              @click="clearSidecarMirrorResult"
+            >
+              收起
+            </button>
+          </div>
+          <p class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ lastSidecarMirrorResult.message }}</p>
+          <div v-if="(lastSidecarMirrorResult.samples || []).length" class="space-y-1 border-t border-[hsl(var(--border))]/60 pt-2">
+            <div class="text-[10px] font-medium text-[hsl(var(--muted-foreground))]">命中示例（前 {{ Math.min(8, (lastSidecarMirrorResult.samples || []).length) }} 项）：</div>
+            <div
+              v-for="(item, idx) in (lastSidecarMirrorResult.samples || []).slice(0, 8)"
+              :key="idx"
+              class="flex items-center justify-between gap-2 font-mono text-[11px] text-[hsl(var(--foreground))]/85"
+            >
+              <span class="truncate">{{ item.rel_path }}</span>
+              <span class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">{{ item.drive }}</span>
+            </div>
+          </div>
+          <div v-if="(lastSidecarMirrorResult.errors || []).length" class="space-y-1 border-t border-rose-500/30 pt-2">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-300 hover:underline cursor-pointer"
+              @click="sidecarErrorsOpen = !sidecarErrorsOpen"
+            >
+              <ChevronDown v-if="sidecarErrorsOpen" class="h-3 w-3" />
+              <ChevronRight v-else class="h-3 w-3" />
+              查看 {{ lastSidecarMirrorResult.errors?.length }} 条失败详情
+            </button>
+            <div v-if="sidecarErrorsOpen" class="max-h-36 overflow-auto rounded-lg bg-rose-500/8 p-2 font-mono text-[10px] text-rose-700 dark:text-rose-200 space-y-1">
+              <div v-for="(errLine, eIdx) in lastSidecarMirrorResult.errors" :key="eIdx" class="break-all">{{ errLine }}</div>
+            </div>
           </div>
         </div>
       </div>
-
       <template #footer>
-        <Button size="sm" variant="outline" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(true)">
-          <RefreshCw class="mr-1 h-4 w-4" :class="reconcilingOrphans ? 'animate-spin' : ''" />
-          {{ reconcilingOrphans ? '对账中...' : '预览孤儿文件（Dry-Run）' }}
+        <Button size="sm" variant="outline" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(true)">
+          <Eye class="mr-1 h-4 w-4" />
+          {{ mirroringSidecars ? '预演中...' : 'Dry-Run 预演' }}
         </Button>
-        <Button size="sm" variant="destructive" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(false)">
-          <Trash2 class="mr-1 h-4 w-4" />
-          移入 .trash/ 回收区
+        <Button size="sm" :disabled="!canWrite || mirroringSidecars" @click="handleMirrorSidecars(false)">
+          <RefreshCw class="mr-1 h-4 w-4" :class="mirroringSidecars ? 'animate-spin' : ''" />
+          {{ mirroringSidecars ? '后台镜像中...' : '立即异步镜像字幕/NFO' }}
         </Button>
       </template>
     </SettingCard>
 
-    <!-- 子卡 5：v2.9.0 三方差集对账（网盘缓存 ↔ STRM ↔ 外部媒体库） -->
-    <ThreeWayReconcileCard v-if="strmSubTab === 'reconcile'" />
+    <!-- 第三层 A（默认折叠、点开懒加载）：STRM 生成目录预览与缓存刷新对照 -->
+    <div
+      v-show="activeStrmGroup === 'ops_group'"
+      ref="previewSectionRef"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xs overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="previewCardOpen = !previewCardOpen"
+      >
+        <div class="flex min-w-0 items-center gap-3">
+          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--muted)/0.65)] text-[hsl(var(--foreground))]">
+            <FolderOpen class="h-4 w-4" />
+          </span>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+              <span>目录预览与缓存对照</span>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                按需展开 · 0 首屏负担
+              </span>
+            </div>
+            <p class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
+              实时浏览本地已生成的 .strm 目录树、预览播放直链内容，并对照各网盘账号缓存刷新进度
+            </p>
+          </div>
+        </div>
+        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-xs font-medium text-[hsl(var(--foreground))]">
+          <span>{{ previewCardOpen ? '收起' : '展开查看' }}</span>
+          <ChevronDown v-if="previewCardOpen" class="h-3.5 w-3.5" />
+          <ChevronRight v-else class="h-3.5 w-3.5" />
+        </span>
+      </button>
+      <div v-if="previewCardOpen" class="border-t border-[hsl(var(--border)/0.75)] p-3 sm:p-4">
+        <StrmDirectoryPreviewCard
+          @jump-sync="selectStrmSubTab('sync')"
+          @jump-config="selectStrmSubTab('config')"
+        />
+      </div>
+    </div>
+
+    <!-- 第三层 B（默认折叠、点开懒加载）：三方差集对账（网盘缓存 ↔ STRM ↔ 外部媒体库） -->
+    <div
+      v-show="activeStrmGroup === 'ops_group'"
+      ref="reconcileSectionRef"
+      class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xs overflow-hidden"
+    >
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+        @click="reconcileCardOpen = !reconcileCardOpen"
+      >
+        <div class="flex min-w-0 items-center gap-3">
+          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--muted)/0.65)] text-[hsl(var(--foreground))]">
+            <GitCompareArrows class="h-4 w-4" />
+          </span>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+              <span>三方差集对账（网盘缓存 ↔ STRM ↔ Emby / Jellyfin）</span>
+              <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                按需展开 · 只读报告
+              </span>
+            </div>
+            <p class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
+              核对网盘缓存、本地 .strm 与外部媒体库三方差集，支持含网盘实时扫描、导出 CSV 与一键补齐修复
+            </p>
+          </div>
+        </div>
+        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-xs font-medium text-[hsl(var(--foreground))]">
+          <span>{{ reconcileCardOpen ? '收起' : '展开对账' }}</span>
+          <ChevronDown v-if="reconcileCardOpen" class="h-3.5 w-3.5" />
+          <ChevronRight v-else class="h-3.5 w-3.5" />
+        </span>
+      </button>
+      <div v-if="reconcileCardOpen" class="border-t border-[hsl(var(--border)/0.75)] p-3 sm:p-4">
+        <ThreeWayReconcileCard />
+      </div>
+    </div>
       </div>
     </SettingsSubRail>
   </div>

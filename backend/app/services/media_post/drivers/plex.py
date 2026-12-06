@@ -65,8 +65,13 @@ class Plex:
                         os.path.commonpath([folder_path, location["path"]])
                         == location["path"]
                     ):
-                        refresh_url = f"{self.url}/library/sections/{library['key']}/refresh?path={folder_path}"
-                        refresh_response = requests.get(refresh_url, headers=headers, timeout=15)
+                        refresh_url = f"{self.url.rstrip('/')}/library/sections/{library['key']}/refresh"
+                        refresh_response = requests.get(
+                            refresh_url,
+                            params={"path": folder_path},
+                            headers=headers,
+                            timeout=15,
+                        )
                         if refresh_response.status_code == 200:
                             logger.info("🎞️ 刷新Plex媒体库：%s [%s] 成功", library.get("title"), folder_path)
                             return True

@@ -508,7 +508,7 @@ function getUserInitial(name: string) {
         @click.self="closeCreateDialog"
       >
         <div
-          class="absolute inset-0 bg-black/55 backdrop-blur-sm"
+          class="absolute inset-0 modal-backdrop"
           @click="closeCreateDialog"
         />
         <Card class="modal-surface relative z-10 w-full max-w-md">
@@ -563,7 +563,7 @@ function getUserInitial(name: string) {
         @click.self="closeRoleDialog"
       >
         <div
-          class="absolute inset-0 bg-black/55 backdrop-blur-sm"
+          class="absolute inset-0 modal-backdrop"
           @click="closeRoleDialog"
         />
         <Card class="modal-surface relative z-10 w-full max-w-md">

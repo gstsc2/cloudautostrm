@@ -182,7 +182,7 @@ function close() {
   <Teleport to="body">
     <div
       v-if="open && target"
-      class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+      class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
       @click.self="close"
     >
       <div class="modal-surface flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">

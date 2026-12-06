@@ -13,6 +13,7 @@ class DriveAccountLsdirCache(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "full_path", name="uq_drive_account_lsdir_cache_account_path"),
         Index("ix_drive_account_lsdir_cache_account_parent", "account_id", "parent_fid"),
+        Index("ix_drive_account_lsdir_cache_account_fid", "account_id", "fid"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -20,6 +21,8 @@ class DriveAccountLsdirCache(Base):
     drive_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     parent_fid: Mapped[str | None] = mapped_column(String(128), nullable=True)
     fid: Mapped[str] = mapped_column(String(128), nullable=False)
+    pick_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     full_path: Mapped[str] = mapped_column(String(2048).with_variant(String(750), "mysql"), nullable=False)
     name: Mapped[str] = mapped_column(String(512), nullable=False)
     is_dir: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")

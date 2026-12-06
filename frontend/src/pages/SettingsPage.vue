@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch, markRaw, type Component } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, ref, watch, markRaw, type AsyncComponentLoader, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
@@ -17,29 +17,105 @@ import {
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 
+// v2.46.2: 异步设置分片统一包裹加载骨架屏 + 失败重试/版本升级热刷兜底，杜绝弱网或发版切换 Tab 时空白假死
+const SettingsChunkLoading = defineComponent({
+  name: 'SettingsChunkLoading',
+  setup() {
+    return () =>
+      h('div', { class: 'space-y-4 py-2' }, [
+        h('div', { class: 'h-8 w-44 animate-pulse rounded-xl bg-[hsl(var(--muted)/0.75)]' }),
+        h('div', { class: 'h-28 w-full animate-pulse rounded-2xl bg-[hsl(var(--muted)/0.65)]' }),
+        h('div', { class: 'h-28 w-full animate-pulse rounded-2xl bg-[hsl(var(--muted)/0.55)]' }),
+      ])
+  },
+})
+
+const SettingsChunkError = defineComponent({
+  name: 'SettingsChunkError',
+  setup() {
+    const reload = () => window.location.reload()
+    return () =>
+      h(
+        'div',
+        {
+          class:
+            'flex flex-col items-center justify-center gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/8 px-6 py-10 text-center',
+        },
+        [
+          h('div', { class: 'text-sm font-semibold text-[hsl(var(--foreground))]' }, '当前设置模块加载超时或前端资源已更新'),
+          h(
+            'div',
+            { class: 'max-w-md text-xs text-[hsl(var(--muted-foreground))]' },
+            '若后台正在大盘扫盘或刚升级容器版本，请点击下方按钮刷新页面以拉取最新模块资源。',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: reload,
+              class:
+                'inline-flex items-center rounded-full bg-[hsl(var(--primary))] px-4 py-1.5 text-xs font-semibold text-[hsl(var(--primary-foreground))] shadow-sm transition hover:opacity-90 cursor-pointer',
+            },
+            '立即刷新页面',
+          ),
+        ],
+      )
+  },
+})
+
+function lazySettingsSection(loader: AsyncComponentLoader) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: SettingsChunkLoading,
+    errorComponent: SettingsChunkError,
+    delay: 120,
+    timeout: 25000,
+    onError(error, retry, fail, attempts) {
+      const msg = String((error as Error)?.message || error || '')
+      const isChunkMissing =
+        msg.includes('Failed to fetch dynamically imported module') ||
+        msg.includes('Importing a module script failed') ||
+        msg.includes('Loading chunk')
+      if (isChunkMissing) {
+        const key = 'cas_settings_chunk_reloaded'
+        if (typeof window !== 'undefined' && !window.sessionStorage.getItem(key)) {
+          window.sessionStorage.setItem(key, '1')
+          window.location.reload()
+          return
+        }
+      }
+      if (attempts <= 2) {
+        retry()
+      } else {
+        fail()
+      }
+    },
+  })
+}
+
 // Batch UX-1: 8 大设置子区块按需懒加载，显著削减设置页首屏 JS chunk 体积
-const CategoryRulesSection = defineAsyncComponent(
+const CategoryRulesSection = lazySettingsSection(
   () => import('@/components/business/monitor/CategoryRulesSection.vue'),
 )
-const TransferAndRenameSection = defineAsyncComponent(
+const TransferAndRenameSection = lazySettingsSection(
   () => import('@/components/business/settings/system/TransferAndRenameSection.vue'),
 )
-const Dl302PolicySettingsSection = defineAsyncComponent(
+const Dl302PolicySettingsSection = lazySettingsSection(
   () => import('@/components/business/settings/system/Dl302PolicySettingsSection.vue'),
 )
-const MediaLibrarySettingsSection = defineAsyncComponent(
+const MediaLibrarySettingsSection = lazySettingsSection(
   () => import('@/components/business/settings/system/MediaLibrarySettingsSection.vue'),
 )
-const NotifyAndChannelsSection = defineAsyncComponent(
+const NotifyAndChannelsSection = lazySettingsSection(
   () => import('@/components/business/settings/system/NotifyAndChannelsSection.vue'),
 )
-const SearchAndAiEnginesSection = defineAsyncComponent(
+const SearchAndAiEnginesSection = lazySettingsSection(
   () => import('@/components/business/settings/system/SearchAndAiEnginesSection.vue'),
 )
-const PluginsSection = defineAsyncComponent(
+const PluginsSection = lazySettingsSection(
   () => import('@/components/business/settings/PluginsSection.vue'),
 )
-const SystemMaintenanceSection = defineAsyncComponent(
+const SystemMaintenanceSection = lazySettingsSection(
   () => import('@/components/business/settings/system/SystemMaintenanceSection.vue'),
 )
 

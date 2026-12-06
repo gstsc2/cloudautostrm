@@ -43,7 +43,10 @@ from app.models.sync_execution import SyncExecution
 from app.models.system_config import SystemConfig
 from app.models.task_execution import TaskExecution
 from app.services.account_write_coordinator import snapshot_active_writes
+from app.services.background_jobs import background_job_manager
 from app.services.cache_freshness_coordinator import snapshot_coordinator_stats
+from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+from app.services.post_ingest_pipeline import post_ingest_pipeline
 from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
@@ -303,7 +306,31 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
         "log_sources": sources,
         "active_writes": snapshot_active_writes(),
         "cache_freshness": snapshot_coordinator_stats(),
+        "post_ingest": post_ingest_pipeline.get_stats(),
+        "background_jobs": background_job_manager.stats(),
+        "outbound_probes": outbound_probe_coordinator.stats(),
         "static_library_probe": _snapshot_static_probe_safe(),
+        "drive_runtime": _snapshot_drive_runtime_safe(),
+    }
+
+
+def _snapshot_drive_runtime_safe() -> dict[str, Any]:
+    from app.extensions.runtime.drive_op import account_health_gatekeeper, playback_probe_shield
+    from app.services.dl302_strm_parts.sidecar_mirror import get_sidecar_mirror_status
+    from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+    from app.services.monitor_organize.internal_hook import get_internal_hook_stats
+    from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+    from app.services.playback_sync import get_app_role, is_dual_process_enabled
+
+    return {
+        "app_role": get_app_role(),
+        "dual_process_playback": is_dual_process_enabled(),
+        "account_health": account_health_gatekeeper.snapshot(),
+        "probe_shield": playback_probe_shield.stats(),
+        "life_115_realtime": life_115_realtime_daemon.status(),
+        "local_watcher": local_monitor_watch_manager.status(),
+        "internal_hook": get_internal_hook_stats(),
+        "sidecar_mirror": get_sidecar_mirror_status(),
     }
 
 
@@ -396,7 +423,11 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
         "logs_dir": str(resolve_logs_dir()),
         "active_writes": snapshot_active_writes(),
         "cache_freshness": snapshot_coordinator_stats(),
+        "post_ingest": post_ingest_pipeline.get_stats(),
+        "background_jobs": background_job_manager.stats(),
+        "outbound_probes": outbound_probe_coordinator.stats(),
         "static_library_probe": _snapshot_static_probe_safe(),
+        "drive_runtime": _snapshot_drive_runtime_safe(),
     }
 
 

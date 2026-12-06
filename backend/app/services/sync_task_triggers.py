@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from sqlalchemy import select, func
@@ -14,15 +13,16 @@ from app.models.sync_execution import SyncExecution
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
 from app.services import audit
+from app.services.background_jobs import background_job_manager
 
 
 logger = logging.getLogger(__name__)
-_executor = ThreadPoolExecutor(max_workers=1)
 
 
 def shutdown_sync_trigger_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭联动同步触发线程池。"""
-    _executor.shutdown(wait=wait, cancel_futures=True)
+    """兼容停机垫片（已归口 BackgroundJobManager）。"""
+    _ = wait
+    return None
 
 
 def trigger_linked_sync_tasks_async(task_uids: list[str], *, source: str) -> None:
@@ -35,7 +35,14 @@ def trigger_linked_sync_tasks_async(task_uids: list[str], *, source: str) -> Non
             str(source or ""),
             uids[:20],
         )
-    _executor.submit(_run_linked_sync_tasks, uids, str(source or ""))
+    src = str(source or "")
+    background_job_manager.submit(
+        "sync_trigger",
+        lambda _ctx: _run_linked_sync_tasks(uids, src),
+        name=f"联动同步:{src[:40] or 'auto'}",
+        max_concurrency=1,
+        stoppable=False,
+    )
 
 
 def should_trigger_linked_sync_for_drama_execution(execution: object | None) -> bool:
@@ -345,7 +352,15 @@ def trigger_sync_tasks_by_sync_uids(sync_task_uids: list[str], *, source: str) -
     """直接按同步任务 uid 触发同步任务，不依赖 SyncTaskDramaLink 关联表。"""
     if not sync_task_uids:
         return
-    _executor.submit(_run_sync_tasks_by_uids, list(sync_task_uids), str(source or ""))
+    uids = list(sync_task_uids)
+    src = str(source or "")
+    background_job_manager.submit(
+        "sync_trigger",
+        lambda _ctx: _run_sync_tasks_by_uids(uids, src),
+        name=f"直推同步:{src[:40] or 'auto'}",
+        max_concurrency=1,
+        stoppable=False,
+    )
 
 
 def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:

@@ -14,6 +14,7 @@ function readStoredSessionId(): number | null {
 }
 
 const drawerOpen = ref(false)
+const mascotCustomizerOpen = ref(false)
 const activeSessionId = ref<number | null>(readStoredSessionId())
 const pendingPrompt = ref<string | null>(null)
 const hasForeignOverlay = ref(false)
@@ -105,6 +106,14 @@ export function useAgentDrawer() {
     drawerOpen.value = !drawerOpen.value
   }
 
+  function openMascotCustomizer() {
+    mascotCustomizerOpen.value = true
+  }
+
+  function closeMascotCustomizer() {
+    mascotCustomizerOpen.value = false
+  }
+
   function consumePendingPrompt(): string | null {
     const val = pendingPrompt.value
     pendingPrompt.value = null
@@ -113,11 +122,14 @@ export function useAgentDrawer() {
 
   return {
     drawerOpen,
+    mascotCustomizerOpen,
     activeSessionId,
     hasForeignOverlay,
     openDrawer,
     closeDrawer,
     toggleDrawer,
+    openMascotCustomizer,
+    closeMascotCustomizer,
     consumePendingPrompt,
     retainOverlayObserver,
     releaseOverlayObserver,

@@ -993,7 +993,6 @@ def send(title: str, content: str, ignore_default_config: bool = False, channels
                 funcs.append((channel_id, mode))
 
             results: list[dict[str, object]] = []
-            mutex = threading.Lock()
 
             def _runner(channel_id: str, func):
                 try:
@@ -1001,18 +1000,14 @@ def send(title: str, content: str, ignore_default_config: bool = False, channels
                     if isinstance(res, dict):
                         if "channel" not in res:
                             res["channel"] = channel_id
-                        with mutex:
-                            results.append(res)
+                        results.append(res)
                     else:
-                        with mutex:
-                            results.append(_result(channel_id, True, None))
+                        results.append(_result(channel_id, True, None))
                 except Exception as exc:
-                    with mutex:
-                        results.append(_result(channel_id, False, str(exc)))
+                    results.append(_result(channel_id, False, str(exc)))
 
-            ts = [threading.Thread(target=_runner, args=(channel_id, mode), name=mode.__name__) for channel_id, mode in funcs]
-            [t.start() for t in ts]
-            [t.join() for t in ts]
+            for channel_id, mode in funcs:
+                _runner(channel_id, mode)
             return results
         finally:
             push_config = snapshot

@@ -28,6 +28,7 @@ import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import Cloud115DirPickerDialog from '@/components/business/drive/Cloud115DirPickerDialog.vue'
 
 const { toast } = useToast()
 const auth = useAuthStore()
@@ -47,6 +48,25 @@ const form = reactive({
   account_name: '',
   auto_submit: true,
 })
+
+const dirPicker = reactive<{ open: boolean; accountId: number | null; accountName: string }>({
+  open: false,
+  accountId: null,
+  accountName: '',
+})
+
+function openSavepathPicker() {
+  const target = selectedAccount.value
+  if (!target) {
+    toast.error('请先启用并登录 115 网盘账号后再选择云盘目录', {
+      description: '当前未检测到已启用的 115 网盘账号，请先前往「网盘 → 网盘账号」启用并登录',
+    })
+    return
+  }
+  dirPicker.accountId = target.id
+  dirPicker.accountName = target.name
+  dirPicker.open = true
+}
 
 const selectedAccount = computed(() => {
   if (form.account_name) {
@@ -221,10 +241,18 @@ onMounted(() => {
 
       <div
         v-if="!loading && !accounts.length"
-        class="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
       >
-        <AlertTriangle class="h-4 w-4 shrink-0" />
-        <span>当前没有已启用且支持磁力离线的网盘账号（请在「网盘账号」中添加并启用 115 网盘账号）。</span>
+        <div class="flex items-center gap-2">
+          <AlertTriangle class="h-4 w-4 shrink-0" />
+          <span>当前没有已启用且支持磁力离线的网盘账号（请在「网盘账号」中添加并启用 115 网盘账号）。</span>
+        </div>
+        <RouterLink
+          to="/drives"
+          class="inline-flex shrink-0 items-center rounded-lg border border-amber-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/15 dark:text-amber-200"
+        >
+          前往启用 115 →
+        </RouterLink>
       </div>
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
@@ -243,7 +271,20 @@ onMounted(() => {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium">离线保存目录</label>
-          <Input v-model="form.savepath" placeholder="/离线下载" />
+          <div class="flex items-center gap-1.5">
+            <Input v-model="form.savepath" placeholder="/离线下载" class="min-w-0 flex-1" />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-9 shrink-0 px-2.5 text-xs"
+              title="打开云盘目录选择器"
+              @click="openSavepathPicker"
+            >
+              <FolderOpen class="mr-1 h-3.5 w-3.5" />
+              选择
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -276,6 +317,15 @@ onMounted(() => {
     </div>
 
     <!-- 离线任务列表 -->
+    <Cloud115DirPickerDialog
+      :open="dirPicker.open"
+      :account-id="dirPicker.accountId"
+      :account-name="dirPicker.accountName"
+      :initial-path="form.savepath || '/'"
+      title="选择离线保存目录"
+      @update:open="(v: boolean) => { dirPicker.open = v }"
+      @select="(p: string) => { form.savepath = p }"
+    />
     <div v-if="loading && !items.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">
       加载磁力离线任务中...
     </div>

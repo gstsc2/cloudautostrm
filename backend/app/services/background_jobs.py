@@ -28,6 +28,58 @@ from app.services import operation_logs, task_heartbeat
 logger = logging.getLogger(__name__)
 
 _ACTIVE_STATUSES = frozenset({"queued", "running"})
+_WORKER_TLS = threading.local()
+
+_DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
+    "post_ingest": ("high", "入库后处理编排"),
+    "tg_share_capture": ("high", "Telegram 分享转存"),
+    "drive_signin": ("normal", "网盘自动签到"),
+    "sync_trigger": ("normal", "联动同步触发"),
+    "library_repair": ("normal", "库内重整"),
+    "library_migrate": ("normal", "入库搬迁"),
+    "strm_sync": ("normal", "STRM 同步"),
+    "strm_preview_bg": ("low", "STRM 预览差异"),
+    "native_cas": ("low", "CAS 秒传指纹"),
+    "sidecar_mirror": ("low", "侧车镜像"),
+    "media_refresh": ("normal", "媒体库刷新"),
+    "nfo_backfill": ("low", "NFO 补全"),
+    "tmdb_refresh": ("normal", "TMDB 缓存刷新"),
+    "three_way_reconcile": ("low", "三方对账扫描"),
+    "strm_prefix_audit": ("low", "STRM 前缀审计"),
+    "monitor_renumber": ("normal", "综艺重编号"),
+}
+
+
+def is_in_worker_pool(pool_kind: str | None = None) -> bool:
+    """判断当前线程是否正处于 BackgroundJobManager 工作池内部。"""
+    cur = getattr(_WORKER_TLS, "pool_kind", None)
+    if pool_kind is None:
+        return cur in {"main", "ephemeral"}
+    return cur == pool_kind
+
+
+def assert_no_nested_wait(target_pool: Literal["main", "ephemeral"] = "main") -> None:
+    """防嵌套池死锁护栏：禁止同池工作线程同步阻塞等待同池新提交任务。"""
+    if getattr(_WORKER_TLS, "pool_kind", None) == target_pool:
+        raise RuntimeError("Nested BackgroundJobManager wait detected; would deadlock")
+
+
+def _set_worker_pool_kind(pool_kind: str | None) -> tuple[bool, str | None]:
+    had = hasattr(_WORKER_TLS, "pool_kind")
+    prev = getattr(_WORKER_TLS, "pool_kind", None)
+    if pool_kind is None:
+        if had:
+            delattr(_WORKER_TLS, "pool_kind")
+    else:
+        _WORKER_TLS.pool_kind = pool_kind
+    return had, prev
+
+
+def _restore_worker_pool_kind(had: bool, prev: str | None) -> None:
+    if had:
+        _WORKER_TLS.pool_kind = prev
+    elif hasattr(_WORKER_TLS, "pool_kind"):
+        delattr(_WORKER_TLS, "pool_kind")
 
 
 def _utc_now_iso() -> str:
@@ -66,6 +118,8 @@ class _JobRecord:
     duration_ms: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    on_cancel: Callable[[], None] | None = field(default=None, repr=False)
     started_mono: float = field(default_factory=time.monotonic, repr=False)
     explicitly_finished: bool = False
 
@@ -176,22 +230,39 @@ class BackgroundJobManager:
         *,
         max_workers: int = 8,
         max_retained_per_namespace: int = 30,
+        ephemeral_max_workers: int = 4,
     ) -> None:
         self._max_workers = max(1, int(max_workers))
         self._max_retained = max(1, int(max_retained_per_namespace))
+        self._ephemeral_max_workers = max(1, int(ephemeral_max_workers))
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=self._max_workers,
             thread_name_prefix="bg-job",
         )
+        self._ephemeral_executor = ThreadPoolExecutor(
+            max_workers=self._ephemeral_max_workers,
+            thread_name_prefix="bg-ephemeral",
+        )
         self._namespaces: dict[str, OrderedDict[str, _JobRecord]] = {}
+        self._namespace_meta: dict[str, dict[str, Any]] = {}
         self._pending_queues: dict[str, deque[_PendingJob]] = {}
         self._running_counts: dict[str, int] = {}
         self._concurrency_limits: dict[str, int] = {}
         self._active_futures: set[Future[Any]] = set()
+        self._ephemeral_futures: set[Future[Any]] = set()
+        self._ephemeral_running = 0
+        self._ephemeral_submitted_total = 0
         self._shutdown_flag = False
 
-    def _ensure_namespace_locked(self, namespace: str, max_concurrency: int) -> OrderedDict[str, _JobRecord]:
+    def _ensure_namespace_locked(
+        self,
+        namespace: str,
+        max_concurrency: int,
+        *,
+        priority: str | None = None,
+        namespace_label: str | None = None,
+    ) -> OrderedDict[str, _JobRecord]:
         ns = str(namespace or "default").strip() or "default"
         store = self._namespaces.get(ns)
         if store is None:
@@ -203,6 +274,15 @@ class BackgroundJobManager:
             self._running_counts[ns] = 0
         if ns not in self._concurrency_limits:
             self._concurrency_limits[ns] = max(1, int(max_concurrency or 1))
+        default_prio, default_label = _DEFAULT_NAMESPACE_META.get(ns, ("normal", ns))
+        meta = self._namespace_meta.get(ns)
+        if meta is None:
+            meta = {"priority": default_prio, "label": default_label}
+            self._namespace_meta[ns] = meta
+        if priority is not None and str(priority).strip().lower() in {"high", "normal", "low"}:
+            meta["priority"] = str(priority).strip().lower()
+        if namespace_label is not None and str(namespace_label).strip():
+            meta["label"] = str(namespace_label).strip()
         return store
 
     def _prune_namespace_locked(self, namespace: str) -> None:
@@ -214,9 +294,9 @@ class BackgroundJobManager:
         for jid in finished_ids[: max(0, overflow)]:
             store.pop(jid, None)
 
-    def _mark_cancelled_locked(self, record: _JobRecord, *, default_message: str) -> None:
+    def _mark_cancelled_locked(self, record: _JobRecord, *, default_message: str) -> Callable[[], None] | None:
         if record.finished:
-            return
+            return None
         now_iso = _utc_now_iso()
         record.status = "cancelled"
         record.finished = True
@@ -225,7 +305,19 @@ class BackgroundJobManager:
         record.updated_at = now_iso
         record.finished_at = now_iso
         record.duration_ms = max(0, int((time.monotonic() - record.started_mono) * 1000))
+        cb = record.on_cancel
+        record.on_cancel = None
+        record.done_event.set()
         self._prune_namespace_locked(record.namespace)
+        return cb
+
+    @staticmethod
+    def _invoke_cancel_callbacks(callbacks: list[Callable[[], None]]) -> None:
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning("background job on_cancel callback failed: %s", exc)
 
     def _update_record(
         self,
@@ -292,24 +384,35 @@ class BackgroundJobManager:
             record.duration_ms = computed_dur
             record.updated_at = now_iso
             record.finished_at = now_iso
+            record.done_event.set()
             self._prune_namespace_locked(record.namespace)
 
     def _run_pending_job(self, item: _PendingJob, *, slot_preacquired: bool) -> None:
         record = item.record
         ns = record.namespace
+        tls_state: tuple[bool, str | None] | None = None
+        if slot_preacquired:
+            tls_state = _set_worker_pool_kind("main")
         try:
+            cancel_cb: Callable[[], None] | None = None
             with self._lock:
                 # 锁内原子复检，彻底杜绝 cancel() 与启动间的 TOCTOU 竞态
                 if record.finished or record.cancel_event.is_set() or self._shutdown_flag:
-                    self._mark_cancelled_locked(record, default_message="作业在排队阶段已取消")
-                    return
-                record.status = "running"
-                record.started_mono = time.monotonic()
-                now_iso = _utc_now_iso()
-                record.started_at = now_iso
-                record.updated_at = now_iso
-                if record.stage == "queued":
-                    record.stage = "running"
+                    cancel_cb = self._mark_cancelled_locked(record, default_message="作业在排队阶段已取消")
+                else:
+                    record.status = "running"
+                    record.on_cancel = None
+                    record.started_mono = time.monotonic()
+                    now_iso = _utc_now_iso()
+                    record.started_at = now_iso
+                    record.updated_at = now_iso
+                    if record.stage == "queued":
+                        record.stage = "running"
+            if cancel_cb is not None:
+                self._invoke_cancel_callbacks([cancel_cb])
+                return
+            if record.finished:
+                return
 
             with task_heartbeat.start_task(
                 f"{ns}:{record.job_id}",
@@ -401,18 +504,19 @@ class BackgroundJobManager:
                         log_exc,
                     )
         finally:
+            if tls_state is not None:
+                _restore_worker_pool_kind(*tls_state)
             if slot_preacquired:
                 self._release_slot_and_pump(ns)
 
-    def _dispatch_locked(self, ns: str, item: _PendingJob) -> None:
+    def _dispatch_locked(self, ns: str, item: _PendingJob) -> Callable[[], None] | None:
         """在持锁前提下占一个 namespace 槽位并提交到全局线程池（绝不让排队任务占线程）。"""
         self._running_counts[ns] = self._running_counts.get(ns, 0) + 1
         try:
             fut = self._executor.submit(self._run_pending_job, item, slot_preacquired=True)
         except RuntimeError:
             self._running_counts[ns] = max(0, self._running_counts.get(ns, 1) - 1)
-            self._mark_cancelled_locked(item.record, default_message="线程池已关闭，作业已取消")
-            return
+            return self._mark_cancelled_locked(item.record, default_message="线程池已关闭，作业已取消")
         self._active_futures.add(fut)
 
         def _cleanup_future(done_fut: Future[Any]) -> None:
@@ -420,8 +524,10 @@ class BackgroundJobManager:
                 self._active_futures.discard(done_fut)
 
         fut.add_done_callback(_cleanup_future)
+        return None
 
     def _release_slot_and_pump(self, ns: str) -> None:
+        cancel_cbs: list[Callable[[], None]] = []
         with self._lock:
             self._running_counts[ns] = max(0, self._running_counts.get(ns, 1) - 1)
             if self._shutdown_flag:
@@ -431,9 +537,15 @@ class BackgroundJobManager:
             while queue and self._running_counts.get(ns, 0) < limit:
                 next_item = queue.popleft()
                 if next_item.record.finished or next_item.record.cancel_event.is_set():
-                    self._mark_cancelled_locked(next_item.record, default_message="作业在排队阶段已取消")
+                    cb = self._mark_cancelled_locked(next_item.record, default_message="作业在排队阶段已取消")
+                    if cb is not None:
+                        cancel_cbs.append(cb)
                     continue
-                self._dispatch_locked(ns, next_item)
+                cb = self._dispatch_locked(ns, next_item)
+                if cb is not None:
+                    cancel_cbs.append(cb)
+        if cancel_cbs:
+            self._invoke_cancel_callbacks(cancel_cbs)
 
     def submit(
         self,
@@ -451,14 +563,27 @@ class BackgroundJobManager:
         persist_oplog: bool = False,
         sync: bool = False,
         job_id: str | None = None,
+        priority: str | None = None,
+        namespace_label: str | None = None,
+        cancel_event: threading.Event | None = None,
+        on_cancel: Callable[[], None] | None = None,
+        wait_timeout: float | None = None,
     ) -> dict[str, Any]:
         ns = str(namespace or "default").strip() or "default"
         clean_dedup = str(dedup_key).strip() if dedup_key is not None and str(dedup_key).strip() else None
+        if wait_timeout is not None and not sync:
+            assert_no_nested_wait("main")
 
+        dispatch_cancel_cb: Callable[[], None] | None = None
         with self._lock:
             if self._shutdown_flag:
                 raise RuntimeError("BackgroundJobManager 正在关闭，拒绝提交新作业")
-            store = self._ensure_namespace_locked(ns, max_concurrency=max_concurrency)
+            store = self._ensure_namespace_locked(
+                ns,
+                max_concurrency=max_concurrency,
+                priority=priority,
+                namespace_label=namespace_label,
+            )
             if clean_dedup is not None:
                 for existing in store.values():
                     if existing.dedup_key == clean_dedup and not existing.finished and existing.status in _ACTIVE_STATUSES:
@@ -484,6 +609,8 @@ class BackgroundJobManager:
                 started_at=now_iso,
                 updated_at=now_iso,
                 extra=copy.deepcopy(initial_payload) if initial_payload else {},
+                cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+                on_cancel=on_cancel,
             )
             store[jid] = record
             self._prune_namespace_locked(ns)
@@ -498,15 +625,89 @@ class BackgroundJobManager:
             if not sync:
                 limit = self._concurrency_limits.get(ns, max(1, int(max_concurrency or 1)))
                 if self._running_counts.get(ns, 0) < limit:
-                    self._dispatch_locked(ns, pending_item)
+                    dispatch_cancel_cb = self._dispatch_locked(ns, pending_item)
                 else:
                     self._pending_queues[ns].append(pending_item)
+
+        if dispatch_cancel_cb is not None:
+            self._invoke_cancel_callbacks([dispatch_cancel_cb])
+            return self.get(ns, record.job_id) or initial_snap
 
         if sync:
             self._run_pending_job(pending_item, slot_preacquired=False)
             return self.get(ns, record.job_id) or initial_snap
 
+        if wait_timeout is not None:
+            return self.wait_for_job(ns, record.job_id, timeout=float(wait_timeout)) or initial_snap
+
         return initial_snap
+
+    def wait_for_job(
+        self,
+        namespace: str,
+        job_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """阻塞等待指定作业完成（禁止在 main 工作池内部调用，防止同池嵌套死锁）。"""
+        assert_no_nested_wait("main")
+        ns = str(namespace or "default").strip() or "default"
+        clean_id = str(job_id or "").strip()
+        with self._lock:
+            store = self._namespaces.get(ns)
+            rec = store.get(clean_id) if store is not None else None
+            if rec is None:
+                return None
+            if rec.finished:
+                return rec.snapshot()
+            done_ev = rec.done_event
+        done_ev.wait(timeout=timeout)
+        return self.get(ns, clean_id)
+
+    def submit_ephemeral(
+        self,
+        fn: Callable[[], Any],
+        *,
+        name: str = "ephemeral",
+        ignore_errors: bool = True,
+    ) -> Future[Any] | None:
+        """投递轻量级一次性后台任务至有界 ephemeral 线程池（默认 4 线程，统一纳管与优雅停机）。"""
+        job_label = str(name or "ephemeral").strip() or "ephemeral"
+
+        def _ephemeral_runner() -> Any:
+            with self._lock:
+                self._ephemeral_running += 1
+            tls_state = _set_worker_pool_kind("ephemeral")
+            try:
+                return fn()
+            except Exception as exc:
+                if ignore_errors:
+                    logger.warning("ephemeral background job failed name=%s err=%s", job_label, exc)
+                    return None
+                raise
+            finally:
+                _restore_worker_pool_kind(*tls_state)
+                with self._lock:
+                    self._ephemeral_running = max(0, self._ephemeral_running - 1)
+
+        with self._lock:
+            if self._shutdown_flag:
+                logger.debug("submit_ephemeral skipped during shutdown name=%s", job_label)
+                return None
+            self._ephemeral_submitted_total += 1
+            try:
+                fut = self._ephemeral_executor.submit(_ephemeral_runner)
+            except RuntimeError as exc:
+                logger.debug("submit_ephemeral executor closed name=%s err=%s", job_label, exc)
+                return None
+            self._ephemeral_futures.add(fut)
+
+        def _cleanup_ephemeral(done_fut: Future[Any]) -> None:
+            with self._lock:
+                self._ephemeral_futures.discard(done_fut)
+
+        fut.add_done_callback(_cleanup_ephemeral)
+        return fut
 
     def get(self, namespace: str, job_id: str) -> dict[str, Any] | None:
         ns = str(namespace or "default").strip() or "default"
@@ -531,6 +732,8 @@ class BackgroundJobManager:
     def cancel(self, namespace: str, job_id: str, *, message: str | None = None) -> dict[str, Any] | None:
         ns = str(namespace or "default").strip() or "default"
         clean_id = str(job_id or "").strip()
+        cancel_cb: Callable[[], None] | None = None
+        snap: dict[str, Any] | None = None
         with self._lock:
             store = self._namespaces.get(ns)
             if store is None:
@@ -545,14 +748,17 @@ class BackgroundJobManager:
                 if message is not None:
                     rec.message = str(message)
                 if rec.status == "queued":
-                    self._mark_cancelled_locked(rec, default_message="作业在排队阶段已取消")
+                    cancel_cb = self._mark_cancelled_locked(rec, default_message="作业在排队阶段已取消")
                 else:
                     rec.updated_at = now_iso
-            return rec.snapshot()
+            snap = rec.snapshot()
+        if cancel_cb is not None:
+            self._invoke_cancel_callbacks([cancel_cb])
+        return snap
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            ns_stats: dict[str, dict[str, int]] = {}
+            ns_stats: dict[str, dict[str, Any]] = {}
             queued_total = 0
             running_total = 0
             for ns, store in self._namespaces.items():
@@ -560,42 +766,150 @@ class BackgroundJobManager:
                 r_cnt = sum(1 for r in store.values() if r.status == "running" and not r.finished)
                 queued_total += q_cnt
                 running_total += r_cnt
+                meta = self._namespace_meta.get(ns) or {}
+                default_prio, default_label = _DEFAULT_NAMESPACE_META.get(ns, ("normal", ns))
                 ns_stats[ns] = {
                     "queued": q_cnt,
                     "running": r_cnt,
                     "retained": len(store),
                     "max_concurrency": self._concurrency_limits.get(ns, 0),
+                    "priority": str(meta.get("priority") or default_prio),
+                    "label": str(meta.get("label") or default_label),
                 }
+            eph_running = int(self._ephemeral_running)
+            eph_queued = max(0, len(self._ephemeral_futures) - eph_running)
             return {
                 "max_workers": self._max_workers,
                 "queued_total": queued_total,
                 "running_total": running_total,
                 "active_total": queued_total + running_total,
                 "shutdown": self._shutdown_flag,
+                "ephemeral": {
+                    "max_workers": self._ephemeral_max_workers,
+                    "running": eph_running,
+                    "queued": eph_queued,
+                    "submitted_total": int(self._ephemeral_submitted_total),
+                },
                 "namespaces": ns_stats,
             }
 
     def shutdown(self, wait_seconds: float = 10.0) -> None:
+        cancel_cbs: list[Callable[[], None]] = []
         with self._lock:
             self._shutdown_flag = True
             for queue in self._pending_queues.values():
                 while queue:
                     item = queue.popleft()
                     item.record.cancel_event.set()
-                    self._mark_cancelled_locked(item.record, default_message="服务停机，排队作业已取消")
+                    cb = self._mark_cancelled_locked(item.record, default_message="服务停机，排队作业已取消")
+                    if cb is not None:
+                        cancel_cbs.append(cb)
             for store in self._namespaces.values():
                 for rec in store.values():
                     if not rec.finished:
                         rec.cancel_event.set()
                         if rec.status == "queued":
-                            self._mark_cancelled_locked(rec, default_message="服务停机，排队作业已取消")
-            pending = list(self._active_futures)
+                            cb = self._mark_cancelled_locked(rec, default_message="服务停机，排队作业已取消")
+                            if cb is not None:
+                                cancel_cbs.append(cb)
+            pending = list(self._active_futures) + list(self._ephemeral_futures)
+        if cancel_cbs:
+            self._invoke_cancel_callbacks(cancel_cbs)
         if pending:
             wait_futures(pending, timeout=max(0.0, float(wait_seconds)))
+        for ex_name, ex in (("main", self._executor), ("ephemeral", self._ephemeral_executor)):
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.debug("background_job_manager %s executor shutdown warning: %s", ex_name, exc)
+
+
+class BackgroundJobExecutorProxy:
+    """非 ThreadPoolExecutor 兼容代理：对外暴露 _max_workers / .submit()，底层委托至 background_job_manager。"""
+
+    def __init__(
+        self,
+        namespace: str,
+        max_workers: int,
+        *,
+        ephemeral: bool = False,
+        job_meta_resolver: Callable[[Callable[..., Any], tuple[Any, ...], dict[str, Any]], dict[str, Any]] | None = None,
+        manager: BackgroundJobManager | None = None,
+    ) -> None:
+        self._namespace = str(namespace or "default").strip() or "default"
+        self._max_workers = max(1, int(max_workers or 1))
+        self._ephemeral = bool(ephemeral)
+        self._job_meta_resolver = job_meta_resolver
+        self._manager = manager
+        self._shutdown = False
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        fut: Future[Any] = Future()
+        if self._shutdown:
+            self._shutdown = False
+        mgr = self._manager if self._manager is not None else background_job_manager
+
+        def _invoke() -> Any:
+            if not fut.set_running_or_notify_cancel():
+                return None
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:
+                fut.set_exception(exc)
+                raise
+            fut.set_result(res)
+            return res
+
+        job_name = getattr(fn, "__name__", None) or self._namespace
+        if self._ephemeral:
+            sub = mgr.submit_ephemeral(
+                _invoke,
+                name=f"{self._namespace}:{job_name}",
+                ignore_errors=True,
+            )
+            if sub is None:
+                fut.cancel()
+            return fut
+
+        extra_meta: dict[str, Any] = {}
+        if callable(self._job_meta_resolver):
+            try:
+                extra_meta = self._job_meta_resolver(fn, args, kwargs) or {}
+            except Exception as exc:
+                logger.debug("BackgroundJobExecutorProxy meta resolver skipped: %s", exc)
+        user_on_cancel = extra_meta.get("on_cancel")
+
+        def _on_queued_cancel() -> None:
+            fut.cancel()
+            if callable(user_on_cancel):
+                user_on_cancel()
+
         try:
-            self._executor.shutdown(wait=False, cancel_futures=True)
+            snap = mgr.submit(
+                self._namespace,
+                lambda _ctx: _invoke(),
+                name=str(extra_meta.get("name") or f"{self._namespace}:{job_name}"),
+                dedup_key=extra_meta.get("dedup_key"),
+                max_concurrency=self._max_workers,
+                stoppable=bool(extra_meta.get("stoppable", True)),
+                job_id=extra_meta.get("job_id"),
+                cancel_event=extra_meta.get("cancel_event"),
+                on_cancel=_on_queued_cancel,
+            )
+            if snap.get("finished") and snap.get("status") == "cancelled" and not fut.done():
+                fut.cancel()
         except Exception as exc:
-            logger.debug("background_job_manager executor shutdown warning: %s", exc)
+            if not fut.done():
+                fut.set_exception(exc)
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        _ = (wait, cancel_futures)
+        self._shutdown = True
 
 
 background_job_manager = BackgroundJobManager(max_workers=8)

@@ -41,6 +41,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         "username": "",
         "password": "",
         "authorization": "",
+        "open_client_id": "",
+        "open_client_secret": "",
         "protocol": "web",
         "deviceType": "M2007J20CI",
         "osVersion": "Android_10",
@@ -65,7 +67,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         {
             "key": "password",
             "label": "密码",
-            "description": "123 网盘登录密码；如已填写 authorization 可留空。",
+            "description": "123 网盘登录密码；如已填写 authorization 或开放平台凭据可留空。",
             "input_type": "password",
             "required": False,
             "secret": True,
@@ -79,6 +81,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             "required": False,
             "secret": True,
             "placeholder": "Bearer ...",
+        },
+        {
+            "key": "open_client_id",
+            "label": "开放平台 ClientID（可选）",
+            "description": "123 云盘官方开放平台 ClientID；与 ClientSecret 同填后优先走官方 OpenAPI V2 列目录与直链，大幅降低 429 限流。",
+            "input_type": "text",
+            "required": False,
+            "secret": False,
+            "placeholder": "可选，123 开放平台 clientID",
+        },
+        {
+            "key": "open_client_secret",
+            "label": "开放平台 ClientSecret（可选）",
+            "description": "123 云盘官方开放平台 ClientSecret；系统自动缓存并在到期前 5 分钟续期 accessToken，绝不每页重复换取。",
+            "input_type": "password",
+            "required": False,
+            "secret": True,
+            "placeholder": "可选，123 开放平台 clientSecret",
         },
         {
             "key": "protocol",
@@ -172,6 +192,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         },
     ]
     DEFAULT_BASE_URL = "https://www.123pan.cn"
+    OPEN_API_BASE = "https://open-api.123pan.com"
 
     WEB_APP_VERSION = "3"
     WEB_USER_AGENT = (
@@ -204,6 +225,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         self._user_name = self._cookie_kv.get("username") or self._cookie_kv.get("userName")
         self._password = self._cookie_kv.get("password") or self._cookie_kv.get("passWord")
         self._authorization = self._cookie_kv.get("authorization") or self._cookie_kv.get("Authorization") or ""
+        self._open_client_id = str(self._cookie_kv.get("open_client_id") or "").strip()
+        self._open_client_secret = str(self._cookie_kv.get("open_client_secret") or "").strip()
+        self._open_access_token = str(self._cookie_kv.get("open_access_token") or "").strip()
+        self._open_token_expires_at = float(self._parse_time_to_ts(self._cookie_kv.get("open_token_expires_at")) or 0)
+        self._open_token_lock = threading.Lock()
         self._protocol = (self._cookie_kv.get("protocol") or "web").lower()
 
         self._device_type = self._cookie_kv.get("deviceType") or self._cookie_kv.get("devicetype") or "M2007J20CI"
@@ -223,6 +249,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
         self._session = requests.Session()
         self._session.headers.update(self._build_headers())
+        self._open_session = requests.Session()
+        try:
+            from app.extensions.runtime.drive_op import configure_session_pool
+
+            configure_session_pool(self._session, pool_connections=16, pool_maxsize=32)
+            configure_session_pool(self._open_session, pool_connections=16, pool_maxsize=32)
+        except Exception as exc:
+            logger.debug("[123pan] configure_session_pool skipped: %s", exc)
         if self._debug:
             logger.setLevel(logging.DEBUG)
         logger.info(f"[123pan] adapter init: account={self._account_name}, protocol={self._protocol}")
@@ -249,7 +283,21 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         redacted = {}
         for k, v in data.items():
             lk = str(k).lower()
-            if lk in ("password", "passwd", "pass", "authorization", "cookie", "token", "refresh_token", "pwd", "sharepwd"):
+            if lk in (
+                "password",
+                "passwd",
+                "pass",
+                "authorization",
+                "cookie",
+                "token",
+                "refresh_token",
+                "pwd",
+                "sharepwd",
+                "open_client_secret",
+                "open_access_token",
+                "clientsecret",
+                "accesstoken",
+            ):
                 redacted[k] = "***"
             else:
                 redacted[k] = v
@@ -349,7 +397,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         json_data: Any = None,
         base_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
-        timeout: int = 30,
+        timeout: Any = (10, 25),
     ) -> Dict:
         self._throttle_request()
         url = path
@@ -476,21 +524,22 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def _save_cookie_string(self):
         global _global_config_saver
-        # P1-4 (M-27): 持久化优先使用真实 DB account_name，同步调用 persist_adapter_runtime_config
+        # P1-4 (M-27) / v2.50.0 (m-05): 优先 persist_adapter_runtime_config，已落库成功时不再重复调 _global_config_saver 防双写 DB
         real_account_name = str(getattr(self, "account_name", None) or self._account_name or "").strip()
+        persisted = False
         try:
             from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
 
-            persist_adapter_runtime_config(
-                self.DRIVE_TYPE,
-                real_account_name or None,
-                self.export_runtime_config(),
+            persisted = bool(
+                persist_adapter_runtime_config(
+                    self.DRIVE_TYPE,
+                    real_account_name or None,
+                    self.export_runtime_config(),
+                )
             )
         except Exception as persist_exc:
             logger.debug("[123pan] persist_adapter_runtime_config skipped: %s", persist_exc)
-        if not _global_config_saver:
-            if self._debug:
-                logger.debug(f"[123pan] config_saver not set, skip persist account={real_account_name}")
+        if persisted or not _global_config_saver:
             return
         cookie_str = self._format_cookie_string()
         try:
@@ -533,6 +582,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             cfg["password"] = self._password
         if self._authorization:
             cfg["authorization"] = self._authorization
+        if self._open_client_id:
+            cfg["open_client_id"] = self._open_client_id
+        if self._open_client_secret:
+            cfg["open_client_secret"] = self._open_client_secret
+        if self._open_access_token:
+            cfg["open_access_token"] = self._open_access_token
+        if self._open_token_expires_at > 0:
+            cfg["open_token_expires_at"] = int(self._open_token_expires_at)
         if self._protocol:
             cfg["protocol"] = self._protocol
         if self._device_type:
@@ -647,7 +704,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         """获取 123 网盘账户配置/容量信息"""
         account_info: Dict[str, Any] = {}
         try:
-            if self._ensure_login():
+            # v2.50.0 (m-05): 纯 OpenAPI 账号跳过无意义的 Web /user/info 探测
+            if self._has_web_credentials() and self._ensure_login():
                 account_info = self.get_account_info() or {}
         except Exception:
             account_info = {}
@@ -718,28 +776,266 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             },
         }
 
+    # ----------------------------------------------------------------
+    #  v2.47.0: 123 云盘官方 Open API V2（Token 内存+持久化复用 / V2 列表 / download_info）
+    # ----------------------------------------------------------------
+
+    def _has_openapi_credentials(self) -> bool:
+        return bool((self._open_client_id and self._open_client_secret) or self._open_access_token)
+
+    def _has_web_credentials(self) -> bool:
+        return bool(self._authorization or (self._user_name and self._password))
+
+    def _ensure_open_api_token(self, *, force_refresh: bool = False, failed_token: str = "") -> str:
+        """v2.50.0 (M-09/M-12): 接入跨进程 token_refresh_lock_context + failed_token 双检，去除重复 _throttle_request 叠睡。"""
+        with self._open_token_lock:
+            now = time.time()
+            if (
+                not force_refresh
+                and self._open_access_token
+                and (self._open_token_expires_at <= 0 or now < self._open_token_expires_at - 300.0)
+            ):
+                return self._open_access_token
+            if force_refresh and failed_token and self._open_access_token and self._open_access_token != failed_token:
+                return self._open_access_token
+            if not (self._open_client_id and self._open_client_secret):
+                return "" if force_refresh else self._open_access_token
+
+            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+            real_account_name = str(getattr(self, "account_name", None) or self._account_name or "").strip() or None
+            with token_refresh_lock_context(self.DRIVE_TYPE, real_account_name) as latest_cfg:
+                if isinstance(latest_cfg, dict):
+                    db_tok = str(latest_cfg.get("open_access_token") or "").strip()
+                    try:
+                        db_exp = float(latest_cfg.get("open_token_expires_at") or 0.0)
+                    except (TypeError, ValueError):
+                        db_exp = 0.0
+                    if db_tok and db_tok != failed_token and (db_exp <= 0 or time.time() < db_exp - 300.0):
+                        if db_tok != self._open_access_token or not force_refresh:
+                            self._open_access_token = db_tok
+                            if db_exp > 0:
+                                self._open_token_expires_at = db_exp
+                            return self._open_access_token
+                    if latest_cfg.get("__lock_timeout__"):
+                        logger.warning("[123pan] OpenAPI access_token 跨进程锁超时，跳过并发刷新 account=%s", self._account_name)
+                        return "" if force_refresh else self._open_access_token
+
+                try:
+                    resp = self._request_with_retry(
+                        "POST",
+                        f"{self.OPEN_API_BASE}/api/v1/access_token",
+                        session=self._open_session,
+                        headers={
+                            "Platform": "open_platform",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "clientID": self._open_client_id,
+                            "clientSecret": self._open_client_secret,
+                        },
+                        timeout=(10, 20),
+                    )
+                    payload = resp.json()
+                except Exception as exc:
+                    logger.warning("[123pan] OpenAPI access_token request failed account=%s err=%s", self._account_name, exc)
+                    return "" if force_refresh else self._open_access_token
+
+                data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                token = str(data.get("accessToken") or "").strip()
+                if isinstance(payload, dict) and payload.get("code") in (0, 200) and token:
+                    self._open_access_token = token
+                    exp_ts = self._parse_time_to_ts(data.get("expiredAt"))
+                    self._open_token_expires_at = float(exp_ts) if exp_ts > now else (now + 7 * 86400)
+                    self._save_cookie_string()
+                    logger.info("[123pan] OpenAPI access_token refreshed account=%s", self._account_name)
+                    return self._open_access_token
+
+                logger.warning(
+                    "[123pan] OpenAPI access_token failed account=%s resp=%s",
+                    self._account_name,
+                    self._summarize_response(payload),
+                )
+                return "" if force_refresh else self._open_access_token
+
+    def _openapi_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_data: Any = None,
+        timeout: Any = (10, 25),
+    ) -> Dict[str, Any]:
+        token = self._ensure_open_api_token(force_refresh=False)
+        if not token:
+            return {"code": 401, "message": "123 OpenAPI accessToken 不可用", "data": None}
+
+        url = path if path.startswith(("http://", "https://")) else f"{self.OPEN_API_BASE}{path}"
+        refreshed_once = False
+        while True:
+            headers = {
+                "Platform": "open_platform",
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            }
+            try:
+                resp = self._request_with_retry(
+                    method,
+                    url,
+                    session=self._open_session,
+                    params=params,
+                    json=json_data,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                status_code = int(getattr(resp, "status_code", 200) or 200)
+                data = resp.json()
+            except Exception as exc:
+                logger.warning("[123pan] OpenAPI %s %s error: %s", method, path, exc)
+                return {"code": 500, "message": f"123 OpenAPI 请求失败: {exc}", "data": None}
+
+            is_auth_fail = status_code == 401 or (isinstance(data, dict) and data.get("code") == 401)
+            if is_auth_fail and not refreshed_once and self._open_client_id and self._open_client_secret:
+                refreshed_once = True
+                new_tok = self._ensure_open_api_token(force_refresh=True)
+                if new_tok:
+                    token = new_tok
+                    continue
+            return data if isinstance(data, dict) else {"code": 500, "message": "123 OpenAPI 响应格式异常", "data": None}
+
+    def _convert_openapi_v2_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        is_dir = int(item.get("type", 0) or 0) == 1
+        updated_at = self._parse_time_to_ts(item.get("updateAt") or item.get("createAt"))
+        return {
+            "fid": str(item.get("fileId", "0")),
+            "file_name": str(item.get("filename") or item.get("fileName") or ""),
+            "file_type": 0 if is_dir else 1,
+            "dir": is_dir,
+            "size": int(item.get("size") or 0),
+            "updated_at": updated_at,
+            "obj_category": 0,
+            "etag": str(item.get("etag") or ""),
+            "s3_key_flag": "",
+            "raw_type": int(item.get("type", 0) or 0),
+        }
+
+    def _ls_dir_openapi_v2(self, parent_id: int, max_items: int = 0) -> Optional[Dict[str, Any]]:
+        """调用 123 官方 OpenAPI V2 `/api/v2/file/list`（`lastFileId=-1` 终止，自动过滤回收站 `trashed==1`）。"""
+        converted: List[Dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        last_file_id: Optional[int] = None
+        max_pages = 500
+
+        for page_idx in range(1, max_pages + 1):
+            params: Dict[str, Any] = {
+                "parentFileId": int(parent_id),
+                "limit": 100,
+            }
+            if last_file_id is not None and last_file_id > 0:
+                params["lastFileId"] = last_file_id
+            resp = self._openapi_request("GET", "/api/v2/file/list", params=params, timeout=(10, 25))
+            if resp.get("code") != 0:
+                err_code = resp.get("code", 500)
+                err_msg = str(resp.get("message") or "")
+                non_fallback = err_code in (429,) or any(
+                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
+                )
+                if page_idx == 1 and self._has_web_credentials() and not non_fallback:
+                    logger.warning(
+                        "[123pan] OpenAPI V2 ls_dir failed parent=%s code=%s msg=%s, falling back to Web API",
+                        parent_id,
+                        err_code,
+                        err_msg,
+                    )
+                    return None
+                return {
+                    "code": err_code,
+                    "message": f"123 OpenAPI V2 第 {page_idx} 页列出目录失败: {err_msg}",
+                    "data": {"list": []},
+                }
+
+            data_obj = resp.get("data") or {}
+            file_list = data_obj.get("fileList") or []
+            for item in file_list:
+                if not isinstance(item, dict):
+                    continue
+                if int(item.get("trashed", 0) or 0) == 1:
+                    continue
+                row = self._convert_openapi_v2_item(item)
+                fid_key = str(row.get("fid") or "")
+                if fid_key and fid_key in seen_fids:
+                    continue
+                if fid_key:
+                    seen_fids.add(fid_key)
+                converted.append(row)
+                if max_items > 0 and len(converted) >= max_items:
+                    break
+            if max_items > 0 and len(converted) >= max_items:
+                converted = converted[:max_items]
+                break
+
+            raw_last = data_obj.get("lastFileId")
+            try:
+                next_last = int(raw_last) if raw_last is not None else -1
+            except (TypeError, ValueError):
+                next_last = -1
+            if not file_list or next_last == -1 or (last_file_id is not None and next_last == last_file_id):
+                break
+            if page_idx >= max_pages:
+                return {
+                    "code": 500,
+                    "message": f"123 OpenAPI V2 目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                    "data": {"list": []},
+                }
+            last_file_id = next_last
+
+        return {
+            "code": 0,
+            "message": "ok",
+            "data": {"list": converted},
+            "metadata": {"_total": len(converted), "_api": "openapi_v2"},
+        }
+
+    def _get_downurl_openapi_v2(self, fid_int: int) -> str:
+        """通过 123 官方 OpenAPI `/api/v1/file/download_info` 获取直链。"""
+        res = self._openapi_request("GET", "/api/v1/file/download_info", params={"fileId": int(fid_int)}, timeout=25)
+        if res.get("code") not in (0, 200):
+            raise RuntimeError(str(res.get("message") or f"123 OpenAPI download_info 失败(code={res.get('code')})"))
+        data_obj = res.get("data") if isinstance(res.get("data"), dict) else {}
+        dl_url = str(data_obj.get("downloadUrl") or data_obj.get("DownloadUrl") or "").strip()
+        if not dl_url:
+            raise RuntimeError("123 OpenAPI 未返回 downloadUrl")
+        return dl_url
+
     def init(self) -> Any:
         info = None
         if self._authorization:
             if self._debug:
                 logger.debug(f"[123pan] init: try existing authorization account={self._account_name}")
             info = self.get_account_info()
-        if not info:
+        if not info and self._user_name and self._password:
             logger.info(f"[123pan] init: relogin account={self._account_name}")
             login_res = self._login()
-            if login_res.get("code") not in (0, 200):
-                return False
-            info = self.get_account_info()
+            if login_res.get("code") in (0, 200):
+                info = self.get_account_info()
         if info:
             self.is_active = True
             self.nickname = info.get("Nickname") or info.get("NickName") or self._account_name
             logger.info(f"[123pan] init ok: account={self._account_name} nickname={self.nickname}")
             return info
+        if self._has_openapi_credentials():
+            tok = self._ensure_open_api_token(force_refresh=False)
+            if tok:
+                self.is_active = True
+                self.nickname = self.nickname or self._account_name
+                logger.info(f"[123pan] init ok via OpenAPI V2: account={self._account_name}")
+                return {"Nickname": self.nickname, "openapi": True}
         logger.warning(f"[123pan] init failed: account={self._account_name}")
         return False
 
     def _ensure_login(self) -> bool:
-        if self.is_active and self._authorization:
+        if self.is_active and (self._authorization or self._has_openapi_credentials()):
             return True
         if not self._authorization and (self._user_name and self._password):
             logger.info(f"[123pan] ensure_login: no authorization, try init account={self._account_name}")
@@ -986,12 +1282,19 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         }
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        if not self._ensure_login():
-            return {"code": 401, "message": "未登录或登录失败", "data": {"list": []}}
         try:
             parent_id = int(pdir_fid or 0)
         except Exception:
             parent_id = 0
+
+        # v2.47.0: 若配置了 123 官方 OpenAPI 凭据，优先走 /api/v2/file/list（lastFileId 游标 + 过滤 trashed）
+        if self._has_openapi_credentials():
+            open_res = self._ls_dir_openapi_v2(parent_id, max_items=max_items)
+            if open_res is not None:
+                return open_res
+
+        if not self._ensure_login():
+            return {"code": 401, "message": "未登录或登录失败", "data": {"list": []}}
 
         # R2-146: 跟随响应 data.Next / next 游标翻页，带 200 页护栏与 max_items 截断
         converted: List[Dict[str, Any]] = []
@@ -1014,17 +1317,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 "OnlyLookAbnormalFile": "0",
             }
             if endpoint_path is None:
-                resp = self._request("GET", "/b/api/file/list/new", params=params, timeout=30)
+                resp = self._request("GET", "/b/api/file/list/new", params=params, timeout=(10, 25))
                 if resp.get("code") == 0:
                     endpoint_path = "/b/api/file/list/new"
                 else:
-                    if self._debug:
-                        logger.debug(f"[123pan] ls_dir fallback to /api/file/list/new, last={self._summarize_response(resp)}")
-                    resp = self._request("GET", "/api/file/list/new", params=params, timeout=30)
-                    if resp.get("code") == 0:
-                        endpoint_path = "/api/file/list/new"
+                    # v2.46.2: 遇到鉴权/限流/超时错误时绝不二次打备用路径放大限流风暴，仅在端点不可用时回退
+                    err_code = resp.get("code")
+                    err_msg = str(resp.get("message") or "").lower()
+                    non_fallback = err_code in (401, 403, 429) or any(
+                        tok in err_msg for tok in ("频繁", "限流", "rate", "too many", "timeout", "timed out", "未登录", "token")
+                    )
+                    if not non_fallback:
+                        if self._debug:
+                            logger.debug(f"[123pan] ls_dir fallback to /api/file/list/new, last={self._summarize_response(resp)}")
+                        resp = self._request("GET", "/api/file/list/new", params=params, timeout=(10, 25))
+                        if resp.get("code") == 0:
+                            endpoint_path = "/api/file/list/new"
             else:
-                resp = self._request("GET", endpoint_path, params=params, timeout=30)
+                resp = self._request("GET", endpoint_path, params=params, timeout=(10, 25))
 
             if resp.get("code") != 0:
                 # P1-4 (B-13): 任意页遇非 0 错码一律 Fail-Closed，严禁第 2+ 页 break 返 code=0 截断列表
@@ -1112,9 +1422,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         *,
         file_meta: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """v2.30.0: 获取 123 云盘直链（对齐 OpenList drivers/123 Link()：download_info -> params 解包 -> 最终 302 Location）。"""
-        if not self._ensure_login():
-            raise RuntimeError("123 云盘未登录或 Authorization 已失效")
+        """v2.30.0 / v2.47.0: 获取 123 云盘直链（优先 OpenAPI `/api/v1/file/download_info`，回退 Web `download_info` + params 解包）。"""
         fid_str = str(file_id or "").strip()
         if not fid_str:
             raise RuntimeError("file_id 不能为空")
@@ -1122,6 +1430,19 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             fid_int = int(fid_str)
         except ValueError as exc:
             raise RuntimeError(f"非法的 123 文件 ID：{fid_str}") from exc
+
+        if self._has_openapi_credentials():
+            try:
+                open_url = self._get_downurl_openapi_v2(fid_int)
+                if open_url:
+                    return open_url
+            except Exception as exc:
+                if not self._has_web_credentials():
+                    raise RuntimeError(f"123 OpenAPI 获取直链失败: {exc}") from exc
+                logger.warning("[123pan] OpenAPI download_info failed fid=%s, falling back to Web API: %s", fid_int, exc)
+
+        if not self._ensure_login():
+            raise RuntimeError("123 云盘未登录或 Authorization 已失效")
 
         meta = dict(file_meta or {})
         body = {

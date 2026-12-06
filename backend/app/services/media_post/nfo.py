@@ -877,39 +877,78 @@ def backfill_strm_nfo_and_artwork(
     }
 
 
-def trigger_async_strm_nfo_backfill(*, trigger: str = "strm_rebuild") -> bool:
-    """R2-90: STRM 重建后异步补齐缺失的 NFO 与海报封面（防重入、零阻塞写锁、测试环境跳过）。"""
+def run_strm_nfo_backfill_sync(
+    *,
+    trigger: str = "strm_rebuild",
+    dir_prefix: str | None = None,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """R2-90 / P0: 同步执行 STRM 缺失 NFO 与封面补齐（带并发互斥、短会话与无 key 跳过）。"""
     global _BACKFILL_RUNNING
-    import threading
+    from app.db.session import SessionLocal
+    from app.services import tmdb_settings as tmdb_settings_service
+
+    lock = _get_backfill_lock()
+    with lock:
+        if _BACKFILL_RUNNING:
+            return {"ok": True, "skipped": True, "reason": "already_running"}
+        _BACKFILL_RUNNING = True
+
+    try:
+        if db is not None:
+            tmdb_setting = tmdb_settings_service.get_or_create_tmdb_setting(db)
+            cfg = tmdb_settings_service.get_tmdb_runtime_config(tmdb_setting)
+            if not str(cfg.get("api_key") or "").strip():
+                return {"ok": True, "skipped": True, "reason": "no_tmdb_api_key"}
+            return backfill_strm_nfo_and_artwork(
+                db,
+                dir_prefix=dir_prefix,
+                mode="missing_only",
+                download_images=True,
+            )
+
+        with SessionLocal() as wdb:
+            tmdb_setting = tmdb_settings_service.get_or_create_tmdb_setting(wdb)
+            cfg = tmdb_settings_service.get_tmdb_runtime_config(tmdb_setting)
+            if not str(cfg.get("api_key") or "").strip():
+                return {"ok": True, "skipped": True, "reason": "no_tmdb_api_key"}
+            return backfill_strm_nfo_and_artwork(
+                wdb,
+                dir_prefix=dir_prefix,
+                mode="missing_only",
+                download_images=True,
+            )
+    except Exception as exc:
+        logger.warning("STRM 自动补齐 NFO/封面失败 trigger=%s: %s", trigger, exc)
+        return {"ok": False, "skipped": False, "message": str(exc)[:200]}
+    finally:
+        with lock:
+            _BACKFILL_RUNNING = False
+
+
+def trigger_async_strm_nfo_backfill(*, trigger: str = "strm_rebuild") -> bool:
+    """R2-90 / P0: STRM 重建后通过 PostIngestPipeline 异步补齐缺失的 NFO 与海报封面（测试环境跳过）。"""
     from app.core.settings import settings
 
     if settings.environment == "test" or os.environ.get("PYTEST_CURRENT_TEST"):
         return False
-    lock = _get_backfill_lock()
-    with lock:
-        if _BACKFILL_RUNNING:
-            return False
-        _BACKFILL_RUNNING = True
 
-    def _worker() -> None:
-        global _BACKFILL_RUNNING
-        from app.db.session import SessionLocal
-        from app.services import tmdb_settings as tmdb_settings_service
+    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
 
-        try:
-            with SessionLocal() as wdb:
-                cfg = tmdb_settings_service.get_tmdb_runtime_config(wdb)
-                if not str(cfg.get("api_key") or "").strip():
-                    return
-                backfill_strm_nfo_and_artwork(wdb, mode="missing_only", download_images=True)
-        except Exception as exc:
-            logger.warning("STRM 自动补齐 NFO/封面失败 trigger=%s: %s", trigger, exc)
-        finally:
-            with lock:
-                _BACKFILL_RUNNING = False
-
-    threading.Thread(target=_worker, daemon=True).start()
-    return True
+    res = post_ingest_pipeline.enqueue(
+        PostIngestRequest(
+            account_id=0,
+            storage_kind="cloud",
+            trigger=trigger,
+            want_strm=False,
+            want_sidecar=False,
+            want_nfo=True,
+            want_media_refresh=False,
+            want_cas=False,
+            want_prewarm=False,
+        )
+    )
+    return bool((res or {}).get("queued"))
 
 
 __all__ = [
@@ -920,6 +959,7 @@ __all__ = [
     "render_movie_nfo",
     "render_tvshow_nfo",
     "resolve_strm_rel_dir",
+    "run_strm_nfo_backfill_sync",
     "trigger_async_strm_nfo_backfill",
     "write_nfo_for_items",
 ]

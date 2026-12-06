@@ -1501,6 +1501,28 @@ class Dl302SyncExecutor:
                 "ls_dir 缓存刷新: 完成"
                 f" account_id={int(target.account_id)} target={base} copied_files={copied} touched_dirs={len(relative_dirs)}"
             )
+            # v2.50.0 (M-14): 跨盘同步落盘后经由统一变更协调中枢直推唤醒匹配监控整理源
+            try:
+                from app.services.cache_freshness_coordinator import notify_mutation
+
+                mutated = [base] + [
+                    (f"{base.rstrip('/')}/{rel}" if base != "/" else f"/{rel}")
+                    for rel in sorted(relative_dirs)
+                ]
+                notify_mutation(
+                    {
+                        "id": int(target.account_id),
+                        "name": str(target.account_name or ""),
+                        "drive_type": str(target.drive_type or ""),
+                    },
+                    mutated,
+                    write_through_done=True,
+                    invalidate_adapter_cache=False,
+                    source="sync_executor.post_sync_refresh",
+                    wake_monitor=True,
+                )
+            except Exception as hook_exc:
+                logger.debug("sync_executor unified monitor wakeup skipped err=%s", hook_exc)
         except Exception as exc:
             log.line(
                 f"ls_dir 缓存刷新: 失败（不影响同步结果） err={exc}"

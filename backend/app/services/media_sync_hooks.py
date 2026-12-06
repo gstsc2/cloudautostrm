@@ -16,11 +16,8 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.db.session import session_scope
 from app.models.strm_scrape import StrmScrapeItem
-from app.services.background_jobs import background_job_manager
-from app.services.dl302_strm import load_effective_strm_config, maybe_auto_generate_dl302_strm
-from app.services.media_post.refresh import refresh_all_enabled
+from app.services.dl302_strm import load_effective_strm_config
 
 logger = logging.getLogger(__name__)
 
@@ -89,68 +86,23 @@ def _run_sync_pipeline(
     rebuild_strm: bool,
     refresh_media: bool,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "ok": True,
-        "trigger": trigger,
-        "strm_rebuilt": False,
-        "scrape_pruned": 0,
-        "media_refreshed": False,
-    }
-    if rebuild_strm and storage_kind == "cloud":
-        try:
-            cfg = load_effective_strm_config(db)
-            if bool(cfg.get("strm_enabled")) and str(cfg.get("strm_prefix_url") or "").strip():
-                # v2.41.4 P0-4: 云端移动/回滚后 lsdir_cache 已被失效，必须先定向回刷变动目录再重建 STRM，
-                # 否则旧 .strm 被删、新目录不在缓存里也生成不出新 .strm
-                if account_id and touched_paths:
-                    refresh_dirs = _derive_refresh_dirs(touched_paths)
-                    if refresh_dirs:
-                        try:
-                            from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
 
-                            for rdir in refresh_dirs[:6]:
-                                refresh_drive_account_lsdir_paths(
-                                    int(account_id),
-                                    savepath=rdir,
-                                    source=f"{trigger}.pre_strm_refresh",
-                                    recursive_savepath=False,
-                                    allow_static_path_rescan=True,
-                                    wait_if_busy=True,
-                                    max_wait_seconds=30.0,
-                                    trigger_strm=False,
-                                )
-                        except Exception as ref_exc:
-                            logger.warning(
-                                "media_sync_hooks pre-strm lsdir refresh failed trigger=%s account_id=%s: %s",
-                                trigger,
-                                account_id,
-                                ref_exc,
-                            )
-                res = maybe_auto_generate_dl302_strm(db, source=trigger)
-                out["strm_rebuilt"] = bool((res or {}).get("ok", True))
-        except Exception as exc:
-            logger.warning("media_sync_hooks rebuild strm failed trigger=%s account_id=%s: %s", trigger, account_id, exc)
-            out["strm_error"] = str(exc)[:200]
-
-    try:
-        pruned = prune_dead_strm_scrape_items(db)
-        out["scrape_pruned"] = pruned
-        if pruned > 0:
-            db.commit()
-    except Exception as exc:
-        logger.debug("media_sync_hooks prune scrape index failed: %s", exc)
-
-    if refresh_media:
-        try:
-            dirs = _derive_refresh_dirs(touched_paths)
-            ref_res = refresh_all_enabled(db, paths=dirs or None, trigger=trigger)
-            out["media_refreshed"] = bool((ref_res or {}).get("ok"))
-            db.commit()
-        except Exception as exc:
-            logger.warning("media_sync_hooks refresh media failed trigger=%s: %s", trigger, exc)
-            out["media_error"] = str(exc)[:200]
-
-    return out
+    return post_ingest_pipeline.run_sync(
+        PostIngestRequest(
+            account_id=account_id,
+            storage_kind=storage_kind,
+            changed_paths=list(touched_paths or []),
+            trigger=trigger,
+            want_strm=bool(rebuild_strm),
+            want_sidecar=bool(rebuild_strm),
+            want_nfo=bool(rebuild_strm),
+            want_media_refresh=bool(refresh_media),
+            want_cas=False,
+            want_prewarm=bool(rebuild_strm),
+        ),
+        db=db,
+    )
 
 
 def sync_after_storage_mutation(
@@ -165,10 +117,12 @@ def sync_after_storage_mutation(
     run_sync: bool = False,
     allow_in_pytest: bool = False,
 ) -> dict[str, Any]:
-    """存储变更后（重命名/移动/删除/直入媒体库）统一联动 STRM、刮削索引与 Emby 刷库。
+    """存储变更后（重命名/移动/删除/直入媒体库）统一汇入 PostIngestPipeline 联动 STRM、伴随镜像、NFO 与 Emby 单次刷库。
 
     注意：调用方应在主事务 `db.commit()` 完成后再触发本函数，避免后台线程读到未提交快照或撞 SQLite 写锁。
     """
+    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
     clean_paths = [str(p or "").strip() for p in (touched_paths or []) if str(p or "").strip()]
 
     # 先在当前会话轻量清理失效刮削索引，确保立即刷新刮削页不残留死条
@@ -180,16 +134,21 @@ def sync_after_storage_mutation(
     except Exception as exc:
         logger.debug("sync_after_storage_mutation inline prune skipped: %s", exc)
 
+    req = PostIngestRequest(
+        account_id=account_id,
+        storage_kind=storage_kind,
+        changed_paths=clean_paths,
+        trigger=trigger,
+        want_strm=bool(rebuild_strm),
+        want_sidecar=bool(rebuild_strm),
+        want_nfo=bool(rebuild_strm),
+        want_media_refresh=bool(refresh_media),
+        want_cas=False,
+        want_prewarm=bool(rebuild_strm),
+    )
+
     if run_sync:
-        res = _run_sync_pipeline(
-            db,
-            storage_kind=storage_kind,
-            account_id=account_id,
-            touched_paths=clean_paths,
-            trigger=trigger,
-            rebuild_strm=rebuild_strm,
-            refresh_media=refresh_media,
-        )
+        res = post_ingest_pipeline.run_sync(req, db=db)
         res["scrape_pruned"] = int(res.get("scrape_pruned") or 0) + pruned_now
         return res
 
@@ -197,28 +156,17 @@ def sync_after_storage_mutation(
     if os.getenv("PYTEST_CURRENT_TEST") and not allow_in_pytest:
         return {"ok": True, "queued": False, "scrape_pruned": pruned_now, "trigger": trigger}
 
-    bind = db.get_bind()
-
-    def _job(_ctx: Any) -> dict[str, Any]:
-        with session_scope(bind=bind, auto_commit=False) as wdb:
-            return _run_sync_pipeline(
-                wdb,
-                storage_kind=storage_kind,
-                account_id=account_id,
-                touched_paths=clean_paths,
-                trigger=trigger,
-                rebuild_strm=rebuild_strm,
-                refresh_media=refresh_media,
-            )
-
     try:
-        snap = background_job_manager.submit(
-            "media_sync_hook",
-            _job,
-            name=f"媒体状态同步:{trigger}",
-            max_concurrency=1,
-        )
-        job_id = str((snap or {}).get("job_id") or "")
+        enq = post_ingest_pipeline.enqueue(req)
+        if not isinstance(enq, dict) or enq.get("ok") is False or not enq.get("queued"):
+            err_msg = str((enq or {}).get("error") or (enq or {}).get("reason") or "post_ingest enqueue rejected")
+            return {
+                "ok": False,
+                "queued": False,
+                "error": err_msg[:200],
+                "scrape_pruned": pruned_now,
+            }
+        job_id = str(enq.get("key") or "")
         return {"ok": True, "queued": True, "job_id": job_id, "scrape_pruned": pruned_now}
     except Exception as exc:
         logger.warning("sync_after_storage_mutation submit failed (%s): %s", trigger, exc)

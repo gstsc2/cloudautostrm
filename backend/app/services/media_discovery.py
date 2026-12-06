@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 import logging
-import threading
 from typing import Any, Literal
 
 from cachetools import TTLCache
 from sqlalchemy.orm import Session
 
+from app.services.background_jobs import BackgroundJobExecutorProxy
+from app.services.outbound_probe_coordinator import CircuitOpenError, outbound_probe_coordinator
 from app.services.tmdb_cache import get_tmdb_detail_cached
 from app.services.tmdb_search_cache import get_cached_search, put_cached_search
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.douban_client import DoubanClient
-from app.thirdparty.tmdb_client import TMDBClient
+from app.thirdparty.tmdb_client import TMDBClient, TmdbUpstreamError
 
 logger = logging.getLogger(__name__)
 
@@ -24,26 +24,25 @@ _match_cache: TTLCache[tuple[str, str, str], dict[str, Any] | None] = TTLCache(m
 _tmdb_discover_cache: TTLCache[tuple[Any, ...], tuple[list[dict[str, Any]], int, int, int, dict[str, Any]]] = TTLCache(
     maxsize=512, ttl=30 * 60
 )
-_executor_lock = threading.Lock()
-_executor = ThreadPoolExecutor(max_workers=6)
+_DISCOVERY_EXECUTOR_PROXY = BackgroundJobExecutorProxy("tmdb_discovery", 6)
 
 
-def _get_discovery_executor() -> ThreadPoolExecutor:
-    global _executor
-    with _executor_lock:
-        if _executor is None or getattr(_executor, "_shutdown", False):
-            _executor = ThreadPoolExecutor(max_workers=6)
-        return _executor
+def _get_discovery_executor() -> BackgroundJobExecutorProxy:
+    return _DISCOVERY_EXECUTOR_PROXY
 
 
 def shutdown_media_discovery_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭媒体发现匹配线程池（幂等，关后提交自动懒重建）。"""
-    global _executor
-    with _executor_lock:
-        pool = _executor
-        _executor = None  # type: ignore[assignment]
-    if pool is not None:
-        pool.shutdown(wait=wait, cancel_futures=True)
+    """兼容性停机垫片：线程池已统一收口至 OutboundProbeCoordinator 与 BackgroundJobManager。"""
+    _DISCOVERY_EXECUTOR_PROXY.shutdown(wait=wait, cancel_futures=True)
+
+
+def _new_tmdb_client(api_key: str, *, language: str) -> TMDBClient:
+    try:
+        client = TMDBClient(api_key, language=language, raise_on_error=True)
+    except TypeError:
+        client = TMDBClient(api_key, language=language)
+        client.raise_on_error = True
+    return client
 
 
 MediaType = Literal["movie", "tv"]
@@ -124,12 +123,25 @@ def _match_one(
     if cached is not None or key in _match_cache:
         return cached
 
-    if media_type == "movie":
-        results = client.search_movie_all(title, year=year)
-    else:
-        results = client.search_tv_all(title, year=year)
-    best = _pick_best_by_year(results, media_type=media_type, year=year)
-    brief = _to_tmdb_brief(best, media_type=media_type) if best else None
+    def _query() -> dict[str, Any] | None:
+        if media_type == "movie":
+            results = client.search_movie_all(title, year=year)
+        else:
+            results = client.search_tv_all(title, year=year)
+        best = _pick_best_by_year(results, media_type=media_type, year=year)
+        return _to_tmdb_brief(best, media_type=media_type) if best else None
+
+    try:
+        brief = outbound_probe_coordinator.execute(
+            domain="tmdb",
+            source_key="tmdb",
+            request_key=f"search:{media_type}:{title}:{year or ''}",
+            single_flight=True,
+            fn=_query,
+        )
+    except (CircuitOpenError, TmdbUpstreamError) as exc:
+        logger.debug("media_discovery match_one skipped title=%r err=%s", title, exc)
+        return None
     _match_cache[key] = brief
     return brief
 
@@ -142,25 +154,35 @@ def enrich_douban_items(db: Session, *, main_category: str, items: list[dict[str
         return False, [{**x, "tmdb": None} for x in items]
 
     language = str(cfg.get("language") or "zh-CN")
-    client = TMDBClient(api_key, language=language)
+    client = _new_tmdb_client(api_key, language=language)
     media_type = _get_media_type(main_category)
 
-    futures = {}
+    indexed_tasks: list[tuple[int, tuple[str, Any]]] = []
     for i, item in enumerate(items):
         title = str(item.get("title") or "").strip()
         if not title:
             continue
         year = str(item.get("year") or "").strip() or None
-        futures[_get_discovery_executor().submit(_match_one, client, media_type=media_type, title=title, year=year)] = i
+        indexed_tasks.append(
+            (
+                i,
+                (
+                    "tmdb",
+                    lambda t=title, y=year: _match_one(client, media_type=media_type, title=t, year=y),
+                ),
+            )
+        )
 
     enriched = list(items)
-    for f in as_completed(futures):
-        idx = futures[f]
-        try:
-            tmdb = f.result()
-        except Exception:
-            tmdb = None
-        enriched[idx] = {**enriched[idx], "tmdb": tmdb}
+    if indexed_tasks:
+        outcomes = outbound_probe_coordinator.map_bounded(
+            domain="tmdb",
+            tasks=[task for _idx, task in indexed_tasks],
+            wrap_execute=False,
+        )
+        for (_pos, val, exc), (item_idx, _task) in zip(outcomes, indexed_tasks):
+            tmdb = None if exc is not None else val
+            enriched[item_idx] = {**enriched[item_idx], "tmdb": tmdb}
     for i, item in enumerate(enriched):
         if "tmdb" not in item:
             enriched[i] = {**item, "tmdb": None}
@@ -187,10 +209,21 @@ def tmdb_search(
         except Exception as exc:
             logger.debug("tmdb_search_cache read skipped query=%s: %s", q, exc)
 
-    client = TMDBClient(api_key, language=language)
+    client = _new_tmdb_client(api_key, language=language)
+    req_key = f"page_search:{st}:{language}:{q}:{year or ''}:{int(page)}"
 
     if st == "movie":
-        raw = client.search_movie_page(q, year=year, page=page)
+        try:
+            raw = outbound_probe_coordinator.execute(
+                domain="tmdb",
+                source_key="tmdb",
+                request_key=req_key,
+                single_flight=True,
+                fn=lambda: client.search_movie_page(q, year=year, page=page),
+            )
+        except (CircuitOpenError, TmdbUpstreamError) as exc:
+            logger.warning("tmdb_search(movie) upstream skipped query=%r err=%s", q, exc)
+            return True, [], int(page), 0, 0
         results = list(raw.get("results") or [])
         out = [_to_tmdb_brief(x, media_type="movie") for x in results]
         if int(page) == 1:
@@ -200,7 +233,17 @@ def tmdb_search(
                 logger.debug("tmdb_search_cache write(movie) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
     if st == "tv":
-        raw = client.search_tv_page(q, year=year, page=page)
+        try:
+            raw = outbound_probe_coordinator.execute(
+                domain="tmdb",
+                source_key="tmdb",
+                request_key=req_key,
+                single_flight=True,
+                fn=lambda: client.search_tv_page(q, year=year, page=page),
+            )
+        except (CircuitOpenError, TmdbUpstreamError) as exc:
+            logger.warning("tmdb_search(tv) upstream skipped query=%r err=%s", q, exc)
+            return True, [], int(page), 0, 0
         results = list(raw.get("results") or [])
         out = [_to_tmdb_brief(x, media_type="tv") for x in results]
         if int(page) == 1:
@@ -210,7 +253,17 @@ def tmdb_search(
                 logger.debug("tmdb_search_cache write(tv) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
 
-    raw = client.search_multi_page(q, page=page)
+    try:
+        raw = outbound_probe_coordinator.execute(
+            domain="tmdb",
+            source_key="tmdb",
+            request_key=req_key,
+            single_flight=True,
+            fn=lambda: client.search_multi_page(q, page=page),
+        )
+    except (CircuitOpenError, TmdbUpstreamError) as exc:
+        logger.warning("tmdb_search(multi) upstream skipped query=%r err=%s", q, exc)
+        return True, [], int(page), 0, 0
     results = list(raw.get("results") or [])
     out: list[dict[str, Any]] = []
     for item in results:
@@ -287,18 +340,29 @@ def tmdb_discover(
         items, page_no, total_pages, total_results, cached_filters = cached
         return True, items, page_no, total_pages, total_results, cached_filters
 
-    client = TMDBClient(api_key, language=language)
-    raw = client.discover_page(
-        mt,
-        kind=k,
-        page=p,
-        year_from=yf,
-        year_to=yt,
-        original_language=orig_lang,
-        genres=clean_genres or None,
-        genre_mode=gm,
-        min_vote=mv,
-    )
+    client = _new_tmdb_client(api_key, language=language)
+    req_key = f"discover:{language}:{mt}:{k}:{p}:{yf}:{yt}:{orig_lang}:{','.join(map(str, clean_genres))}:{gm}:{mv}"
+    try:
+        raw = outbound_probe_coordinator.execute(
+            domain="tmdb",
+            source_key="tmdb",
+            request_key=req_key,
+            single_flight=True,
+            fn=lambda: client.discover_page(
+                mt,
+                kind=k,
+                page=p,
+                year_from=yf,
+                year_to=yt,
+                original_language=orig_lang,
+                genres=clean_genres or None,
+                genre_mode=gm,
+                min_vote=mv,
+            ),
+        )
+    except (CircuitOpenError, TmdbUpstreamError) as exc:
+        logger.warning("tmdb_discover upstream skipped media_type=%s err=%s", mt, exc)
+        return True, [], p, 0, 0, applied_filters
     results = list(raw.get("results") or [])
     out = [_to_tmdb_brief(x, media_type=mt) for x in results if isinstance(x, dict)]
     page_no = int(raw.get("page") or p)

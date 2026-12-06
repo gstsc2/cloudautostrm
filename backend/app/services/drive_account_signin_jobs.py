@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import threading
 import uuid
@@ -8,14 +7,14 @@ from typing import Any
 
 from app.core.errors import ApiError, not_found
 from app.db.session import SessionLocal
+from app.services.background_jobs import background_job_manager
 from app.services.drive_accounts import sign_in_drive_account
-
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="drive-signin")
 
 
 def shutdown_drive_signin_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅关闭网盘签到后台线程池。"""
-    _executor.shutdown(wait=wait, cancel_futures=True)
+    """兼容停机垫片（已归口 BackgroundJobManager）。"""
+    _ = wait
+    return None
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _JOB_RETENTION = timedelta(hours=6)
@@ -73,7 +72,14 @@ def submit_drive_account_signin_job(account_id: int) -> dict[str, Any]:
     with _jobs_lock:
         _cleanup_expired_jobs(now)
         _jobs[job_id] = job
-    _executor.submit(_run_drive_account_signin_job, job_id, int(account_id))
+    background_job_manager.submit(
+        "drive_signin",
+        lambda _ctx: _run_drive_account_signin_job(job_id, int(account_id)),
+        name=f"网盘签到 #{int(account_id)}",
+        max_concurrency=2,
+        stoppable=False,
+        job_id=job_id,
+    )
     return _serialize_job(job)
 
 

@@ -42,7 +42,7 @@ onBeforeUnmount(() => {
       >
         <!-- Overlay -->
         <div
-          class="absolute inset-0 bg-black/55 backdrop-blur-sm transition-opacity"
+          class="absolute inset-0 modal-backdrop transition-opacity"
           @click="onClose"
         />
         <!-- Panel -->

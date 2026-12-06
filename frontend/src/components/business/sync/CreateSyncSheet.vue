@@ -374,21 +374,21 @@ function closePicker() {
 <template>
   <!-- ===== Path Browser Modal ===== -->
   <Teleport to="body">
-    <div v-if="pathPicker.visible" class="fixed inset-0 z-[100] flex items-center justify-center">
-      <div class="absolute inset-0 bg-black/50" @click="closePicker" />
-      <div class="relative z-10 w-[640px] max-w-[90vw] max-h-[80vh] rounded-lg bg-[hsl(var(--background))] shadow-xl flex flex-col">
-        <!-- Header -->
-        <div class="flex items-center justify-between px-5 py-3 border-b border-[hsl(var(--border))]">
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
-            浏览{{ pathPicker.endpoint === 'source' ? '源' : '目标' }}路径
-            <span class="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">
-              ({{ pathPicker.endpointType === 'local' ? '本地' : pathPicker.endpointType === 'netdisk' ? '网盘' : 'OpenList' }})
-            </span>
-          </h3>
-          <button class="rounded p-1 hover:bg-[hsl(var(--accent))]" @click="closePicker">
-            <X class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-          </button>
-        </div>
+    <Transition name="fade">
+      <div v-if="pathPicker.visible" class="modal-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3" @click.self="closePicker">
+        <div class="modal-surface relative z-10 w-[640px] max-w-[92vw] max-h-[82vh] rounded-[24px] sm:rounded-[28px] overflow-hidden flex flex-col">
+          <!-- Header -->
+          <div class="modal-header flex items-center justify-between px-5 py-3.5">
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
+              浏览{{ pathPicker.endpoint === 'source' ? '源' : '目标' }}路径
+              <span class="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">
+                ({{ pathPicker.endpointType === 'local' ? '本地' : pathPicker.endpointType === 'netdisk' ? '网盘' : 'OpenList' }})
+              </span>
+            </h3>
+            <button class="rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer" @click="closePicker">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
 
         <!-- Breadcrumb & toolbar -->
         <div class="px-5 py-2 border-b border-[hsl(var(--border))] flex items-center gap-2">
@@ -467,25 +467,26 @@ function closePicker() {
           </span>
         </div>
       </div>
-    </div>
+      </div>
+    </Transition>
   </Teleport>
 
-  <!-- ===== Main Dialog (unified with ManualOrganize glass modal) ===== -->
+  <!-- ===== Main Dialog (unified 1:1 with ManualOrganize glass modal) ===== -->
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <!-- Overlay -->
-        <div
-          class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity"
-          @click="handleOverlayClick"
-        />
+      <div v-if="open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @click.self="handleOverlayClick">
         <!-- Panel -->
         <div
-          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[680px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
+          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[700px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
         >
           <!-- Header -->
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
-            <h2 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+          <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                <RefreshCw class="h-3.5 w-3.5" />
+              </span>
+              <h2 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+            </div>
             <button
               type="button"
               class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
@@ -497,7 +498,7 @@ function closePicker() {
           </div>
 
           <!-- Form -->
-          <div class="flex-1 overflow-y-auto overscroll-contain px-5 py-4 space-y-6">
+          <div class="relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-4 sm:px-5 sm:py-4">
             <!-- 基础信息 -->
             <div class="space-y-4">
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))] border-b border-[hsl(var(--border))] pb-2">基础信息</h3>
@@ -720,11 +721,12 @@ function closePicker() {
           </div>
 
           <!-- Footer -->
-          <div class="border-t border-[hsl(var(--border))] px-6 py-4 flex gap-3">
-            <Button variant="outline" class="flex-1" @click="emit('close')">取消</Button>
+          <div class="modal-footer relative z-10 flex items-center justify-end gap-2 px-4 py-3 sm:px-5">
+            <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="emit('close')">取消</Button>
             <Button
               variant="default"
-              class="flex-1"
+              size="sm"
+              class="rounded-xl"
               :disabled="!name.trim() || isPending"
               @click="handleSubmit"
             >

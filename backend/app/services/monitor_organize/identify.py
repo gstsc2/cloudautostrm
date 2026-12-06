@@ -15,6 +15,7 @@ TMDB 阶做「精确 → original_title → 中/英片段」的降级搜索；AI
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date as _date
 from difflib import SequenceMatcher
 import logging
 import os
@@ -26,10 +27,12 @@ from sqlalchemy.orm import Session
 from app.services.media_discovery import tmdb_search
 from app.services.monitor_organize import ai_provider, episode_seq, identify_cache, naming
 from app.services.monitor_organize.identify_normalizers import (
+    clean_anti_censorship_text,
     convert_absolute_episode_via_seasons,
     extract_homophone_dir_hint,
     extract_roman_or_english_season,
     read_tmdbid_from_local_nfo,
+    rescue_obfuscated_bracket_title,
     strip_collection_dir_suffix,
     strip_leading_platform_prefix,
     trad_to_simp,
@@ -66,8 +69,9 @@ _RE_EPISODE_ONLY = re.compile(r"(?<![A-Za-z0-9])(?:[Ee][Pp]?|EP)(\d{1,4})(?![\d]
 # 中文季集
 _RE_SEASON_CN = re.compile(r"第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*季")
 _RE_EPISODE_CN = re.compile(r"第\s*([0-9]{1,4}|[一二三四五六七八九十]{1,4})\s*[集话話]")
-# 综艺期数：第20240815期 / 第12期 / 20240815期
+# 综艺期数：第20240815期 / 20240815期 / 1204期 / 第0315期 / 第12期
 _RE_VARIETY_PERIOD_DATE = re.compile(r"第?\s*(\d{8})\s*期")
+_RE_VARIETY_PERIOD_MMDD = re.compile(r"(?<!\d)(?:第\s*)?(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\s*期(?!\d)")
 _RE_VARIETY_PERIOD = re.compile(r"第\s*(\d{1,4})\s*期")
 # 完整日期（用于日期命名综艺：披荆斩棘 2024-08-15 1080p.mp4）
 _RE_FULL_DATE = re.compile(r"(?<!\d)(20\d{2})[-._年](\d{1,2})[-._月](\d{1,2})日?(?!\d)")
@@ -434,6 +438,20 @@ def _split_languages(tokens: list[str]) -> tuple[str, str]:
     return primary.strip(), alt.strip()
 
 
+def _is_valid_mmdd(month: int, day: int) -> bool:
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return False
+    try:
+        _date(2024, month, day)
+        return True
+    except ValueError as exc:
+        logger.debug("忽略非法 MMDD (%s-%s): %s", month, day, exc)
+        return False
+
+
+_rescue_obfuscated_bracket_title = rescue_obfuscated_bracket_title
+
+
 def _find_mmdd(text: str) -> int | None:
     """在文件名里找出「月.日」形式的期数，返回 MMDD（11.26 → 1126）；不合法的跳过。"""
     for match in _RE_MMDD.finditer(text):
@@ -469,6 +487,8 @@ def parse_media_name(
     result = ParseResult(cleaned_name=base)
 
     work = strip_leading_platform_prefix(base)
+    work = _rescue_obfuscated_bracket_title(work)
+    work, _obf_cleaned = clean_anti_censorship_text(work)
     # R2-100: 优先检测预告/花絮/制作特辑等非正片内容（但 OVA/OAD/SP/番外/前传/总集篇 归属剧集特别篇而非杂项）
     # 对于「先导片」：若为 `先导片-作品名.4K.mp4` 形式且无显式 SxxE00，按非正片花絮处理；
     # 若为纯 `先导片.mp4` 或 `先导片 4K.mp4`（无附带片名），归入综艺第 0 期槽位；若含 SxxE00 则归剧集特别篇。
@@ -596,7 +616,7 @@ def parse_media_name(
         month_day = _find_mmdd(work)
         if month_day is not None:
             date_period = month_day
-    if date_period is None and (result.part or result.version_tag):
+    if date_period is None and (result.part or result.version_tag) and not _RE_VARIETY_PERIOD_MMDD.search(work):
         cm4 = _RE_COMPACT_MMDD4.search(work)
         if cm4:
             mm, dd = int(cm4.group(1)), int(cm4.group(2))
@@ -658,8 +678,13 @@ def parse_media_name(
         episode_value = _cn_to_int(match.group(1))
         if episode_value is not None:
             markers.append((match.start(), match.end(), "episode", (episode_value,)))
-    # 综艺期数优先于普通集数（第20240815期 这类不可能是电影）
-    variety_match = _RE_VARIETY_PERIOD_DATE.search(work) or _RE_VARIETY_PERIOD.search(work)
+    # 综艺期数优先于普通集数（第20240815期 / 1204期 / 第12期 这类不可能是电影）
+    variety_match = _RE_VARIETY_PERIOD_DATE.search(work)
+    variety_mmdd_match = None if variety_match else _RE_VARIETY_PERIOD_MMDD.search(work)
+    if variety_mmdd_match:
+        mm_val, dd_val = int(variety_mmdd_match.group(1)), int(variety_mmdd_match.group(2))
+        if not _is_valid_mmdd(mm_val, dd_val):
+            variety_mmdd_match = None
     if variety_match:
         result.is_variety = True
         variety_value = int(variety_match.group(1))
@@ -670,6 +695,21 @@ def parse_media_name(
         if len(str(variety_value)) == 8:
             result.date_period = variety_value
         markers.append((variety_match.start(), variety_match.end(), "variety", ()))
+    elif variety_mmdd_match:
+        mm_val, dd_val = int(variety_mmdd_match.group(1)), int(variety_mmdd_match.group(2))
+        mmdd_val = mm_val * 100 + dd_val
+        result.is_variety = True
+        result.media_type = "tv"
+        result.date_period = mmdd_val
+        result.has_explicit_episode = True
+        markers.append((variety_mmdd_match.start(), variety_mmdd_match.end(), "variety", ()))
+    elif (variety_period_match := _RE_VARIETY_PERIOD.search(work)) is not None:
+        result.is_variety = True
+        variety_value = int(variety_period_match.group(1))
+        result.episode = variety_value
+        result.has_explicit_episode = True
+        result.period_no = variety_value
+        markers.append((variety_period_match.start(), variety_period_match.end(), "variety", ()))
     elif result.version_tag == "先导片":
         # 若文件名带显式 SxxE00（如 `庆余年.S01E00.先导片.mkv`），属剧集特别篇而非综艺
         has_se00 = any(m[2] == "se" and m[3][1] == 0 for m in markers)
@@ -962,7 +1002,9 @@ def media_type_from_path(*paths: str) -> str | None:
 
 def parse_dir_title(dir_name: str) -> str:
     """把目录名洗成标题（用于「无标题时继承目录名/任务名」）。"""
-    text = _strip_brackets(str(dir_name or ""))
+    raw_dir = _rescue_obfuscated_bracket_title(str(dir_name or ""))
+    raw_dir, _ = clean_anti_censorship_text(raw_dir)
+    text = _strip_brackets(raw_dir)
     text = _RE_UPDATE_DATE_CN.sub(" ", text)
     text = _RE_UPDATE_DATE_ISO.sub(" ", text)
     text = _RE_YEAR.sub(" ", text)
@@ -1010,7 +1052,9 @@ def work_title_from_parent(parent_rel: str, *, extra_skip: tuple[str, ...] = ())
         return homophone_combined
     while parts:
         raw = parts.pop().strip()
-        decorated = _RE_DIR_DECORATION.sub(" ", raw)
+        rescued_raw = _rescue_obfuscated_bracket_title(raw)
+        cleaned_raw, _ = clean_anti_censorship_text(rescued_raw)
+        decorated = _RE_DIR_DECORATION.sub(" ", cleaned_raw)
         decorated_clean = re.sub(r"\s+", " ", decorated).strip(" ._-")
         # R2-28: 判定结构目录前先去装饰/画质/音轨标签（覆盖 `[4K] 第 1 季 - 2160p WEB-DL HDR DV H265 DDP 5.1`）
         if (
@@ -1941,7 +1985,6 @@ def identify_file(
         and (parse.date_period is not None or (parse.period_no is not None and parse.period_no > 0))
     ):
         try:
-            from datetime import date as _date
             from app.extensions.runtime.guessit_fallback import match_tmdb_episode_from_seasons_full
 
             configured, detail, _uw, _ew, _row = get_tmdb_detail_cached(
@@ -2001,8 +2044,6 @@ def identify_file(
         and not _RE_SEASON_EPISODE.search(str(file_name or ""))
     ):
         try:
-            from datetime import date as _date
-
             configured, detail, _uw, _ew, _row = get_tmdb_detail_cached(
                 db,
                 media_type="tv",
@@ -2152,11 +2193,17 @@ def parse_variety_tags(file_name: str) -> dict[str, Any]:
         period_no = val
         date_period = val
     else:
-        m_p = _RE_VARIETY_PERIOD.search(work)
-        if m_p:
-            period_no = int(m_p.group(1))
-        elif version_tag == "先导片":
-            period_no = 0
+        m_mmdd = _RE_VARIETY_PERIOD_MMDD.search(work)
+        if m_mmdd:
+            mm_v, dd_v = int(m_mmdd.group(1)), int(m_mmdd.group(2))
+            if _is_valid_mmdd(mm_v, dd_v):
+                date_period = mm_v * 100 + dd_v
+        if date_period is None:
+            m_p = _RE_VARIETY_PERIOD.search(work)
+            if m_p:
+                period_no = int(m_p.group(1))
+            elif version_tag == "先导片":
+                period_no = 0
 
     if date_period is None:
         m_full = _RE_FULL_DATE.search(work)

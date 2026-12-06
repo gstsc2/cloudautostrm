@@ -19,6 +19,7 @@ from app.extensions.runtime.guessit_fallback import guessit_media_target
 from app.extensions.runtime.magic_rename import MagicRename
 from app.schemas.task_browse import SharePreviewIn, SharePreviewItemOut, SharePreviewOut
 from app.services.magic_regex import get_enabled_magic_regex_map
+from app.services.monitor_organize.identify_normalizers import should_unwrap_single_wrapper_dir
 from app.services.task_drama_ops import get_active_account, pick_default_account_name
 from app.services.tmdb_cache import get_tmdb_detail_cached
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
@@ -323,6 +324,7 @@ def _evaluate_preview_item(
     fid_keep: set[str] | None,
     tmdb_meta: _TmdbPreviewMeta,
     allow_archives: bool = False,
+    dir_auto_mode: str = "none",
 ) -> dict | None:
     fid = pick_fid(raw)
     file_name = pick_name(raw)
@@ -347,6 +349,12 @@ def _evaluate_preview_item(
                 item["file_name_re"] = file_name
             else:
                 item["file_name_saved"] = "目录未命中 update_subdir"
+        elif dir_auto_mode == "unwrap":
+            item["file_name_re"] = file_name
+            item["file_name_saved"] = "将自动递归转存（脱壳）"
+        elif dir_auto_mode == "recurse":
+            item["file_name_re"] = file_name
+            item["file_name_saved"] = "将自动递归转存"
         else:
             item["file_name_saved"] = "未启用目录转存"
         return item
@@ -519,6 +527,28 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
     except (re.error, ValueError) as exc:
         raise bad_request("TASK_REGEX_INVALID", f"update_subdir 正则不合法: {exc}") from exc
 
+    allow_archives = bool(payload.allow_archives)
+    root_dirs_raw = [r for r in raw_items if bool_is_dir(r)]
+    root_files_raw = [r for r in raw_items if not bool_is_dir(r)]
+    has_root_media = any(
+        _is_video_name(pick_name(r)) or (allow_archives and _is_archive_name(pick_name(r)))
+        for r in root_files_raw
+    )
+    selected_fids = getattr(payload, "selected_fids", None)
+    auto_recurse_dirs = (
+        (not update_subdir)
+        and (not compiled_subdir)
+        and (not selected_fids)
+        and bool(root_dirs_raw)
+        and (not has_root_media)
+    )
+    auto_unwrap_single = (
+        auto_recurse_dirs
+        and len(root_dirs_raw) == 1
+        and should_unwrap_single_wrapper_dir(pick_name(root_dirs_raw[0]), savepath=savepath)
+    )
+    dir_auto_mode = "unwrap" if auto_unwrap_single else ("recurse" if auto_recurse_dirs else "none")
+
     start_ts, fid_keep = _compute_startfid_bounds(raw_items, startfid)
     preview_list: list[dict] = []
     for raw in raw_items[: payload.max_items]:
@@ -537,7 +567,8 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
             start_ts=start_ts,
             fid_keep=fid_keep,
             tmdb_meta=tmdb_meta,
-            allow_archives=bool(payload.allow_archives),
+            allow_archives=allow_archives,
+            dir_auto_mode=dir_auto_mode,
         )
         if evaluated is not None:
             preview_list.append(evaluated)

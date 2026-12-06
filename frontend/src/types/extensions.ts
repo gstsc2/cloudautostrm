@@ -18,6 +18,23 @@ export type DriveTypeItem = {
   config_fields: ConfigFieldItem[]
 }
 
+export type DriveScanProfileItem = {
+  drive_type: string
+  display_name: string
+  default_rps: number
+  min_rps: number
+  max_rps: number
+  default_concurrency: number
+  max_concurrency: number
+  batch_commit_dirs: number
+  batch_commit_items: number
+  page_size_hint: number
+  rate_limit_cooldown_sec: number
+  risk_cooldown_sec: number
+  supports_mtime_prune: boolean
+  strategy_note: string
+}
+
 export type Cloud189FamilyItem = {
   family_id: string
   remark_name: string
@@ -92,6 +109,9 @@ export type DriveAccountItem = {
   lsdir_cache_file_total?: number
   lsdir_cache_updated_at?: string | null
   lsdir_cache_refresh?: DriveAccountLsdirCacheStatus | null
+  life_cursor_ts?: number | null
+  life_active_channel?: string | null
+  life_in_web_fallback?: boolean
   created_at: string
   updated_at: string
 }
@@ -132,6 +152,17 @@ export type DriveAccountSignInJob = {
   error?: { message?: string } | null
 }
 
+export type PluginTriggerType = 'cas' | 'sync' | 'organize' | 'schedule'
+
+export const PLUGIN_CATEGORIES = [
+  '整理与清洗',
+  '通知与播报',
+  '媒体库与挂载',
+  '账本与记录',
+  '定时与签到',
+  '联动与工具',
+] as const
+
 export type PluginItem = {
   id: number
   plugin_key: string
@@ -149,4 +180,7 @@ export type PluginItem = {
   config_fields: ConfigFieldItem[]
   default_task_config: Record<string, any>
   task_config_fields: ConfigFieldItem[]
+  category?: string
+  trigger_type?: PluginTriggerType
+  cron?: string | null
 }

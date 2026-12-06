@@ -179,6 +179,10 @@ def test_blocker2_market_preview_route_requires_superadmin():
 # =====================================================================
 
 def test_blocker3_media_sync_hooks_real_submit_and_no_fake_green(db_session):
+    from app.services.background_jobs import background_job_manager
+    from app.services.post_ingest_pipeline import post_ingest_pipeline
+
+    post_ingest_pipeline.reset_state()
     called_kwargs: dict = {}
 
     def _fake_submit(namespace, fn, **kwargs):
@@ -188,32 +192,37 @@ def test_blocker3_media_sync_hooks_real_submit_and_no_fake_green(db_session):
         assert kwargs.get("max_concurrency") == 1
         return {"job_id": "job-sync-123", "status": "queued"}
 
-    with patch.object(media_sync_hooks.background_job_manager, "submit", side_effect=_fake_submit):
-        res = media_sync_hooks.sync_after_storage_mutation(
-            db_session,
-            storage_kind="cloud",
-            account_id=1,
-            touched_paths=["/影视/庆余年/S01E01.mkv"],
-            trigger="test_real_submit",
-            allow_in_pytest=True,
-        )
-    assert res["ok"] is True
-    assert res["queued"] is True
-    assert res["job_id"] == "job-sync-123"
-    assert called_kwargs["namespace"] == "media_sync_hook"
+    try:
+        with patch.object(background_job_manager, "submit", side_effect=_fake_submit):
+            res = media_sync_hooks.sync_after_storage_mutation(
+                db_session,
+                storage_kind="cloud",
+                account_id=1,
+                touched_paths=["/影视/庆余年/S01E01.mkv"],
+                trigger="test_real_submit",
+                allow_in_pytest=True,
+            )
+            assert res["ok"] is True
+            assert res["queued"] is True
+            assert res["job_id"] == "cloud:1"
+            flushed = post_ingest_pipeline.flush_now(sync=False)
+        assert flushed and flushed[0]["job_id"] == "job-sync-123"
+        assert called_kwargs["namespace"] == "post_ingest"
 
-    # 提交异常时必须返回 ok=False，严禁静默伪绿
-    with patch.object(media_sync_hooks.background_job_manager, "submit", side_effect=RuntimeError("pool shutdown")):
-        res_err = media_sync_hooks.sync_after_storage_mutation(
-            db_session,
-            storage_kind="cloud",
-            touched_paths=["/影视/a.mkv"],
-            trigger="test_err",
-            allow_in_pytest=True,
-        )
-    assert res_err["ok"] is False
-    assert res_err["queued"] is False
-    assert "pool shutdown" in str(res_err.get("error") or "")
+        # 入队异常或被拒绝时必须返回 ok=False，严禁静默伪绿
+        with patch.object(post_ingest_pipeline, "enqueue", side_effect=RuntimeError("pool shutdown")):
+            res_err = media_sync_hooks.sync_after_storage_mutation(
+                db_session,
+                storage_kind="cloud",
+                touched_paths=["/影视/a.mkv"],
+                trigger="test_err",
+                allow_in_pytest=True,
+            )
+        assert res_err["ok"] is False
+        assert res_err["queued"] is False
+        assert "pool shutdown" in str(res_err.get("error") or "")
+    finally:
+        post_ingest_pipeline.reset_state()
 
 
 # =====================================================================

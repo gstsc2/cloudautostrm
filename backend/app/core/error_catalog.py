@@ -1004,6 +1004,16 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
         "请检查网络连接，或为 GitHub 插件源配置国内加速代理前缀后重试。",
         retryable=True,
     ),
+    "PLUGIN_CRON_INVALID": _entry(
+        "定时插件 Cron 表达式不合法",
+        "请填写标准 5 段 crontab（分 时 日 月 周），例如 30 8 * * *（每天 08:30）。",
+        retryable=False,
+    ),
+    "PLUGIN_NOT_SCHEDULED": _entry(
+        "该插件不是独立定时插件",
+        "仅声明为 schedule（独立定时）的自定义插件支持按计划或手动立即运行。",
+        retryable=False,
+    ),
     "AI_PLUGIN_PROMPT_TOO_SHORT": _entry(
         "插件需求描述过短",
         "请至少用一句话清楚说明插件触发时机和要完成的动作。",

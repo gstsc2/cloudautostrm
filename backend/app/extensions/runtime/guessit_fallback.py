@@ -21,6 +21,7 @@ _RE_EPISODE_VERSION_MARKER = r"(?:\(\s*v\d+\s*\)|v\d+)"
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _RE_CN_SEASON = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,4})\s*季")
 _RE_CN_EPISODE = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,4})\s*[集话話]")
+_RE_VARIETY_PERIOD_MMDD = re.compile(r"(?<!\d)(?:第\s*)?(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\s*期(?!\d)")
 _RE_CN_PERIOD = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,8})\s*期")
 _RE_FULL_DATE_SEP = re.compile(r"(?<!\d)((?:19|20)\d{2})[-._/年](\d{1,2})[-._/月](\d{1,2})日?(?!\d)")
 _RE_FULL_DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
@@ -99,17 +100,26 @@ def parse_variety_signals(base: str) -> dict[str, Any]:
         if ep_v and ep_v <= _MAX_EPISODE_NUMBER:
             out["cn_episode"] = ep_v
 
-    m_p = _RE_CN_PERIOD.search(text)
-    if m_p:
-        raw_p = m_p.group(1)
-        if raw_p.isdigit() and len(raw_p) == 8:
-            dt = _safe_make_date(int(raw_p[:4]), int(raw_p[4:6]), int(raw_p[6:8]))
-            if dt is not None:
-                out["air_date"] = dt
-        else:
-            p_v = _cn_num_to_int(raw_p)
-            if p_v and p_v <= _MAX_EPISODE_NUMBER:
-                out["period_no"] = p_v
+    m_mmdd_p = _RE_VARIETY_PERIOD_MMDD.search(text)
+    mmdd_period_matched = False
+    if m_mmdd_p:
+        mm_v, dd_v = int(m_mmdd_p.group(1)), int(m_mmdd_p.group(2))
+        if _safe_make_date(2024, mm_v, dd_v) is not None:
+            out["short_mmdd"] = (mm_v, dd_v)
+            mmdd_period_matched = True
+
+    if not mmdd_period_matched:
+        m_p = _RE_CN_PERIOD.search(text)
+        if m_p:
+            raw_p = m_p.group(1)
+            if raw_p.isdigit() and len(raw_p) == 8:
+                dt = _safe_make_date(int(raw_p[:4]), int(raw_p[4:6]), int(raw_p[6:8]))
+                if dt is not None:
+                    out["air_date"] = dt
+            else:
+                p_v = _cn_num_to_int(raw_p)
+                if p_v and p_v <= _MAX_EPISODE_NUMBER:
+                    out["period_no"] = p_v
 
     if out["air_date"] is None:
         m_d = _RE_FULL_DATE_SEP.search(text)
@@ -120,11 +130,11 @@ def parse_variety_signals(base: str) -> dict[str, Any]:
         if m_c:
             out["air_date"] = _safe_make_date(int(m_c.group(1)), int(m_c.group(2)), int(m_c.group(3)))
 
-    if out["air_date"] is None:
+    if out["air_date"] is None and out["short_mmdd"] is None:
         m_sd = _RE_SHORT_DATE_CN.search(text) or _RE_SHORT_DATE_PREFIX.search(text)
         if m_sd:
             mm, dd = int(m_sd.group(1)), int(m_sd.group(2))
-            if 1 <= mm <= 12 and 1 <= dd <= 31:
+            if _safe_make_date(2024, mm, dd) is not None:
                 out["short_mmdd"] = (mm, dd)
 
     m_part = _RE_VARIETY_PART.search(text)
@@ -818,6 +828,23 @@ def guessit_episode_target(
             matched_air_date = str(variety_match["air_date"])
         if variety_match.get("ep_title"):
             matched_ep_title = str(variety_match["ep_title"])
+    elif signals.get("short_mmdd") is not None and signals.get("cn_episode") is None:
+        if str(variety_episode_mode or "").strip().lower() == "slot":
+            from app.services.monitor_organize import episode_seq
+
+            mm, dd = signals["short_mmdd"]
+            slot_ep = episode_seq.compute_variety_slot_episode(
+                None,
+                mm * 100 + dd,
+                str(signals.get("part") or ""),
+                str(signals.get("version_tag") or ""),
+            )
+            if slot_ep and slot_ep > 0:
+                season = signals["cn_season"] or 1
+                episode = int(slot_ep)
+        if season is None or episode is None:
+            _trace(trace_tag, "skip: short_mmdd variety without TMDB seasons_full match")
+            return None
     else:
         if not sanitized:
             _trace(trace_tag, "skip: sanitized empty")
@@ -841,8 +868,8 @@ def guessit_episode_target(
                 inferred_abs = True
                 _trace(trace_tag, f"episode strict-known -> episode={episode!r}")
             else:
-                # 若文件名含完整播出日期（如 20250412）但 TMDB 未命中，禁止把日期前导数字误当集号
-                if signals["air_date"] is None:
+                # 若文件名含完整播出日期（如 20250412）或 MMDD 短日期但 TMDB 未命中，禁止把日期前导数字误当集号
+                if signals["air_date"] is None and signals["short_mmdd"] is None:
                     episode = _pick_leading_episode(base)
                     inferred_abs = True
                     _trace(trace_tag, f"episode fallback leading-number -> episode={episode!r}")
@@ -891,10 +918,13 @@ def guessit_episode_target(
     eff_v_extra = str(variety_extra_policy or "").strip().lower()
     has_variety_hint = bool(
         signals.get("period_no")
+        or signals.get("short_mmdd") is not None
         or signals.get("part")
         or signals.get("version_tag")
         or (variety_match is not None)
     )
+    if eff_v_mode == "slot" and signals.get("short_mmdd") is not None and not signals.get("period_no") and variety_match is None:
+        use_slot_pad = True
     if has_variety_hint:
         from app.services.monitor_organize import episode_seq, identify
 
@@ -908,9 +938,14 @@ def guessit_episode_target(
                 season = 0
         if eff_v_mode == "slot":
             parsed_var = identify.parse_media_name(origin)
+            short_dp = (
+                signals["short_mmdd"][0] * 100 + signals["short_mmdd"][1]
+                if signals.get("short_mmdd") is not None
+                else None
+            )
             slot_ep = episode_seq.compute_variety_slot_episode(
-                signals.get("period_no") or parsed_var.period_no or (episode if episode and episode < 100 else None),
-                parsed_var.date_period,
+                signals.get("period_no") or parsed_var.period_no or (episode if episode and episode < 100 and signals.get("short_mmdd") is None else None),
+                parsed_var.date_period or short_dp,
                 str(signals.get("part") or parsed_var.part or ""),
                 str(signals.get("version_tag") or parsed_var.version_tag or ""),
             )
@@ -1114,7 +1149,7 @@ def guessit_episode_numbers(
             return sn, ep
 
     # v2.39.10: 行首短集号（如 `26—老猫.iso` / `02-老猫.mkv` / `08_无水印.mp4`）
-    if not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
+    if signals["air_date"] is None and signals["short_mmdd"] is None and not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
         m_lead = re.match(r"^\s*0*(\d{1,3})\s*(?:—+|–+|-+|_+|\s+|\.)\s*(.+)$", base)
         if m_lead:
             ep_val = int(m_lead.group(1))

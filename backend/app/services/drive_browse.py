@@ -198,37 +198,57 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
         normalized_path = "/" + normalized_path
     normalized_path = normalized_path.rstrip("/")
 
+    from app.extensions.runtime.drive_op import PRIORITY_INTERACTIVE, drive_op_priority
+    from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile
+
+    prof = get_drive_scan_profile(drive_type)
     paths: list[DriveBrowsePathOut] = []
     if dir_path in ("/", "0"):
         pdir_fid = "0"
     elif is_fid_mode:
         pdir_fid = dir_path
     else:
-        fid_list = adapter.get_fids([normalized_path]) or []
-        match = None
-        for item in fid_list:
-            item_path = item.get("file_path") or item.get("path") or item.get("filePath")
-            if item_path == normalized_path:
-                match = item
-                break
-        if match is None and fid_list:
-            match = fid_list[0]
-        pdir_fid = str(match.get("fid")) if match and match.get("fid") else None
-
         segments = [s for s in normalized_path.split("/") if s]
-        if segments:
-            accum_paths = ["/" + "/".join(segments[: i + 1]) for i in range(len(segments))]
-            fid_arr = adapter.get_fids(accum_paths) or []
-            fid_map: dict[str, str] = {}
+        accum_paths = ["/" + "/".join(segments[: i + 1]) for i in range(len(segments))] if segments else []
+        fid_map: dict[str, str] = {}
+        # v2.49.0: 先用本地缓存批量命中路径与祖先 fid（O(depth) 索引查询，避免每次选目录触发两次 get_fids 网络往返）
+        if resolved_account is not None and accum_paths:
+            if prof.dir_id_mode == "path":
+                for ap in accum_paths:
+                    fid_map[ap] = ap
+            else:
+                cached_rows = db.execute(
+                    select(DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.fid).where(
+                        DriveAccountLsdirCache.account_id == int(resolved_account.id),
+                        DriveAccountLsdirCache.full_path.in_(accum_paths),
+                        DriveAccountLsdirCache.is_dir.is_(True),
+                    )
+                ).all()
+                for fp, cfid in cached_rows:
+                    if fp and cfid:
+                        fid_map[str(fp)] = str(cfid)
+
+        pdir_fid = fid_map.get(normalized_path)
+        missing_paths = [ap for ap in accum_paths if ap not in fid_map]
+        if missing_paths:
+            with drive_op_priority(PRIORITY_INTERACTIVE):
+                fid_arr = adapter.get_fids(missing_paths) or []
             for item in fid_arr:
+                if not isinstance(item, dict):
+                    continue
                 item_path = item.get("file_path") or item.get("path") or item.get("filePath")
                 fid = item.get("fid")
                 if item_path and fid:
                     fid_map[str(item_path)] = str(fid)
-            for i, name in enumerate(segments):
-                fid = fid_map.get(accum_paths[i])
-                if fid:
-                    paths.append(DriveBrowsePathOut(fid=fid, name=name))
+            pdir_fid = fid_map.get(normalized_path)
+            if not pdir_fid and fid_arr and isinstance(fid_arr[-1], dict) and fid_arr[-1].get("fid"):
+                pdir_fid = str(fid_arr[-1].get("fid"))
+
+        for i, name in enumerate(segments):
+            fid = fid_map.get(accum_paths[i])
+            if fid:
+                paths.append(DriveBrowsePathOut(fid=fid, name=name))
 
     if not pdir_fid:
         return DriveBrowseOut(
@@ -241,7 +261,9 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
             paths=paths,
         )
 
-    listing = adapter.ls_dir(str(pdir_fid), max_items=payload.max_items)
+    eff_max_items = min(int(payload.max_items or prof.browse_max_items), max(100, int(prof.browse_max_items)))
+    with drive_op_priority(PRIORITY_INTERACTIVE):
+        listing = adapter.ls_dir(str(pdir_fid), max_items=eff_max_items)
     if isinstance(listing, dict) and listing.get("code") in {31001, 401}:
         raise bad_request(
             "DRIVE_ACCOUNT_COOKIE_MISSING",

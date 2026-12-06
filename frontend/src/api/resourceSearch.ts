@@ -41,6 +41,32 @@ export async function checkinRe0Source(isGambler?: boolean) {
   return data
 }
 
+export type TgUserSearchTestResult = {
+  ok: boolean
+  error?: string | null
+  keyword: string
+  scope: string
+  searched_chats: number
+  truncated_chats: number
+  reused_session: boolean
+  count: number
+  items: Array<{
+    taskname?: string
+    shareurl?: string
+    channel?: string
+    datetime?: string
+    content?: string
+  }>
+  latency_ms: number
+}
+
+export async function testTgUserSearch(payload: { keyword: string; limit?: number; scope?: string }) {
+  const { data } = await http.post<TgUserSearchTestResult>('/resource-search/sources/tg_user/test', payload, {
+    timeout: 30000,
+  })
+  return data
+}
+
 export async function fetchTaskSuggestions(
   q: string,
   d: number,

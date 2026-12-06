@@ -6,6 +6,32 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.50.0',
+    tag: '14 项安全/正确性 Blocker 清零 · 统一云盘变更与入库编排中枢 · 防和谐脱壳重命名',
+    title: '全局深度审计 14 Blocker + 22 Major 清零 + 统一云盘变更/入库编排/探测熔断三大中枢 + 12 项人性化体验升级 + 防和谐混淆命名与追剧脱壳重命名（OpenAPI 463 路由 · 吞错 0/0）',
+    highlights: [
+      '14 项安全与正确性 Blocker 全清零：/dl2/ 锚点强制 HMAC-SHA256 防 IDOR 与缓存隔离；115/123/阿里 OpenAPI 彻底隔离 Cookie 与跨进程令牌锁；Emby strm_path_map 精确防双前缀与禁删根；伴随镜像 5 跳 SSRF 校验；mtime_prune 收紧为仅叶子剪枝；TG 个人号单连锁与隐私护栏；SQL LIKE 转义与 115 生活事件 180s 延迟窗口/Fail-Closed',
+      '后端三大统一调度与防和谐追剧升级：cache_freshness_coordinator 统一 6 大变更源、PostIngestPipeline 6 阶段确定性 DAG（STRM→Sidecar→NFO→Emby→CAS→Prewarm）、BackgroundJobManager 压缩模块级线程池至 5 个、OutboundProbeCoordinator 统一熔断冷却；新增防和谐插符/拆字还原、MMDD期综艺期号与追剧单壳自动脱壳重命名',
+    ],
+  },
+  {
+    version: 'v2.49.1',
+    tag: 'STRM 方案 A 单页工作台 · 2 Blocker + 5 Major 清零 · 7 项交互升级',
+    title: 'STRM「同步与巡检」方案 A 单页三层工作台 + 115 扁平二次扫祖先回填与 flat 跨盘防误删 + 7 项人性化交互升级（OpenAPI 461 路由 · 吞错 0/0）',
+    highlights: [
+      'STRM 同步页取消二级胶囊分栏改为同页三层平铺（顶部主操作、中间双列巡检/回收、底部折叠懒加载），并修复 flat 跨盘删盘、115 扁平祖先回填、空目录秒返缓存及浏览短会话释放 DB 锁',
+      'Cloud115DirPickerDialog 升级缓存秒开 + 搜索过滤 + 原地新建子文件夹；DriveAccountSheet 独立拆出「115 生活事件与极速建库（无需开放平台，Cookie 即可用）」',
+    ],
+  },
+  {
+    version: 'v2.49.0',
+    tag: '115 扁平极速建库 + O(1) 增量直写 STRM + 实时守护 · 10 盘浏览重构',
+    title: '115 扁平全量极速建库 + 生活事件增量 O(1) 直写 .strm + 可选实时守护器 + 10 大网盘分盘目录浏览架构与风控阈值全面重构（OpenAPI 461 路由 · 吞错 0/0）',
+    highlights: [
+      '新增 115 show_dir=0&cur=0 扁平极速建库、生活事件 O(Δ) 原地写删 .strm 与 15–120s 轻量实时守护器；重构 10 大网盘分盘浏览架构消除全表慢查询，十万级媒体库翻目录从秒级降至毫秒级',
+    ],
+  },
+  {
     version: 'v2.45.8',
     tag: '全局安全稳定性深度审计闭环 · STRM 输出子目录 · 核心引擎拆薄 · 新手 6 项打磨',
     title: '全局深度审计 Batch P0/P1/P2 全闭环 + 三大核心引擎模块化拆薄 + 账号级 STRM 输出子目录 + 新手开播与 UX 6 项打磨（OpenAPI 454 路由 · 吞错 0/0）',
@@ -709,7 +735,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.45.8）
+                更新记录（最新 v2.50.0）
               </h2>
             </div>
             <button

@@ -85,7 +85,7 @@ const {
         @click="openResourceSearch"
       >
         <div class="text-xs font-semibold text-[hsl(var(--primary))]">从资源源搜索</div>
-        <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">CloudSaver / PanSou</div>
+        <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">CloudSaver / PanSou / TG 频道</div>
       </button>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-2.5 py-2">
         <div class="text-xs font-semibold text-[hsl(var(--foreground))]">粘贴分享链接</div>
@@ -126,7 +126,7 @@ const {
     </div>
 
     <!-- 备用分享链接：主链接失效时自动切换 -->
-    <div class="rounded-md border border-[hsl(var(--border))] px-3 py-2">
+    <div class="modal-inset rounded-2xl px-3.5 py-2.5">
       <div class="flex items-center justify-between gap-2">
         <button class="flex items-center gap-1 text-sm font-medium text-[hsl(var(--foreground))]" @click="backupOpen = !backupOpen">
           <component :is="backupOpen ? ChevronUp : ChevronDown" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
@@ -149,7 +149,7 @@ const {
         <div
           v-for="(row, idx) in backupLinks"
           :key="idx"
-          class="flex items-center gap-1.5 rounded border border-[hsl(var(--border))] px-2 py-1.5"
+          class="flex items-center gap-1.5 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--card))] px-2 py-1.5"
         >
           <span class="w-4 shrink-0 text-center text-[10px] text-[hsl(var(--muted-foreground))]" :title="`转存优先级 ${idx + 2}（主链接为 1）`">{{ idx + 2 }}</span>
           <Input

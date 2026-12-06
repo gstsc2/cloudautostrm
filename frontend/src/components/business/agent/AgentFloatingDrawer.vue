@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { Columns2, Minimize2, Move, RotateCcw, Sparkles } from 'lucide-vue-next'
+import { Columns2, Minimize2, Move, Palette, RotateCcw, Sparkles } from 'lucide-vue-next'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import AgentWorkspace from './AgentWorkspace.vue'
 
@@ -9,7 +9,13 @@ const POS_STORAGE_KEY = 'cloudautostrm_agent_bubble_pos_v1'
 const SIZE_STORAGE_KEY = 'cloudautostrm_agent_bubble_wide_v1'
 
 const route = useRoute()
-const { drawerOpen, closeDrawer, retainOverlayObserver, releaseOverlayObserver } = useAgentDrawer()
+const {
+  drawerOpen,
+  closeDrawer,
+  openMascotCustomizer,
+  retainOverlayObserver,
+  releaseOverlayObserver,
+} = useAgentDrawer()
 
 // 懒挂载 + v-show：打开后跨页切换、临时收起均保留当前对话与输入草稿
 const hasEverOpened = ref(false)
@@ -210,6 +216,15 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="agent-bar-btn inline-flex h-6 items-center gap-1 rounded-lg px-1.5 text-[11px] transition"
+                  title="切换桌面看板娘皮肤与大小"
+                  @click.stop="openMascotCustomizer"
+                >
+                  <Palette :size="11" />
+                  <span class="hidden sm:inline">形象</span>
+                </button>
                 <button
                   v-if="hasCustomOffset"
                   type="button"

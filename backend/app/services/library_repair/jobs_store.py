@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import logging
@@ -16,13 +15,14 @@ from sqlalchemy.orm import Session
 
 from app.models.operation_log import OperationLog
 from app.services import operation_logs
+from app.services.background_jobs import BackgroundJobExecutorProxy, JobContext, background_job_manager
 
 logger = logging.getLogger(__name__)
 
 _REPAIR_LOCK = threading.Lock()
 _ACTIVE_ROOTS: dict[str, dict[str, Any]] = {}
-# 有界后台线程池：避免大批量库内重整长期阻塞 FastAPI 请求线程或无限并发打爆网盘
-_REPAIR_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="library-repair")
+# 兼容代理：底层已统一归口 BackgroundJobManager("library_repair", max_concurrency=2)
+_REPAIR_EXECUTOR = BackgroundJobExecutorProxy("library_repair", max_workers=2)
 _REPAIR_JOBS: dict[str, dict[str, Any]] = {}
 _REPAIR_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _MAX_RETAINED_JOBS = 40
@@ -112,12 +112,12 @@ def recover_library_repair_jobs_on_startup(*, mark_running_interrupted: bool = T
 
 
 def shutdown_library_repair_executor(*, wait: bool = False) -> None:
-    """服务退出时优雅停止库内重整后台线程池并通知运行中任务取消。"""
+    """服务退出时优雅通知运行中库内重整任务取消并持久化作业快照（执行池已归口 BackgroundJobManager）。"""
+    _ = wait
     with _REPAIR_LOCK:
         for ev in _REPAIR_CANCEL_EVENTS.values():
             ev.set()
     _persist_repair_jobs_snapshot(force=True)
-    _REPAIR_EXECUTOR.shutdown(wait=wait, cancel_futures=True)
 
 # 按网盘驱动配置逐文件写操作节流抖动（秒），防大批量重整触发上游 429/风控
 _DRIVE_WRITE_PACING: dict[str, tuple[float, float]] = {
@@ -276,7 +276,12 @@ def cancel_library_repair_job(job_id: str) -> dict[str, Any]:
             job["message"] = "正在安全停止（当前文件处理完毕后中止并保留台账）..."
             job["updated_at"] = datetime.now(timezone.utc).isoformat()
             job["updated_mono"] = time.monotonic()
-        return _serialize_repair_job(job, include_result=False)
+        snap = _serialize_repair_job(job, include_result=False)
+    try:
+        background_job_manager.cancel("library_repair", clean_id)
+    except Exception as exc:
+        logger.debug("cancel library_repair job in background_job_manager ignored job=%s err=%s", clean_id, exc)
+    return snap
 
 
 
@@ -365,7 +370,8 @@ def submit_library_repair_preview_job(
         }
         _prune_old_jobs_locked()
 
-    def _worker() -> None:
+    def _worker(ctx: JobContext) -> None:
+        ctx.heartbeat.beat("scan", progress="正在扫描库内目录...", done=0, total=0)
         with SessionLocal() as bg_db:
             try:
                 from app.services.library_repair import service as _lr_svc
@@ -431,7 +437,33 @@ def submit_library_repair_preview_job(
                     finished_at=datetime.now(timezone.utc).isoformat(),
                 )
 
-    _REPAIR_EXECUTOR.submit(_worker)
+    def _on_queued_cancel() -> None:
+        _update_repair_job(
+            job_id,
+            status="cancelled",
+            finished=True,
+            stage="cancelled",
+            cancelled=True,
+            message="预览任务在排队阶段已取消",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    try:
+        background_job_manager.submit(
+            "library_repair",
+            _worker,
+            name=f"库内重整预览:{root_norm}",
+            max_concurrency=2,
+            job_id=job_id,
+            cancel_event=cancel_ev,
+            on_cancel=_on_queued_cancel,
+            stoppable=True,
+        )
+    except Exception:
+        with _REPAIR_LOCK:
+            _REPAIR_JOBS.pop(job_id, None)
+            _REPAIR_CANCEL_EVENTS.pop(job_id, None)
+        raise
     return {
         "ok": True,
         "accepted": True,
@@ -538,7 +570,8 @@ def submit_library_repair_apply_job(
 
     items_copy = list(plan_items)
 
-    def _worker() -> None:
+    def _worker(ctx: JobContext) -> None:
+        ctx.heartbeat.beat("apply", progress=f"正在执行库内重整（{len(actionable)} 个文件）...", done=0, total=len(actionable))
         with SessionLocal() as bg_db:
             try:
                 from app.services.library_repair import service as _lr_svc
@@ -611,7 +644,33 @@ def submit_library_repair_apply_job(
                     finished_at=datetime.now(timezone.utc).isoformat(),
                 )
 
-    _REPAIR_EXECUTOR.submit(_worker)
+    def _on_queued_cancel() -> None:
+        _update_repair_job(
+            job_id,
+            status="cancelled",
+            finished=True,
+            stage="cancelled",
+            cancelled=True,
+            message="重整任务在排队阶段已取消",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    try:
+        background_job_manager.submit(
+            "library_repair",
+            _worker,
+            name=f"库内重整执行:{root_norm}",
+            max_concurrency=2,
+            job_id=job_id,
+            cancel_event=cancel_ev,
+            on_cancel=_on_queued_cancel,
+            stoppable=True,
+        )
+    except Exception:
+        with _REPAIR_LOCK:
+            _REPAIR_JOBS.pop(job_id, None)
+            _REPAIR_CANCEL_EVENTS.pop(job_id, None)
+        raise
     return {
         "ok": True,
         "accepted": True,

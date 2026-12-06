@@ -1540,7 +1540,7 @@ export interface paths {
         };
         /**
          * Get Dl302 Strm File Preview
-         * @description 只读查看单个 .strm / .nfo / -mediainfo.json 文件内容、解码播放地址及伴随侧车。
+         * @description P2-2 (M-21): 只读查看单个 .strm / .nfo / -mediainfo.json 文件内容，按需短会话 + 单文件反推，不持长连接池。
          */
         get: operations["get_dl302_strm_file_preview_api_dl302_strm_file_preview_get"];
         put?: never;
@@ -1582,6 +1582,46 @@ export interface paths {
          * @description F-039: STRM 死链巡检与一键自愈重建。
          */
         post: operations["post_dl302_strm_health_check_api_dl302_strm_health_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/mirror-sidecars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Mirror Sidecars
+         * @description v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。
+         */
+        post: operations["post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/mirror-sidecars/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Mirror Sidecars Status
+         * @description v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。
+         */
+        get: operations["get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1748,6 +1788,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/strm/sync/accounts/{account_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Sync Account Pause
+         * @description v2.46.2: 安全暂停指定账号正在后台运行的目录缓存扫盘并保留断点。
+         */
+        post: operations["post_dl302_strm_sync_account_pause_api_dl302_strm_sync_accounts__account_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/sync/jobs": {
         parameters: {
             query?: never;
@@ -1884,6 +1944,66 @@ export interface paths {
         patch: operations["patch_account_api_drive_accounts__account_id__patch"];
         trace?: never;
     };
+    "/api/drive-accounts/{account_id}/115-life-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Drive Account 115 Life Check
+         * @description v2.48.1: 115 生活事件一键体检诊断（校验登录态、自动开启最近操作开关并预览近期事件，无 Depends(get_db) 跨网盘 I/O）。
+         */
+        post: operations["post_drive_account_115_life_check_api_drive_accounts__account_id__115_life_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/{account_id}/115-life-delta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Drive Account 115 Life Delta
+         * @description v2.48.0: 触发 115 生活事件（life_behavior）秒级增量同步（独立短会话，绝不持 Depends(get_db) 跨网盘 I/O）。
+         */
+        post: operations["post_drive_account_115_life_delta_api_drive_accounts__account_id__115_life_delta_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/{account_id}/115-life-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Drive Account 115 Life Status
+         * @description v2.48.1: 查询 115 账号生活事件配置、双游标、405 通道状态与最近 50 条事件流水。
+         */
+        get: operations["get_drive_account_115_life_status_api_drive_accounts__account_id__115_life_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/drive-accounts/{account_id}/auth/open-token/start": {
         parameters: {
             query?: never;
@@ -2004,7 +2124,7 @@ export interface paths {
         };
         /**
          * Get Drive Account Files
-         * @description F-078: 浏览指定网盘账号目录内容。
+         * @description F-078 / M-5: 浏览指定网盘账号目录内容（短会话不持 DB 跨网盘 I/O）。
          */
         get: operations["get_drive_account_files_api_drive_accounts__account_id__files_get"];
         put?: never;
@@ -2424,6 +2544,26 @@ export interface paths {
         put?: never;
         /** Post Refresh Profiles */
         post: operations["post_refresh_profiles_api_drive_accounts_refresh_profiles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/scan-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Drive Scan Profiles
+         * @description v2.46.1: 返回各网盘专属默认扫盘策略 Profile（QPS / 并发度 / 分页与防风控说明）。
+         */
+        get: operations["get_drive_scan_profiles_api_drive_accounts_scan_profiles_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5413,6 +5553,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/plugins/{plugin_key}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Run Scheduled Plugin
+         * @description v2.46.0: 手动立即执行一次独立定时（schedule）自定义插件（受 AST 复检、超时与熔断护栏保护）。
+         */
+        post: operations["post_run_scheduled_plugin_api_plugins__plugin_key__run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/plugins/{plugin_key}/test": {
         parameters: {
             query?: never;
@@ -5462,7 +5622,7 @@ export interface paths {
         };
         /**
          * Get Plugin Market Catalog
-         * @description v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。
+         * @description v2.40.0 / v2.46.0: 获取扩展中心插件市场清单（支持 all/cas/sync/organize/schedule + 6 大业务分类）。
          */
         get: operations["get_plugin_market_catalog_api_plugins_market_catalog_get"];
         put?: never;
@@ -5563,7 +5723,7 @@ export interface paths {
         };
         /**
          * Get Plugin Template
-         * @description 下载标准自定义转存插件 Python 模板（带钩子与动态配置表单注释）。
+         * @description 下载标准自定义插件 Python 模板（支持 cas / sync / organize / schedule）。
          */
         get: operations["get_plugin_template_api_plugins_template_get"];
         put?: never;
@@ -5723,7 +5883,7 @@ export interface paths {
         };
         /**
          * Get Resource Search Health
-         * @description R2-37: 逐源探活资源搜索渠道并返回连通状态与延迟。
+         * @description R2-37 / P2: 逐源探活资源搜索渠道并返回连通状态、延迟与熔断冷却状态。
          */
         get: operations["get_resource_search_health_api_resource_search_health_get"];
         put?: never;
@@ -5822,6 +5982,26 @@ export interface paths {
          * @description 触发 RE0 / 影巢（re0.me）每日签到或赌狗签到。
          */
         post: operations["post_re0_checkin_api_resource_search_sources_re0_checkin_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/resource-search/sources/tg_user/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Tg User Search Test
+         * @description v2.50.0 (UX-08): 在设置页即时测试 Telegram 个人号频道关键词检索（短会话隔离，不持 Depends(get_db) 跨 MTProto I/O）。
+         */
+        post: operations["post_tg_user_search_test_api_resource_search_sources_tg_user_test_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9842,6 +10022,16 @@ export interface components {
              */
             quark_wan_streaming_enabled: boolean;
             /**
+             * Strm Auto Refresh Media
+             * @default false
+             */
+            strm_auto_refresh_media: boolean;
+            /**
+             * Strm Embed Fid Anchor
+             * @default false
+             */
+            strm_embed_fid_anchor: boolean;
+            /**
              * Strm Enabled
              * @default false
              */
@@ -9857,6 +10047,11 @@ export interface components {
              * @enum {string}
              */
             strm_layout: "account" | "flat";
+            /**
+             * Strm Mirror Sidecars
+             * @default false
+             */
+            strm_mirror_sidecars: boolean;
             /**
              * Strm Mode
              * @default auto
@@ -9918,12 +10113,18 @@ export interface components {
             quark_wan_default_quality?: ("4k" | "super" | "high" | "low") | null;
             /** Quark Wan Streaming Enabled */
             quark_wan_streaming_enabled?: boolean | null;
+            /** Strm Auto Refresh Media */
+            strm_auto_refresh_media?: boolean | null;
+            /** Strm Embed Fid Anchor */
+            strm_embed_fid_anchor?: boolean | null;
             /** Strm Enabled */
             strm_enabled?: boolean | null;
             /** Strm Include Cas Root Dir */
             strm_include_cas_root_dir?: boolean | null;
             /** Strm Layout */
             strm_layout?: ("account" | "flat") | null;
+            /** Strm Mirror Sidecars */
+            strm_mirror_sidecars?: boolean | null;
             /** Strm Mode */
             strm_mode?: ("auto" | "independent") | null;
             /** Strm Prefix Url */
@@ -10007,6 +10208,26 @@ export interface components {
              * @default 0
              */
             scanned_dirs: number;
+        };
+        /** DL302SidecarMirrorRunIn */
+        DL302SidecarMirrorRunIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /**
+             * Max Files
+             * @default 200
+             */
+            max_files: number;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
         };
         /** DL302SkippedAccountOut */
         DL302SkippedAccountOut: {
@@ -10611,6 +10832,36 @@ export interface components {
             /** Tmdb Season */
             tmdb_season?: number | null;
         };
+        /** Drive115LifeCheckIn */
+        Drive115LifeCheckIn: {
+            /**
+             * Ensure Enable
+             * @default true
+             */
+            ensure_enable: boolean;
+            /**
+             * Lookback Hours
+             * @default 24
+             */
+            lookback_hours: number;
+        };
+        /** Drive115LifeDeltaIn */
+        Drive115LifeDeltaIn: {
+            /** Lookback Hours */
+            lookback_hours?: number | null;
+            /**
+             * Reset Cursor
+             * @default false
+             */
+            reset_cursor: boolean;
+            /** Since Ts */
+            since_ts?: number | null;
+            /**
+             * Trigger Strm
+             * @default true
+             */
+            trigger_strm: boolean;
+        };
         /** DriveAccountCaptchaSubmitIn */
         DriveAccountCaptchaSubmitIn: {
             /** Code */
@@ -10810,6 +11061,15 @@ export interface components {
             last_checked_at?: string | null;
             /** Last Error */
             last_error?: string | null;
+            /** Life Active Channel */
+            life_active_channel?: string | null;
+            /** Life Cursor Ts */
+            life_cursor_ts?: number | null;
+            /**
+             * Life In Web Fallback
+             * @default false
+             */
+            life_in_web_fallback: boolean;
             /** Lsdir Cache Base Path */
             lsdir_cache_base_path?: string | null;
             /**
@@ -12635,7 +12895,7 @@ export interface components {
              * @default cas
              * @enum {string}
              */
-            kind: "cas" | "sync";
+            kind: "cas" | "sync" | "organize" | "schedule";
             /**
              * Overwrite
              * @default true
@@ -12655,7 +12915,7 @@ export interface components {
              * @default cas
              * @enum {string}
              */
-            kind: "cas" | "sync";
+            kind: "cas" | "sync" | "organize" | "schedule";
             /** Recipe Id */
             recipe_id?: string | null;
             /** Source Url */
@@ -13065,6 +13325,12 @@ export interface components {
             enabled: boolean;
             /** Exclude Keywords */
             exclude_keywords?: string | null;
+            /**
+             * Monitor Mode
+             * @default auto
+             * @enum {string}
+             */
+            monitor_mode: "auto" | "life_event" | "local_watch" | "mtime_prune" | "fast_listall" | "recent_poll" | "full_poll";
             /** Name */
             name: string;
             /**
@@ -13099,6 +13365,23 @@ export interface components {
             created_at?: string | null;
             /** Dir Path */
             dir_path: string;
+            /** Drive Type */
+            drive_type?: string | null;
+            /**
+             * Effective Strategy
+             * @default full_poll
+             */
+            effective_strategy: string;
+            /**
+             * Effective Strategy Hint
+             * @default
+             */
+            effective_strategy_hint: string;
+            /**
+             * Effective Strategy Label
+             * @default 标准全树轮询
+             */
+            effective_strategy_label: string;
             /** Enabled */
             enabled: boolean;
             /** Exclude Keywords */
@@ -13107,12 +13390,40 @@ export interface components {
             id: number;
             /** Last Error */
             last_error?: string | null;
+            /**
+             * Last Fast Skipped
+             * @default false
+             */
+            last_fast_skipped: boolean;
+            /**
+             * Last Pruned Dirs
+             * @default 0
+             */
+            last_pruned_dirs: number;
             /** Last Scan At */
             last_scan_at?: string | null;
             /** Last Scan Summary */
             last_scan_summary?: string | null;
+            /** Last Strategy Detail */
+            last_strategy_detail?: string | null;
+            /** Last Strategy Used */
+            last_strategy_used?: string | null;
+            /** Life Active Channel */
+            life_active_channel?: string | null;
+            /**
+             * Local Watch Active
+             * @default false
+             */
+            local_watch_active: boolean;
+            /**
+             * Monitor Mode
+             * @default auto
+             */
+            monitor_mode: string;
             /** Name */
             name: string;
+            /** Next Full Reconcile At */
+            next_full_reconcile_at?: number | null;
             /** Poll Seconds */
             poll_seconds: number;
             /** Recursive */
@@ -13142,6 +13453,8 @@ export interface components {
             enabled?: boolean | null;
             /** Exclude Keywords */
             exclude_keywords?: string | null;
+            /** Monitor Mode */
+            monitor_mode?: ("auto" | "life_event" | "local_watch" | "mtime_prune" | "fast_listall" | "recent_poll" | "full_poll") | null;
             /** Name */
             name?: string | null;
             /** Poll Seconds */
@@ -14446,10 +14759,10 @@ export interface components {
         PluginAIGenerateIn: {
             /**
              * Kind
-             * @default cas
+             * @default auto
              * @enum {string}
              */
-            kind: "cas" | "sync";
+            kind: "auto" | "cas" | "sync" | "organize" | "schedule";
             /** Plugin Key */
             plugin_key?: string | null;
             /** Prompt */
@@ -14457,6 +14770,11 @@ export interface components {
         };
         /** PluginOut */
         PluginOut: {
+            /**
+             * Category
+             * @default 联动与工具
+             */
+            category: string;
             /**
              * Config
              * @default {}
@@ -14471,6 +14789,8 @@ export interface components {
             config_fields: {
                 [key: string]: unknown;
             }[];
+            /** Cron */
+            cron?: string | null;
             /**
              * Default Task Config
              * @default {}
@@ -14510,6 +14830,11 @@ export interface components {
             task_config_fields: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Trigger Type
+             * @default cas
+             */
+            trigger_type: string;
             /** Version */
             version?: string | null;
         };
@@ -14960,6 +15285,12 @@ export interface components {
             password_configured: boolean;
             /** Server */
             server?: string | null;
+            /** Tg Monitor Connected */
+            tg_monitor_connected?: boolean | null;
+            /** Tg Monitor Running */
+            tg_monitor_running?: boolean | null;
+            /** Tg Monitored Chats Count */
+            tg_monitored_chats_count?: number | null;
             /** Token */
             token?: string | null;
             /**
@@ -15220,6 +15551,11 @@ export interface components {
             /** Errors */
             errors?: string[];
             /**
+             * Fast Skipped
+             * @default false
+             */
+            fast_skipped: boolean;
+            /**
              * Max Walk Dirs
              * @default 2000
              */
@@ -15227,12 +15563,27 @@ export interface components {
             /** New Files */
             new_files?: components["schemas"]["ScanPreviewFile"][];
             /**
+             * Pruned Dirs
+             * @default 0
+             */
+            pruned_dirs: number;
+            /**
              * Scanned Files
              * @default 0
              */
             scanned_files: number;
             /** Source Id */
             source_id: number;
+            /**
+             * Strategy Detail
+             * @default
+             */
+            strategy_detail: string;
+            /**
+             * Strategy Used
+             * @default full_poll
+             */
+            strategy_used: string;
             /**
              * Truncated
              * @default false
@@ -16938,6 +17289,18 @@ export interface components {
              * @default 20
              */
             limit_per_chat: number;
+        };
+        /** TgUserSearchTestIn */
+        TgUserSearchTestIn: {
+            /** Keyword */
+            keyword: string;
+            /**
+             * Limit
+             * @default 15
+             */
+            limit: number;
+            /** Scope */
+            scope?: string | null;
         };
         /** ThreeWayRepairIn */
         ThreeWayRepairIn: {
@@ -20548,6 +20911,63 @@ export interface operations {
             };
         };
     };
+    post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DL302SidecarMirrorRunIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_dl302_strm_prefix_audit_api_dl302_strm_prefix_audit_get: {
         parameters: {
             query?: {
@@ -20771,6 +21191,37 @@ export interface operations {
                 "application/json": components["schemas"]["DL302StrmSyncIn"] | null;
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_sync_account_pause_api_dl302_strm_sync_accounts__account_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -21035,6 +21486,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriveAccountOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_drive_account_115_life_check_api_drive_accounts__account_id__115_life_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Drive115LifeCheckIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_drive_account_115_life_delta_api_drive_accounts__account_id__115_life_delta_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Drive115LifeDeltaIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_drive_account_115_life_status_api_drive_accounts__account_id__115_life_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -22040,6 +22592,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriveAccountOut"][];
+                };
+            };
+        };
+    };
+    get_drive_scan_profiles_api_drive_accounts_scan_profiles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };
@@ -27805,6 +28377,37 @@ export interface operations {
             };
         };
     };
+    post_run_scheduled_plugin_api_plugins__plugin_key__run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plugin_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_test_custom_plugin_api_plugins__plugin_key__test_post: {
         parameters: {
             query?: never;
@@ -27872,7 +28475,7 @@ export interface operations {
     get_plugin_market_catalog_api_plugins_market_catalog_get: {
         parameters: {
             query?: {
-                kind?: "cas" | "sync";
+                kind?: "all" | "cas" | "sync" | "organize" | "schedule";
             };
             header?: never;
             path?: never;
@@ -28041,7 +28644,9 @@ export interface operations {
     };
     get_plugin_template_api_plugins_template_get: {
         parameters: {
-            query?: never;
+            query?: {
+                kind?: "cas" | "sync" | "organize" | "schedule";
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -28055,6 +28660,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -28265,7 +28879,9 @@ export interface operations {
     };
     get_resource_search_health_api_resource_search_health_get: {
         parameters: {
-            query?: never;
+            query?: {
+                force?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -28281,6 +28897,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -28400,6 +29025,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResourceSearchSourceCheckinOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_tg_user_search_test_api_resource_search_sources_tg_user_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TgUserSearchTestIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

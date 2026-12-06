@@ -83,11 +83,14 @@ export type RemoteLibrariesResult = {
   message: string | null
 }
 
-/** POST /media-targets/{id}/test 与 /refresh 的返回 */export type MediaTargetActionResult = {
+/** POST /media-targets/{id}/test 与 /refresh 的返回 */
+export type MediaTargetActionResult = {
   ok: boolean
   message: string
   /** 仅 refresh 返回：本次触发的刷库路径数 */
   refreshed?: number
+  /** v2.50.0 (Opt #3): 测试连接时自动比对 VirtualFolders 路径映射的告警 */
+  mapping_warning?: string | null
 }
 
 export type MediaTargetRefreshPayload = {

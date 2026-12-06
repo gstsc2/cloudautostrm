@@ -6,6 +6,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import logging
 import mimetypes
 import os
@@ -875,3 +876,99 @@ def should_force_quark_windowed_proxy(
     if (end_b - start_b + 1) > _QUARK_BOUNDED_REDIRECT_MAX_BYTES:
         return True, "quark-large-range-proxy"
     return False, ""
+
+
+_ANCHOR_PARAM_RE = re.compile(r"^[A-Za-z0-9._:@~-]{1,128}$")
+_ANCHOR_SIG_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+def sanitize_dl2_anchor_param(raw: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text or not _ANCHOR_PARAM_RE.match(text):
+        return None
+    return text
+
+
+def resolve_dl2_drive_key(drive_type_or_key: str) -> str:
+    raw = str(drive_type_or_key or "").strip().lower()
+    if raw in DL2_DRIVE_SPECS:
+        return raw
+    return str(DL2_DRIVE_TYPE_TO_KEY.get(raw) or raw)
+
+
+def _get_dl2_anchor_hmac_key(url_token: str | None = None) -> bytes:
+    """v2.50.0 (B-01): 派生锚点 HMAC-SHA256 签名密钥（优先绑定 dl2_url_token，为空时派生自本机持久化服务端密钥）。"""
+    tok = str(url_token or "").strip()
+    server_secret = (
+        str(getattr(settings, "jwt_secret_key", "") or "").strip()
+        or str(getattr(settings, "internal_runtime_notify_token", "") or "").strip()
+        or str(getattr(settings, "credential_encryption_key", "") or "").strip()
+        or "cloudautostrm-fallback-anchor-key"
+    )
+    material = f"dl2-anchor-v1|{tok}|{server_secret}".encode("utf-8")
+    return hashlib.sha256(material).digest()
+
+
+def sign_dl2_anchor(
+    *,
+    drive_key: str,
+    clean_path: str,
+    fid: str,
+    pick_code: str = "",
+    account_id: int = 0,
+    file_size: int = 0,
+    url_token: str | None = None,
+) -> str:
+    """v2.50.0 (B-01/B-02/M-03/M-04): 对 (drive, path, aid, fid, pc, sz) 生成 20-hex 截断 HMAC-SHA256 签名。"""
+    dkey = resolve_dl2_drive_key(drive_key)
+    norm_p = normalize_dl2_path(clean_path, decode=False)
+    fid_s = str(fid or "").strip()
+    pc_s = str(pick_code or "").strip() if dkey == "115" else ""
+    aid_i = max(0, int(account_id or 0))
+    sz_i = max(0, int(file_size or 0))
+    payload = f"v1|{dkey}|{norm_p}|{aid_i}|{fid_s}|{pc_s}|{sz_i}".encode("utf-8")
+    key = _get_dl2_anchor_hmac_key(url_token)
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()[:20]
+
+
+def verify_dl2_anchor(
+    *,
+    drive_key: str,
+    clean_path: str,
+    fid: str | None,
+    pick_code: str | None = None,
+    account_id: int | None = None,
+    file_size: int | None = None,
+    sig: str | None = None,
+    url_token: str | None = None,
+) -> tuple[str | None, str, int | None, int, bool]:
+    """v2.50.0 (B-01): 严格校验 URL 锚点 HMAC 签名；未签名或任何字段被篡改均静默丢弃并回退 DB 路径查表。
+
+    返回 (verified_fid, verified_pick_code, verified_account_id, verified_size, verified_ok)。
+    """
+    fid_clean = sanitize_dl2_anchor_param(fid)
+    sig_clean = str(sig or "").strip().lower()
+    if not fid_clean or not sig_clean or not _ANCHOR_SIG_RE.match(sig_clean):
+        return None, "", None, 0, False
+    dkey = resolve_dl2_drive_key(drive_key)
+    pc_clean = sanitize_dl2_anchor_param(pick_code) or "" if dkey == "115" else ""
+    try:
+        aid_i = max(0, int(account_id or 0))
+    except (TypeError, ValueError):
+        return None, "", None, 0, False
+    try:
+        sz_i = max(0, int(file_size or 0))
+    except (TypeError, ValueError):
+        return None, "", None, 0, False
+    expected = sign_dl2_anchor(
+        drive_key=dkey,
+        clean_path=clean_path,
+        fid=fid_clean,
+        pick_code=pc_clean,
+        account_id=aid_i,
+        file_size=sz_i,
+        url_token=url_token,
+    )
+    if not hmac.compare_digest(sig_clean, expected):
+        return None, "", None, 0, False
+    return fid_clean, pc_clean, (aid_i if aid_i > 0 else None), sz_i, True

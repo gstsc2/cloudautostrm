@@ -20,6 +20,7 @@ from app.services.custom_plugins import (
     load_custom_plugin_module,
     resolve_plugin_class,
 )
+from app.services.plugin_triggers import extract_plugin_class_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,9 @@ class PluginDescriptor:
     config_fields: list[dict[str, Any]]
     task_config_fields: list[dict[str, Any]]
     plugin_class: type | None
+    category: str = "联动与工具"
+    trigger_type: str = "cas"
+    default_cron: str | None = None
 
 
 class PluginLoader:
@@ -102,6 +106,9 @@ class PluginLoader:
             plugin_key = str(getattr(plugin_class, 'plugin_name', None) or module_name)
             seen_keys.add(plugin_key)
             version = getattr(plugin_class, 'plugin_version', None)
+            trigger_type, category, default_cron = extract_plugin_class_metadata(
+                plugin_class, plugin_key=plugin_key, default_trigger='cas'
+            )
             items.append(
                 PluginDescriptor(
                     plugin_key=plugin_key,
@@ -113,6 +120,9 @@ class PluginLoader:
                     config_fields=self._build_field_descriptors(default_config, config_comments),
                     task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
                     plugin_class=plugin_class,
+                    category=category,
+                    trigger_type=trigger_type,
+                    default_cron=default_cron,
                 )
             )
 
@@ -142,6 +152,9 @@ class PluginLoader:
                 config_comments = self._extract_dict_comments(str(path), 'default_config')
                 task_comments = self._extract_dict_comments(str(path), 'default_task_config')
                 version = getattr(plugin_class, 'plugin_version', None)
+                trigger_type, category, default_cron = extract_plugin_class_metadata(
+                    plugin_class, plugin_key=plugin_key, default_trigger='cas'
+                )
                 items.append(
                     PluginDescriptor(
                         plugin_key=plugin_key,
@@ -153,6 +166,9 @@ class PluginLoader:
                         config_fields=self._build_field_descriptors(default_config, config_comments),
                         task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
                         plugin_class=plugin_class,
+                        category=category,
+                        trigger_type=trigger_type,
+                        default_cron=default_cron,
                     )
                 )
         return items

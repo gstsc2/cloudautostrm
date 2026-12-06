@@ -3,10 +3,12 @@
 115网盘适配器
 参考 CloudSaver 的 Cloud115Service 实现
 """
+from datetime import datetime, timedelta, timezone
 import base64
 import json
 import os
 import re
+import threading
 import time
 import logging
 import requests
@@ -134,6 +136,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     supports_recycle_clean: bool = True
     default_config = {
         "cookie": "",
+        "open_access_token": "",
+        "open_refresh_token": "",
+        "life_delta_enabled": False,
+        "life_delta_interval_minutes": "5",
+        "life_realtime_enabled": False,
+        "life_realtime_interval_seconds": "20",
+        "life_delete_sync_strm": False,
+        "fast_flat_scan_enabled": False,
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
@@ -146,11 +156,79 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         {
             "key": "cookie",
             "label": "Cookie",
-            "description": "115 网盘登录 Cookie 原文。",
+            "description": "115 网盘登录 Cookie 原文（若已配置开放平台 Token 仍建议保留以兼容离线/生活事件/分享转存）。",
             "input_type": "textarea",
-            "required": True,
+            "required": False,
             "secret": True,
             "placeholder": "UID=...; CID=...; SEID=...",
+        },
+        {
+            "key": "open_access_token",
+            "label": "开放平台 Access Token（可选）",
+            "description": "115 官方开放平台 OAuth Access Token；配置后列目录与直链获取优先走官方 OpenAPI（proapi.115.com/open/*），大幅降低 Web Cookie 风控。",
+            "input_type": "textarea",
+            "required": False,
+            "secret": True,
+            "placeholder": "可选，115 开放平台 access_token",
+        },
+        {
+            "key": "open_refresh_token",
+            "label": "开放平台 Refresh Token（可选）",
+            "description": "115 官方开放平台 OAuth Refresh Token；Access Token 即将过期或 401 时自动刷新并加密落库。",
+            "input_type": "textarea",
+            "required": False,
+            "secret": True,
+            "placeholder": "可选，115 开放平台 refresh_token",
+        },
+        {
+            "key": "life_delta_enabled",
+            "label": "开启 115 生活事件秒级增量轮询（可选）",
+            "description": "默认关闭。开启后后台按设定间隔拉取 115 生活日志（需 115 App 开启「最近操作」），仅定向刷新发生变动的目录并联动 STRM。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
+        },
+        {
+            "key": "life_delta_interval_minutes",
+            "label": "生活事件增量轮询间隔（分钟）",
+            "description": "仅在开启生活事件增量轮询后生效，建议 3–15 分钟（允许范围 2–60）。",
+            "input_type": "number",
+            "required": False,
+            "secret": False,
+            "placeholder": "5",
+        },
+        {
+            "key": "life_realtime_enabled",
+            "label": "开启 115 生活事件高频实时监听（15–60 秒级，可选）",
+            "description": "默认关闭。开启后启动独立常驻监听协程按秒级间隔拉取生活事件并直接 O(1) 增量更新本地 STRM 与 Emby 局部刷新；遇 405 自动退避并切 WebAPI 24h 兜底。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
+        },
+        {
+            "key": "life_realtime_interval_seconds",
+            "label": "实时监听间隔（秒）",
+            "description": "仅开启高频实时监听后生效，建议 20–30 秒（允许范围 15–120 秒）。",
+            "input_type": "number",
+            "required": False,
+            "secret": False,
+            "placeholder": "20",
+        },
+        {
+            "key": "life_delete_sync_strm",
+            "label": "生活事件删除时同步清理本地 STRM",
+            "description": "默认关闭（保护存量不误删）。开启后收到 115 删除事件（22）时同步删除本地对应 .strm 并通知 Emby 局部刷新；关闭则仅清理缓存不动磁盘 .strm。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
+        },
+        {
+            "key": "fast_flat_scan_enabled",
+            "label": "开启 115 扁平拉取全量极速建库（show_dir=0，实验加速）",
+            "description": "默认关闭。开启后全量扫盘优先使用 show_dir=0 跨子目录一次拉取 1,150 个文件并自动拼接目录树，深层大库首扫提速 10×–100×；触顶或异常自动 Fail-Closed 回退标准逐目录扫描。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
         },
         {
             "key": "lsdir_cache_path",
@@ -217,6 +295,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         },
     ]
     API_URL = "https://webapi.115.com"
+    OPEN_API_URL = "https://proapi.115.com"
+    LIFE_API_URL = "https://life.115.com"
     WEB_URL = "https://115cdn.com"
     PASSPORTAPI_URL = "https://passportapi.115.com"
     QRCODE_API_URL = "https://qrcodeapi.115.com"
@@ -254,9 +334,30 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         # 115 对请求频率更敏感，单独放慢节流区间以降低风控概率。
         self._rate_limit_min_interval = 0.7
         self._rate_limit_max_interval = 1.0
+        self._account_name: str = str(account_name or "").strip()
+
+        # v2.47.0: 115 官方开放平台 OAuth 令牌状态（可选，优先于 Web Cookie 列目录/取直链）
+        cfg_map = self.config if isinstance(self.config, dict) else {}
+        self._open_access_token: str = str(cfg_map.get("open_access_token") or "").strip()
+        self._open_refresh_token: str = str(cfg_map.get("open_refresh_token") or "").strip()
+        try:
+            self._open_token_expires_at: float = float(cfg_map.get("open_token_expires_at") or 0.0)
+        except (TypeError, ValueError):
+            self._open_token_expires_at = 0.0
+        self._open_token_lock = threading.Lock()
 
         # ---- 带用户 cookie 的 session（用于操作自己的网盘）----
+        from app.extensions.runtime.drive_op import configure_session_pool
+
+        self._open_session = requests.Session()
+        configure_session_pool(self._open_session, pool_connections=16, pool_maxsize=32)
+        self._open_session.headers.update({
+            "User-Agent": self.USER_AGENT,
+            "Accept": "application/json, */*",
+        })
+
         self.auth_session = requests.Session()
+        configure_session_pool(self.auth_session, pool_connections=16, pool_maxsize=32)
         self.auth_session.headers.update({
             "User-Agent": self.WECHAT_UA,
             "Accept": "*/*",
@@ -264,20 +365,95 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "Origin": "https://115.com",
             "Referer": "https://115.com",
         })
-        # P1-4 (M-27): 改为判 self.cookie（super().__init__ 已从 config 解析补齐），避免仅传 config 时未装载 Cookie
-        if self.cookie:
-            for kv in self.cookie.split(";"):
+        # v2.50.0 (B-03): 严格区分真实 115 Web Cookie（含 UID/CID/SEID）与 BaseAdapter.serialize_config 拼出的 open_* 凭据串，
+        # 绝不将 open_access_token / open_refresh_token 装载进 auth_session.cookies 或回写 config["cookie"]！
+        self._web_cookie: str = self._extract_real_web_cookie(
+            str(cfg_map.get("cookie") or ""),
+            fallback_cookie=str(self.cookie or ""),
+        )
+        self.cookie = self._web_cookie
+        if self._web_cookie:
+            for kv in self._web_cookie.split(";"):
                 kv = kv.strip()
                 if "=" in kv:
                     k, v = kv.split("=", 1)
-                    self.auth_session.cookies.set(k.strip(), v.strip())
+                    k_clean = k.strip()
+                    if k_clean and k_clean not in self._NON_WEB_COOKIE_KEYS:
+                        self.auth_session.cookies.set(k_clean, v.strip())
+
+        # v2.50.0 (m-07): ProAPI iOS 生活事件专用纯净会话（仅携带真实 Web Cookie，不带 Web Origin/Referer/Form Content-Type）
+        self._proapi_life_session = requests.Session()
+        configure_session_pool(self._proapi_life_session, pool_connections=8, pool_maxsize=16)
+        self._proapi_life_session.headers.update({
+            "User-Agent": self.IOS_LIFE_USER_AGENT,
+            "Accept": "application/json, */*",
+        })
+        if self._web_cookie:
+            for kv in self._web_cookie.split(";"):
+                kv = kv.strip()
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    k_clean = k.strip()
+                    if k_clean and k_clean not in self._NON_WEB_COOKIE_KEYS:
+                        self._proapi_life_session.cookies.set(k_clean, v.strip())
+
+    _REAL_WEB_COOKIE_KEYS = frozenset({"UID", "CID", "SEID", "KID"})
+    _NON_WEB_COOKIE_KEYS = frozenset(
+        {
+            "open_access_token",
+            "open_refresh_token",
+            "open_token_expires_at",
+            "life_delta_enabled",
+            "life_delta_interval_sec",
+            "life_realtime_enabled",
+            "life_realtime_interval_sec",
+            "life_prefer_channel",
+            "fast_flat_scan_enabled",
+            "strm_scan_path",
+            "lsdir_cache_path",
+            "static_lsdir_cache_path",
+            "default_transfer_dir",
+            "default_media_root_dir",
+            "strm_output_subdir",
+        }
+    )
+
+    @classmethod
+    def _extract_real_web_cookie(cls, cfg_cookie: str, *, fallback_cookie: str = "") -> str:
+        """提取真实的 115 Web Cookie（过滤掉 BaseAdapter.serialize_config 生成的 open_* 伪 Cookie）。"""
+        for raw in (cfg_cookie, fallback_cookie):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            pairs: list[tuple[str, str]] = []
+            has_real_key = False
+            for kv in text.split(";"):
+                kv = kv.strip()
+                if "=" not in kv:
+                    continue
+                k, v = kv.split("=", 1)
+                k_clean = k.strip()
+                v_clean = v.strip()
+                if not k_clean or not v_clean:
+                    continue
+                if k_clean in cls._NON_WEB_COOKIE_KEYS:
+                    continue
+                if k_clean.upper() in cls._REAL_WEB_COOKIE_KEYS:
+                    has_real_key = True
+                pairs.append((k_clean, v_clean))
+            if has_real_key and pairs:
+                return "; ".join(f"{k}={v}" for k, v in pairs)
+        return ""
+
+    def _has_web_cookie(self) -> bool:
+        return bool(self._web_cookie)
 
     # ----------------------------------------------------------------
     #  HTTP 基础方法
     # ----------------------------------------------------------------
 
     def _request(self, session: requests.Session, method: str, url: str, **kwargs):
-        self._throttle_request()
+        # v2.46.1: 去除外层重复 _throttle_request()（_request_with_retry 内已统一节流），彻底消除 115 三重叠睡
         return self._request_with_retry(method, url, session=session, **kwargs)
 
     def _create_share_session(self, share_code: str, receive_code: str = ""):
@@ -516,20 +692,785 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         }
 
     # ----------------------------------------------------------------
+    #  v2.47.0: 115 官方 Open API（OAuth Token 自动续期 / 列目录 / 直链）
+    # ----------------------------------------------------------------
+
+    def _has_openapi_credentials(self) -> bool:
+        return bool(self._open_access_token or self._open_refresh_token)
+
+    @staticmethod
+    def _is_openapi_auth_error(status_code: int, payload: Any) -> bool:
+        if int(status_code or 0) == 401:
+            return True
+        if not isinstance(payload, dict):
+            return False
+        code = str(payload.get("code") or payload.get("errno") or "").strip()
+        if code in {"401", "40140125", "40140126", "40140119", "40140116"}:
+            return True
+        msg = str(payload.get("message") or payload.get("error") or "").lower()
+        return any(tok in msg for tok in ("access_token", "token expired", "invalid token", "unauthorized"))
+
+    def _persist_openapi_tokens(self) -> None:
+        if isinstance(self.config, dict):
+            self.config["open_access_token"] = self._open_access_token
+            self.config["open_refresh_token"] = self._open_refresh_token
+            if self._open_token_expires_at > 0:
+                self.config["open_token_expires_at"] = self._open_token_expires_at
+        try:
+            from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
+
+            persist_adapter_runtime_config(
+                self.DRIVE_TYPE,
+                self._account_name or getattr(self, "account_name", None) or None,
+                self.export_runtime_config(),
+            )
+        except Exception as exc:
+            logger.debug("[115] persist openapi tokens skipped: %s", exc)
+
+    def _ensure_open_access_token(self, *, force_refresh: bool = False, failed_token: str = "") -> str:
+        """v2.50.0 (M-09): 接入跨进程 token_refresh_lock_context 与 failed_token 双检，防止 :8000/:8001 双进程并发消耗单次 refreshToken。"""
+        with self._open_token_lock:
+            now = time.time()
+            if (
+                not force_refresh
+                and self._open_access_token
+                and (self._open_token_expires_at <= 0 or now < self._open_token_expires_at - 300.0)
+            ):
+                return self._open_access_token
+            if force_refresh and failed_token and self._open_access_token and self._open_access_token != failed_token:
+                return self._open_access_token
+            if not self._open_refresh_token:
+                return "" if force_refresh else self._open_access_token
+
+            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+            acc_name = self._account_name or getattr(self, "account_name", None) or None
+            with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
+                if isinstance(latest_cfg, dict):
+                    db_acc = str(latest_cfg.get("open_access_token") or "").strip()
+                    db_ref = str(latest_cfg.get("open_refresh_token") or "").strip()
+                    try:
+                        db_exp = float(latest_cfg.get("open_token_expires_at") or 0.0)
+                    except (TypeError, ValueError):
+                        db_exp = 0.0
+                    if db_ref and db_ref != self._open_refresh_token:
+                        self._open_refresh_token = db_ref
+                    if db_acc and db_acc != failed_token and (db_exp <= 0 or time.time() < db_exp - 300.0):
+                        if db_acc != self._open_access_token or not force_refresh:
+                            self._open_access_token = db_acc
+                            if db_exp > 0:
+                                self._open_token_expires_at = db_exp
+                            return self._open_access_token
+                    if latest_cfg.get("__lock_timeout__"):
+                        logger.warning("[115] OpenAPI refreshToken 跨进程锁超时，跳过并发刷新 account=%s", acc_name or self.index)
+                        return "" if force_refresh else self._open_access_token
+
+                try:
+                    resp = self._request(
+                        self._open_session,
+                        "POST",
+                        f"{self.PASSPORTAPI_URL}/open/refreshToken",
+                        data={"refresh_token": self._open_refresh_token},
+                        timeout=(10, 20),
+                    )
+                    payload = self._safe_json(resp)
+                except Exception as exc:
+                    logger.warning("[115] OpenAPI refreshToken request failed: %s", exc)
+                    return "" if force_refresh else self._open_access_token
+
+                data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                new_access = str(data.get("access_token") or "").strip()
+                new_refresh = str(data.get("refresh_token") or "").strip()
+                if payload.get("state") and new_access:
+                    self._open_access_token = new_access
+                    if new_refresh:
+                        self._open_refresh_token = new_refresh
+                    try:
+                        expires_in = int(data.get("expires_in") or 7200)
+                    except (TypeError, ValueError):
+                        expires_in = 7200
+                    self._open_token_expires_at = time.time() + max(600, expires_in)
+                    self._persist_openapi_tokens()
+                    logger.info("[115] OpenAPI access_token refreshed account=%s expires_in=%s", self._account_name or self.index, expires_in)
+                    return self._open_access_token
+
+                logger.warning(
+                    "[115] OpenAPI refreshToken failed account=%s msg=%s",
+                    self._account_name or self.index,
+                    (payload or {}).get("message") or (payload or {}).get("error") or "unknown",
+                )
+                return "" if force_refresh else self._open_access_token
+
+    def _openapi_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        data: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Any = (10, 25),
+    ):
+        """v2.50.0 (B-05): 115 官方 OpenAPI 统一请求入口（自动附带 Bearer Token + 401 刷新单次重试）。"""
+        token = self._ensure_open_access_token(force_refresh=False)
+        if not token:
+            raise RuntimeError("115 OpenAPI Access Token 不可用")
+        url = path if path.startswith(("http://", "https://")) else f"{self.OPEN_API_URL}/{path.lstrip('/')}"
+        refreshed_once = False
+        while True:
+            req_headers = {"User-Agent": self.USER_AGENT, **(headers or {}), "Authorization": f"Bearer {token}"}
+            resp = self._request(
+                self._open_session,
+                method,
+                url,
+                params=params,
+                data=data,
+                headers=req_headers,
+                timeout=timeout,
+            )
+            payload = self._safe_json(resp)
+            if (
+                self._is_openapi_auth_error(getattr(resp, "status_code", 200), payload)
+                and not refreshed_once
+                and self._open_refresh_token
+            ):
+                refreshed_once = True
+                new_tok = self._ensure_open_access_token(force_refresh=True, failed_token=token)
+                if new_tok:
+                    token = new_tok
+                    continue
+            return resp
+
+    def _convert_open_dir_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """将 115 OpenAPI `/open/ufile/files` 条目转换为统一格式（fc='0' 为文件夹，'1' 为文件）。"""
+        fc = str(item.get("fc") if item.get("fc") is not None else "")
+        if fc in ("0", "1"):
+            is_dir = fc == "0"
+        else:
+            is_dir = bool(item.get("is_dir")) or ("fid" not in item)
+        own_id = str(item.get("fid") or item.get("cid") or "").strip()
+        raw_t = item.get("upt") or item.get("uet") or item.get("uppt") or item.get("t") or 0
+        updated_val: Any = 0
+        if isinstance(raw_t, (int, float)):
+            updated_val = int(raw_t) * 1000 if raw_t and raw_t < 1_000_000_000_000 else int(raw_t or 0)
+        elif isinstance(raw_t, str) and raw_t.strip():
+            if "-" in raw_t:
+                updated_val = raw_t.strip()
+            else:
+                try:
+                    ts_num = int(float(raw_t.strip()))
+                    updated_val = ts_num * 1000 if ts_num and ts_num < 1_000_000_000_000 else ts_num
+                except ValueError:
+                    updated_val = 0
+        try:
+            size_val = int(item.get("fs") if item.get("fs") is not None else (item.get("s") or 0))
+        except (TypeError, ValueError):
+            size_val = 0
+        return {
+            "fid": own_id,
+            "file_name": str(item.get("fn") or item.get("n") or ""),
+            "file_type": 0 if is_dir else 1,
+            "dir": bool(is_dir),
+            "size": size_val,
+            "updated_at": updated_val,
+            "obj_category": self._get_category(str(item.get("ico") or "")),
+            "pickcode": str(item.get("pc") or ""),
+            "sha1": str(item.get("sha1") or item.get("sha") or ""),
+        }
+
+    def _ls_dir_openapi(self, pdir_fid: str, max_items: int = 0) -> Optional[Dict[str, Any]]:
+        """通过 115 官方 OpenAPI `/open/ufile/files` 分页列目录（limit=200，遇 401 自动刷新一次；满 500 页 Fail-Closed）。"""
+        token = self._ensure_open_access_token(force_refresh=False)
+        if not token:
+            return None if self._has_web_cookie() else {"code": 401, "message": "115 OpenAPI Access Token 不可用", "data": {"list": []}}
+
+        cid = str(pdir_fid) if pdir_fid else "0"
+        limit = 200
+        offset = 0
+        max_pages = 500
+        list_merge: List[Dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        refreshed_once = False
+        truncated_by_cap = False
+
+        for page_idx in range(max_pages):
+            params = {
+                "cid": cid,
+                "limit": limit,
+                "offset": offset,
+                "show_dir": 1,
+                "cur": 1,
+                "asc": 1,
+                "o": "user_ptime",
+            }
+            try:
+                resp = self._request(
+                    self._open_session,
+                    "GET",
+                    f"{self.OPEN_API_URL}/open/ufile/files",
+                    params=params,
+                    headers={"Authorization": f"Bearer {token}", "User-Agent": self.USER_AGENT},
+                    timeout=(10, 25),
+                )
+                payload = self._safe_json(resp)
+            except Exception as exc:
+                logger.warning("[115] OpenAPI ls_dir request failed cid=%s err=%s", cid, exc)
+                return None if self._has_web_cookie() else {"code": 1, "message": f"115 OpenAPI 获取目录失败: {exc}", "data": {"list": []}}
+
+            if self._is_openapi_auth_error(getattr(resp, "status_code", 200), payload) and not refreshed_once and self._open_refresh_token:
+                refreshed_once = True
+                new_tok = self._ensure_open_access_token(force_refresh=True, failed_token=token)
+                if new_tok:
+                    token = new_tok
+                    continue
+
+            if not isinstance(payload, dict) or not payload.get("state"):
+                err_msg = str((payload or {}).get("message") or (payload or {}).get("error") or "115 OpenAPI 获取目录列表失败")
+                if self._has_web_cookie() and offset == 0:
+                    logger.warning("[115] OpenAPI ls_dir failed cid=%s msg=%s, falling back to Web API", cid, err_msg)
+                    return None
+                return {"code": 1, "message": err_msg, "data": {"list": []}}
+
+            raw_items = payload.get("data")
+            if isinstance(raw_items, dict):
+                raw_items = raw_items.get("list") or raw_items.get("data") or []
+            if not isinstance(raw_items, list) or not raw_items:
+                break
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                row = self._convert_open_dir_item(item)
+                fid_key = str(row.get("fid") or "")
+                if fid_key and fid_key in seen_fids:
+                    continue
+                if fid_key:
+                    seen_fids.add(fid_key)
+                list_merge.append(row)
+                if max_items > 0 and len(list_merge) >= max_items:
+                    list_merge = list_merge[:max_items]
+                    break
+            if max_items > 0 and len(list_merge) >= max_items:
+                break
+            total_count = payload.get("count")
+            if len(raw_items) < limit:
+                break
+            offset += limit
+            if isinstance(total_count, int) and total_count > 0 and offset >= total_count:
+                break
+            if page_idx == max_pages - 1:
+                truncated_by_cap = True
+
+        # v2.50.0 (M-10): 跑满 500 页且仍有余量时 Fail-Closed 拒交截断列表，防下游 upsert 删除 10 万条之后缓存
+        if truncated_by_cap and max_items <= 0:
+            return {
+                "code": 1,
+                "truncated": True,
+                "message": f"115 OpenAPI 目录条目超过单目录 {max_pages * limit} 上限（cid={cid}），拒绝返回不完整列表",
+                "data": {"list": []},
+            }
+
+        return {
+            "code": 0,
+            "message": "success",
+            "data": {"list": list_merge},
+            "metadata": {"_total": len(list_merge), "_api": "openapi"},
+        }
+
+    def _get_downurl_openapi(self, pickcode: str, user_agent: str) -> str:
+        """通过 115 官方 OpenAPI `/open/ufile/downurl` 获取直链（遇 401 自动刷新一次）。"""
+        token = self._ensure_open_access_token(force_refresh=False)
+        if not token:
+            raise RuntimeError("115 OpenAPI Access Token 不可用")
+        refreshed_once = False
+        while True:
+            resp = self._request(
+                self._open_session,
+                "POST",
+                f"{self.OPEN_API_URL}/open/ufile/downurl",
+                data={"pick_code": pickcode},
+                headers={"Authorization": f"Bearer {token}", "User-Agent": user_agent},
+                timeout=20,
+            )
+            payload = self._safe_json(resp)
+            if self._is_openapi_auth_error(getattr(resp, "status_code", 200), payload) and not refreshed_once and self._open_refresh_token:
+                refreshed_once = True
+                new_tok = self._ensure_open_access_token(force_refresh=True, failed_token=token)
+                if new_tok:
+                    token = new_tok
+                    continue
+            if not isinstance(payload, dict) or not payload.get("state"):
+                err_msg = str((payload or {}).get("message") or (payload or {}).get("error") or "115 OpenAPI downurl 返回失败")
+                raise RuntimeError(err_msg)
+            data_obj = payload.get("data")
+            if isinstance(data_obj, dict):
+                if "url" in data_obj:
+                    u_obj = data_obj.get("url")
+                    direct = str(u_obj.get("url") if isinstance(u_obj, dict) else (u_obj or "")).strip()
+                    if direct:
+                        return direct
+                for item in data_obj.values():
+                    if not isinstance(item, dict):
+                        continue
+                    u_obj = item.get("url")
+                    if isinstance(u_obj, dict):
+                        direct = str(u_obj.get("url") or "").strip()
+                        if direct:
+                            return direct
+                    elif isinstance(u_obj, str) and u_obj.strip():
+                        return u_obj.strip()
+            raise RuntimeError("115 OpenAPI downurl 未包含有效直链")
+
+    # 115 生活事件类型编码映射（对齐 p115client / P115StrmHelper 完整规范）
+    LIFE_BEHAVIOR_TYPE_NAMES: Dict[int, str] = {
+        1: "upload_image_file",
+        2: "upload_file",
+        3: "star_image",
+        4: "star_file",
+        5: "move_image_file",
+        6: "move_file",
+        7: "browse_image",
+        8: "browse_video",
+        9: "browse_audio",
+        10: "browse_document",
+        14: "receive_files",
+        17: "new_folder",
+        18: "copy_folder",
+        19: "folder_label",
+        20: "folder_rename",
+        22: "delete_file",
+        23: "copy_file",
+        24: "file_rename",
+    }
+    LIFE_IGNORE_BEHAVIOR_TYPES = frozenset({3, 4, 7, 8, 9, 10, 19})
+    IOS_LIFE_USER_AGENT = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 115Browser/35.3.0"
+    )
+
+    def ensure_life_calendar_enabled(self) -> Dict[str, Any]:
+        """v2.48.1: 调用 115 `calendar/setoption` 确保账号开启「最近操作 / 生活事件」记录（对齐 p115client::life_show）。"""
+        if not self.cookie:
+            return {"ok": False, "error": "115 生活事件开关设置需要有效 Cookie"}
+        url = f"{self.LIFE_API_URL}/api/1.0/web/1.0/calendar/setoption"
+        try:
+            resp = self._request(
+                self.auth_session,
+                "POST",
+                url,
+                data={"locus": 1, "open_life": 1},
+                timeout=(10, 15),
+            )
+            data = self._safe_json(resp)
+            if isinstance(data, dict) and data.get("state"):
+                return {"ok": True, "message": "已确认开启 115 生活事件（最近操作）"}
+            err = str((data or {}).get("error") or (data or {}).get("message") or f"HTTP {getattr(resp, 'status_code', '?')}")
+            return {"ok": False, "error": err}
+        except Exception as exc:
+            return {"ok": False, "error": f"设置 115 生活事件开关失败: {exc}"}
+
+    def get_dir_path_by_cid(self, cid: str) -> Optional[Dict[str, Any]]:
+        """v2.48.1: 通过单次轻量 `/files?cid=<cid>&limit=1` 读取响应 `path` 面包屑反查任意目录完整路径与祖先链。"""
+        cid_s = str(cid or "").strip()
+        if not cid_s or cid_s == "0":
+            return {"cid": "0", "path": "/", "ancestors": [("0", "/")]}
+        if not self._has_web_cookie():
+            return None
+        try:
+            resp = self._request(
+                self.auth_session,
+                "GET",
+                f"{self.API_URL}/files",
+                params={
+                    "aid": 1,
+                    "cid": cid_s,
+                    "limit": 1,
+                    "offset": 0,
+                    "show_dir": 1,
+                    "format": "json",
+                    "record_open_time": 0,
+                },
+                timeout=(10, 15),
+            )
+            data = self._safe_json(resp)
+            if not isinstance(data, dict) or not data.get("state"):
+                return None
+            raw_path = data.get("path")
+            if not isinstance(raw_path, list) or not raw_path:
+                return None
+            from app.extensions.runtime.drive_op import is_115_risk_dir_name
+
+            parts: List[str] = []
+            ancestors: List[Tuple[str, str]] = [("0", "/")]
+            for node in raw_path:
+                if not isinstance(node, dict):
+                    continue
+                ncid = str(node.get("cid") or "").strip()
+                nname = str(node.get("name") or "").strip().strip("/")
+                if not ncid or ncid == "0":
+                    continue
+                if is_115_risk_dir_name(nname):
+                    logger.warning("[115] get_dir_path_by_cid(%s) 检测到风控目录段 %r，拒绝使用", cid_s, nname)
+                    return None
+                if nname:
+                    parts.append(nname)
+                    ancestors.append((ncid, "/" + "/".join(parts)))
+            # v2.50.0 (B-14): 115 对已删/无效目录退化返回根面包屑 [{"cid": 0, "name": "根目录"}]，
+            # 必须严格断言 parts 非空且末级祖先 cid == cid_s，严禁把无效目录误映射为 "/" 劫持根目录！
+            if not parts or not ancestors or ancestors[-1][0] != cid_s:
+                logger.debug("[115] get_dir_path_by_cid(%s) 面包屑未落至目标目录（ancestors=%s），视为未解析", cid_s, ancestors[-1:] if ancestors else [])
+                return None
+            full_path = "/" + "/".join(parts)
+            return {"cid": cid_s, "path": full_path, "ancestors": ancestors}
+        except Exception as exc:
+            logger.debug("[115] get_dir_path_by_cid(%s) 失败: %s", cid_s, exc)
+            return None
+
+    @staticmethod
+    def _is_http_405(resp: Any = None, payload: Any = None, exc: Exception | None = None) -> bool:
+        if resp is not None and int(getattr(resp, "status_code", 0) or 0) == 405:
+            return True
+        if isinstance(payload, dict):
+            code_val = str(payload.get("errno") or payload.get("code") or payload.get("errNo") or "").strip()
+            msg_val = str(payload.get("error") or payload.get("message") or "").lower()
+            if code_val == "405" or "405" in msg_val or "method not allowed" in msg_val:
+                return True
+        if exc is not None:
+            text = str(exc).lower()
+            if "405" in text or "method not allowed" in text:
+                return True
+        return False
+
+    def _pull_behavior_detail_channel(
+        self,
+        *,
+        channel: str,
+        app: str,
+        start_ts: int,
+        end_ts: int,
+        from_id: int,
+        first_batch_size: int,
+        date_filter: str,
+        cooldown: float,
+        max_pages: int,
+        include_ignored: bool,
+    ) -> Dict[str, Any]:
+        """按 p115client::iter_life_behavior_once 协议从单个通道（proapi / webapi）逆序分页拉取明细事件。"""
+        if channel == "webapi":
+            url = f"{self.API_URL}/behavior/detail"
+            headers: Dict[str, str] = {}
+            life_session = self.auth_session
+        else:
+            app_seg = str(app or "ios").strip().lower()
+            if app_seg not in ("ios", "android", "115ios", "115android"):
+                app_seg = "ios"
+            url = f"{self.OPEN_API_URL}/{app_seg}/behavior/detail"
+            headers = {"User-Agent": self.IOS_LIFE_USER_AGENT}
+            life_session = self._proapi_life_session
+
+        offset = 0
+        page_limit = first_batch_size
+        events: List[Dict[str, Any]] = []
+        raw_total_fetched = 0
+        max_ts = start_ts
+        max_id = from_id
+        truncated = False
+        pages = 0
+        last_call_ts = 0.0
+
+        while pages < max_pages:
+            if pages > 0 and cooldown > 0:
+                wait_s = last_call_ts + cooldown - time.monotonic()
+                if wait_s > 0:
+                    time.sleep(min(wait_s, 5.0))
+            params: Dict[str, Any] = {
+                "type": "",
+                "limit": page_limit,
+                "offset": offset,
+            }
+            if date_filter:
+                params["date"] = date_filter
+            last_call_ts = time.monotonic()
+            pages += 1
+            resp: Any = None
+            try:
+                req_kwargs: Dict[str, Any] = {"params": params, "timeout": (10, 20)}
+                if headers:
+                    req_kwargs["headers"] = headers
+                resp = self._request(life_session, "GET", url, **req_kwargs)
+                if int(getattr(resp, "status_code", 0) or 0) == 405:
+                    return {"ok": False, "http_405": True, "error": f"{channel} 返回 HTTP 405（频率/接口风控）", "events": []}
+                cand = self._safe_json(resp)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "http_405": self._is_http_405(resp=resp, exc=exc),
+                    "error": f"115 生活事件请求失败({channel}): {exc}",
+                    "events": [],
+                }
+
+            if not isinstance(cand, dict) or not cand.get("state"):
+                err_msg = str((cand or {}).get("error") or (cand or {}).get("message") or f"115 生活事件返回异常({channel})")
+                return {
+                    "ok": False,
+                    "http_405": self._is_http_405(resp=resp, payload=cand),
+                    "error": err_msg,
+                    "events": [],
+                }
+
+            raw_data = cand.get("data")
+            if isinstance(raw_data, dict):
+                raw_list = raw_data.get("list") or raw_data.get("items") or []
+                total_count = int(raw_data.get("count") or 0)
+            elif isinstance(raw_data, list):
+                raw_list = raw_data
+                total_count = len(raw_list)
+            else:
+                raw_list = []
+                total_count = 0
+
+            if not raw_list:
+                break
+
+            raw_total_fetched += len(raw_list)
+            reached_cutoff = False
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    ev_id_int = int(item.get("id") or 0)
+                except (TypeError, ValueError):
+                    ev_id_int = 0
+                try:
+                    btype = int(item.get("type") if item.get("type") is not None else (item.get("behavior_type") or 0))
+                except (TypeError, ValueError):
+                    btype = 0
+                try:
+                    utime = int(item.get("update_time") or item.get("create_time") or item.get("time") or 0)
+                except (TypeError, ValueError):
+                    utime = 0
+
+                # v2.50.0 (B-13): from_id 为主精确单调游标；当 ev_id > from_id 时保留 180s 复制延迟宽容窗，
+                # 绝不被 utime < start_ts 误杀已新生成但时间戳略晚于上游时钟的事件！
+                if from_id > 0 and ev_id_int > 0:
+                    if ev_id_int <= from_id:
+                        reached_cutoff = True
+                        break
+                    if start_ts > 0 and utime > 0 and utime < max(0, start_ts - 180):
+                        reached_cutoff = True
+                        break
+                elif start_ts > 0 and utime > 0 and utime < start_ts:
+                    reached_cutoff = True
+                    break
+                if end_ts > 0 and utime > end_ts:
+                    continue
+
+                if ev_id_int > max_id:
+                    max_id = ev_id_int
+                if utime > max_ts:
+                    max_ts = utime
+
+                if not include_ignored and btype in self.LIFE_IGNORE_BEHAVIOR_TYPES:
+                    continue
+
+                file_id = str(item.get("file_id") or item.get("fid") or "").strip()
+                parent_id = str(item.get("parent_id") or item.get("pid") or item.get("cid") or "").strip()
+                file_name = str(item.get("file_name") or item.get("name") or "").strip()
+                try:
+                    file_size = int(item.get("file_size") or item.get("size") or 0)
+                except (TypeError, ValueError):
+                    file_size = 0
+                raw_cat = item.get("file_category")
+                is_dir = (str(raw_cat) == "0") if raw_cat is not None and str(raw_cat) != "" else bool(item.get("is_dir"))
+                events.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "event_id": ev_id_int,
+                        "behavior_type": btype,
+                        "event_name": self.LIFE_BEHAVIOR_TYPE_NAMES.get(btype, f"type_{btype}"),
+                        "file_id": file_id,
+                        "parent_id": parent_id,
+                        "file_name": file_name,
+                        "file_size": file_size,
+                        "sha1": str(item.get("sha1") or "").strip(),
+                        "update_time": utime,
+                        "is_dir": is_dir,
+                        "pick_code": str(item.get("pick_code") or item.get("pc") or "").strip(),
+                    }
+                )
+
+            if reached_cutoff:
+                break
+            offset += len(raw_list)
+            if total_count > 0 and offset >= total_count:
+                break
+            if len(raw_list) < page_limit:
+                break
+            page_limit = 500
+            if pages >= max_pages:
+                truncated = True
+                break
+
+        return {
+            "ok": True,
+            "http_405": False,
+            "source": channel,
+            "channel": channel,
+            "events": events,
+            "raw_count": raw_total_fetched,
+            "max_time": max_ts,
+            "max_id": max_id,
+            "pages": pages,
+            "truncated": truncated,
+        }
+
+    def list_life_behavior_events(
+        self,
+        *,
+        begin_time: int,
+        end_time: int = 0,
+        limit: int = 100,
+        from_id: int = 0,
+        prefer_channel: str = "proapi",
+        app: str = "ios",
+        date: str = "",
+        cooldown: float = 1.5,
+        max_pages: int = 8,
+        include_ignored: bool = False,
+    ) -> Dict[str, Any]:
+        """v2.48.1: 按 p115client / P115StrmHelper 真实协议拉取 115 生活事件明细。
+
+        - 主通道 ProAPI (`https://proapi.115.com/ios/behavior/detail`)，快且无 1 万条上限；
+        - 兜底通道 WebAPI (`https://webapi.115.com/behavior/detail`)，风控更轻；
+        - 支持 `from_id + begin_time` 双游标精确去重、当天 `date` 加速参数、分页冷却与双向 HTTP 405 自动故障转移。
+        """
+        if not self._has_web_cookie():
+            return {
+                "ok": False,
+                "error": "115 生活事件接口需要有效 Web Cookie（UID/CID/SEID）",
+                "events": [],
+                "max_time": int(begin_time or 0),
+                "max_id": int(from_id or 0),
+            }
+
+        # v2.50.0 (B-13): end_time=0 时不设上界截断（防 115 服务器时钟略快丢事件），date 参数显式按 UTC+8 北京时间 + 180s 跨零点安全缓冲
+        raw_end = int(end_time or 0)
+        eff_end_ts = raw_end if raw_end > 0 else 0
+        now_wall_ts = raw_end if raw_end > 0 else int(time.time())
+        start_ts = max(0, int(begin_time or 0))
+        cur_from_id = max(0, int(from_id or 0))
+        eff_limit = max(1, min(int(limit or 100), 1000))
+        first_batch_size = min(eff_limit, 64) if (cur_from_id > 0 or start_ts > 0) else eff_limit
+        eff_cooldown = max(0.0, min(float(cooldown or 0.0), 5.0))
+        eff_max_pages = max(1, min(int(max_pages or 8), 20))
+
+        # 显式北京时间（UTC+8）当天快路径 + 跨零点 180s 安全缓冲，杜绝 TZ=UTC 容器每日 00:00-07:59 漏事件
+        bj_tz = timezone(timedelta(hours=8))
+        date_filter = str(date or "").strip()
+        if not date_filter and start_ts > 0:
+            try:
+                now_bj = datetime.fromtimestamp(now_wall_ts, tz=bj_tz)
+                start_bj = datetime.fromtimestamp(start_ts, tz=bj_tz)
+                bj_midnight_ts = int(now_bj.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+                if start_bj.date() == now_bj.date() and start_ts >= bj_midnight_ts + 180:
+                    date_filter = now_bj.date().isoformat()
+            except (OSError, OverflowError, ValueError) as exc:
+                logger.debug("[115] life date fast-path skipped: %s", exc)
+
+        primary = "webapi" if str(prefer_channel or "").strip().lower() == "webapi" else "proapi"
+        secondary = "proapi" if primary == "webapi" else "webapi"
+
+        res = self._pull_behavior_detail_channel(
+            channel=primary,
+            app=app,
+            start_ts=start_ts,
+            end_ts=eff_end_ts,
+            from_id=cur_from_id,
+            first_batch_size=first_batch_size,
+            date_filter=date_filter,
+            cooldown=eff_cooldown,
+            max_pages=eff_max_pages,
+            include_ignored=include_ignored,
+        )
+        if res.get("ok"):
+            res["proapi_405"] = False
+            res["webapi_405"] = False
+            res["fallback_triggered"] = False
+            return res
+
+        first_was_405 = bool(res.get("http_405"))
+        logger.warning("[115] 生活事件主通道 %s 失败（405=%s），尝试切换 %s: %s", primary, first_was_405, secondary, res.get("error"))
+        fb = self._pull_behavior_detail_channel(
+            channel=secondary,
+            app=app,
+            start_ts=start_ts,
+            end_ts=eff_end_ts,
+            from_id=cur_from_id,
+            first_batch_size=first_batch_size,
+            date_filter=date_filter,
+            cooldown=eff_cooldown,
+            max_pages=eff_max_pages,
+            include_ignored=include_ignored,
+        )
+        if fb.get("ok"):
+            fb["proapi_405"] = (primary == "proapi" and first_was_405)
+            fb["webapi_405"] = (primary == "webapi" and first_was_405)
+            fb["fallback_triggered"] = True
+            return fb
+
+        return {
+            "ok": False,
+            "error": str(fb.get("error") or res.get("error") or "115 生活事件查询失败"),
+            "events": [],
+            "max_time": start_ts,
+            "max_id": cur_from_id,
+            "proapi_405": (primary == "proapi" and first_was_405) or (secondary == "proapi" and bool(fb.get("http_405"))),
+            "webapi_405": (primary == "webapi" and first_was_405) or (secondary == "webapi" and bool(fb.get("http_405"))),
+            "fallback_triggered": True,
+        }
+
+    # ----------------------------------------------------------------
     #  账户相关
     # ----------------------------------------------------------------
 
     def init(self) -> Any:
-        """初始化账户，验证 cookie"""
-        account_info = self.get_account_info()
-        if account_info:
-            self.is_active = True
-            self.nickname = account_info.get("user_name", f"115用户{self.index}")
-            return account_info
+        """初始化账户，验证真实 Web Cookie 或 OpenAPI 令牌（绝不将 OAuth 令牌塞入 Web Cookie 探测）。"""
+        if self._has_web_cookie():
+            account_info = self.get_account_info()
+            if account_info:
+                self.is_active = True
+                self.nickname = account_info.get("user_name", f"115用户{self.index}")
+                return account_info
+        if self._has_openapi_credentials():
+            probe = self._ls_dir_openapi("0", max_items=1)
+            if isinstance(probe, dict) and probe.get("code") == 0:
+                self.is_active = True
+                self.nickname = self.nickname or self._account_name or f"115Open用户{self.index}"
+                return {"user_name": self.nickname, "openapi": True}
         return False
 
     def get_account_info(self) -> Any:
-        """获取账户信息"""
+        """获取账户信息（纯 OpenAPI 账号走 `/open/user/info`，绝不携带 OAuth 令牌请求 Web Cookie 端点）。"""
+        if not self._has_web_cookie():
+            if self._has_openapi_credentials():
+                try:
+                    resp = self._openapi_request("GET", "/open/user/info", timeout=15)
+                    data = self._safe_json(resp)
+                    if isinstance(data, dict) and data.get("state"):
+                        info = data.get("data") or {}
+                        if isinstance(info, dict):
+                            space = info.get("rt_space_info") if isinstance(info.get("rt_space_info"), dict) else {}
+                            all_used = space.get("all_use") if isinstance(space.get("all_use"), dict) else {}
+                            all_total = space.get("all_total") if isinstance(space.get("all_total"), dict) else {}
+                            return {
+                                "user_name": info.get("user_name") or self.nickname or self._account_name or f"115Open用户{self.index}",
+                                "size_used_raw": all_used.get("size"),
+                                "size_total_raw": all_total.get("size"),
+                                "openapi": True,
+                            }
+                except Exception as exc:
+                    logger.debug("[115] OpenAPI /open/user/info fallback: %s", exc)
+                return {"user_name": self.nickname or self._account_name or f"115Open用户{self.index}", "openapi": True}
+            return False
         try:
             resp = self._request(
                 self.auth_session,
@@ -545,37 +1486,53 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             return False
 
     def get_account_config(self) -> Dict[str, Any]:
-        """获取115账户配置/容量信息"""
+        """获取115账户配置/容量信息（v2.50.0 B-03：安全判空 size_used_raw/size_total_raw 防纯 OpenAPI 抛 TypeError）。"""
         account_info = self.get_account_info() or {}
-        member_data = account_info if isinstance(account_info, dict) else None
-
+        member_data = account_info if isinstance(account_info, dict) else {}
 
         nickname = (
             member_data.get("user_name")
             or self.nickname
+            or self._account_name
             or f"115用户{self.index}"
         )
         if nickname:
             self.nickname = nickname
+
+        def _safe_int(val: Any) -> int | None:
+            if val is None or val == "":
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError) as exc:
+                self.logger.debug("115 account_config int parse skipped val=%r err=%s", val, exc)
+                return None
 
         return {
             "drive_type": self.DRIVE_TYPE,
             "drive_name": self.DRIVE_NAME,
             "nickname": nickname,
             "username": nickname,
-            "used_space": int(member_data.get("size_used_raw")) if isinstance(member_data, dict) else None,
-            "total_space": int(member_data.get("size_total_raw")) if isinstance(member_data, dict) else None,
+            "used_space": _safe_int(member_data.get("size_used_raw")),
+            "total_space": _safe_int(member_data.get("size_total_raw")),
             "member_type": '',
             "member_status": {},
             "raw": {
                 "account_info": account_info or None,
-                "member_info": member_data,
+                "member_info": member_data or None,
             },
         }
 
     def export_runtime_config(self) -> dict[str, Any]:
         config = dict(self.config or {})
-        config["cookie"] = str(self.cookie or "")
+        # v2.50.0 (B-03): 仅回写真实 Web Cookie，严禁将 open_* 凭据写坏 config["cookie"]
+        config["cookie"] = str(self._web_cookie or "")
+        if self._open_access_token:
+            config["open_access_token"] = self._open_access_token
+        if self._open_refresh_token:
+            config["open_refresh_token"] = self._open_refresh_token
+        if self._open_token_expires_at > 0:
+            config["open_token_expires_at"] = self._open_token_expires_at
         return self.normalize_config(config)
 
     # ----------------------------------------------------------------
@@ -762,10 +1719,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     # ----------------------------------------------------------------
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        """列出用户网盘目录内容"""
+        """列出用户网盘目录内容（v2.47.0：已配 OpenAPI Token 时优先走官方 `/open/ufile/files`，失败平滑回退 Web `/files`）"""
+        if self._has_openapi_credentials():
+            open_res = self._ls_dir_openapi(pdir_fid, max_items=max_items)
+            if open_res is not None:
+                return open_res
         list_merge = []
         offset = 0
-        limit = 1000
+        limit = 1150
 
         while True:
             params = {
@@ -782,7 +1743,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 "suffix": "",
                 "natsort": 0,
                 "snap": 0,
-                "record_open_time": 1,
+                "record_open_time": 0,
                 "fc_mix": 0,
             }
             try:
@@ -791,7 +1752,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     "GET",
                     f"{self.API_URL}/files",
                     params=params,
-                    timeout=15,
+                    timeout=(10, 25),
                 )
                 data = self._safe_json(resp)
                 if not data.get("state"):
@@ -824,6 +1785,166 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "message": "success",
             "data": {"list": list_merge},
             "metadata": {"_total": len(list_merge)},
+        }
+
+    def list_subtree_files_flat(
+        self,
+        root_cid: str,
+        *,
+        max_pages: int = 150,
+        max_items: int = 0,
+    ) -> Dict[str, Any]:
+        """v2.49.0: 115 扁平拉取子树全部文件（`show_dir=0 & cur=0`，对齐 p115client::fs_files）。
+
+        一次请求跨子目录拉取 1,150（Web）或 200（OpenAPI）个文件，并保留每条文件的 `parent_fid`（原始 `cid`）。
+        触及 `max_pages` 或接口异常时返回 `truncated=True` / `code=1`，供上层 Fail-Closed 回退标准 BFS。
+        """
+        target_cid = str(root_cid or "0").strip() or "0"
+        use_open = self._has_openapi_credentials()
+        limit = 200 if use_open else 1150
+        offset = 0
+        pages = 0
+        items_out: List[Dict[str, Any]] = []
+        truncated = False
+        web_order_field = "user_ptime"
+
+        while pages < max(1, int(max_pages or 150)):
+            pages += 1
+            if use_open:
+                try:
+                    resp = self._openapi_request(
+                        "GET",
+                        "/open/ufile/files",
+                        params={
+                            "cid": target_cid,
+                            "limit": limit,
+                            "offset": offset,
+                            "show_dir": 0,
+                            "cur": 0,
+                            "type": 0,
+                            "o": "user_ptime",
+                            "asc": 1,
+                        },
+                        timeout=(10, 25),
+                    )
+                    data = self._safe_json(resp)
+                except Exception as exc:
+                    return {"code": 1, "message": f"115 OpenAPI 扁平拉取失败: {exc}", "data": {"list": []}, "truncated": True}
+                if not isinstance(data, dict) or not data.get("state"):
+                    return {
+                        "code": 1,
+                        "message": str((data or {}).get("message") or (data or {}).get("error") or "115 OpenAPI 扁平拉取失败"),
+                        "data": {"list": []},
+                        "truncated": True,
+                    }
+                raw_list = data.get("data") or []
+                total_count = int(data.get("count") or 0)
+            else:
+                def _fetch_web_flat_page(order_key: str) -> Any:
+                    r = self._request(
+                        self.auth_session,
+                        "GET",
+                        f"{self.API_URL}/files",
+                        params={
+                            "aid": 1,
+                            "cid": target_cid,
+                            "o": order_key,
+                            "asc": 1,
+                            "offset": offset,
+                            "show_dir": 0,
+                            "cur": 0,
+                            "limit": limit,
+                            "type": 0,
+                            "format": "json",
+                            "star": 0,
+                            "suffix": "",
+                            "natsort": 0,
+                            "snap": 0,
+                            "record_open_time": 0,
+                            "fc_mix": 0,
+                        },
+                        timeout=(10, 25),
+                    )
+                    return self._safe_json(r)
+
+                try:
+                    data = _fetch_web_flat_page(web_order_field)
+                    # U-7: 115 Web 遇目录自定义排序返 errNo=20130827 且带 order 建议值时自动重选并重试 1 次
+                    if (
+                        isinstance(data, dict)
+                        and not data.get("state")
+                        and int(data.get("errNo") or data.get("errno") or 0) == 20130827
+                        and str(data.get("order") or "").strip()
+                        and str(data.get("order") or "").strip() != web_order_field
+                    ):
+                        web_order_field = str(data["order"]).strip()
+                        data = _fetch_web_flat_page(web_order_field)
+                except Exception as exc:
+                    return {"code": 1, "message": f"115 Web 扁平拉取失败: {exc}", "data": {"list": []}, "truncated": True}
+                if not isinstance(data, dict) or not data.get("state"):
+                    return {
+                        "code": 1,
+                        "message": str((data or {}).get("error") or (data or {}).get("message") or "115 Web 扁平拉取失败"),
+                        "data": {"list": []},
+                        "truncated": True,
+                    }
+                raw_list = data.get("data") or []
+                total_count = int(data.get("count") or 0)
+
+            if not isinstance(raw_list, list) or not raw_list:
+                break
+
+            for raw in raw_list:
+                if not isinstance(raw, dict):
+                    continue
+                if use_open:
+                    if str(raw.get("fc") or "") == "0":
+                        continue
+                    fid_val = str(raw.get("fid") or "").strip()
+                    pfid_val = str(raw.get("pid") or raw.get("cid") or target_cid).strip()
+                    fname_val = str(raw.get("fn") or raw.get("n") or "").strip()
+                    if not fid_val or not fname_val:
+                        continue
+                    items_out.append(
+                        {
+                            "fid": fid_val,
+                            "parent_fid": pfid_val,
+                            "file_name": fname_val,
+                            "file_type": 1,
+                            "dir": False,
+                            "size": int(raw.get("fs") or raw.get("s") or 0),
+                            "updated_at": int(raw.get("upt") or raw.get("te") or 0) * 1000,
+                            "pickcode": str(raw.get("pc") or "").strip(),
+                            "sha1": str(raw.get("sha1") or raw.get("sha") or "").strip(),
+                        }
+                    )
+                else:
+                    if "fid" not in raw:
+                        continue
+                    conv = self._convert_dir_item(raw)
+                    conv["parent_fid"] = str(raw.get("cid") or raw.get("pid") or target_cid).strip()
+                    items_out.append(conv)
+
+            if max_items > 0 and len(items_out) >= max_items:
+                items_out = items_out[:max_items]
+                truncated = True
+                break
+            offset += len(raw_list)
+            if total_count > 0 and offset >= total_count:
+                break
+            if len(raw_list) < limit:
+                break
+            if pages >= max(1, int(max_pages or 150)):
+                truncated = True
+                break
+
+        return {
+            "code": 0,
+            "message": "success",
+            "data": {"list": items_out},
+            "truncated": truncated,
+            "pages": pages,
+            "source": "openapi" if use_open else "web",
         }
 
     def save_file(
@@ -1131,7 +2252,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         else:
             raw_items = []
 
-        from datetime import datetime, timezone
+        from datetime import datetime, timedelta, timezone, timezone
 
         items: List[Dict[str, Any]] = []
         for raw in raw_items:
@@ -1345,21 +2466,52 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             own_id = str(item.get("cid", ""))
         else:
             own_id = str(item.get("fid", ""))
+        raw_t = item.get("te") or item.get("t") or 0
+        if isinstance(raw_t, str):
+            if "-" in raw_t:
+                updated_val: Any = raw_t
+            else:
+                try:
+                    updated_val = int(raw_t) * 1000
+                except ValueError:
+                    updated_val = 0
+        elif isinstance(raw_t, (int, float)):
+            updated_val = int(raw_t) * 1000 if raw_t and raw_t < 1_000_000_000_000 else int(raw_t or 0)
+        else:
+            updated_val = 0
         return {
             "fid": own_id,
             "file_name": item.get("n", ""),
             "file_type": 0 if is_dir else 1,
             "dir": bool(is_dir),
-            "size": int(item.get("s", 0)),
-            "updated_at": item.get("t", 0) if '-' in item.get("t", 0) else int(item.get("t", 0))*1000 ,
+            "size": int(item.get("s", 0) or 0),
+            "updated_at": updated_val,
             "obj_category": self._get_category(item.get("ico", "")),
             "pickcode": str(item.get("pc") or ""),
+            "sha1": str(item.get("sha") or item.get("sha1") or ""),
         }
 
     def _lookup_pickcode_by_fid(self, file_id: str) -> str:
-        """根据 115 文件 fid 反查 pick_code（供 /dl2/115 缓存 fid 命中时直取直链）。"""
+        """根据 115 文件 fid 反查 pick_code（v2.50.0 M-13：支持纯 OpenAPI 反查，无真 Web Cookie 不请求 Web 端）。"""
         fid = str(file_id or "").strip()
         if not fid:
+            return ""
+        if self._has_openapi_credentials() and not self._has_web_cookie():
+            try:
+                resp = self._openapi_request("GET", "/open/folder/get_info", params={"file_id": fid}, timeout=15)
+                data = self._safe_json(resp)
+                if isinstance(data, dict) and data.get("state"):
+                    info = data.get("data")
+                    if isinstance(info, list) and info:
+                        info = info[0]
+                    if isinstance(info, dict):
+                        pc = str(info.get("pick_code") or info.get("pc") or "").strip()
+                        if pc:
+                            return pc
+            except Exception as exc:
+                logger.debug("[115] OpenAPI lookup pick_code failed fid=%s err=%s", fid, exc)
+            return ""
+        if not self._has_web_cookie():
             return ""
         resp = self._request(
             self.auth_session,
@@ -1380,7 +2532,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         return ""
 
     def get_download_url_by_fid(self, file_id: str, user_agent: str = "", *, pickcode: str = "") -> str:
-        """v2.30.0: 获取 115 网盘 UA 绑定直链（proapi.115.com/app/chrome/downurl + m115 加解密，失败回退 Android 接口）。"""
+        """v2.30.0 / v2.50.0: 获取 115 网盘 UA 绑定直链（优先 OpenAPI，仅当具备真 Web Cookie 时才回退 m115）。"""
         pc = str(pickcode or "").strip()
         if not pc:
             pc = self._lookup_pickcode_by_fid(file_id)
@@ -1391,6 +2543,17 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
+        if self._has_openapi_credentials():
+            try:
+                open_url = self._get_downurl_openapi(pc, ua)
+                if open_url:
+                    return open_url
+            except Exception as exc:
+                if not self._has_web_cookie():
+                    raise RuntimeError(f"115 OpenAPI 获取直链失败（fid={file_id}）: {exc}") from exc
+                logger.warning("[115] OpenAPI downurl failed fid=%s, falling back to m115: %s", file_id, exc)
+        if not self._has_web_cookie():
+            raise RuntimeError(f"115 纯 OpenAPI 账号无法回退 Web m115 直链（fid={file_id}）")
         key = os.urandom(16)
         endpoints = [
             ("https://proapi.115.com/app/chrome/downurl", json.dumps({"pickcode": pc}, separators=(",", ":")).encode("utf-8")),

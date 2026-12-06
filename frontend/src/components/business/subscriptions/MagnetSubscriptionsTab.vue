@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { Filter, Magnet, Play, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { Filter, FolderOpen, Magnet, Play, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import { http } from '@/api/http'
+import { fetchOfflineTasks, type OfflineCapableAccount } from '@/api/opsCenter'
+import Cloud115DirPickerDialog from '@/components/business/drive/Cloud115DirPickerDialog.vue'
 import {
   createMagnetSubscription,
   deleteMagnetSubscription,
@@ -28,6 +30,56 @@ const { toast } = useToast()
 const loading = ref(false)
 const presets = ref<MagnetPreset[]>([])
 const subs = ref<MagnetSubscriptionItem[]>([])
+const offlineAccounts = ref<OfflineCapableAccount[]>([])
+const dirPicker = reactive<{
+  open: boolean
+  target: 'sub' | 'ad'
+  accountId: number | null
+  accountName: string
+  initialPath: string
+}>({
+  open: false,
+  target: 'ad',
+  accountId: null,
+  accountName: '',
+  initialPath: '/',
+})
+
+function openCloudDirPicker(target: 'sub' | 'ad') {
+  const preferredName = String(target === 'sub' ? newSub.account_name : adForm.testAccount).trim()
+  const enabled115 = offlineAccounts.value.filter((a) => String(a.drive_type || '').toLowerCase() === '115')
+  let chosen: OfflineCapableAccount | undefined
+  if (preferredName) {
+    chosen = offlineAccounts.value.find((a) => a.name === preferredName)
+    if (!chosen) {
+      toast.error(`未找到已启用的账号「${preferredName}」`, {
+        description: '请先在「网盘 → 网盘账号」启用并登录该 115 网盘账号后再选择目录',
+      })
+      return
+    }
+  } else {
+    chosen = enabled115[0] || offlineAccounts.value[0]
+  }
+  if (!chosen) {
+    toast.error('请先启用并登录 115 网盘账号后再选择云盘目录', {
+      description: '当前没有已启用的 115 网盘账号，请先前往「网盘 → 网盘账号」启用并登录',
+    })
+    return
+  }
+  dirPicker.target = target
+  dirPicker.accountId = chosen.id
+  dirPicker.accountName = chosen.name
+  dirPicker.initialPath = target === 'sub' ? (newSub.savepath || '/') : (adForm.testDir || '/')
+  dirPicker.open = true
+}
+
+function handleCloudDirSelected(path: string) {
+  if (dirPicker.target === 'sub') {
+    newSub.savepath = path
+  } else {
+    adForm.testDir = path
+  }
+}
 const savingSource = ref<string | null>(null)
 const runningSubId = ref<string | null>(null)
 const savingAdCfg = ref(false)
@@ -37,10 +89,32 @@ const adRunResult = ref<OfflineAdFilterRunResult | null>(null)
 const torznabForm = reactive({ enabled: false, server: '', token: '' })
 const magnetRssForm = reactive({ enabled: false, server: '' })
 
+const sourceStatusMap = ref<Record<string, { enabled: boolean; configured: boolean; monitoredCount: number }>>({})
+
+function sourceAvailabilityHint(key: string): { ready: boolean; dotCls: string; tip: string } {
+  const st = sourceStatusMap.value[key]
+  if (!st) return { ready: true, dotCls: 'bg-slate-400', tip: '状态未知' }
+  if (!st.enabled) return { ready: false, dotCls: 'bg-slate-400', tip: '该搜索源尚未在「系统设置 → 资源搜索」启用' }
+  if (!st.configured && ['tg_user', 'juying', 're0', 'torznab', 'magnet_rss'].includes(key)) {
+    return { ready: false, dotCls: 'bg-amber-500', tip: '该搜索源已启用但缺少凭据/地址配置' }
+  }
+  if (key === 'tg_user' && st.monitoredCount === 0) {
+    return { ready: true, dotCls: 'bg-amber-500', tip: 'TG 个人号已启用（若模式为「仅监控频道」需至少勾选 1 个频道）' }
+  }
+  return { ready: true, dotCls: 'bg-emerald-500', tip: '已启用并就绪' }
+}
+
+const unreadySelectedSources = computed(() =>
+  newSub.source_keys
+    .filter((k) => !sourceAvailabilityHint(k).ready)
+    .map((k) => MAGNET_SOURCE_OPTIONS.find((o) => o.key === k)?.label || k),
+)
+
 const MAGNET_SOURCE_OPTIONS: Array<{ key: string; label: string }> = [
   { key: 'torznab', label: 'Torznab' },
   { key: 'magnet_rss', label: '磁力 RSS' },
   { key: 'pansou', label: 'PanSou' },
+  { key: 'tg_user', label: 'TG 频道' },
   { key: 'juying', label: '聚影 (jying.top)' },
   { key: 're0', label: 'RE0 (re0.me)' },
 ]
@@ -80,16 +154,27 @@ const adForm = reactive({
 async function loadAll() {
   loading.value = true
   try {
-    const [pList, sList, adCfg, srcResp] = await Promise.all([
+    const [pList, sList, adCfg, srcResp, offlineResp] = await Promise.all([
       fetchMagnetPresets(),
       fetchMagnetSubscriptions(),
       fetchOfflineAdFilterConfig(),
-      http.get<{ sources: Array<{ key: string; enabled: boolean; server?: string | null; token?: string | null }> }>(
+      http.get<{
+        sources: Array<{
+          key: string
+          enabled: boolean
+          configured?: boolean
+          server?: string | null
+          token?: string | null
+          tg_monitored_chats_count?: number | null
+        }>
+      }>(
         '/resource-search/sources',
       ),
+      fetchOfflineTasks().catch(() => ({ items: [], accounts: [] })),
     ])
     presets.value = pList
     subs.value = sList
+    offlineAccounts.value = offlineResp.accounts || []
     adForm.enabled = adCfg.enabled
     adForm.blockedExtensionsText = (adCfg.blocked_extensions || []).join(', ')
     adForm.blockedKeywordsText = (adCfg.blocked_keywords || []).join(', ')
@@ -100,6 +185,15 @@ async function loadAll() {
     adForm.remove_empty_dirs = adCfg.remove_empty_dirs
 
     const sources = srcResp.data?.sources || []
+    const stMap: Record<string, { enabled: boolean; configured: boolean; monitoredCount: number }> = {}
+    for (const s of sources) {
+      stMap[s.key] = {
+        enabled: Boolean(s.enabled),
+        configured: s.configured !== undefined ? Boolean(s.configured) : Boolean(s.server || s.token),
+        monitoredCount: Number(s.tg_monitored_chats_count || 0),
+      }
+    }
+    sourceStatusMap.value = stMap
     const tz = sources.find((s) => s.key === 'torznab')
     if (tz) {
       torznabForm.enabled = Boolean(tz.enabled)
@@ -337,6 +431,18 @@ onMounted(() => void loadAll())
 
     <!-- 2. 磁力搜索订阅列表 -->
     <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+      <div
+        v-if="!loading && !offlineAccounts.length"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+      >
+        <span>当前未检测到已启用的 115 网盘账号，启用并登录后即可自动提交离线及一键可视化选目录。</span>
+        <RouterLink
+          to="/drives"
+          class="inline-flex shrink-0 items-center rounded-lg border border-amber-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/15 dark:text-amber-200"
+        >
+          前往启用 115 →
+        </RouterLink>
+      </div>
       <div>
         <div class="text-sm font-semibold">115 磁力搜索自动订阅（每 30 分钟自动巡检去重提交离线）</div>
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
@@ -348,7 +454,19 @@ onMounted(() => void loadAll())
         <Input v-model="newSub.keyword" placeholder="搜索关键词（必填）" class="text-xs" />
         <Input v-model="newSub.include_regex" placeholder="包含正则（如 2160p|4K|简繁）" class="text-xs" />
         <Input v-model="newSub.exclude_regex" placeholder="排除正则（如 抢先|TC|广告）" class="text-xs" />
-        <Input v-model="newSub.savepath" placeholder="115 保存目录（默认 /离线下载）" class="text-xs" />
+        <div class="flex items-center gap-1.5">
+          <Input v-model="newSub.savepath" placeholder="115 保存目录（默认 /离线下载）" class="min-w-0 flex-1 text-xs" />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-9 shrink-0 px-2 text-xs"
+            title="打开 115 云盘目录选择保存路径"
+            @click="openCloudDirPicker('sub')"
+          >
+            <FolderOpen class="h-3.5 w-3.5" />
+          </Button>
+        </div>
         <Input v-model="newSub.account_name" placeholder="指定 115 账号名（留空自动选）" class="text-xs" />
         <Input v-model.number="newSub.min_size_mb" type="number" placeholder="最小体积 MB（0 不限）" class="text-xs" />
         <Button size="sm" :disabled="!canWrite" @click="handleCreateSub">
@@ -356,22 +474,38 @@ onMounted(() => void loadAll())
           新建磁力订阅
         </Button>
       </div>
-      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        <span class="text-[11px] text-[hsl(var(--muted-foreground))]">磁力来源：</span>
-        <button
-          v-for="opt in MAGNET_SOURCE_OPTIONS"
-          :key="'msub-' + opt.key"
-          type="button"
-          class="rounded-full border px-2.5 py-0.5 text-[11px] transition"
-          :class="
-            newSub.source_keys.includes(opt.key)
-              ? 'border-primary bg-primary/10 font-medium text-primary'
-              : 'border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:border-primary/50'
-          "
-          @click="toggleNewSubSource(opt.key)"
+      <div class="space-y-1.5 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">磁力来源：</span>
+          <button
+            v-for="opt in MAGNET_SOURCE_OPTIONS"
+            :key="'msub-' + opt.key"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition cursor-pointer"
+            :class="
+              newSub.source_keys.includes(opt.key)
+                ? 'border-primary bg-primary/10 font-medium text-primary'
+                : 'border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:border-primary/50'
+            "
+            :title="sourceAvailabilityHint(opt.key).tip"
+            @click="toggleNewSubSource(opt.key)"
+          >
+            <span class="h-1.5 w-1.5 rounded-full shrink-0" :class="sourceAvailabilityHint(opt.key).dotCls" />
+            <span>{{ opt.label }}</span>
+          </button>
+        </div>
+        <div
+          v-if="unreadySelectedSources.length"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
         >
-          {{ opt.label }}
-        </button>
+          <span>所选来源尚未启用或未配置凭据：{{ unreadySelectedSources.join('、') }}（订阅执行时将自动跳过）。</span>
+          <a
+            href="/settings?section=resource_search"
+            class="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80"
+          >
+            前往启用配置 →
+          </a>
+        </div>
       </div>
 
       <div v-if="!subs.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
@@ -482,7 +616,20 @@ onMounted(() => void loadAll())
       </div>
 
       <div class="flex flex-wrap items-center gap-2 border-t border-[hsl(var(--border))]/60 pt-3">
-        <Input v-model="adForm.testDir" placeholder="要扫描的 115 目录，如 /离线下载" class="max-w-xs text-xs" />
+        <div class="flex items-center gap-1.5">
+          <Input v-model="adForm.testDir" placeholder="要扫描的 115 目录，如 /离线下载" class="w-56 sm:w-64 text-xs" />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-9 shrink-0 px-2.5 text-xs"
+            title="打开 115 云盘选择要扫描的目录"
+            @click="openCloudDirPicker('ad')"
+          >
+            <FolderOpen class="mr-1 h-3.5 w-3.5" />
+            选择目录
+          </Button>
+        </div>
         <Input v-model="adForm.testAccount" placeholder="115 账号名（留空自动）" class="max-w-[180px] text-xs" />
         <Button size="sm" variant="outline" :disabled="!canWrite || runningAdFilter" @click="handleRunAdFilter(true)">
           <ShieldAlert class="mr-1 h-3.5 w-3.5" />试运行预览（不删文件）
@@ -501,5 +648,15 @@ onMounted(() => void loadAll())
         </ul>
       </div>
     </div>
+
+    <Cloud115DirPickerDialog
+      :open="dirPicker.open"
+      :account-id="dirPicker.accountId"
+      :account-name="dirPicker.accountName"
+      :initial-path="dirPicker.initialPath"
+      :title="dirPicker.target === 'sub' ? '选择磁力订阅 115 保存目录' : '选择 115 广告过滤扫描目录'"
+      @update:open="(v: boolean) => { dirPicker.open = v }"
+      @select="handleCloudDirSelected"
+    />
   </div>
 </template>

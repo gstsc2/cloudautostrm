@@ -626,7 +626,7 @@ async function handleCloneTask(task: TaskItem) {
         @update:model-value="pageTab = $event as 'drama' | 'offline'"
       >
       <template v-if="pageTab === 'offline'">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="sticky top-0 z-20 -mx-2 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-b border-[hsl(var(--border)/0.45)] bg-[hsl(var(--card)/0.92)] px-2 py-2 backdrop-blur-md">
           <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
             <button
               type="button"

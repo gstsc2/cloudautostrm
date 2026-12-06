@@ -83,6 +83,11 @@ class ScanOutcome:
     # 本次扫描「看到的全部记录」（含未变化的）：计划表要以它为准，
     # 否则上次留成 needs_confirm 的文件下一次会从计划里凭空消失
     seen: list[MonitorFileRecord] = field(default_factory=list)
+    # v2.48.0: 分网盘自适应监控策略遥测字段
+    strategy_used: str = "full_poll"
+    strategy_detail: str = ""
+    pruned_dirs: int = 0
+    fast_skipped: bool = False
 
     @property
     def todo(self) -> list[MonitorFileRecord]:
@@ -362,58 +367,254 @@ def scan_source(
     adapter: Any,
     *,
     root_fid: str | None = None,
+    trigger: str = "manual",
+    force_full: bool = False,
+    dirty_rel_dirs: set[str] | None = None,
 ) -> ScanOutcome:
-    """扫描一个监控源：不动网盘，只对比指纹并更新本地记录。
+    """扫描一个监控源：不动网盘，按网盘最优策略对比指纹并更新本地记录。
 
-    - 新 fid → 插入记录（status=pending）
-    - 老 fid 但 size/updated_at 变了 → 更新记录并把 status 重置为 pending
-    - 老 fid 且没变 → 只刷新 scanned_at
-
-    `source_type=local` 时走 `walk_local_videos`（os.walk），adapter 形参不再参与读取。
+    v2.48.0: 支持分网盘自适应监控策略（115 生活事件 / 本地实时监听与 mtime 剪枝 /
+    天翼·移动·阿里 mtime 剪枝与阿里 openFile/search 短路 / 百度 listall / 夸克·UC·123 倒序轮询+站内直推）。
     """
+    from app.models.drive_account import DriveAccount
+    from app.services.monitor_organize.strategies import (
+        load_source_strategy_state,
+        needs_full_reconcile,
+        resolve_monitor_strategy,
+    )
+    from app.services.monitor_organize.strategy_scanners import (
+        StrategyScanResult,
+        _rel_matches_prefix,
+        _unsettled_parent_rels,
+        commit_strategy_state_after_scan,
+        try_scan_115_life_event,
+        try_scan_aliyun_openapi_shortcut,
+        try_scan_baidu_fast_listall,
+        walk_local_videos_smart,
+        walk_videos_with_mtime_prune,
+    )
+
     limit_dirs = _default_max_walk_dirs()
     outcome = ScanOutcome(max_walk_dirs=limit_dirs)
-
+    exts = normalize_exts(source.video_exts)
+    exclude_kws = normalize_keywords(source.exclude_keywords)
     offline_mode = (getattr(source, "source_type", "account") or "account").strip().lower() == "offline"
+    is_manual_full = bool(force_full) or str(trigger or "manual").strip().lower() == "manual"
+
+    existing = {
+        record.fid: record
+        for record in db.scalars(select(MonitorFileRecord).where(MonitorFileRecord.source_id == source.id))
+    }
+    prev_state = load_source_strategy_state(int(source.id))
+    unsettled_rels = _unsettled_parent_rels(source, existing)
+    prev_dir_mtimes = dict(prev_state.get("dir_mtimes") or {})
+
+    drive_type: str | None = None
+    if is_local_source(source):
+        drive_type = "local"
+    else:
+        drive_type = getattr(adapter, "DRIVE_TYPE", None) or getattr(adapter, "drive_type", None)
+        if not drive_type and getattr(source, "account_name", ""):
+            acc_row = db.execute(
+                select(DriveAccount.drive_type).where(DriveAccount.name == source.account_name)
+            ).scalar_one_or_none()
+            drive_type = str(acc_row or "") or None
+
+    resolved = resolve_monitor_strategy(
+        source_type=getattr(source, "source_type", "account"),
+        drive_type=drive_type,
+        requested_mode=getattr(source, "monitor_mode", "auto"),
+        dir_path=source.dir_path,
+    )
+
+    strat_res: StrategyScanResult | None = None
+    was_full_reconcile = False
+
     if is_local_source(source):
         root_path = str(source.dir_path or "").strip()
         if not root_path or not os.path.isdir(root_path):
             outcome.errors.append(f"本地监控目录不存在：{root_path}")
             return outcome
-        files, dirs_scanned, errors = walk_local_videos(
+        use_local_prune = (
+            resolved.strategy == "local_watch"
+            and dirty_rel_dirs is None
+            and not is_manual_full
+            and bool(prev_dir_mtimes)
+            and not needs_full_reconcile(prev_state)
+        )
+        prev_leaf_dirs = set(prev_state.get("leaf_dirs") or ())
+        strat_res = walk_local_videos_smart(
             root_path,
             recursive=bool(source.recursive),
-            exts=normalize_exts(source.video_exts),
-            exclude_keywords=normalize_keywords(source.exclude_keywords),
+            exts=exts,
+            exclude_keywords=exclude_kws,
             max_dirs=limit_dirs,
+            max_files=MAX_WALK_FILES,
+            dirty_rel_dirs=dirty_rel_dirs if resolved.strategy == "local_watch" else None,
+            enable_mtime_prune=use_local_prune,
+            prev_dir_mtimes=prev_dir_mtimes,
+            unsettled_rels=unsettled_rels,
+            is_video_name_fn=is_video_name,
+            join_rel_fn=_join_rel,
+            mtime_text_fn=_mtime_text,
+            scanned_file_cls=ScannedFile,
+            bluray_dirs=BLURAY_DVD_DISC_DIRS,
+            prev_leaf_dirs=prev_leaf_dirs,
         )
+        was_full_reconcile = (dirty_rel_dirs is None) and (not strat_res.partial)
     else:
         if not root_fid:
             root_fid = extract_dir_fid(adapter, source.dir_path)
         if not root_fid:
             outcome.errors.append(f"无法解析监控目录 fid：{source.dir_path}")
             return outcome
-        files, dirs_scanned, errors = walk_videos(
-            adapter,
-            root_fid,
-            recursive=bool(source.recursive),
-            exts=normalize_exts(source.video_exts),
-            exclude_keywords=normalize_keywords(source.exclude_keywords),
-            offline_mode=offline_mode,
-            max_dirs=limit_dirs,
-        )
-    outcome.dirs_scanned = dirs_scanned
-    outcome.errors.extend(errors)
-    outcome.scanned_files = len(files)
-    outcome.truncated = any("超过上限" in str(e) for e in errors) or (dirs_scanned > limit_dirs)
 
-    existing = {
-        record.fid: record
-        for record in db.scalars(select(MonitorFileRecord).where(MonitorFileRecord.source_id == source.id))
-    }
+        # v2.50.0 (M-14): 站内直推唤醒（trigger="internal_hook"）明确已知云盘有写变动，绕过无变更短路与 mtime_prune 确保必检出新集
+        is_internal_wakeup = str(trigger or "").strip().lower() == "internal_hook"
+        bypass_shortcuts = bool(is_manual_full or is_internal_wakeup)
+
+        # 1) 115 生活事件增量驱动
+        if resolved.strategy == "life_event" and not bypass_shortcuts:
+            strat_res = try_scan_115_life_event(
+                db,
+                source=source,
+                adapter=adapter,
+                root_fid=str(root_fid),
+                existing=existing,
+                state=prev_state,
+                exts=exts,
+                exclude_keywords=exclude_kws,
+                offline_mode=offline_mode,
+                max_dirs=limit_dirs,
+                max_files=MAX_WALK_FILES,
+                list_children_fn=list_children,
+                is_video_name_fn=is_video_name,
+                is_offline_bt_junk_fn=is_offline_bt_junk,
+                get_size_fn=_get_size,
+                join_rel_fn=_join_rel,
+                scanned_file_cls=ScannedFile,
+                bluray_dirs=BLURAY_DVD_DISC_DIRS,
+                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+            )
+
+        # 2) 阿里云盘 OpenAPI openFile/search 无变更短路
+        if strat_res is None and resolved.strategy == "mtime_prune" and not bypass_shortcuts:
+            if str(drive_type or "").strip().lower() in {"aliyun", "alipan", "ali"}:
+                strat_res = try_scan_aliyun_openapi_shortcut(
+                    source=source,
+                    adapter=adapter,
+                    existing=existing,
+                    state=prev_state,
+                )
+
+        # 3) 百度非根目录 listall 时间倒序递归
+        if strat_res is None and resolved.strategy == "fast_listall":
+            strat_res = try_scan_baidu_fast_listall(
+                source=source,
+                adapter=adapter,
+                exts=exts,
+                exclude_keywords=exclude_kws,
+                offline_mode=offline_mode,
+                max_files=MAX_WALK_FILES,
+                is_video_name_fn=is_video_name,
+                is_offline_bt_junk_fn=is_offline_bt_junk,
+                get_size_fn=_get_size,
+                scanned_file_cls=ScannedFile,
+                bluray_dirs=BLURAY_DVD_DISC_DIRS,
+                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+            )
+            if strat_res is not None:
+                was_full_reconcile = True
+
+        # 4) 叶子目录专用 mtime 剪枝或标准全树遍历（Fail-Closed 兜底）
+        if strat_res is None:
+            prev_leaf_dirs = set(prev_state.get("leaf_dirs") or ())
+            next_leaf_dirs: set[str] = set()
+            enable_cloud_prune = (
+                resolved.strategy == "mtime_prune"
+                and not bypass_shortcuts
+                and bool(prev_dir_mtimes)
+                and bool(prev_leaf_dirs)
+                and not needs_full_reconcile(prev_state)
+            )
+            (
+                files_list,
+                dirs_cnt,
+                errs_list,
+                pruned_cnt,
+                pruned_pfxs,
+                next_mtimes,
+                dir_fid_map,
+            ) = walk_videos_with_mtime_prune(
+                adapter,
+                str(root_fid),
+                recursive=bool(source.recursive),
+                exts=exts,
+                exclude_keywords=exclude_kws,
+                offline_mode=offline_mode,
+                max_dirs=limit_dirs,
+                max_files=MAX_WALK_FILES,
+                enable_prune=enable_cloud_prune,
+                prev_dir_mtimes=prev_dir_mtimes,
+                unsettled_rels=unsettled_rels,
+                list_children_fn=list_children,
+                is_video_name_fn=is_video_name,
+                is_offline_bt_junk_fn=is_offline_bt_junk,
+                get_size_fn=_get_size,
+                join_rel_fn=_join_rel,
+                scanned_file_cls=ScannedFile,
+                bluray_dirs=BLURAY_DVD_DISC_DIRS,
+                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+                prev_leaf_dirs=prev_leaf_dirs,
+                next_leaf_dirs_out=next_leaf_dirs,
+            )
+            detail_msg = (
+                "站内写后直推即时扫描"
+                if is_internal_wakeup
+                else (
+                    f"叶子目录时间剪枝跳过 {pruned_cnt} 个未变目录"
+                    if pruned_cnt > 0
+                    else (
+                        "基线/定期全量安全对账"
+                        if resolved.strategy in {"life_event", "mtime_prune"}
+                        else resolved.label
+                    )
+                )
+            )
+            strat_res = StrategyScanResult(
+                files=files_list,
+                dirs_scanned=dirs_cnt,
+                errors=errs_list,
+                strategy_used=resolved.strategy,
+                strategy_detail=detail_msg,
+                pruned_dirs=pruned_cnt,
+                fast_skipped=False,
+                partial=bool(pruned_pfxs),
+                pruned_rel_prefixes=pruned_pfxs,
+                next_state_patch={
+                    "dir_mtimes": {**prev_dir_mtimes, **next_mtimes} if pruned_pfxs else next_mtimes,
+                    "leaf_dirs": sorted(next_leaf_dirs),
+                    "dir_fid_to_rel": dir_fid_map,
+                },
+            )
+            was_full_reconcile = not bool(pruned_pfxs)
+
+    files = strat_res.files
+    outcome.dirs_scanned = strat_res.dirs_scanned
+    outcome.errors.extend(strat_res.errors)
+    outcome.scanned_files = len(files)
+    outcome.truncated = any("超过上限" in str(e) for e in strat_res.errors) or (strat_res.dirs_scanned > limit_dirs)
+    outcome.strategy_used = strat_res.strategy_used
+    outcome.strategy_detail = strat_res.strategy_detail
+    outcome.pruned_dirs = strat_res.pruned_dirs
+    outcome.fast_skipped = strat_res.fast_skipped
 
     now = _now()
+    seen_fids: set[str] = set()
     for item in files:
+        if item.fid in seen_fids:
+            continue
+        seen_fids.add(item.fid)
         record = existing.get(item.fid)
         if record is None:
             record = MonitorFileRecord(
@@ -431,6 +632,8 @@ def scan_source(
                 scanned_at=now,
             )
             db.add(record)
+            # v2.50.0 (B-10): 立刻回写 existing[item.fid]，杜绝同批重复 fid 触发 UNIQUE IntegrityError
+            existing[item.fid] = record
             outcome.new_files.append(record)
             outcome.seen.append(record)
             continue
@@ -468,14 +671,46 @@ def scan_source(
             outcome.unchanged += 1
         outcome.seen.append(record)
 
-    # v2.42.1 (Major-1): 仅当本次目录扫描完整无误时，驱逐源目录中已消失的非 applied 记录
-    # （保留 status="applied" 已入库台账供按集判重与漂移对账使用）
-    if not outcome.errors and not outcome.truncated:
-        seen_fids = {item.fid for item in files}
+    # v2.48.0: 局部扫描/剪枝跳过子树内的存量记录全部保活进 outcome.seen（严禁误驱逐未扫目录！）
+    if strat_res.partial:
+        for old_fid, old_rec in existing.items():
+            if old_fid in seen_fids:
+                continue
+            old_parent = str(old_rec.parent_rel or "").strip("/")
+            in_scoped_evict = (
+                strat_res.scoped_evict_rel_dirs is not None
+                and old_parent in strat_res.scoped_evict_rel_dirs
+            )
+            in_pruned_subtree = _rel_matches_prefix(old_parent, strat_res.pruned_rel_prefixes)
+            if strat_res.scoped_evict_rel_dirs is not None:
+                if in_scoped_evict and not outcome.errors and not outcome.truncated:
+                    if str(old_rec.status or "").strip().lower() != "applied":
+                        db.delete(old_rec)
+                        outcome.evicted += 1
+                    continue
+                outcome.seen.append(old_rec)
+                outcome.unchanged += 1
+            elif in_pruned_subtree:
+                outcome.seen.append(old_rec)
+                outcome.unchanged += 1
+            elif not outcome.errors and not outcome.truncated:
+                if str(old_rec.status or "").strip().lower() != "applied":
+                    db.delete(old_rec)
+                    outcome.evicted += 1
+    elif not outcome.errors and not outcome.truncated:
+        # 完整全量扫描无误时，驱逐源目录中已消失的非 applied 记录（保留 status="applied" 台账）
         for old_fid, old_rec in existing.items():
             if old_fid not in seen_fids and str(old_rec.status or "").strip().lower() != "applied":
                 db.delete(old_rec)
                 outcome.evicted += 1
+
+    if not outcome.errors and not outcome.truncated:
+        commit_strategy_state_after_scan(
+            int(source.id),
+            prev_state=prev_state,
+            result=strat_res,
+            was_full_reconcile=was_full_reconcile,
+        )
 
     db.flush()
     return outcome

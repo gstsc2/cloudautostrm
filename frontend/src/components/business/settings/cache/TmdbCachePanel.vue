@@ -717,7 +717,7 @@ onMounted(refreshAll)
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="drawer.visible" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-          <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="drawer.visible = false" />
+          <div class="absolute inset-0 modal-backdrop" @click="drawer.visible = false" />
           <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <div>

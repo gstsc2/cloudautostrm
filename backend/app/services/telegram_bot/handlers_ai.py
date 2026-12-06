@@ -119,7 +119,9 @@ class AiHandlerMixin:
             else:
                 self._send(chat_id, body, reply_markup=markup)
 
-        threading.Thread(target=worker, name="tg-ai-chat", daemon=True).start()
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.submit_ephemeral(worker, name="tg-ai-chat")
 
     def _dispatch_ai(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
         action = parts[0] if parts else ""
@@ -155,7 +157,9 @@ class AiHandlerMixin:
                     reply_markup=self._ai_reply_keyboard(res.get("pending_approvals")),
                 )
 
-            threading.Thread(target=worker, name=f"tg-ai-ap-{aid}", daemon=True).start()
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit_ephemeral(worker, name=f"tg-ai-ap-{aid}")
             return
         self._enter_ai_mode(db, chat_id, message_id=message_id, reset=False)
 

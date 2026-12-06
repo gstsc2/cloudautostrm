@@ -32,6 +32,8 @@ declare module 'vue' {
     CardHeader: typeof import('./components/ui/card/CardHeader.vue')['default']
     CardTitle: typeof import('./components/ui/card/CardTitle.vue')['default']
     CategoryRulesSection: typeof import('./components/business/monitor/CategoryRulesSection.vue')['default']
+    Cloud115DirPickerDialog: typeof import('./components/business/drive/Cloud115DirPickerDialog.vue')['default']
+    Cloud115LifeDialog: typeof import('./components/business/settings/Cloud115LifeDialog.vue')['default']
     CommandPalette: typeof import('./components/layout/CommandPalette.vue')['default']
     ConfirmDialog: typeof import('./components/business/monitor/ConfirmDialog.vue')['default']
     CreateSyncSheet: typeof import('./components/business/sync/CreateSyncSheet.vue')['default']

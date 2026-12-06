@@ -436,9 +436,106 @@ _BUSY_RETRY_COUNTS: dict[int, int] = {}
 _MAX_BUSY_RETRIES = 3
 
 
-def _flush_account_event(account_id: int, expected_token: int | None = None) -> None:
+def _execute_cas_flush(
+    aid: int,
+    dir_paths: list[str],
+    file_paths: list[str],
+    sources: list[str],
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
     from app.db.session import SessionLocal
 
+    def _run_with_db(wdb: Session) -> dict[str, Any]:
+        cfg = load_cas_automation_config(wdb)
+        if not cfg.get("enabled") or not cfg.get("event_trigger_enabled"):
+            return {"submitted": False, "skipped": True, "reason": "disabled"}
+        configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
+        if configured_ids and aid not in configured_ids:
+            return {"submitted": False, "skipped": True, "reason": "account_not_selected"}
+        res = run_cas_automation_for_account(
+            wdb,
+            account_id=aid,
+            dir_paths=dir_paths or None,
+            file_paths=file_paths or None,
+            trigger=f"event:{','.join(sources[:3]) or 'write'}",
+            cfg=cfg,
+            force_ignore_quiet=False,
+            run_async=True,
+        )
+        requeue_delay = 0
+        with _STATE_LOCK:
+            _RUNTIME_STATE["last_run_at"] = _now_utc_iso()
+            _RUNTIME_STATE["last_trigger"] = "event"
+            if res.get("submitted"):
+                _BUSY_RETRY_COUNTS.pop(aid, None)
+                _RUNTIME_STATE["last_summary"] = (
+                    f"入库事件自动触发 CAS（账号 #{aid}）：提交 {res.get('selected_files', 0)} 个文件"
+                )
+                _RUNTIME_STATE["last_submitted_tasks"] = [str(res.get("task_id") or "")]
+                _RUNTIME_STATE["last_deferred_files"] = int(res.get("deferred") or 0)
+            elif res.get("reason") in {"write_lock_busy", "task_already_active"}:
+                _RUNTIME_STATE["last_skipped_busy"] = int(_RUNTIME_STATE.get("last_skipped_busy") or 0) + 1
+                retry_cnt = int(_BUSY_RETRY_COUNTS.get(aid, 0)) + 1
+                if retry_cnt <= _MAX_BUSY_RETRIES and not _SHUTTING_DOWN:
+                    _BUSY_RETRY_COUNTS[aid] = retry_cnt
+                    requeue_delay = min(300, 30 * (2 ** (retry_cnt - 1)))
+                    pending = _PENDING_EVENTS.setdefault(
+                        aid,
+                        {"dir_paths": set(), "file_paths": set(), "sources": set(), "enqueued_at": _now_utc_iso()},
+                    )
+                    pending["dir_paths"].update(dir_paths)
+                    pending["file_paths"].update(file_paths)
+                    pending["sources"].update(sources or ["busy_retry"])
+                else:
+                    _BUSY_RETRY_COUNTS.pop(aid, None)
+            else:
+                _BUSY_RETRY_COUNTS.pop(aid, None)
+
+        if requeue_delay > 0:
+            try:
+                from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+                post_ingest_pipeline.enqueue(
+                    PostIngestRequest(
+                        account_id=aid,
+                        storage_kind="cloud",
+                        changed_paths=list(dir_paths),
+                        cas_file_paths=list(file_paths),
+                        trigger=f"busy_retry:{','.join(sources[:2]) or 'cas'}",
+                        want_strm=False,
+                        want_sidecar=False,
+                        want_nfo=False,
+                        want_media_refresh=False,
+                        want_cas=True,
+                        want_prewarm=False,
+                        debounce_seconds=float(requeue_delay),
+                    )
+                )
+            except Exception as rq_exc:
+                logger.debug("CAS busy retry enqueue failed account_id=%s err=%s", aid, rq_exc)
+            logger.info(
+                "CAS 自动化遇忙已重入队 account_id=%s reason=%s delay=%ss",
+                aid,
+                res.get("reason"),
+                requeue_delay,
+            )
+        out = dict(res)
+        out["requeued"] = requeue_delay > 0
+        out["requeue_delay"] = requeue_delay
+        return out
+
+    try:
+        if db is not None:
+            return _run_with_db(db)
+        with SessionLocal() as wdb:
+            return _run_with_db(wdb)
+    except Exception as exc:
+        logger.warning("CAS 入库防抖增量触发异常 account_id=%s err=%s", aid, exc)
+        return {"submitted": False, "skipped": False, "error": str(exc)[:200]}
+
+
+def _flush_account_event(account_id: int, expected_token: int | None = None) -> None:
     aid = int(account_id)
     with _STATE_LOCK:
         if expected_token is not None and _TIMER_TOKENS.get(aid) != expected_token:
@@ -450,70 +547,35 @@ def _flush_account_event(account_id: int, expected_token: int | None = None) -> 
     dir_paths = sorted(entry.get("dir_paths") or set())
     file_paths = sorted(entry.get("file_paths") or set())
     sources = sorted(entry.get("sources") or set())
-    try:
-        with SessionLocal() as db:
-            cfg = load_cas_automation_config(db)
-            if not cfg.get("enabled") or not cfg.get("event_trigger_enabled"):
-                return
-            configured_ids = [int(x) for x in (cfg.get("account_ids") or []) if int(x) > 0]
-            if configured_ids and aid not in configured_ids:
-                return
-            res = run_cas_automation_for_account(
-                db,
-                account_id=aid,
-                dir_paths=dir_paths or None,
-                file_paths=file_paths or None,
-                trigger=f"event:{','.join(sources[:3]) or 'write'}",
-                cfg=cfg,
-                force_ignore_quiet=False,
-                run_async=True,
-            )
-            requeue_delay = 0
-            with _STATE_LOCK:
-                _RUNTIME_STATE["last_run_at"] = _now_utc_iso()
-                _RUNTIME_STATE["last_trigger"] = "event"
-                if res.get("submitted"):
-                    _BUSY_RETRY_COUNTS.pop(aid, None)
-                    _RUNTIME_STATE["last_summary"] = (
-                        f"入库事件自动触发 CAS（账号 #{aid}）：提交 {res.get('selected_files', 0)} 个文件"
-                    )
-                    _RUNTIME_STATE["last_submitted_tasks"] = [str(res.get("task_id") or "")]
-                    _RUNTIME_STATE["last_deferred_files"] = int(res.get("deferred") or 0)
-                elif res.get("reason") in {"write_lock_busy", "task_already_active"}:
-                    _RUNTIME_STATE["last_skipped_busy"] = int(_RUNTIME_STATE.get("last_skipped_busy") or 0) + 1
-                    retry_cnt = int(_BUSY_RETRY_COUNTS.get(aid, 0)) + 1
-                    if retry_cnt <= _MAX_BUSY_RETRIES and not _SHUTTING_DOWN:
-                        _BUSY_RETRY_COUNTS[aid] = retry_cnt
-                        requeue_delay = min(300, 30 * (2 ** (retry_cnt - 1)))
-                        pending = _PENDING_EVENTS.setdefault(
-                            aid,
-                            {"dir_paths": set(), "file_paths": set(), "sources": set(), "enqueued_at": _now_utc_iso()},
-                        )
-                        pending["dir_paths"].update(dir_paths)
-                        pending["file_paths"].update(file_paths)
-                        pending["sources"].update(sources or ["busy_retry"])
-                        old_t = _TIMERS.pop(aid, None)
-                        if old_t is not None:
-                            old_t.cancel()
-                        new_tok = int(_TIMER_TOKENS.get(aid, 0)) + 1
-                        _TIMER_TOKENS[aid] = new_tok
-                        t = threading.Timer(float(requeue_delay), _flush_account_event, args=[aid, new_tok])
-                        t.daemon = True
-                        _TIMERS[aid] = t
-                        t.start()
-                    else:
-                        _BUSY_RETRY_COUNTS.pop(aid, None)
-                else:
-                    _BUSY_RETRY_COUNTS.pop(aid, None)
-            if requeue_delay > 0:
-                logger.info(
-                    "CAS 自动化遇忙已重入队 account_id=%s reason=%s delay=%ss",
-                    aid,
-                    res.get("reason"),
-                    requeue_delay,
-                )
-    except Exception as exc:
-        logger.warning("CAS 入库防抖增量触发异常 account_id=%s err=%s", account_id, exc)
+    _execute_cas_flush(aid, dir_paths, file_paths, sources)
+
+
+def enqueue_cas_auto_paths_from_pipeline(
+    account_id: int,
+    *,
+    dir_paths: list[str] | None = None,
+    file_paths: list[str] | None = None,
+    source: str = "event",
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """PostIngestPipeline Stage 5 调用入口：消费同账号待处理 CAS 路径并保留四道护栏与遇忙退避。"""
+    aid = int(account_id or 0)
+    if _SHUTTING_DOWN or aid <= 0:
+        return {"submitted": False, "skipped": True, "reason": "inactive"}
+
+    norm_dirs = {p for raw in (dir_paths or []) if (p := _normalize_posix_path(raw))}
+    norm_files = {p for raw in (file_paths or []) if (p := _normalize_posix_path(raw))}
+    sources_set = {str(source or "event")}
+    with _STATE_LOCK:
+        entry = _PENDING_EVENTS.pop(aid, None)
+        if entry:
+            norm_dirs.update(entry.get("dir_paths") or set())
+            norm_files.update(entry.get("file_paths") or set())
+            sources_set.update(entry.get("sources") or set())
+    if not norm_dirs and not norm_files:
+        return {"submitted": False, "skipped": True, "reason": "empty_paths"}
+
+    return _execute_cas_flush(aid, sorted(norm_dirs), sorted(norm_files), sorted(sources_set), db=db)
 
 
 def enqueue_cas_auto_paths(
@@ -524,7 +586,7 @@ def enqueue_cas_auto_paths(
     source: str = "event",
     db: Session | None = None,
 ) -> dict[str, Any]:
-    """模式 A 入口：在追剧/监控整理/跨盘同步写盘完成后投入 60s 防抖聚合队列。"""
+    """模式 A 入口：在追剧/监控整理/跨盘同步写盘完成后投入 PostIngestPipeline 防抖聚合队列（仅开启 want_cas）。"""
     if _SHUTTING_DOWN or int(account_id or 0) <= 0:
         return {"queued": False, "reason": "inactive"}
 
@@ -561,12 +623,30 @@ def enqueue_cas_auto_paths(
         old_timer = _TIMERS.pop(aid, None)
         if old_timer is not None:
             old_timer.cancel()
-        tok = int(_TIMER_TOKENS.get(aid, 0)) + 1
-        _TIMER_TOKENS[aid] = tok
-        timer = threading.Timer(float(delay), _flush_account_event, args=[aid, tok])
-        timer.daemon = True
-        _TIMERS[aid] = timer
-        timer.start()
+        _TIMER_TOKENS[aid] = int(_TIMER_TOKENS.get(aid, 0)) + 1
+
+    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+    enq = post_ingest_pipeline.enqueue(
+        PostIngestRequest(
+            account_id=aid,
+            storage_kind="cloud",
+            changed_paths=norm_dirs,
+            cas_file_paths=norm_files,
+            trigger=str(source or "event"),
+            want_strm=False,
+            want_sidecar=False,
+            want_nfo=False,
+            want_media_refresh=False,
+            want_cas=True,
+            want_prewarm=False,
+            debounce_seconds=float(delay),
+        )
+    )
+    if not (enq or {}).get("queued"):
+        with _STATE_LOCK:
+            _PENDING_EVENTS.pop(aid, None)
+        return {"queued": False, "reason": str((enq or {}).get("reason") or "enqueue_rejected")}
 
     return {
         "queued": True,

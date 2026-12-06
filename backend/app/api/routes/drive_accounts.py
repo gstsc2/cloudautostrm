@@ -90,14 +90,32 @@ def _reload_dl302_if_needed(
     *,
     enabled: bool = True,
     account: DriveAccount | None = None,
+    account_id: int | None = None,
+    account_name: str | None = None,
 ) -> None:
-    """R2-36 / R2-42: 停用账号或缺少 302 令牌的账号不触发高频全量 dl302 reload/prewarm，按 (account_id, error_class) 1 小时节流。"""
+    """R2-36 / R2-42 / v2.50.0 (M-18): 账号变更即时通知独立播放面 :8001 失效适配器与 302 直链缓存，并按需触发 dl302 重载。"""
     import time as _t
     from app.services.dl302_settings import inspect_dl302_account_capability
+    from app.services.playback_sync import notify_playback_sync
 
+    dt = str(drive_type or "").strip().lower()
+    if dt == "115":
+        try:
+            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+            life_115_realtime_daemon.notify_config_changed()
+        except Exception as exc:
+            logger.debug("唤醒 115 实时生活事件监听器跳过 err=%s", exc)
+    eff_aid = (int(getattr(account, "id", 0) or 0) or None) if account is not None else (int(account_id) if account_id is not None else None)
+    eff_aname = (str(getattr(account, "name", "") or "").strip() or None) if account is not None else (str(account_name or "").strip() or None)
+    notify_playback_sync(
+        clear_dl2_cache=True,
+        account_id=eff_aid,
+        drive_type=dt or None,
+        account_name=eff_aname,
+    )
     if not enabled:
         return
-    dt = str(drive_type or "").strip().lower()
     if dt not in {"115", "cloud189", "cloud139", "quark", "uc", "guangya"}:
         return
     if account is not None:
@@ -158,6 +176,17 @@ def _out(item, *, db: Session | None = None) -> DriveAccountOut:
 
         payload["lsdir_cache_file_total"] = total
         payload["lsdir_cache_updated_at"] = normalize_api_datetime(latest_scanned_at)
+    if str(getattr(item, "drive_type", "") or "").strip().lower() == "115" and getattr(item, "id", None) is not None:
+        from app.services.lsdir_engine.delta_115 import load_115_life_cursor
+
+        life_st = load_115_life_cursor(int(item.id))
+        if life_st:
+            now_s = int(time.time())
+            fb_until = int(life_st.get("web_fallback_until") or 0)
+            in_fb = fb_until > now_s
+            payload["life_cursor_ts"] = int(life_st.get("last_event_ts") or life_st.get("updated_at") or 0) or None
+            payload["life_active_channel"] = "webapi" if in_fb else str(life_st.get("active_channel") or "proapi")
+            payload["life_in_web_fallback"] = in_fb
     return DriveAccountOut(**payload)
 
 
@@ -761,6 +790,14 @@ def get_drive_types():
     return [DriveTypeOut(**item) for item in supported_drive_types()]
 
 
+@router.get('/scan-profiles', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
+def get_drive_scan_profiles():
+    """v2.46.1: 返回各网盘专属默认扫盘策略 Profile（QPS / 并发度 / 分页与防风控说明）。"""
+    from app.services.lsdir_engine.profiles import list_drive_scan_profiles
+
+    return {"profiles": list_drive_scan_profiles()}
+
+
 @router.get('/probe/scheduler', response_model=DriveAccountProbeSchedulerSettingOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
 def get_drive_account_probe_scheduler_setting(db: Session = Depends(get_db)):
     setting = get_or_create_drive_account_probe_scheduler_setting(db)
@@ -1074,10 +1111,19 @@ def delete_account(
 
         dl2_adapter_cache.pop(int(account_id))
         AdapterFactory.clear_cache(drive_type=str(drive_type or ""), account_name=account_name)
+        if str(drive_type or "").strip().lower() == "115":
+            from app.services.lsdir_engine.delta_115 import cleanup_115_account_runtime_state
+
+            cleanup_115_account_runtime_state(int(account_id))
         task_scheduler_manager.reload()
     except Exception as exc:
         logger.debug("删除账号后清理适配器缓存/重载调度器跳过 account_id=%s err=%s", account_id, exc)
-    _reload_dl302_if_needed(drive_type, enabled=was_enabled)
+    _reload_dl302_if_needed(
+        drive_type,
+        enabled=was_enabled,
+        account_id=int(account_id),
+        account_name=account_name,
+    )
     return {'ok': True, 'disabled': res.get("disabled") or {}}
 
 
@@ -1770,12 +1816,11 @@ def get_drive_account_files(
     path: str = Query(default="/"),
     fid: str | None = Query(default=None),
     use_cache: bool = Query(default=False),
-    db: Session = Depends(get_db),
 ):
-    """F-078: 浏览指定网盘账号目录内容。"""
-    from app.services.drive_trash import list_drive_account_files
+    """F-078 / M-5: 浏览指定网盘账号目录内容（短会话不持 DB 跨网盘 I/O）。"""
+    from app.services.drive_trash import list_drive_account_files_short_session
 
-    return list_drive_account_files(db, account_id=account_id, path=path, fid=fid, use_cache=use_cache)
+    return list_drive_account_files_short_session(account_id=account_id, path=path, fid=fid, use_cache=use_cache)
 
 
 @router.post('/{account_id:int}/trash', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
@@ -1916,3 +1961,67 @@ def post_purge_expired_soft_deletes(
     )
     db.commit()
     return res
+
+
+class Drive115LifeDeltaIn(BaseModel):
+    since_ts: int | None = Field(default=None, ge=0)
+    lookback_hours: int | None = Field(default=None, ge=1, le=168)
+    reset_cursor: bool = False
+    trigger_strm: bool = True
+
+
+class Drive115LifeCheckIn(BaseModel):
+    lookback_hours: int = Field(default=24, ge=1, le=168)
+    ensure_enable: bool = True
+
+
+@router.get('/{account_id:int}/115-life-status', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
+def get_drive_account_115_life_status(account_id: int):
+    """v2.48.1: 查询 115 账号生活事件配置、双游标、405 通道状态与最近 50 条事件流水。"""
+    from app.services.lsdir_engine.delta_115 import get_115_life_status_for_api
+
+    return get_115_life_status_for_api(account_id=account_id)
+
+
+@router.post('/{account_id:int}/115-life-check', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_drive_account_115_life_check(
+    request: Request,
+    account_id: int,
+    payload: Drive115LifeCheckIn | None = None,
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.48.1: 115 生活事件一键体检诊断（校验登录态、自动开启最近操作开关并预览近期事件，无 Depends(get_db) 跨网盘 I/O）。"""
+    from app.services.lsdir_engine.delta_115 import check_115_life_health_for_api
+
+    body = payload or Drive115LifeCheckIn()
+    return check_115_life_health_for_api(
+        account_id=account_id,
+        lookback_hours=int(body.lookback_hours),
+        ensure_enable=bool(body.ensure_enable),
+        actor_user_id=current.user.id,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+    )
+
+
+@router.post('/{account_id:int}/115-life-delta', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_drive_account_115_life_delta(
+    request: Request,
+    account_id: int,
+    payload: Drive115LifeDeltaIn | None = None,
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.48.0: 触发 115 生活事件（life_behavior）秒级增量同步（独立短会话，绝不持 Depends(get_db) 跨网盘 I/O）。"""
+    from app.services.lsdir_engine.delta_115 import run_115_life_delta_for_api
+
+    body = payload or Drive115LifeDeltaIn()
+    return run_115_life_delta_for_api(
+        account_id=account_id,
+        since_ts=body.since_ts,
+        lookback_hours=body.lookback_hours,
+        reset_cursor=bool(body.reset_cursor),
+        trigger_strm=bool(body.trigger_strm),
+        actor_user_id=current.user.id,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+    )

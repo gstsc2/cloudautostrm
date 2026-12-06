@@ -170,6 +170,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
     supports_move: bool = True
     default_config = {
         "refresh_token": "",
+        "open_access_token": "",
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
@@ -184,6 +185,15 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "required": True,
             "secret": True,
             "placeholder": "refresh_token",
+        },
+        {
+            "key": "open_access_token",
+            "label": "开放平台 Access Token（可选）",
+            "description": "阿里云盘官方开放平台 Access Token；配置后列目录优先走 open.alipan.com/adrive/v1.0/openFile/list（每页 200 项），直链优先走 openFile/getDownloadUrl。",
+            "input_type": "textarea",
+            "required": False,
+            "secret": True,
+            "placeholder": "可选，阿里云盘开放平台 access_token",
         },
         {
             "key": "lsdir_cache_path",
@@ -257,8 +267,16 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             account_name: 账户名称（用于 token 更新时定位账户）
         """
         super().__init__(cookie, index, config=config, no_login=no_login)
+        from app.extensions.runtime.drive_op import configure_session_pool
+
         self._session: requests.Session = requests.Session()
+        configure_session_pool(self._session, pool_connections=16, pool_maxsize=32)
         self._session.headers.update(UNI_HEADERS)
+        # v2.50.0 (M-11): 阿里云盘开放平台独立纯净会话（绝不携带非官方安卓 UNI_HEADERS）与 401 冷却熔断
+        self._open_session: requests.Session = requests.Session()
+        configure_session_pool(self._open_session, pool_connections=16, pool_maxsize=32)
+        self._open_session.headers.update({"Accept": "application/json"})
+        self._open_api_disabled_until: float = 0.0
         self._rate_limit_min_interval = 0.25
         self._rate_limit_max_interval = 0.45
         
@@ -791,8 +809,159 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             logger.debug("[Aliyun] 解析时间字符串失败 time_str=%r: %s", time_str, exc)
             return 0
 
+    def _get_open_access_token(self) -> str:
+        # M-11: OpenAPI 401 失效熔断冷却期内直接跳过，避免每次列目录/播放永久多打一次 401
+        if self._open_api_disabled_until > 0 and time.monotonic() < self._open_api_disabled_until:
+            return ""
+        return str(
+            (self.config or {}).get("open_access_token")
+            or (self.config or {}).get("openapi_access_token")
+            or ""
+        ).strip()
+
+    def _trip_openapi_auth_cooldown(self, err_code: str) -> None:
+        low = str(err_code or "").lower()
+        if any(tok in low for tok in ("401", "access", "token", "unauthorized", "invalid")):
+            self._open_api_disabled_until = time.monotonic() + 1800.0
+            logger.warning("[Aliyun] OpenAPI access_token 疑似过期（code=%s），已自动冷却 30 分钟回退客户端 v3/v2 接口", err_code)
+
+    def _ls_dir_openapi(self, drive_id: str, parent_file_id: str, max_items: int = 0) -> Optional[Dict]:
+        """v2.50.0 (M-10/M-11/M-12): 阿里云盘开放平台 `/adrive/v1.0/openFile/list`（独立纯净会话、500页 Fail-Closed、401 熔断）。"""
+        open_token = self._get_open_access_token()
+        if not open_token:
+            return None
+        auth_header = open_token if open_token.lower().startswith("bearer ") else f"Bearer {open_token}"
+        headers = {
+            "Authorization": auth_header,
+            "Content-Type": "application/json",
+        }
+        file_list: List[Dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        marker = ""
+        max_pages = 500
+        for page_idx in range(1, max_pages + 1):
+            body = {
+                "drive_id": drive_id,
+                "parent_file_id": parent_file_id,
+                "limit": 200,
+                "marker": marker,
+                "order_by": "name",
+                "order_direction": "ASC",
+            }
+            try:
+                resp = self._request_with_retry(
+                    "POST",
+                    f"{OPEN_HOST}/adrive/v1.0/openFile/list",
+                    session=self._open_session,
+                    headers=headers,
+                    json=body,
+                    timeout=(10, 25),
+                )
+                data = resp.json() if resp is not None else {}
+            except Exception as exc:
+                logger.warning("[Aliyun] openFile/list failed parent=%s err=%s, falling back to v3", parent_file_id, exc)
+                return None if page_idx == 1 else {"code": 1, "message": f"阿里云盘 OpenAPI 列目录失败: {exc}", "data": {"list": []}}
+
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            if status_code >= 400 or (isinstance(data, dict) and data.get("code")):
+                err_code = str((data or {}).get("code") or status_code)
+                if status_code == 401 or "token" in err_code.lower():
+                    self._trip_openapi_auth_cooldown(err_code)
+                if page_idx == 1:
+                    logger.warning(
+                        "[Aliyun] openFile/list returned code=%s parent=%s, falling back to v3",
+                        err_code,
+                        parent_file_id,
+                    )
+                    return None
+                return {
+                    "code": 1,
+                    "message": self._get_error_message(err_code),
+                    "data": {"list": []},
+                }
+
+            items = (data or {}).get("items") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                file_info = self._convert_item(item)
+                fid_key = str(file_info.get("fid") or "")
+                if fid_key and fid_key in seen_fids:
+                    continue
+                if fid_key:
+                    seen_fids.add(fid_key)
+                file_list.append(file_info)
+                if max_items > 0 and len(file_list) >= max_items:
+                    file_list = file_list[:max_items]
+                    break
+            if max_items > 0 and len(file_list) >= max_items:
+                break
+            marker = str((data or {}).get("next_marker") or "")
+            if not marker:
+                break
+        # v2.50.0 (M-10): 跑满 500 页仍有 next_marker 时 Fail-Closed 拒交截断列表
+        if marker and max_items <= 0:
+            return {
+                "code": 1,
+                "truncated": True,
+                "message": f"阿里云盘 OpenAPI 目录超过 {max_pages} 页上限（parent={parent_file_id}），拒绝返回不完整列表",
+                "data": {"list": []},
+            }
+        return {
+            "code": 0,
+            "message": "success",
+            "data": {"list": file_list},
+            "metadata": {"_total": len(file_list), "_api": "openapi"},
+        }
+
+    def search_recent_files(self, updated_after_iso: str, *, limit: int = 50) -> Optional[Dict[str, Any]]:
+        """v2.50.0 (B-05/M-11/M-12): 阿里云盘 OpenAPI `/adrive/v1.0/openFile/search` 按 `updated_at DESC` 增量快检。"""
+        open_token = self._get_open_access_token()
+        if not open_token:
+            return None
+        if not self._ensure_token_valid() or not self._token:
+            return None
+        drive_id = str(getattr(self._token, "default_drive_id", "") or "").strip()
+        if not drive_id:
+            return None
+        since = str(updated_after_iso or "").strip()
+        if not since:
+            return None
+        auth_header = open_token if open_token.lower().startswith("bearer ") else f"Bearer {open_token}"
+        headers = {
+            "Authorization": auth_header,
+            "Content-Type": "application/json",
+        }
+        body = {
+            "drive_id": drive_id,
+            "limit": max(1, min(int(limit or 50), 100)),
+            "query": f'type = "file" and updated_at > "{since}"',
+            "order_by": "updated_at DESC",
+        }
+        try:
+            resp = self._request_with_retry(
+                "POST",
+                f"{OPEN_HOST}/adrive/v1.0/openFile/search",
+                session=self._open_session,
+                headers=headers,
+                json=body,
+                timeout=(10, 20),
+            )
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            data = resp.json() if resp is not None else {}
+            if status_code == 401 or (isinstance(data, dict) and "token" in str(data.get("code") or "").lower()):
+                self._trip_openapi_auth_cooldown(str((data or {}).get("code") or status_code))
+                return None
+        except Exception as exc:
+            logger.debug("[Aliyun] openFile/search failed err=%s", exc)
+            return None
+        if getattr(resp, "status_code", 200) >= 400 or (isinstance(data, dict) and data.get("code")):
+            return None
+        items = [self._convert_item(it) for it in ((data or {}).get("items") or []) if isinstance(it, dict)]
+        return {"ok": True, "items": items, "count": len(items)}
+
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        """列出用户网盘目录内容"""
+        """列出用户网盘目录内容（v2.47.0：配置 open_access_token 时优先走 OpenAPI limit=200）"""
         if not self._ensure_token_valid():
             return {"code": 1, "message": "Token 无效", "data": {"list": []}}
         
@@ -806,6 +975,11 @@ class AliyunAdapter(BaseCloudDriveAdapter):
 
         try:
             parent_file_id = str(pdir_fid) if pdir_fid and str(pdir_fid) != "0" else "root"
+
+            if self._get_open_access_token():
+                open_res = self._ls_dir_openapi(drive_id, parent_file_id, max_items=max_items)
+                if open_res is not None:
+                    return open_res
             
             file_list = []
             marker = ""
@@ -878,28 +1052,28 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         if not drive_id or not fid:
             raise RuntimeError("阿里云盘缺少 drive_id 或 file_id")
 
-        # 若账号额外配置了开放平台 access_token，优先走官方 open.alipan.com（真 302 不校验 Referer）
-        open_token = str(
-            (self.config or {}).get("open_access_token")
-            or (self.config or {}).get("openapi_access_token")
-            or ""
-        ).strip()
+        # 若账号额外配置了开放平台 access_token（且未处于 401 熔断冷却期），优先走官方 open.alipan.com
+        open_token = self._get_open_access_token()
         if open_token:
             try:
-                open_resp = requests.post(
+                open_resp = self._request_with_retry(
+                    "POST",
                     f"{OPEN_HOST}/adrive/v1.0/openFile/getDownloadUrl",
+                    session=self._open_session,
                     headers={
                         "Authorization": f"Bearer {open_token}" if not open_token.lower().startswith("bearer ") else open_token,
                         "Content-Type": "application/json",
                     },
                     json={"drive_id": drive_id, "file_id": fid, "expire_sec": 14400},
-                    timeout=20,
+                    timeout=(10, 20),
                 )
                 if open_resp.status_code == 200:
                     odata = open_resp.json()
                     ourl = str((odata or {}).get("url") or "").strip()
                     if ourl:
                         return ourl
+                elif open_resp.status_code == 401:
+                    self._trip_openapi_auth_cooldown("401")
             except Exception as exc:
                 logger.debug("[Aliyun] openFile/getDownloadUrl fallback to v2: %s", exc)
 

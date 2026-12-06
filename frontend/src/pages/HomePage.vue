@@ -243,6 +243,37 @@ const healthAlerts = computed<HealthPill[]>(() => {
     })
   }
 
+  const bgJobs = ov?.queue?.background_jobs as
+    | {
+        running_total?: number
+        queued_total?: number
+        active_total?: number
+        namespaces?: Record<string, { label?: string; running?: number; queued?: number }>
+      }
+    | undefined
+  const bgRunning = Number(bgJobs?.running_total || 0)
+  const bgQueued = Number(bgJobs?.queued_total || 0)
+  const bgActive = Number(bgJobs?.active_total ?? bgRunning + bgQueued)
+  if (bgActive > 0) {
+    const nsSummary = Object.entries(bgJobs?.namespaces || {})
+      .map(([nsKey, nsVal]) => ({
+        name: String(nsVal?.label || nsKey),
+        count: Number(nsVal?.running || 0) + Number(nsVal?.queued || 0),
+      }))
+      .filter((x) => x.count > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3)
+      .map((x) => `${x.name} ${x.count}`)
+      .join(' · ')
+    list.push({
+      key: 'background_jobs',
+      tone: bgQueued > 0 ? 'amber' : 'emerald',
+      label: bgQueued > 0 ? `后台队列 运行 ${bgRunning} · 排队 ${bgQueued}` : `后台作业运行 ${bgRunning} 项`,
+      detail: nsSummary || '点击查看队列详情',
+      to: '/logs?tab=diagnostics',
+    })
+  }
+
   const activeWrites: ActiveWriteLease[] = Array.isArray(ov?.queue?.active_writes)
     ? (ov.queue.active_writes as ActiveWriteLease[])
     : []
@@ -343,11 +374,15 @@ function dismissNotifyBanner() {
   }
 }
 
-// ── Batch UX-2: 4 步开播引导卡（复用现有总览与 TMDB 状态，4 步全绿自动收起） ──
+// ── Batch UX-2: 4 步开播引导卡（复用现有总览与 TMDB 状态，4 步全绿自动收起，支持 × 永久关闭） ──
 const GUIDE_PLAYER_COPIED_KEY = 'cloudautostrm:home_guide_player_copied'
 const GUIDE_MANUAL_EXPANDED_KEY = 'cloudautostrm:home_guide_manual_expanded'
+const GUIDE_DISMISSED_KEY = 'cloudautostrm:home_guide_dismissed'
 const guidePlayerCopied = ref(
   typeof window !== 'undefined' && window.localStorage.getItem(GUIDE_PLAYER_COPIED_KEY) === '1',
+)
+const guideDismissed = ref(
+  typeof window !== 'undefined' && window.localStorage.getItem(GUIDE_DISMISSED_KEY) === '1',
 )
 const guideManualExpanded = ref<boolean | null>(
   typeof window !== 'undefined'
@@ -415,6 +450,27 @@ function toggleQuickStartExpanded() {
   guideManualExpanded.value = next
   try {
     window.localStorage.setItem(GUIDE_MANUAL_EXPANDED_KEY, next ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
+function dismissQuickStartGuide() {
+  guideDismissed.value = true
+  try {
+    window.localStorage.setItem(GUIDE_DISMISSED_KEY, '1')
+  } catch {
+    // ignore
+  }
+  toast.success('已关闭首页开播引导（可在右下角「自定义首页」随时恢复）')
+}
+
+function restoreQuickStartGuide() {
+  guideDismissed.value = false
+  guideManualExpanded.value = true
+  try {
+    window.localStorage.removeItem(GUIDE_DISMISSED_KEY)
+    window.localStorage.setItem(GUIDE_MANUAL_EXPANDED_KEY, '1')
   } catch {
     // ignore
   }
@@ -873,15 +929,17 @@ const allWidgetIds = computed(() => layout.order)
         </div>
       </div>
 
-      <!-- Batch UX-2: 可折叠 4 步开播引导卡（4 步全绿自动收起） -->
+      <!-- Batch UX-2: 可折叠 4 步开播引导卡（4 步全绿自动收起，支持 × 永久关闭） -->
       <div
-        v-if="dash.systemOverview.value"
+        v-if="dash.systemOverview.value && !guideDismissed"
         class="rounded-2xl border border-[var(--apple-hairline)] bg-[var(--apple-surface)] shadow-[var(--apple-shadow-card)] overflow-hidden transition-all"
       >
-        <button
-          type="button"
+        <div
+          role="button"
+          tabindex="0"
           class="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--apple-recessed)]/50 cursor-pointer"
           @click="toggleQuickStartExpanded"
+          @keydown.enter.prevent="toggleQuickStartExpanded"
         >
           <div class="flex items-center gap-2.5 min-w-0">
             <span
@@ -912,12 +970,23 @@ const allWidgetIds = computed(() => layout.order)
               </p>
             </div>
           </div>
-          <span class="inline-flex items-center gap-1 text-[11.5px] font-medium text-[hsl(var(--muted-foreground))]">
-            {{ quickStartExpanded ? '收起' : '展开' }}
-            <ChevronDown v-if="quickStartExpanded" class="h-4 w-4" />
-            <ChevronRight v-else class="h-4 w-4" />
-          </span>
-        </button>
+          <div class="inline-flex items-center gap-1.5 shrink-0">
+            <span class="inline-flex items-center gap-1 text-[11.5px] font-medium text-[hsl(var(--muted-foreground))]">
+              {{ quickStartExpanded ? '收起' : '展开' }}
+              <ChevronDown v-if="quickStartExpanded" class="h-4 w-4" />
+              <ChevronRight v-else class="h-4 w-4" />
+            </span>
+            <button
+              type="button"
+              title="不再显示开播引导"
+              aria-label="关闭开播引导"
+              class="inline-flex h-6 w-6 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              @click.stop="dismissQuickStartGuide"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
 
         <div
           v-if="quickStartExpanded"
@@ -1604,6 +1673,16 @@ const allWidgetIds = computed(() => layout.order)
                   {{ sp.l }}
                 </button>
               </div>
+            </div>
+            <div v-if="guideDismissed" class="flex items-center justify-between gap-2 pt-1">
+              <span class="font-semibold text-[hsl(var(--muted-foreground))]">新手开播引导</span>
+              <button
+                type="button"
+                class="rounded-full border border-[var(--apple-hairline)] bg-[var(--apple-recessed)] px-2.5 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                @click="restoreQuickStartGuide"
+              >
+                重新显示
+              </button>
             </div>
           </div>
         </div>

@@ -346,6 +346,24 @@ export interface StorageActiveWriteLease {
   held_seconds: number
 }
 
+export interface StorageBrowseProfileSummary {
+  drive_type: string
+  display_name: string
+  dir_id_mode: 'id' | 'path' | string
+  root_fid: string
+  risk_level: 'strict' | 'moderate' | 'relaxed' | string
+  hot_ttl_sec: number
+  normal_ttl_sec: number
+  cold_ttl_sec: number
+  dir_picker_ttl_sec: number
+  min_refresh_interval_sec: number
+  search_cooldown_sec: number
+  max_items: number
+  rate_limit_cooldown_sec: number
+  risk_cooldown_sec: number
+  browse_note: string
+}
+
 export interface StorageBrowseResponse {
   storage_kind: OrganizeStorageKind
   account_id?: number
@@ -360,6 +378,10 @@ export interface StorageBrowseResponse {
   cache_zone?: 'hot' | 'cold' | 'normal' | 'local'
   cache_soft_ttl_seconds?: number
   cache_stale?: boolean
+  freshness_action?: string
+  truncated?: boolean
+  cooldown_remaining_sec?: number
+  browse_profile?: StorageBrowseProfileSummary
   active_writes?: StorageActiveWriteLease[]
   items: StorageEntryItem[]
 }

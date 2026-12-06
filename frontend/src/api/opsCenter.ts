@@ -1,4 +1,5 @@
 import { http } from '@/api/http'
+import type { OutboundProbesStats } from '@/api/diagnostics'
 import type { paths } from '@/types/api.gen'
 
 // T12: OpenAPI 生成类型锚定（operation-logs 路由与运行中进度结构）
@@ -285,6 +286,21 @@ export interface StrmScanCheckpointItem {
   pending_dirs: number
   cached_items: number
   failed_dirs: number
+  last_error?: string | null
+}
+
+export interface StrmRunningBackgroundScanItem {
+  account_id: number
+  account_name: string
+  drive_type: string
+  status: 'running' | string
+  base_path: string
+  current_path?: string
+  source?: string
+  scanned_dirs: number
+  pending_dirs: number
+  cached_items: number
+  updated_at?: string | null
 }
 
 export interface StrmSyncJobState {
@@ -329,6 +345,7 @@ export interface StrmSyncActiveJobResponse {
   active_job: StrmSyncJobState | null
   latest_job: StrmSyncJobState | null
   checkpoints: StrmScanCheckpointItem[]
+  running_scans?: StrmRunningBackgroundScanItem[]
   accounts: Array<{ id: number; name: string; drive_type: string }>
 }
 
@@ -365,9 +382,10 @@ export async function submitStrmSyncJob(payload: {
   return data
 }
 
-export async function fetchActiveStrmSyncJob() {
+export async function fetchActiveStrmSyncJob(signal?: AbortSignal) {
   const { data } = await http.get<StrmSyncActiveJobResponse>('/dl302/strm/sync/jobs/active', {
     headers: { 'X-Silent-Toast': '1' },
+    signal,
   })
   return data
 }
@@ -382,6 +400,13 @@ export async function fetchStrmSyncJob(jobId: string, signal?: AbortSignal) {
 
 export async function pauseStrmSyncJob(jobId: string) {
   const { data } = await http.post<StrmSyncJobState>(`/dl302/strm/sync/jobs/${encodeURIComponent(jobId)}/pause`)
+  return data
+}
+
+export async function pauseStrmAccountScan(accountId: number) {
+  const { data } = await http.post<{ ok: boolean; account_id: number; running: boolean; message: string }>(
+    `/dl302/strm/sync/accounts/${accountId}/pause`,
+  )
   return data
 }
 
@@ -1085,18 +1110,30 @@ export interface ResourceSearchHealthItem {
   enabled: boolean
   configured: boolean
   ok: boolean
-  latency_ms: number
+  latency_ms: number | null
   message: string
+  error?: string | null
+  error_class?: string | null
+  mode?: string | null
+  monitored_count?: number
+  circuit_state?: 'closed' | 'open' | 'half_open'
+  cooldown_remaining_s?: number
+  consecutive_failures?: number
+  cooldown_reason?: string | null
 }
 
 export interface ResourceSearchHealthResult {
   items: ResourceSearchHealthItem[]
+  sources?: ResourceSearchHealthItem[]
   enabled_count: number
   healthy_count: number
+  outbound_probes?: OutboundProbesStats
 }
 
-export async function fetchResourceSearchHealth() {
-  const { data } = await http.get<ResourceSearchHealthResult>('/resource-search/health')
+export async function fetchResourceSearchHealth(force = false) {
+  const { data } = await http.get<ResourceSearchHealthResult>('/resource-search/health', {
+    params: force ? { force: true } : undefined,
+  })
   return data
 }
 

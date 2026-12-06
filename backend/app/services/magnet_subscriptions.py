@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import re
 from typing import Any
 import uuid
@@ -21,8 +22,9 @@ from sqlalchemy.orm import Session
 from app.core.errors import bad_request, not_found
 from app.services import operation_logs
 from app.services.offline_downloads import extract_info_hash, submit_offline_task
+from app.services.outbound_probe_coordinator import CircuitOpenError, outbound_probe_coordinator
 from app.services.resource_search import ensure_default_sources
-from app.services.resource_search_providers import get_provider
+from app.services.resource_search_providers import ProviderResult, get_provider
 from app.services.system_config_store import read_config_raw, write_config_raw
 from app.services.tasks import create_task
 
@@ -156,11 +158,34 @@ def delete_magnet_subscription(db: Session, sub_id: str) -> bool:
     return True
 
 
+class _MagnetProbeFailure(RuntimeError):
+    def __init__(
+        self,
+        result: ProviderResult,
+        *,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(str(result.error or "magnet provider failed"))
+        self.result = result
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _is_non_circuit_magnet_error(res: ProviderResult) -> bool:
+    cls = str(getattr(res, "error_class", "") or "")
+    txt = str(getattr(res, "error", "") or "")
+    if cls in {"InvalidConfig", "AuthFailed"}:
+        return True
+    return any(tok in txt for tok in ("未配置", "站点地址不合法"))
+
+
 def _search_magnet_candidates(db: Session, *, keyword: str, source_keys: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
     src_rows = ensure_default_sources(db)
     candidates: list[dict[str, Any]] = []
     errors: list[str] = []
     seen_hashes: set[str] = set()
+    kw_clean = str(keyword or "").strip()
 
     for key in source_keys:
         provider = get_provider(key)
@@ -176,9 +201,45 @@ def _search_magnet_candidates(db: Session, *, keyword: str, source_keys: list[st
         except Exception as exc:
             logger.debug("magnet_sub parse source config failed key=%s: %s", key, exc)
             cfg = {}
-        res = provider.search(keyword, 0, drive_type="magnet", drive_types=["magnet"], config=cfg)
+
+        def _call_provider(prov=provider, p_cfg=cfg) -> ProviderResult:
+            r = prov.search(kw_clean, 0, drive_type="magnet", drive_types=["magnet"], config=p_cfg)
+            if r.error and not _is_non_circuit_magnet_error(r):
+                sc = getattr(r, "status_code", None)
+                ra = getattr(r, "retry_after_seconds", None)
+                if sc is None and "429" in str(r.error):
+                    sc = 429
+                if ra is None and (sc == 429 or getattr(r, "error_class", None) == "RateLimited"):
+                    ra = 60.0
+                raise _MagnetProbeFailure(r, status_code=sc, retry_after_seconds=ra)
+            return r
+
+        try:
+            res = outbound_probe_coordinator.execute(
+                domain="magnet_rss",
+                source_key=key,
+                request_key=f"magnet:{key}:{kw_clean.lower()}",
+                single_flight=True,
+                fn=_call_provider,
+            )
+        except CircuitOpenError as ce:
+            rem_s = max(1, int(math.ceil(ce.remaining_seconds)))
+            err_line = f"{key}: 熔断冷却中（剩余 {rem_s}s）"
+            if err_line not in errors:
+                errors.append(err_line)
+            continue
+        except _MagnetProbeFailure as pf:
+            res = pf.result
+        except Exception as exc:
+            err_line = f"{key}: {exc}"
+            if err_line not in errors:
+                errors.append(err_line)
+            continue
+
         if res.error:
-            errors.append(f"{key}: {res.error}")
+            err_line = f"{key}: {res.error}"
+            if err_line not in errors:
+                errors.append(err_line)
         for it in res.items:
             url = str(it.get("shareurl") or "").strip()
             if not url.lower().startswith("magnet:?"):
@@ -272,28 +333,51 @@ def run_magnet_subscription(
                 errors.append(f"{title[:40]}: {exc}")
                 submitted.append({"title": title, "info_hash": ih, "ok": False, "error": str(exc)})
 
+        prev_error = str(sub.get("last_error") or "").strip()
+        dedup_errors = list(dict.fromkeys(str(e).strip() for e in errors if str(e).strip()))
+        err_summary = "; ".join(dedup_errors[:3]) if dedup_errors else None
         sub["submitted_hashes"] = known_hashes[-_MAX_SUBMITTED_HASHES:]
         sub["last_run_at"] = _now_iso()
         sub["last_matched"] = len(matched)
         sub["last_submitted"] = sum(1 for s in submitted if s.get("ok"))
-        sub["last_error"] = "; ".join(errors[:3]) if errors else None
+        sub["last_error"] = err_summary
+        if err_summary and sub["last_submitted"] == 0 and prev_error == err_summary:
+            sub["consecutive_error_count"] = int(sub.get("consecutive_error_count") or 1) + 1
+        elif err_summary and sub["last_submitted"] == 0:
+            sub["consecutive_error_count"] = 1
+        else:
+            sub["consecutive_error_count"] = 0
         items[idx] = sub
         _save_subs(db, items)
-        try:
-            operation_logs.write_operation_log(
-                db,
-                module="magnet_subscription",
-                action="run",
-                status="success" if not errors or sub["last_submitted"] > 0 else "failed",
-                trigger=trigger,
-                target_type="magnet_subscription",
-                target_id=str(sub["id"]),
-                target_name=str(sub["name"]),
-                summary=f"磁力订阅「{sub['name']}」命中 {len(matched)} 条，提交 115 离线 {sub['last_submitted']} 条",
-                detail={"matched": len(matched), "submitted": submitted, "errors": errors[:5]},
+        suppress_dup_alert = bool(
+            trigger == "scheduler"
+            and err_summary
+            and sub["last_submitted"] == 0
+            and prev_error == err_summary
+        )
+        if suppress_dup_alert:
+            logger.debug(
+                "magnet_sub repeated consecutive failure alert suppressed sub=%s count=%s err=%s",
+                sub["id"],
+                sub["consecutive_error_count"],
+                err_summary,
             )
-        except Exception as exc:
-            logger.debug("write magnet_sub oplog failed: %s", exc)
+        else:
+            try:
+                operation_logs.write_operation_log(
+                    db,
+                    module="magnet_subscription",
+                    action="run",
+                    status="success" if not dedup_errors or sub["last_submitted"] > 0 else "failed",
+                    trigger=trigger,
+                    target_type="magnet_subscription",
+                    target_id=str(sub["id"]),
+                    target_name=str(sub["name"]),
+                    summary=f"磁力订阅「{sub['name']}」命中 {len(matched)} 条，提交 115 离线 {sub['last_submitted']} 条",
+                    detail={"matched": len(matched), "submitted": submitted, "errors": dedup_errors[:5]},
+                )
+            except Exception as exc:
+                logger.debug("write magnet_sub oplog failed: %s", exc)
 
     return {
         "ok": True,

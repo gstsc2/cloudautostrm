@@ -1070,6 +1070,7 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
         except Exception as exc:
             from app.core.net_safety import humanize_adapter_error
 
+            ok = False
             runtime_status = "error"
             last_error = humanize_adapter_error(exc)
             transient_failure = is_transient_probe_error(exc)

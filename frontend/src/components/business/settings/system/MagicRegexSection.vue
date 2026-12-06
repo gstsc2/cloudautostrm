@@ -203,7 +203,7 @@ function testRegex() {
         v-if="ruleDialog.visible"
         role="dialog"
         aria-modal="true"
-        class="fixed inset-0 z-[88] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="ruleDialog.visible = false"
       >
         <div class="modal-surface max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">

@@ -24,6 +24,7 @@ from app.services.custom_plugins import (
     save_and_verify_custom_plugin,
     unload_custom_plugin_module,
 )
+from app.services.plugin_triggers import validate_cron_expression
 
 
 def list_plugins(db: Session) -> list[PluginDefinition]:
@@ -137,6 +138,8 @@ def update_plugin(
                     validate_local_organize_path(sval, field_name=key)
                 except ValueError as exc:
                     raise bad_request("PLUGIN_CONFIG_PATH_INVALID", str(exc)) from exc
+            if kl == "cron":
+                merged[key] = validate_cron_expression(sval)
         plugin.config.config_json = json.dumps(merged, ensure_ascii=False)
     db.flush()
     return plugin

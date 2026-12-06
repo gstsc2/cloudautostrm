@@ -20,6 +20,7 @@ from app.services.custom_plugins import (
     load_custom_plugin_module,
     resolve_plugin_class,
 )
+from app.services.plugin_triggers import extract_plugin_class_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,9 @@ class SyncPluginDescriptor:
     config_fields: list[dict[str, Any]]
     task_config_fields: list[dict[str, Any]]
     plugin_class: type | None
+    category: str = "联动与工具"
+    trigger_type: str = "sync"
+    default_cron: str | None = None
 
 
 class SyncPluginLoader:
@@ -110,6 +114,9 @@ class SyncPluginLoader:
             plugin_key = str(getattr(plugin_class, "plugin_name", None) or module_name)
             seen_keys.add(plugin_key)
             version = getattr(plugin_class, "plugin_version", None)
+            _trig, category, _dc = extract_plugin_class_metadata(
+                plugin_class, plugin_key=plugin_key, default_trigger="sync"
+            )
             items.append(
                 SyncPluginDescriptor(
                     plugin_key=plugin_key,
@@ -121,6 +128,9 @@ class SyncPluginLoader:
                     config_fields=self._build_field_descriptors(default_config, config_comments),
                     task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
                     plugin_class=plugin_class,
+                    category=category,
+                    trigger_type="sync",
+                    default_cron=None,
                 )
             )
 
@@ -150,6 +160,9 @@ class SyncPluginLoader:
                 config_comments = self._extract_dict_comments(str(path), "default_config")
                 task_comments = self._extract_dict_comments(str(path), "default_task_config")
                 version = getattr(plugin_class, "plugin_version", None)
+                _trig, category, _dc = extract_plugin_class_metadata(
+                    plugin_class, plugin_key=plugin_key, default_trigger="sync"
+                )
                 items.append(
                     SyncPluginDescriptor(
                         plugin_key=plugin_key,
@@ -161,6 +174,9 @@ class SyncPluginLoader:
                         config_fields=self._build_field_descriptors(default_config, config_comments),
                         task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
                         plugin_class=plugin_class,
+                        category=category,
+                        trigger_type="sync",
+                        default_cron=None,
                     )
                 )
         return items

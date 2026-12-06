@@ -126,8 +126,20 @@ class Settings(BaseSettings):
         validation_alias="DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND",
     )
     drive_account_lsdir_scan_max_concurrency: int = Field(
-        default=2,
+        default=6,
         validation_alias="DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY",
+    )
+    app_role: str = Field(
+        default="all",
+        validation_alias="APP_ROLE",
+    )
+    dual_process_playback: bool = Field(
+        default=True,
+        validation_alias="DUAL_PROCESS_PLAYBACK",
+    )
+    playback_internal_url: str = Field(
+        default="http://127.0.0.1:8001",
+        validation_alias="PLAYBACK_INTERNAL_URL",
     )
 
     drama_runtime_retry_max_attempts: int = 3

@@ -458,12 +458,12 @@ class _Dl2AccountRouter:
                     extra={"cooldown_seconds": data["cool_s"], "consecutive_errors": data["consecutive_errors"]},
                 )
 
-            threading.Thread(
-                target=_emit_cooldown_log,
-                args=(cooldown_log_payload,),
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit_ephemeral(
+                lambda payload=cooldown_log_payload: _emit_cooldown_log(payload),
                 name=f"dl2-cooldown-log-{account_id}",
-                daemon=True,
-            ).start()
+            )
 
     def snapshot(
         self,
@@ -587,8 +587,9 @@ def _dispatch_dl2_auth_alert_async(account_id: int, account_name: str, drive_key
         except Exception as exc:
             logger.debug("dl2 auth alert dispatch failed account_id=%s err=%s", account_id, exc)
 
-    t = threading.Thread(target=_worker, name=f"dl2-auth-alert-{account_id}", daemon=True)
-    t.start()
+    from app.services.background_jobs import background_job_manager
+
+    background_job_manager.submit_ephemeral(_worker, name=f"dl2-auth-alert-{account_id}")
 
 
 def record_dl2_auth_failure(

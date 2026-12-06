@@ -28,14 +28,19 @@ def job_id_for(source_id: int) -> str:
     return f"{JOB_ID_PREFIX}{int(source_id)}"
 
 
-def run_monitor_source(source_id: int) -> None:
-    """到点执行：按源下启用的整理任务执行（避免先全扫一次再由 run_task 二扫击穿 settle_scans）。"""
+def run_monitor_source(
+    source_id: int,
+    *,
+    trigger: str = "schedule",
+    dirty_rel_dirs: set[str] | None = None,
+) -> None:
+    """到点或事件唤醒执行：按源下启用的整理任务执行（避免先全扫一次再由 run_task 二扫击穿 settle_scans）。"""
     from app.services import quota_scheduler
     from app.services.monitor_organize import runner, scanner
 
     with SessionLocal() as db:
         if quota_scheduler.is_scheduler_paused(db):
-            logger.info("全局调度已暂停，跳过监控源定时轮询 source_id=%s", source_id)
+            logger.info("全局调度已暂停，跳过监控源触发 source_id=%s trigger=%s", source_id, trigger)
             return
         source = db.get(MonitorSource, source_id)
         if source is None or not source.enabled:
@@ -65,26 +70,43 @@ def run_monitor_source(source_id: int) -> None:
                         source.last_error = f"无法访问监控目录：{source.dir_path}"
                         db.commit()
                         return
-                outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
+                outcome = scanner.scan_source(
+                    db,
+                    source,
+                    adapter,
+                    root_fid=root_fid,
+                    trigger=trigger,
+                    dirty_rel_dirs=dirty_rel_dirs,
+                )
                 db.commit()
                 logger.info(
-                    "监控源纯扫描完成 source_id=%s 文件=%s 新增=%s 变化=%s",
+                    "监控源纯扫描完成 source_id=%s trigger=%s strategy=%s 文件=%s 新增=%s 变化=%s 剪枝=%s",
                     source_id,
+                    trigger,
+                    outcome.strategy_used,
                     outcome.scanned_files,
                     len(outcome.new_files),
                     len(outcome.changed_files),
+                    outcome.pruned_dirs,
                 )
                 return
 
             for task in tasks:
                 if runner.is_task_running(task.id):
-                    logger.info("整理任务正在运行中，跳过本次定时触发 task_id=%s", task.id)
+                    logger.info("整理任务正在运行中，跳过本次触发 task_id=%s trigger=%s", task.id, trigger)
                     continue
                 mode = task.mode if task.mode in ("dry_run", "apply") else "dry_run"
-                runner.run_task(db, task, mode=mode, trigger="schedule", adapter=adapter)
+                runner.run_task(
+                    db,
+                    task,
+                    mode=mode,
+                    trigger=trigger,
+                    adapter=adapter,
+                    dirty_rel_dirs=dirty_rel_dirs,
+                )
                 db.commit()
         except Exception as exc:  # 定时任务里绝不能抛出去
-            logger.exception("监控源定时执行失败 source_id=%s: %s", source_id, exc)
+            logger.exception("监控源执行失败 source_id=%s trigger=%s: %s", source_id, trigger, exc)
             db.rollback()
 
 
@@ -133,6 +155,15 @@ def apply_monitor_organize_jobs(scheduler: Any) -> None:
         logger.info("已加载监控整理调度 %s 个监控源：%s", len(desired), ", ".join(sorted(desired)))
     else:
         logger.info("没有启用的监控整理监控源")
+
+    try:
+        from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        invalidate_monitor_source_index()
+        local_monitor_watch_manager.sync_watches()
+    except Exception as exc:
+        logger.debug("监控整理监听器同步跳过: %s", exc)
 
 
 __all__ = ["JOB_ID_PREFIX", "apply_monitor_organize_jobs", "job_id_for", "run_monitor_source"]

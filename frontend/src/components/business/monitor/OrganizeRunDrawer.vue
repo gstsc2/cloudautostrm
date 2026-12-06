@@ -442,7 +442,7 @@ onBeforeUnmount(stopRunPolling)
 <template>
   <Teleport to="body">
     <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="emit('close')" />
+      <div class="absolute inset-0 modal-backdrop" @click="emit('close')" />
       <aside
         class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-6xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]"
       >

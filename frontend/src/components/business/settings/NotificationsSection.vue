@@ -918,7 +918,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
           v-if="editingChannelDef"
           role="dialog"
           aria-modal="true"
-          class="fixed inset-0 z-[88] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+          class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
           @click.self="closeChannelEditor"
         >
           <div

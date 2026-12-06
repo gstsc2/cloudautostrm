@@ -15,19 +15,83 @@ from app.core.outbound import apply_outbound_proxies
 logger = logging.getLogger(__name__)
 
 
+class TmdbUpstreamError(RuntimeError):
+    """TMDB 上游可恢复异常（HTTP 429 / 5xx / 超时 / 连接异常），携带 status_code 与 retry_after_seconds。"""
+
+    def __init__(
+        self,
+        *,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+        message: str = "TMDB upstream error",
+    ) -> None:
+        clean_msg = mask_secrets(str(message or "TMDB upstream error"))
+        super().__init__(clean_msg)
+        self.status_code = int(status_code) if status_code is not None else None
+        self.retry_after_seconds = float(retry_after_seconds) if retry_after_seconds is not None else None
+        self.message = clean_msg
+
+
+def _parse_retry_after_header(resp: Any) -> float | None:
+    hdrs = getattr(resp, "headers", None)
+    if not hdrs:
+        return None
+    raw = None
+    for k in ("Retry-After", "retry-after"):
+        if k in hdrs:
+            raw = hdrs.get(k)
+            break
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return max(1.0, val)
+    except (TypeError, ValueError) as exc:
+        logger.debug("parse TMDB Retry-After header failed value=%r: %s", raw, exc)
+        return None
+
+
+def _extract_upstream_status_and_retry(exc: BaseException) -> tuple[int | None, float | None]:
+    if isinstance(exc, TmdbUpstreamError):
+        return exc.status_code, exc.retry_after_seconds
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        try:
+            code = int(getattr(resp, "status_code", 0) or 0) or None
+        except (TypeError, ValueError):
+            code = None
+        ra = _parse_retry_after_header(resp)
+        if code == 429 and ra is None:
+            ra = 60.0
+        return code, ra
+    msg = str(exc)
+    if "429" in msg and "too many" in msg.lower():
+        return 429, 60.0
+    for code in (500, 502, 503, 504):
+        if f" {code} " in msg or f"HTTP {code}" in msg or f"too many {code}" in msg.lower():
+            return code, None
+    return None, None
+
+
 class TMDBClient:
-    def __init__(self, api_key: str | None = None, *, language: str = "zh-CN"):
+    def __init__(self, api_key: str | None = None, *, language: str = "zh-CN", raise_on_error: bool = False):
         self.api_key = api_key
         self.primary_url = "https://api.tmdb.org/3"
         self.backup_url = "https://api.themoviedb.org/3"
         self.current_url = self.primary_url
         self.language = language
+        self.raise_on_error = bool(raise_on_error)
 
         self.session = requests.Session()
+        status_list = [500, 502, 503, 504] if self.raise_on_error else [429, 500, 502, 503, 504]
         retries = Retry(
-            total=3,
-            backoff_factor=0.5,
-            status_forcelist=[429, 500, 502, 503, 504],
+            total=1 if self.raise_on_error else 3,
+            backoff_factor=0.3 if self.raise_on_error else 0.5,
+            status_forcelist=status_list,
+            respect_retry_after_header=not self.raise_on_error,
             allowed_methods=["GET"],
         )
         adapter = HTTPAdapter(max_retries=retries, pool_connections=20, pool_maxsize=50)
@@ -79,28 +143,43 @@ class TMDBClient:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         return False, elapsed_ms, mask_secrets(last_err or "连接超时")
 
-    def _make_request(self, endpoint: str, params: dict[str, Any] | None = None) -> Optional[dict[str, Any]]:
+    def _make_request(
+        self,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        *,
+        raise_on_error: bool | None = None,
+    ) -> Optional[dict[str, Any]]:
         if not self.is_configured():
             return None
 
-        if params is None:
-            params = {}
-
-        params.update({"api_key": self.api_key, "language": self.language, "include_adult": False})
+        eff_raise = self.raise_on_error if raise_on_error is None else bool(raise_on_error)
+        req_params: dict[str, Any] = dict(params) if params is not None else {}
+        req_params.update({"api_key": self.api_key, "language": self.language, "include_adult": False})
 
         try:
             from time import time as _now
 
-            cache_key = (endpoint, tuple(sorted((params or {}).items())))
+            cache_key = (endpoint, tuple(sorted(req_params.items())))
             cached = self._cache.get(cache_key)
             if cached and (_now() - cached[0]) < self._cache_ttl_seconds:
                 return cached[1]
         except Exception:
             cache_key = None
 
-        try:
-            url = f"{self.current_url}{endpoint}"
-            response = self.session.get(url, params=params, timeout=10)
+        def _do_get(base_url: str) -> Optional[dict[str, Any]]:
+            url = f"{base_url}{endpoint}"
+            response = self.session.get(url, params=req_params, timeout=10)
+            status_code = getattr(response, "status_code", 200)
+            if status_code == 404:
+                return None
+            if status_code == 429 and eff_raise:
+                ra = _parse_retry_after_header(response)
+                raise TmdbUpstreamError(
+                    status_code=429,
+                    retry_after_seconds=ra if ra is not None else 60.0,
+                    message=f"TMDB HTTP 429 Too Many Requests ({endpoint})",
+                )
             response.raise_for_status()
             data = response.json()
             try:
@@ -109,95 +188,176 @@ class TMDBClient:
             except TypeError as exc:
                 logger.debug("TMDB cache store skipped: %s", exc)
             return data
+
+        try:
+            return _do_get(self.current_url)
+        except TmdbUpstreamError:
+            self.current_url = self.primary_url
+            raise
         except Exception as e:
             logger.debug("TMDB主地址请求失败: %s", mask_secrets(e))
             if self.current_url == self.primary_url:
                 self.current_url = self.backup_url
                 try:
-                    url = f"{self.current_url}{endpoint}"
-                    response = self.session.get(url, params=params, timeout=10)
-                    response.raise_for_status()
-                    data = response.json()
-                    try:
-                        if cache_key is not None:
-                            self._cache[cache_key] = (_now(), data)
-                    except TypeError as exc:
-                        logger.debug("TMDB backup cache store skipped: %s", exc)
-                    return data
+                    return _do_get(self.current_url)
+                except TmdbUpstreamError:
+                    self.current_url = self.primary_url
+                    raise
                 except Exception as backup_e:
                     logger.error("TMDB备用地址请求也失败: %s", mask_secrets(backup_e))
                     self.current_url = self.primary_url
+                    if eff_raise:
+                        sc, ra = _extract_upstream_status_and_retry(backup_e)
+                        raise TmdbUpstreamError(
+                            status_code=sc,
+                            retry_after_seconds=ra,
+                            message=f"TMDB 请求失败: {mask_secrets(backup_e)}",
+                        ) from backup_e
                     return None
             self.current_url = self.primary_url
+            if eff_raise:
+                sc, ra = _extract_upstream_status_and_retry(e)
+                raise TmdbUpstreamError(
+                    status_code=sc,
+                    retry_after_seconds=ra,
+                    message=f"TMDB 请求失败: {mask_secrets(e)}",
+                ) from e
             return None
 
-    def search_tv_all(self, query: str, year: str | None = None) -> list[dict[str, Any]]:
+    def search_tv_all(
+        self,
+        query: str,
+        year: str | None = None,
+        *,
+        raise_on_error: bool | None = None,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"query": query}
         if year:
             params["first_air_date_year"] = year
-        result = self._make_request("/search/tv", params)
+        result = self._make_request("/search/tv", params, raise_on_error=raise_on_error)
         if result and result.get("results"):
             return list(result["results"])
         return []
 
-    def search_movie_all(self, query: str, year: str | None = None) -> list[dict[str, Any]]:
+    def search_movie_all(
+        self,
+        query: str,
+        year: str | None = None,
+        *,
+        raise_on_error: bool | None = None,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"query": query}
         if year:
             params["year"] = year
-        result = self._make_request("/search/movie", params)
+        result = self._make_request("/search/movie", params, raise_on_error=raise_on_error)
         if result and result.get("results"):
             return list(result["results"])
         return []
 
-    def search_multi(self, query: str) -> list[dict[str, Any]]:
+    def search_multi(self, query: str, *, raise_on_error: bool | None = None) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"query": query}
-        result = self._make_request("/search/multi", params)
+        result = self._make_request("/search/multi", params, raise_on_error=raise_on_error)
         if result and result.get("results"):
             return list(result["results"])
         return []
 
-    def search_tv_page(self, query: str, *, year: str | None = None, page: int = 1) -> dict[str, Any]:
+    def search_tv_page(
+        self,
+        query: str,
+        *,
+        year: str | None = None,
+        page: int = 1,
+        raise_on_error: bool | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query, "page": page}
         if year:
             params["first_air_date_year"] = year
-        return self._make_request("/search/tv", params) or {}
+        return self._make_request("/search/tv", params, raise_on_error=raise_on_error) or {}
 
-    def search_movie_page(self, query: str, *, year: str | None = None, page: int = 1) -> dict[str, Any]:
+    def search_movie_page(
+        self,
+        query: str,
+        *,
+        year: str | None = None,
+        page: int = 1,
+        raise_on_error: bool | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query, "page": page}
         if year:
             params["year"] = year
-        return self._make_request("/search/movie", params) or {}
+        return self._make_request("/search/movie", params, raise_on_error=raise_on_error) or {}
 
-    def search_multi_page(self, query: str, *, page: int = 1) -> dict[str, Any]:
+    def search_multi_page(
+        self,
+        query: str,
+        *,
+        page: int = 1,
+        raise_on_error: bool | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query, "page": page}
-        return self._make_request("/search/multi", params) or {}
+        return self._make_request("/search/multi", params, raise_on_error=raise_on_error) or {}
 
-    def get_tv_details(self, tv_id: int, *, language: str | None = None) -> Optional[dict[str, Any]]:
+    def get_tv_details(
+        self,
+        tv_id: int,
+        *,
+        language: str | None = None,
+        raise_on_error: bool | None = None,
+    ) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"append_to_response": "credits"}
         if language:
             params["language"] = language
-        return self._make_request(f"/tv/{tv_id}", params)
+        return self._make_request(f"/tv/{tv_id}", params, raise_on_error=raise_on_error)
 
-    def get_tv_season(self, tv_id: int, season_number: int, *, language: str | None = None) -> Optional[dict[str, Any]]:
+    def get_tv_season(
+        self,
+        tv_id: int,
+        season_number: int,
+        *,
+        language: str | None = None,
+        raise_on_error: bool | None = None,
+    ) -> Optional[dict[str, Any]]:
         if language:
-            return self._make_request(f"/tv/{tv_id}/season/{season_number}", {"language": language})
-        return self._make_request(f"/tv/{tv_id}/season/{season_number}")
+            return self._make_request(
+                f"/tv/{tv_id}/season/{season_number}",
+                {"language": language},
+                raise_on_error=raise_on_error,
+            )
+        return self._make_request(f"/tv/{tv_id}/season/{season_number}", raise_on_error=raise_on_error)
 
-    def get_movie_details(self, movie_id: int, *, language: str | None = None) -> Optional[dict[str, Any]]:
+    def get_movie_details(
+        self,
+        movie_id: int,
+        *,
+        language: str | None = None,
+        raise_on_error: bool | None = None,
+    ) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"append_to_response": "credits"}
         if language:
             params["language"] = language
-        return self._make_request(f"/movie/{movie_id}", params)
+        return self._make_request(f"/movie/{movie_id}", params, raise_on_error=raise_on_error)
 
-    def get_list(self, list_id: str | int, *, page: int = 1) -> Optional[dict[str, Any]]:
+    def get_list(
+        self,
+        list_id: str | int,
+        *,
+        page: int = 1,
+        raise_on_error: bool | None = None,
+    ) -> Optional[dict[str, Any]]:
         """F-064c: 获取 TMDB 公开片单 / 列表条目。"""
-        return self._make_request(f"/list/{list_id}", {"page": max(1, int(page))})
+        return self._make_request(f"/list/{list_id}", {"page": max(1, int(page))}, raise_on_error=raise_on_error)
 
-    def discover(self, media_type: str = "tv", **filters: Any) -> list[dict[str, Any]]:
+    def discover(
+        self,
+        media_type: str = "tv",
+        *,
+        raise_on_error: bool | None = None,
+        **filters: Any,
+    ) -> list[dict[str, Any]]:
         """F-064c: 按排序/评分/年份条件发现热门电影或剧集。"""
         mt = "movie" if str(media_type or "").strip().lower() == "movie" else "tv"
         params = {k: v for k, v in filters.items() if v is not None and v != ""}
-        result = self._make_request(f"/discover/{mt}", params)
+        result = self._make_request(f"/discover/{mt}", params, raise_on_error=raise_on_error)
         if result and isinstance(result.get("results"), list):
             return list(result["results"])
         return []
@@ -214,6 +374,7 @@ class TMDBClient:
         genres: list[int] | None = None,
         genre_mode: str = "any",
         min_vote: float | None = None,
+        raise_on_error: bool | None = None,
     ) -> dict[str, Any]:
         """F-064c-1 / F-064c-2: 获取 TMDB 榜单分页数据（含年份/语言/类型片/最低评分筛选）。"""
         mt = "movie" if str(media_type or "").strip().lower() == "movie" else "tv"
@@ -227,7 +388,7 @@ class TMDBClient:
             endpoint = "/movie/upcoming" if mt == "movie" else "/tv/on_the_air"
             if original_language:
                 params["with_original_language"] = str(original_language).strip().lower()
-            return self._make_request(endpoint, params) or {}
+            return self._make_request(endpoint, params, raise_on_error=raise_on_error) or {}
         if has_filters or k in ("popular", "top_rated"):
             endpoint = f"/discover/{mt}"
             if k == "top_rated":
@@ -249,11 +410,17 @@ class TMDBClient:
                 params["with_genres"] = sep.join(str(int(g)) for g in genres)
             if min_vote is not None and float(min_vote) > 0:
                 params["vote_average.gte"] = round(float(min_vote), 1)
-            return self._make_request(endpoint, params) or {}
+            return self._make_request(endpoint, params, raise_on_error=raise_on_error) or {}
         endpoint = f"/{mt}/popular"
-        return self._make_request(endpoint, {"page": max(1, int(page))}) or {}
+        return self._make_request(endpoint, {"page": max(1, int(page))}, raise_on_error=raise_on_error) or {}
 
-    def get_person_credits(self, person_id: int, *, media_type: str = "all") -> list[dict[str, Any]]:
+    def get_person_credits(
+        self,
+        person_id: int,
+        *,
+        media_type: str = "all",
+        raise_on_error: bool | None = None,
+    ) -> list[dict[str, Any]]:
         """F-064c: 获取演员/导演关联的影视作品集。"""
         mt = str(media_type or "all").strip().lower()
         endpoint = (
@@ -263,7 +430,7 @@ class TMDBClient:
             if mt == "tv"
             else f"/person/{int(person_id)}/combined_credits"
         )
-        result = self._make_request(endpoint)
+        result = self._make_request(endpoint, raise_on_error=raise_on_error)
         if not isinstance(result, dict):
             return []
         merged: list[dict[str, Any]] = []

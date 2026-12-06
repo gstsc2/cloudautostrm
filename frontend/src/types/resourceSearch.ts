@@ -1,4 +1,4 @@
-export type ResourceSearchSourceKey = 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'torznab' | 'magnet_rss'
+export type ResourceSearchSourceKey = 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'torznab' | 'magnet_rss' | 'tg_user'
 
 export const RESOURCE_SEARCH_SOURCE_LABELS: Record<string, string> = {
   net: '内置聚合',
@@ -8,6 +8,7 @@ export const RESOURCE_SEARCH_SOURCE_LABELS: Record<string, string> = {
   re0: 'RE0 / 影巢 (re0.me)',
   torznab: 'Torznab 磁力源',
   magnet_rss: '磁力 RSS 聚合',
+  tg_user: 'Telegram 频道（已绑定账号）',
 }
 
 export type ResourceSearchSourceItem = {
@@ -27,6 +28,9 @@ export type ResourceSearchSourceItem = {
   username?: string | null
   password?: string | null
   token?: string | null
+  tg_monitored_chats_count?: number | null
+  tg_monitor_connected?: boolean | null
+  tg_monitor_running?: boolean | null
 }
 
 export type ResourceSearchSourceCheckinResult = {

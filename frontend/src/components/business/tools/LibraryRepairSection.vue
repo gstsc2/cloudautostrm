@@ -1100,7 +1100,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="confirmApplyOpen"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="confirmApplyOpen = false"
       >
         <div class="modal-surface w-full max-w-md rounded-[24px] p-5 space-y-4 text-xs sm:rounded-[28px]">
@@ -1151,7 +1151,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="rollbackTarget"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="rollbackTarget = null"
       >
         <div class="modal-surface w-full max-w-md rounded-[24px] p-5 space-y-4 text-xs sm:rounded-[28px]">

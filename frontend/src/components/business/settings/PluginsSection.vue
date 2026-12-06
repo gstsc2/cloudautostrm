@@ -6,7 +6,7 @@ import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
-import { Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Store, Trash2, Upload, X } from 'lucide-vue-next'
+import { Clock, Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Store, Trash2, Upload, X, Zap } from 'lucide-vue-next'
 import PluginHubMarketAndAI from '@/components/business/settings/PluginHubMarketAndAI.vue'
 import { usePluginsQuery, useSyncPluginsQuery } from '@/hooks/queries/extensions'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
@@ -17,6 +17,7 @@ import {
   fetchPluginUploadPolicy,
   refreshPlugins,
   refreshSyncPlugins,
+  runScheduledPlugin,
   testCustomPlugin,
   updatePlugin,
   updateSyncPlugin,
@@ -25,18 +26,44 @@ import {
 } from '@/api/extensions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useToast } from '@/composables/useToast'
-import type { PluginItem, ConfigFieldItem } from '@/types/extensions'
+import { PLUGIN_CATEGORIES, type PluginItem, type ConfigFieldItem, type PluginTriggerType } from '@/types/extensions'
 
 const viewMode = ref<'installed' | 'market'>('installed')
 const PLUGIN_VIEW_ITEMS: SettingsSubRailItem[] = [
-  { key: 'installed', label: '已安装', description: '管理内置与自定义扩展插件', icon: Puzzle },
-  { key: 'market', label: '扩展市场', description: '在线浏览并一键安装扩展', icon: Store },
+  { key: 'installed', label: '已安装', description: '按 6 大业务场景管理扩展', icon: Puzzle },
+  { key: 'market', label: '扩展市场', description: '浏览 4 类触发扩展并一键安装', icon: Store },
 ]
-const activeTab = ref<'cas' | 'sync'>('cas')
+const selectedCategory = ref<string>('全部')
+const uploadKind = ref<PluginTriggerType>('cas')
 const aiModalOpen = ref(false)
 const sourcesModalOpen = ref(false)
 const queryClient = useQueryClient()
 const { toast } = useToast()
+
+const TRIGGER_META: Record<PluginTriggerType, { label: string; cls: string }> = {
+  cas: { label: '追剧转存', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
+  sync: { label: '跨盘同步', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300' },
+  organize: { label: '整理入库', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  schedule: { label: '独立定时', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+}
+
+function getTriggerType(plugin: PluginItem): PluginTriggerType {
+  const t = plugin.trigger_type
+  if (t === 'sync' || t === 'organize' || t === 'schedule') return t
+  return 'cas'
+}
+
+function triggerLabel(plugin: PluginItem): string {
+  const t = getTriggerType(plugin)
+  if (t === 'schedule' && plugin.cron) {
+    return `独立定时 · ${plugin.cron}`
+  }
+  return TRIGGER_META[t].label
+}
+
+function pluginBucket(plugin: PluginItem): 'cas' | 'sync' {
+  return getTriggerType(plugin) === 'sync' ? 'sync' : 'cas'
+}
 
 function handleHubInstalled() {
   queryClient.invalidateQueries({ queryKey: ['plugins'] })
@@ -52,24 +79,56 @@ const { data: uploadPolicy } = useQuery({
   staleTime: 60_000,
 })
 
-const plugins = computed(() => activeTab.value === 'cas' ? casPlugins.value : syncPlugins.value)
-const isLoading = computed(() => activeTab.value === 'cas' ? casLoading.value : syncLoading.value)
+const allPlugins = computed<PluginItem[]>(() => {
+  const casList = (casPlugins.value || []).map((p) => ({
+    ...p,
+    trigger_type: (p.trigger_type || 'cas') as PluginTriggerType,
+    category: p.category || '联动与工具',
+  }))
+  const syncList = (syncPlugins.value || []).map((p) => ({
+    ...p,
+    trigger_type: 'sync' as PluginTriggerType,
+    category: p.category || '联动与工具',
+  }))
+  return [...casList, ...syncList]
+})
 
-const queryKeys = computed(() => activeTab.value === 'cas' ? ['plugins'] : ['sync-plugins'])
+const categoryCounts = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = { 全部: allPlugins.value.length }
+  for (const c of PLUGIN_CATEGORIES) counts[c] = 0
+  for (const p of allPlugins.value) {
+    const cat = p.category || '联动与工具'
+    counts[cat] = (counts[cat] || 0) + 1
+  }
+  return counts
+})
+
+const plugins = computed<PluginItem[]>(() => {
+  if (selectedCategory.value === '全部') return allPlugins.value
+  return allPlugins.value.filter((p) => (p.category || '联动与工具') === selectedCategory.value)
+})
+const isLoading = computed(() => casLoading.value || syncLoading.value)
+
+function invalidateAllPlugins() {
+  queryClient.invalidateQueries({ queryKey: ['plugins'] })
+  queryClient.invalidateQueries({ queryKey: ['sync-plugins'] })
+}
 
 // --- Toggle mutation ---
 const toggleMutation = useMutation({
-  mutationFn: ({ key, enabled }: { key: string; enabled: boolean }) =>
-    activeTab.value === 'cas'
-      ? updatePlugin(key, { enabled })
-      : updateSyncPlugin(key, { enabled }),
-  onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.value }),
+  mutationFn: ({ plugin, enabled }: { plugin: PluginItem; enabled: boolean }) =>
+    pluginBucket(plugin) === 'sync'
+      ? updateSyncPlugin(plugin.plugin_key, { enabled })
+      : updatePlugin(plugin.plugin_key, { enabled }),
+  onSuccess: () => invalidateAllPlugins(),
 })
 
 // --- Refresh mutation ---
 const refreshMutation = useMutation({
-  mutationFn: () => activeTab.value === 'cas' ? refreshPlugins() : refreshSyncPlugins(),
-  onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.value }),
+  mutationFn: async () => {
+    await Promise.all([refreshPlugins(), refreshSyncPlugins()])
+  },
+  onSuccess: () => invalidateAllPlugins(),
 })
 
 // --- Config Sheet ---
@@ -101,14 +160,15 @@ function closeSheet() {
 
 const saveMutation = useMutation({
   mutationFn: (payload: { enabled: boolean; priority: number; config: Record<string, any> }) => {
-    const key = currentPlugin.value!.plugin_key
-    return activeTab.value === 'cas'
-      ? updatePlugin(key, payload)
-      : updateSyncPlugin(key, payload)
+    const plugin = currentPlugin.value!
+    return pluginBucket(plugin) === 'sync'
+      ? updateSyncPlugin(plugin.plugin_key, payload)
+      : updatePlugin(plugin.plugin_key, payload)
   },
   onSuccess: () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.value })
+    invalidateAllPlugins()
     sheetOpen.value = false
+    toast.success('插件配置已保存')
   },
 })
 
@@ -123,8 +183,8 @@ function submitConfig() {
   })
 }
 
-function handleToggle(pluginKey: string, currentEnabled: boolean) {
-  toggleMutation.mutate({ key: pluginKey, enabled: !currentEnabled })
+function handleToggle(plugin: PluginItem) {
+  toggleMutation.mutate({ plugin, enabled: !plugin.enabled })
 }
 
 // --- Priority inline edit ---
@@ -132,23 +192,23 @@ const editingPriority = ref<string | null>(null)
 const priorityValue = ref(0)
 
 function startEditPriority(plugin: PluginItem) {
-  editingPriority.value = plugin.plugin_key
+  editingPriority.value = `${pluginBucket(plugin)}:${plugin.plugin_key}`
   priorityValue.value = plugin.priority
 }
 
 const priorityMutation = useMutation({
-  mutationFn: ({ key, priority }: { key: string; priority: number }) =>
-    activeTab.value === 'cas'
-      ? updatePlugin(key, { priority })
-      : updateSyncPlugin(key, { priority }),
+  mutationFn: ({ plugin, priority }: { plugin: PluginItem; priority: number }) =>
+    pluginBucket(plugin) === 'sync'
+      ? updateSyncPlugin(plugin.plugin_key, { priority })
+      : updatePlugin(plugin.plugin_key, { priority }),
   onSuccess: () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.value })
+    invalidateAllPlugins()
     editingPriority.value = null
   },
 })
 
-function savePriority(pluginKey: string) {
-  priorityMutation.mutate({ key: pluginKey, priority: priorityValue.value })
+function savePriority(plugin: PluginItem) {
+  priorityMutation.mutate({ plugin, priority: priorityValue.value })
 }
 
 function statusColor(status?: string | null) {
@@ -194,9 +254,9 @@ function handleFileSelect(ev: Event) {
   uploadFile.value = f
 }
 
-async function handleDownloadTemplate() {
+async function handleDownloadTemplate(kind: PluginTriggerType = uploadKind.value) {
   try {
-    const { blob, filename } = await downloadPluginTemplate(activeTab.value)
+    const { blob, filename } = await downloadPluginTemplate(kind)
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -214,10 +274,10 @@ async function handleDownloadTemplate() {
 const uploadMutation = useMutation({
   mutationFn: async () => {
     if (!uploadFile.value) throw new Error('请先选择 .py 插件文件')
-    return uploadCustomPlugin(activeTab.value, uploadFile.value, uploadOverwrite.value)
+    return uploadCustomPlugin(uploadKind.value, uploadFile.value, uploadOverwrite.value)
   },
   onSuccess: (item) => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.value })
+    invalidateAllPlugins()
     uploadOpen.value = false
     uploadFile.value = null
     toast.success(`自定义插件 ${item.plugin_key} 已上传（默认禁用）`, {
@@ -227,9 +287,9 @@ const uploadMutation = useMutation({
 })
 
 const deleteMutation = useMutation({
-  mutationFn: (pluginKey: string) => deleteCustomPlugin(activeTab.value, pluginKey),
+  mutationFn: (plugin: PluginItem) => deleteCustomPlugin(getTriggerType(plugin), plugin.plugin_key),
   onSuccess: (res) => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.value })
+    invalidateAllPlugins()
     toast.success(`已删除自定义插件：${res.plugin_key}`)
   },
 })
@@ -238,11 +298,12 @@ function handleDeleteCustom(plugin: PluginItem) {
   if (!window.confirm(`确定删除自定义插件「${plugin.plugin_key}」吗？对应的 .py 文件与配置将被永久移除。`)) {
     return
   }
-  deleteMutation.mutate(plugin.plugin_key)
+  deleteMutation.mutate(plugin)
 }
 
-// --- v2.35.0: 自定义插件在线干跑测试 & 最近运行日志/熔断状态 ---
+// --- v2.35.0 / v2.46.0: 自定义插件在线干跑测试、独立定时立即运行 & 最近运行日志 ---
 const testingPluginKey = ref<string | null>(null)
+const runningPluginKey = ref<string | null>(null)
 const logsDialogOpen = ref(false)
 const logsLoading = ref(false)
 const logsPluginKey = ref('')
@@ -251,7 +312,7 @@ const logsData = ref<PluginRuntimeLogsResult | null>(null)
 async function handleTestCustomPlugin(plugin: PluginItem) {
   testingPluginKey.value = plugin.plugin_key
   try {
-    const res = await testCustomPlugin(activeTab.value, plugin.plugin_key)
+    const res = await testCustomPlugin(getTriggerType(plugin), plugin.plugin_key)
     if (res.ok) {
       toast.success(res.message)
     } else {
@@ -267,12 +328,32 @@ async function handleTestCustomPlugin(plugin: PluginItem) {
   }
 }
 
+async function handleRunScheduledPlugin(plugin: PluginItem) {
+  runningPluginKey.value = plugin.plugin_key
+  try {
+    const res = await runScheduledPlugin(plugin.plugin_key)
+    if (res.ok) {
+      toast.success(res.message || '定时插件执行完成')
+    } else {
+      toast.error(res.message || '定时插件执行失败')
+    }
+    invalidateAllPlugins()
+    if (logsDialogOpen.value && logsPluginKey.value === plugin.plugin_key) {
+      await openPluginLogs(plugin)
+    }
+  } catch {
+    // 统一错误提示
+  } finally {
+    runningPluginKey.value = null
+  }
+}
+
 async function openPluginLogs(plugin: PluginItem) {
   logsPluginKey.value = plugin.plugin_key
   logsDialogOpen.value = true
   logsLoading.value = true
   try {
-    logsData.value = await fetchCustomPluginLogs(activeTab.value, plugin.plugin_key)
+    logsData.value = await fetchCustomPluginLogs(getTriggerType(plugin), plugin.plugin_key)
   } catch {
     toast.error('获取插件运行日志失败')
   } finally {
@@ -285,8 +366,8 @@ async function openPluginLogs(plugin: PluginItem) {
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件管理</h2>
-        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">管理内置与自定义转存/同步后置插件（自定义插件持久化于 data/custom_plugins/）</p>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件扩展中心</h2>
+        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">支持追剧转存、跨盘同步、整理入库与独立定时（Cron）4 类触发器，统一按 6 大业务场景分类管理</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button
@@ -298,7 +379,7 @@ async function openPluginLogs(plugin: PluginItem) {
           <Sparkles class="mr-1 h-4 w-4" />
           AI 生成插件
         </Button>
-        <Button variant="outline" size="sm" @click="handleDownloadTemplate">
+        <Button variant="outline" size="sm" @click="handleDownloadTemplate(uploadKind)">
           <Download class="mr-1 h-4 w-4" />
           下载模板
         </Button>
@@ -324,171 +405,197 @@ async function openPluginLogs(plugin: PluginItem) {
       aria-label="插件管理子设置"
       @update:model-value="viewMode = $event as 'installed' | 'market'"
     >
-      <div class="mb-4 flex gap-1 rounded-lg bg-[hsl(var(--muted))] p-1 w-fit">
+      <!-- 扩展市场 + GitHub 插件源 + AI 一句话生成弹窗 -->
+      <PluginHubMarketAndAI
+        v-model:ai-modal-open="aiModalOpen"
+        v-model:sources-modal-open="sourcesModalOpen"
+        kind="all"
+        :show-market="viewMode === 'market'"
+        @installed="handleHubInstalled"
+      />
+
+      <template v-if="viewMode === 'installed'">
+      <!-- 6 大业务场景分类胶囊筛选 -->
+      <div class="mb-4 flex flex-wrap items-center gap-1.5">
         <button
-          class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-          :class="activeTab === 'cas' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="activeTab = 'cas'"
+          v-for="cat in (['全部', ...PLUGIN_CATEGORIES] as const)"
+          :key="cat"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer"
+          :class="selectedCategory === cat
+            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-sm'
+            : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="selectedCategory = cat"
         >
-          转存插件
-        </button>
-        <button
-          class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
-          :class="activeTab === 'sync' ? 'bg-[hsl(var(--background))] text-[hsl(var(--foreground))] shadow-sm' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="activeTab = 'sync'"
-        >
-          同步插件
+          <span>{{ cat }}</span>
+          <span
+            class="rounded-full px-1.5 py-0.2 text-[10px]"
+            :class="selectedCategory === cat ? 'bg-white/20 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+          >
+            {{ categoryCounts[cat] ?? 0 }}
+          </span>
         </button>
       </div>
-    <p class="mb-4 text-xs text-[hsl(var(--muted-foreground))]">
-      「转存插件」在追剧任务转存完成后触发（如自动解压、通知、刷库）；「同步插件」在跨盘/本地同步任务结束后触发，按需启用即可。
-    </p>
 
-    <!-- 扩展市场 + GitHub 插件源 + AI 一句话生成弹窗 -->
-    <PluginHubMarketAndAI
-      v-model:ai-modal-open="aiModalOpen"
-      v-model:sources-modal-open="sourcesModalOpen"
-      :kind="activeTab"
-      :show-market="viewMode === 'market'"
-      @installed="handleHubInstalled"
-    />
-
-    <template v-if="viewMode === 'installed'">
-    <!-- Loading -->
-    <div v-if="isLoading" class="grid gap-4 sm:grid-cols-2">
-      <Skeleton v-for="i in 4" :key="i" class="h-32 rounded-lg" />
-    </div>
-
-    <!-- Empty -->
-    <div
-      v-else-if="!plugins || plugins.length === 0"
-      class="flex flex-col items-center justify-center py-16"
-    >
-      <div class="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[hsl(var(--muted))]">
-        <Puzzle class="h-6 w-6 text-[hsl(var(--muted-foreground))]" />
+      <!-- Loading -->
+      <div v-if="isLoading" class="grid gap-4 sm:grid-cols-2">
+        <Skeleton v-for="i in 4" :key="i" class="h-32 rounded-lg" />
       </div>
-      <p class="text-sm text-[hsl(var(--muted-foreground))]">暂无可用插件，可先执行扫描</p>
-    </div>
 
-    <!-- Plugin grid -->
-    <div v-else class="grid gap-4 sm:grid-cols-2">
-      <Card
-        v-for="plugin in plugins"
-        :key="plugin.plugin_key"
-        class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm"
+      <!-- Empty -->
+      <div
+        v-else-if="!plugins || plugins.length === 0"
+        class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[hsl(var(--border))] py-14 text-center"
       >
-        <CardHeader class="pb-2">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <CardTitle class="text-sm font-medium truncate">{{ plugin.plugin_key }}</CardTitle>
-              <Badge v-if="plugin.source_type === 'custom_py'" variant="outline" class="text-[10px] shrink-0">
-                自定义
-              </Badge>
+        <div class="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[hsl(var(--muted))]">
+          <Puzzle class="h-6 w-6 text-[hsl(var(--muted-foreground))]" />
+        </div>
+        <p class="text-sm text-[hsl(var(--muted-foreground))]">
+          {{ selectedCategory === '全部' ? '暂无已安装插件，可前往扩展市场一键安装或让 AI 一句话生成' : `「${selectedCategory}」分类下暂无已安装插件` }}
+        </p>
+      </div>
+
+      <!-- Plugin grid -->
+      <div v-else class="grid gap-4 sm:grid-cols-2">
+        <Card
+          v-for="plugin in plugins"
+          :key="`${pluginBucket(plugin)}:${plugin.plugin_key}`"
+          class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm"
+        >
+          <CardHeader class="pb-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <CardTitle class="text-sm font-medium truncate">{{ plugin.plugin_key }}</CardTitle>
+                <Badge variant="secondary" class="text-[10px] shrink-0">
+                  {{ plugin.category || '联动与工具' }}
+                </Badge>
+                <span
+                  class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium shrink-0"
+                  :class="TRIGGER_META[getTriggerType(plugin)].cls"
+                >
+                  <Clock v-if="getTriggerType(plugin) === 'schedule'" class="h-2.5 w-2.5" />
+                  {{ triggerLabel(plugin) }}
+                </span>
+                <Badge v-if="plugin.source_type === 'custom_py'" variant="outline" class="text-[10px] shrink-0">
+                  自定义
+                </Badge>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <Badge v-if="plugin.runtime_status" :variant="statusColor(plugin.runtime_status)" class="text-[10px]">
+                  {{ statusLabel(plugin.runtime_status) }}
+                </Badge>
+                <Badge :variant="plugin.enabled ? 'default' : 'secondary'">
+                  {{ plugin.enabled ? '启用' : '禁用' }}
+                </Badge>
+              </div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <Badge v-if="plugin.runtime_status" :variant="statusColor(plugin.runtime_status)" class="text-[10px]">
-                {{ statusLabel(plugin.runtime_status) }}
-              </Badge>
-              <Badge :variant="plugin.enabled ? 'default' : 'secondary'">
-                {{ plugin.enabled ? '启用' : '禁用' }}
-              </Badge>
+            <CardDescription class="text-xs">
+              {{ plugin.module_name }}{{ plugin.version ? ` · v${plugin.version}` : '' }}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <!-- Priority -->
+              <div class="flex items-center gap-1.5">
+                <span class="text-xs text-[hsl(var(--muted-foreground))]">优先级:</span>
+                <template v-if="editingPriority === `${pluginBucket(plugin)}:${plugin.plugin_key}`">
+                  <Input
+                    v-model="priorityValue"
+                    type="number"
+                    class="h-6 w-16 text-xs"
+                    @keyup.enter="savePriority(plugin)"
+                    @blur="savePriority(plugin)"
+                  />
+                </template>
+                <button
+                  v-else
+                  class="text-xs font-mono text-[hsl(var(--foreground))] hover:underline cursor-pointer"
+                  @click="startEditPriority(plugin)"
+                >
+                  {{ plugin.priority }}
+                </button>
+              </div>
+              <!-- Actions -->
+              <div class="flex flex-wrap items-center gap-1">
+                <Button
+                  v-if="plugin.source_type === 'custom_py' && getTriggerType(plugin) === 'schedule'"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 px-2 text-xs text-amber-600 dark:text-amber-400"
+                  :disabled="runningPluginKey === plugin.plugin_key"
+                  title="立即运行一次该独立定时插件"
+                  @click="handleRunScheduledPlugin(plugin)"
+                >
+                  <Zap class="mr-1 h-3 w-3" />
+                  {{ runningPluginKey === plugin.plugin_key ? '运行中' : '立即运行' }}
+                </Button>
+                <Button
+                  v-if="plugin.source_type === 'custom_py'"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 px-2 text-xs"
+                  :disabled="testingPluginKey === plugin.plugin_key"
+                  title="安全干跑测试（AST 复检 + 初始化）"
+                  @click="handleTestCustomPlugin(plugin)"
+                >
+                  <Play class="mr-1 h-3 w-3" />
+                  {{ testingPluginKey === plugin.plugin_key ? '测试中' : '干跑' }}
+                </Button>
+                <Button
+                  v-if="plugin.source_type === 'custom_py'"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 px-2 text-xs"
+                  title="查看最近 20 条运行日志与熔断状态"
+                  @click="openPluginLogs(plugin)"
+                >
+                  <FileText class="mr-1 h-3 w-3" />
+                  日志
+                </Button>
+                <Button
+                  v-if="plugin.source_type === 'custom_py'"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 px-2 text-xs text-red-500 hover:text-red-600"
+                  :disabled="deleteMutation.isPending.value"
+                  title="删除自定义插件"
+                  @click="handleDeleteCustom(plugin)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 text-xs px-2"
+                  @click="openConfig(plugin)"
+                >
+                  <Settings2 class="mr-1 h-3.5 w-3.5" />
+                  配置
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="h-7 text-xs"
+                  @click="handleToggle(plugin)"
+                >
+                  {{ plugin.enabled ? '禁用' : '启用' }}
+                </Button>
+              </div>
             </div>
-          </div>
-          <CardDescription class="text-xs">
-            {{ plugin.module_name }}{{ plugin.version ? ` · v${plugin.version}` : '' }}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div class="flex items-center justify-between">
-            <!-- Priority -->
-            <div class="flex items-center gap-1.5">
-              <span class="text-xs text-[hsl(var(--muted-foreground))]">优先级:</span>
-              <template v-if="editingPriority === plugin.plugin_key">
-                <Input
-                  v-model="priorityValue"
-                  type="number"
-                  class="h-6 w-16 text-xs"
-                  @keyup.enter="savePriority(plugin.plugin_key)"
-                  @blur="savePriority(plugin.plugin_key)"
-                />
-              </template>
-              <button
-                v-else
-                class="text-xs font-mono text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-                @click="startEditPriority(plugin)"
-              >
-                {{ plugin.priority }}
-              </button>
-            </div>
-            <!-- Actions -->
-            <div class="flex flex-wrap items-center gap-1">
-              <Button
-                v-if="plugin.source_type === 'custom_py'"
-                variant="ghost"
-                size="sm"
-                class="h-7 px-2 text-xs"
-                :disabled="testingPluginKey === plugin.plugin_key"
-                title="安全干跑测试（AST 复检 + 初始化）"
-                @click="handleTestCustomPlugin(plugin)"
-              >
-                <Play class="mr-1 h-3 w-3" />
-                {{ testingPluginKey === plugin.plugin_key ? '测试中' : '干跑' }}
-              </Button>
-              <Button
-                v-if="plugin.source_type === 'custom_py'"
-                variant="ghost"
-                size="sm"
-                class="h-7 px-2 text-xs"
-                title="查看最近 20 条运行日志与熔断状态"
-                @click="openPluginLogs(plugin)"
-              >
-                <FileText class="mr-1 h-3 w-3" />
-                日志
-              </Button>
-              <Button
-                v-if="plugin.source_type === 'custom_py'"
-                variant="ghost"
-                size="sm"
-                class="h-7 px-2 text-xs text-red-500 hover:text-red-600"
-                :disabled="deleteMutation.isPending.value"
-                title="删除自定义插件"
-                @click="handleDeleteCustom(plugin)"
-              >
-                <Trash2 class="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                class="h-7 text-xs px-2"
-                @click="openConfig(plugin)"
-              >
-                <Settings2 class="mr-1 h-3.5 w-3.5" />
-                配置
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                class="h-7 text-xs"
-                @click="handleToggle(plugin.plugin_key, plugin.enabled)"
-              >
-                {{ plugin.enabled ? '禁用' : '启用' }}
-              </Button>
-            </div>
-          </div>
-          <p v-if="plugin.last_error" class="mt-2 text-xs text-red-500 truncate" :title="plugin.last_error">
-            {{ plugin.last_error }}
-          </p>
-        </CardContent>
-      </Card>
-    </div>
-    </template>
+            <p v-if="plugin.last_error" class="mt-2 text-xs text-red-500 truncate" :title="plugin.last_error">
+              {{ plugin.last_error }}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+      </template>
     </SettingsSubRail>
 
     <!-- Config Modal (unified with ManualOrganize glass modal) -->
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="sheetOpen" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-          <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px]" @click="closeSheet" />
+          <div class="absolute inset-0 modal-backdrop" @click="closeSheet" />
           <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
             <!-- Header -->
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
@@ -620,13 +727,13 @@ async function openPluginLogs(plugin: PluginItem) {
 
     <!-- Custom Plugin Upload Modal -->
     <Teleport to="body">
-      <div v-if="uploadOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-        <div class="absolute inset-0 bg-black/50" @click="uploadOpen = false" />
-        <div class="relative z-10 w-full max-w-lg rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl">
+      <div v-if="uploadOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+        <div class="absolute inset-0 modal-backdrop" @click="uploadOpen = false" />
+        <div class="modal-surface relative z-10 w-full max-w-lg overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div>
               <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
-                上传自定义{{ activeTab === 'cas' ? '转存' : '同步' }}插件
+                上传自定义插件
               </h3>
               <p class="text-xs text-[hsl(var(--muted-foreground))]">
                 支持单个 .py 文件（≤ {{ Math.round((uploadPolicy?.max_bytes || 262144) / 1024) }} KB），持久保存在 data/custom_plugins/
@@ -638,6 +745,18 @@ async function openPluginLogs(plugin: PluginItem) {
           </div>
 
           <div class="space-y-4 p-5">
+            <div class="space-y-1.5">
+              <label class="text-xs font-medium text-[hsl(var(--foreground))]">触发类型（用于下载模板与归档存储）</label>
+              <select
+                v-model="uploadKind"
+                class="h-9 w-full rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
+              >
+                <option value="cas">追剧转存后置（cas）</option>
+                <option value="organize">整理入库后置（organize）</option>
+                <option value="schedule">独立定时任务（schedule · Cron）</option>
+                <option value="sync">跨盘同步后置（sync）</option>
+              </select>
+            </div>
             <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs space-y-1.5">
               <div class="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
                 <ShieldCheck class="h-4 w-4 shrink-0" />
@@ -673,9 +792,9 @@ async function openPluginLogs(plugin: PluginItem) {
           </div>
 
           <div class="flex items-center justify-between border-t border-[hsl(var(--border))] px-5 py-3">
-            <Button variant="ghost" size="sm" class="text-xs" @click="handleDownloadTemplate">
+            <Button variant="ghost" size="sm" class="text-xs" @click="handleDownloadTemplate(uploadKind)">
               <Download class="mr-1 h-3.5 w-3.5" />
-              下载标准模板
+              下载当前类型模板
             </Button>
             <div class="flex items-center gap-2">
               <Button variant="outline" size="sm" @click="uploadOpen = false">取消</Button>
@@ -695,9 +814,9 @@ async function openPluginLogs(plugin: PluginItem) {
 
     <!-- v2.35.0: Custom Plugin Runtime Logs & Circuit Breaker Modal -->
     <Teleport to="body">
-      <div v-if="logsDialogOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-        <div class="absolute inset-0 bg-black/50" @click="logsDialogOpen = false" />
-        <div class="relative z-10 w-full max-w-2xl rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl overflow-hidden">
+      <div v-if="logsDialogOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
+        <div class="absolute inset-0 modal-backdrop" @click="logsDialogOpen = false" />
+        <div class="modal-surface relative z-10 w-full max-w-2xl overflow-hidden rounded-[24px] sm:rounded-[28px]">
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div>
               <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">

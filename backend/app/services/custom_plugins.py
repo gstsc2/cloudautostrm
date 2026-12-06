@@ -31,7 +31,7 @@ from app.core.errors import bad_request, forbidden
 
 logger = logging.getLogger(__name__)
 
-PluginKind = Literal["cas", "sync"]
+PluginKind = Literal["cas", "sync", "organize", "schedule"]
 
 CUSTOM_SOURCE_TYPE = "custom_py"
 MAX_CUSTOM_PLUGIN_BYTES = 256 * 1024  # 256 KB
@@ -437,7 +437,7 @@ def _resolve_app_data_dir() -> Path:
 
 
 def get_custom_plugins_dir(kind: PluginKind, *, create: bool = False) -> Path:
-    subdir = "cas" if kind == "cas" else "sync"
+    subdir = "sync" if kind == "sync" else "cas"
     target = _resolve_app_data_dir() / "custom_plugins" / subdir
     if create:
         target.mkdir(parents=True, exist_ok=True)
@@ -878,7 +878,115 @@ def dry_run_custom_plugin(
 
 
 def render_custom_plugin_template(kind: PluginKind = "cas") -> tuple[str, str]:
-    """生成带完整生命周期注释与动态表单示例的标准插件模板。"""
+    """生成带完整生命周期注释与动态表单示例的标准插件模板（支持 cas / sync / organize / schedule）。"""
+    if kind == "schedule":
+        filename = "my_scheduled_checkin.py"
+        content = '''"""cloudautostrm 独立定时自定义插件模板（上传后默认禁用，按 Cron 独立定时运行）。
+
+命名约定：
+- plugin_trigger = "schedule" 声明为独立定时插件，由系统内置调度器按 default_config["cron"] 自动触发；
+- plugin_category 支持：整理与清洗 / 通知与播报 / 媒体库与挂载 / 账本与记录 / 定时与签到 / 联动与工具；
+- 键名包含 token / password / secret / cookie 时前端自动渲染为密文框并后端脱敏存储。
+"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class MyScheduledCheckin:
+    plugin_name = "my_scheduled_checkin"
+    plugin_version = "1.0.0"
+    plugin_trigger = "schedule"
+    plugin_category = "定时与签到"
+    default_cron = "30 8 * * *"
+
+    default_config = {
+        "cron": "30 8 * * *",  # 5 段 crontab 定时表达式（默认每天 08:30）
+        "target_url": "",  # 定时请求的 HTTP 接口地址（留空不激活）
+        "api_token": "",  # 可选请求鉴权令牌（自动脱敏存储）
+        "timeout": 15,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.cron = str(kwargs.get("cron") or self.default_cron).strip()
+        self.target_url = str(kwargs.get("target_url") or "").strip()
+        self.api_token = str(kwargs.get("api_token") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 15)
+        if self.target_url:
+            self.is_active = True
+
+    def run(self, context=None, **kwargs):
+        """按 Cron 定时或在界面点击「立即运行」时触发。"""
+        try:
+            headers = {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
+            resp = requests.post(self.target_url, headers=headers, timeout=self.timeout)
+            logger.info("[%s] 定时请求完成 status=%s", self.plugin_name, resp.status_code)
+            return {"status_code": resp.status_code, "ok": 200 <= resp.status_code < 300}
+        except Exception as exc:
+            logger.warning("[%s] 定时请求失败: %s", self.plugin_name, exc)
+            return {"ok": False, "error": str(exc)}
+'''
+        return filename, content
+
+    if kind == "organize":
+        filename = "my_organize_webhook.py"
+        content = '''"""cloudautostrm 整理入库后置插件模板（监控整理或手动整理成功入库后自动触发）。
+
+命名约定：
+- plugin_trigger = "organize" 声明为整理入库后置插件；
+- plugin_category 支持：整理与清洗 / 通知与播报 / 媒体库与挂载 / 账本与记录 / 定时与签到 / 联动与工具；
+- run(task) 中的 task 含 event / task_name / target_root / applied_count / items（片名、季集、TMDB ID、路径）。
+"""
+
+from __future__ import annotations
+
+import logging
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+class MyOrganizeWebhook:
+    plugin_name = "my_organize_webhook"
+    plugin_version = "1.0.0"
+    plugin_trigger = "organize"
+    plugin_category = "账本与记录"
+
+    default_config = {
+        "webhook_url": "",  # 整理入库完成后回调地址（留空不激活）
+        "api_token": "",  # 可选鉴权令牌（自动脱敏存储）
+        "timeout": 10,  # 请求超时秒数
+    }
+
+    default_task_config = {}
+    is_active = False
+
+    def __init__(self, **kwargs):
+        self.webhook_url = str(kwargs.get("webhook_url") or "").strip()
+        self.api_token = str(kwargs.get("api_token") or "").strip()
+        self.timeout = int(kwargs.get("timeout") or 10)
+        if self.webhook_url:
+            self.is_active = True
+
+    def run(self, task, **kwargs):
+        """监控整理或手动整理成功入库后触发。"""
+        try:
+            headers = {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
+            requests.post(self.webhook_url, json=task, headers=headers, timeout=self.timeout)
+            logger.info("[%s] 整理入库回调已发送 count=%s", self.plugin_name, task.get("applied_count", 0))
+        except Exception as exc:
+            logger.warning("[%s] 整理入库回调失败: %s", self.plugin_name, exc)
+        return task
+'''
+        return filename, content
+
     if kind == "sync":
         filename = "my_sync_webhook.py"
         content = '''"""cloudautostrm 自定义同步插件模板（上传后默认禁用，确认配置后手动启用）。

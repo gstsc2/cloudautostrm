@@ -1,8 +1,15 @@
 log_format dl302_json escape=json '{"ts":"$time_iso8601","method":"$request_method","uri":"$uri","status":$status,"request_time":$request_time,"upstream_header_time":"$upstream_header_time","upstream_response_time":"$upstream_response_time","upstream_connect_time":"$upstream_connect_time","remote_addr":"$remote_addr","user_agent":"$http_user_agent","range":"$http_range","cache_status":"$upstream_cache_status","bytes":$body_bytes_sent}';
 
-# v2.33.0: 纯 Python FastAPI 上游长连接池（替代已移除的 Go dl302_backend:9000）
+# v2.33.0 / v2.46.1: 控制面 (:8000) 与独立播放数据面 (:8001) 双进程物理隔离长连接池
 upstream python_backend {
     server 127.0.0.1:8000;
+    keepalive 32;
+    keepalive_requests 1000;
+    keepalive_timeout 60s;
+}
+
+upstream playback_backend {
+    server 127.0.0.1:8001;
     keepalive 32;
     keepalive_requests 1000;
     keepalive_timeout 60s;
@@ -74,8 +81,13 @@ server {
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
     }
 
-    # P2-3 (M-33): 封锁仅限容器内回环调用的内部接口，防止经 Nginx 外网暴露
+    # P2-3 (M-33) + v2.46.1: 封锁仅限容器内回环调用的内部接口，防止经 Nginx 外网暴露
     location ^~ /api/dl302/internal/ {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    location ^~ /api/dl2/internal/ {
         default_type application/json;
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
     }
@@ -83,6 +95,28 @@ server {
     location ^~ /api/notifications/internal/ {
         default_type application/json;
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    # v2.46.1: /api/dl2/* 统计/健康/直链解析/反代控制直达独立播放数据面 (:8001)
+    location ^~ /api/dl2/ {
+        proxy_pass http://playback_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_hide_header Server;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-AspNet-Version;
+        proxy_hide_header X-AspNetMvc-Version;
+        proxy_hide_header X-Runtime;
+        proxy_hide_header X-Version;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
     }
 
     # 后端（API / 8000，含 /api/openapi.json）
@@ -107,9 +141,9 @@ server {
         proxy_read_timeout 3600s;
     }
 
-    # v2.45.0: 内置只读 WebDAV 媒体库融合服务（/dav 与 /dav/，支持 302 直连与本地 NFO/海报融合）
+    # v2.45.0 / v2.46.1: 内置只读 WebDAV 媒体库融合服务（路由至独立播放面 :8001）
     location = /dav {
-        proxy_pass http://python_backend;
+        proxy_pass http://playback_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -125,7 +159,7 @@ server {
     }
 
     location ^~ /dav/ {
-        proxy_pass http://python_backend;
+        proxy_pass http://playback_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -140,10 +174,10 @@ server {
         proxy_read_timeout 3600s;
     }
 
-    # v2.33.0: 自研纯 Python 8 盘 302 / 流式反代通道（/dl2/ 主通道 + /dl/ 完全兼容旧 .strm 零中断）
+    # v2.33.0 / v2.46.1: 自研纯 Python 8 盘 302 / 流式反代通道（独立播放面 :8001，扫盘 OOM 零影响播放）
     location ^~ /dl2/ {
         access_log /app/backend/data/dl302_access.log dl302_json;
-        proxy_pass http://python_backend;
+        proxy_pass http://playback_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -160,7 +194,7 @@ server {
 
     location ^~ /dl/ {
         access_log /app/backend/data/dl302_access.log dl302_json;
-        proxy_pass http://python_backend;
+        proxy_pass http://playback_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
 

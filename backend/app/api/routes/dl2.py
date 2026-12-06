@@ -41,6 +41,7 @@ from app.services.dl2_redirect import (
     resolve_for_redirect_in_fresh_session,
     schedule_next_episode_prewarm,
     should_force_quark_windowed_proxy,
+    verify_dl2_anchor,
     warmup_dl2_adapters,
 )
 from app.services.dl2_stream_proxy import proxy_stream_response
@@ -94,6 +95,16 @@ def _safe_header_value(raw: str) -> str:
         return quote(text, safe="-_.")
 
 
+_ANCHOR_PARAM_RE = re.compile(r"^[A-Za-z0-9._:@~-]{1,128}$")
+
+
+def _sanitize_anchor_param(raw: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text or not _ANCHOR_PARAM_RE.match(text):
+        return None
+    return text
+
+
 @router.api_route("/dl2/{drive}/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 @router.api_route("/dl/{drive}/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 async def dl2_redirect_endpoint(
@@ -105,6 +116,11 @@ async def dl2_redirect_endpoint(
     q: str | None = Query(default=None),
     mode: str | None = Query(default=None),
     token: str | None = Query(default=None),
+    fid: str | None = Query(default=None),
+    pc: str | None = Query(default=None),
+    aid: int | None = Query(default=None),
+    sz: int | None = Query(default=None),
+    sig: str | None = Query(default=None),
     db: Session | None = Depends(_noop_db),
 ):
     _ = v
@@ -154,6 +170,17 @@ async def dl2_redirect_endpoint(
         ua = str(request.headers.get("user-agent") or "")
         # P2-2 (M-18): FastAPI 路由已解码 {path:path} 一次，此处 decode=False 且下游 already_decoded=True 防双重/三重 unquote
         clean_path = normalize_dl2_path(path, decode=False)
+        # v2.50.0 (B-01/B-02/M-03/M-04): 严格校验 HMAC 签名锚点，未签名或篡改一律静默丢弃回退 DB 路径查表
+        clean_hint_fid, clean_hint_pc, clean_hint_aid, clean_hint_size, hint_verified = verify_dl2_anchor(
+            drive_key=drive_key,
+            clean_path=clean_path,
+            fid=_sanitize_anchor_param(fid),
+            pick_code=_sanitize_anchor_param(pc) or "",
+            account_id=aid,
+            file_size=sz,
+            sig=sig,
+            url_token=expected_token,
+        )
         refresh_bind: Any = db_engine
         if use_override_db:
             def _resolve_with_override(sdb: Session):
@@ -168,6 +195,11 @@ async def dl2_redirect_endpoint(
                     is_head=is_head,
                     quality=eff_quality,
                     already_decoded=True,
+                    hint_fid=clean_hint_fid,
+                    hint_pick_code=clean_hint_pc,
+                    hint_account_id=clean_hint_aid,
+                    hint_size=clean_hint_size,
+                    hint_trusted=hint_verified,
                 )
 
             link, cache_state, resolve_ms, hop_ms = _run_with_request_db(request, db, _resolve_with_override)
@@ -182,6 +214,11 @@ async def dl2_redirect_endpoint(
                     is_head=is_head,
                     quality=eff_quality,
                     already_decoded=True,
+                    hint_fid=clean_hint_fid,
+                    hint_pick_code=clean_hint_pc,
+                    hint_account_id=clean_hint_aid,
+                    hint_size=clean_hint_size,
+                    hint_trusted=hint_verified,
                 )
 
             link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
@@ -286,6 +323,11 @@ async def dl2_redirect_endpoint(
                     is_head=False,
                     quality=eff_quality,
                     already_decoded=True,
+                    hint_fid=clean_hint_fid,
+                    hint_pick_code=clean_hint_pc,
+                    hint_account_id=clean_hint_aid,
+                    hint_size=clean_hint_size,
+                    hint_trusted=hint_verified,
                 )
                 active_account["id"] = int(refreshed.account_id or 0)
                 active_account["name"] = str(refreshed.account_name or "")
@@ -357,7 +399,67 @@ def get_dl2_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
         )
     else:
         snap["routing"] = dl2_account_router.snapshot()
+    from app.extensions.runtime.drive_op import playback_probe_shield
+    from app.services.playback_sync import get_app_role
+
+    snap["probe_shield"] = playback_probe_shield.stats()
+    snap["app_role"] = get_app_role()
     return snap
+
+
+class Dl2InternalSyncIn(BaseModel):
+    reload_reverse_proxy: bool = False
+    clear_dl2_cache: bool = False
+    account_id: int | None = None
+    drive_type: str | None = None
+    account_name: str | None = None
+
+
+def _ensure_loopback_request(request: Request) -> None:
+    from app.core.errors import forbidden
+
+    host = str(getattr(getattr(request, "client", None), "host", "") or "").strip()
+    if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise forbidden("AUTH_FORBIDDEN", "仅允许本机回环调用")
+
+
+@stats_router.get("/internal/health", include_in_schema=False)
+def get_dl2_internal_health(request: Request) -> dict[str, Any]:
+    """v2.46.1: 供控制面 /api/health/probes 回环探测独立播放进程 :8001 真实健康态（Nginx 已封锁外网访问）。"""
+    _ensure_loopback_request(request)
+    from app.extensions.runtime.drive_op import playback_probe_shield
+    from app.services.playback_sync import get_app_role, playback_state_watcher
+
+    rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
+    rp_enabled = bool(rp_status.get("enabled"))
+    rp_listeners = rp_status.get("listeners") or []
+    rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
+    rp_err = str(rp_status.get("last_error") or "").strip()
+    rp_ok = (not rp_enabled) or ((not rp_err) and (len(rp_listeners) == 0 or rp_listening_cnt == len(rp_listeners)))
+    return {
+        "ok": bool(is_dl2_enabled() and rp_ok),
+        "role": str(getattr(getattr(request.app, "state", None), "app_role", None) or get_app_role()),
+        "dl2_enabled": is_dl2_enabled(),
+        "drive_count": len(DL2_DRIVE_SPECS),
+        "reverse_proxy": rp_status,
+        "probe_shield": playback_probe_shield.stats(),
+        "watcher": playback_state_watcher.status(),
+    }
+
+
+@stats_router.post("/internal/sync", include_in_schema=False)
+def post_dl2_internal_sync(payload: Dl2InternalSyncIn, request: Request) -> dict[str, Any]:
+    """v2.46.1: 供控制面回环推送配置/账号变更至播放面 :8001，实现秒级缓存失效与反代重载。"""
+    _ensure_loopback_request(request)
+    from app.services.playback_sync import apply_local_playback_invalidation
+
+    return apply_local_playback_invalidation(
+        reload_reverse_proxy=bool(payload.reload_reverse_proxy),
+        clear_dl2_cache=bool(payload.clear_dl2_cache),
+        account_id=payload.account_id,
+        drive_type=payload.drive_type,
+        account_name=payload.account_name,
+    )
 
 
 @stats_router.get("/health", dependencies=[Depends(require_permissions(TASK_READ))])

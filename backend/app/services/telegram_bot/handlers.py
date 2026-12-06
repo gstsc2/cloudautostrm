@@ -443,5 +443,6 @@ class TelegramBotHandler(
                     lines = [f"{success_title}失败", str(exc)]
                 self._send(chat_id, "\n".join(lines), reply_markup=keyboard([[button("🏠 首页", "home")]]))
 
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.submit_ephemeral(worker, name="tg-bot-async")

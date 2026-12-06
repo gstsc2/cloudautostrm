@@ -1,30 +1,112 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { Check, Palette, RotateCcw, Sparkles, X } from 'lucide-vue-next'
 import { fetchAgentSettings } from '@/api/aiAgent'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_READ } from '@/constants/permissions'
 import { hasPermission } from '@/lib/permission'
+import {
+  clampMascotSize,
+  DEFAULT_MASCOT_SIZE,
+  DEFAULT_MASCOT_SKIN_ID,
+  MASCOT_CATEGORIES,
+  MASCOT_SIZE_MAX,
+  MASCOT_SIZE_MIN,
+  MASCOT_SIZE_STEP,
+  MASCOT_SIZE_STORAGE_KEY,
+  MASCOT_SKIN_STORAGE_KEY,
+  MASCOT_SKINS,
+  resolveMascotSkin,
+  type MascotCategory,
+} from '@/constants/agentMascot'
 
 const STORAGE_KEY = 'cloudautostrm_agent_mascot_pos_v1'
-const MASCOT_WIDTH = 64
-const MASCOT_HEIGHT = 72
 const EDGE_PADDING = 12
 const DRAG_THRESHOLD_PX = 6
 
+const SIZE_PRESETS = [
+  { label: '精致小', value: 84 },
+  { label: '标准中', value: 112 },
+  { label: '醒目大', value: 132 },
+  { label: '超大', value: 152 },
+]
+
 const route = useRoute()
 const authStore = useAuthStore()
-const { drawerOpen, hasForeignOverlay, toggleDrawer } = useAgentDrawer()
+const {
+  drawerOpen,
+  mascotCustomizerOpen,
+  hasForeignOverlay,
+  toggleDrawer,
+  openMascotCustomizer,
+  closeMascotCustomizer,
+} = useAgentDrawer()
+
+function loadSavedSkinId(): string {
+  try {
+    const raw = window.localStorage.getItem(MASCOT_SKIN_STORAGE_KEY)
+    if (raw && MASCOT_SKINS.some((item) => item.id === raw)) return raw
+  } catch {
+    // ignore storage read error
+  }
+  return DEFAULT_MASCOT_SKIN_ID
+}
+
+function loadSavedSize(): number {
+  try {
+    const raw = window.localStorage.getItem(MASCOT_SIZE_STORAGE_KEY)
+    if (raw !== null) {
+      return clampMascotSize(Number(raw))
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return DEFAULT_MASCOT_SIZE
+}
+
+const activeSkinId = ref<string>(loadSavedSkinId())
+const mascotSize = ref<number>(loadSavedSize())
+const selectedCategory = ref<'all' | MascotCategory>('all')
+
+const activeSkin = computed(() => resolveMascotSkin(activeSkinId.value))
+const mascotHeight = computed(() => mascotSize.value)
+const mascotWidth = computed(() => Math.max(44, Math.round(mascotSize.value * activeSkin.value.aspectRatio)))
+
+const categoryCounts = computed<Record<'all' | MascotCategory, number>>(() => {
+  const counts: Record<'all' | MascotCategory, number> = {
+    all: MASCOT_SKINS.length,
+    anime: 0,
+    cartoon: 0,
+    card: 0,
+    pet: 0,
+  }
+  for (const skin of MASCOT_SKINS) {
+    counts[skin.category] += 1
+  }
+  return counts
+})
+
+const filteredSkins = computed(() => {
+  if (selectedCategory.value === 'all') return MASCOT_SKINS
+  return MASCOT_SKINS.filter((item) => item.category === selectedCategory.value)
+})
+
+const canShowMascotControl = computed(() => {
+  if (!authStore.user) return false
+  return hasPermission(TASK_READ, authStore.permissions)
+})
 
 const visible = computed(() => {
-  if (!authStore.user) return false
-  if (!hasPermission(TASK_READ, authStore.permissions)) return false
+  if (!canShowMascotControl.value) return false
   if (route.path === '/agent' || route.path === '/login') return false
   // 业务抽屉/弹窗（如编辑追剧任务）或 Agent 抽屉本身打开时，自动隐身避让，防止悬停遮挡与误点重叠
   if (drawerOpen.value || hasForeignOverlay.value) return false
   return true
 })
+
+const customizerVisible = computed(() => canShowMascotControl.value && mascotCustomizerOpen.value)
 
 const pos = reactive({ x: 0, y: 0 })
 const initialized = ref(false)
@@ -35,7 +117,7 @@ let aiStatusFetching = false
 
 async function refreshAiAvailability() {
   if (aiStatusFetching) return
-  if (!authStore.user || !hasPermission(TASK_READ, authStore.permissions)) return
+  if (!canShowMascotControl.value) return
   aiStatusFetching = true
   try {
     const cfg = await fetchAgentSettings()
@@ -49,33 +131,38 @@ async function refreshAiAvailability() {
 }
 
 const mascotAriaLabel = computed(() => {
+  const skinTip = `${activeSkin.value.name} · ${activeSkin.value.styleLabel}`
   if (aiAvailability.value === 'ready') {
     const modelTip = aiModelName.value ? `（${aiModelName.value}）` : ''
-    return `AI 智能体已就绪${modelTip} · 点击打开，可拖拽移动`
+    return `AI 智能体已就绪${modelTip} · 当前形象：${skinTip} · 左键打开对话，拖拽换位，右键换肤调大小`
   }
   if (aiAvailability.value === 'unconfigured') {
-    return 'AI 智能体未配置或已停用 · 点击查看配置，可拖拽移动'
+    return `AI 智能体未配置或已停用 · 当前形象：${skinTip} · 左键查看配置，右键换肤调大小`
   }
-  return 'AI 智能体助手（可拖拽移动，点击打开）'
+  return `AI 智能体助手 · 当前形象：${skinTip}（左键打开，拖拽换位，右键换肤）`
 })
 
-const statusDotClass = computed(() => {
-  if (drawerOpen.value) {
-    return aiAvailability.value === 'unconfigured'
-      ? 'bg-amber-200 shadow-[0_0_6px_rgba(253,230,138,0.85)]'
-      : 'bg-emerald-200 shadow-[0_0_6px_rgba(167,243,208,0.85)]'
-  }
+const aiStatusSummary = computed(() => {
   if (aiAvailability.value === 'ready') {
-    return 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)] dark:bg-emerald-400'
+    return {
+      text: aiModelName.value ? `已就绪 · ${aiModelName.value}` : 'AI 智能体已就绪',
+      dotClass: 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.6)]',
+    }
   }
   if (aiAvailability.value === 'unconfigured') {
-    return 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.5)] dark:bg-amber-300'
+    return {
+      text: 'AI 未配置或未开启',
+      dotClass: 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.5)]',
+    }
   }
-  return 'bg-zinc-400/80 dark:bg-zinc-500'
+  return {
+    text: 'AI 状态探测中',
+    dotClass: 'bg-zinc-400',
+  }
 })
 
 watch(
-  () => Boolean(authStore.user && hasPermission(TASK_READ, authStore.permissions)),
+  canShowMascotControl,
   (canUse) => {
     if (canUse && aiAvailability.value === 'unknown') {
       void refreshAiAvailability()
@@ -90,6 +177,29 @@ watch(drawerOpen, (isOpen, wasOpen) => {
   }
 })
 
+watch(activeSkinId, (id) => {
+  try {
+    window.localStorage.setItem(MASCOT_SKIN_STORAGE_KEY, id)
+  } catch {
+    // ignore storage write error
+  }
+  handleResize()
+})
+
+watch(mascotSize, (val) => {
+  const clamped = clampMascotSize(val)
+  if (clamped !== val) {
+    mascotSize.value = clamped
+    return
+  }
+  try {
+    window.localStorage.setItem(MASCOT_SIZE_STORAGE_KEY, String(clamped))
+  } catch {
+    // ignore storage write error
+  }
+  handleResize()
+})
+
 let pointerId: number | null = null
 let startClientX = 0
 let startClientY = 0
@@ -98,8 +208,8 @@ let startY = 0
 let movedEnough = false
 
 function clampPos(x: number, y: number): { x: number; y: number } {
-  const maxX = Math.max(EDGE_PADDING, window.innerWidth - MASCOT_WIDTH - EDGE_PADDING)
-  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - MASCOT_HEIGHT - EDGE_PADDING)
+  const maxX = Math.max(EDGE_PADDING, window.innerWidth - mascotWidth.value - EDGE_PADDING)
+  const maxY = Math.max(EDGE_PADDING + 56, window.innerHeight - mascotHeight.value - EDGE_PADDING)
   return {
     x: Math.min(maxX, Math.max(EDGE_PADDING, Math.round(x))),
     y: Math.min(maxY, Math.max(EDGE_PADDING + 56, Math.round(y))),
@@ -110,7 +220,7 @@ function defaultPos(): { x: number; y: number } {
   // 默认位于右侧中下方，巧妙避开首页右下角「自定义首页」按钮
   const isMobile = window.innerWidth < 768
   const bottomOffset = isMobile ? 148 : 96
-  return clampPos(window.innerWidth - MASCOT_WIDTH - 20, window.innerHeight - MASCOT_HEIGHT - bottomOffset)
+  return clampPos(window.innerWidth - mascotWidth.value - 20, window.innerHeight - mascotHeight.value - bottomOffset)
 }
 
 function loadSavedPos() {
@@ -141,6 +251,19 @@ function savePos() {
   } catch {
     // ignore quota error
   }
+}
+
+function selectSkin(id: string) {
+  activeSkinId.value = id
+}
+
+function resetAppearance() {
+  activeSkinId.value = DEFAULT_MASCOT_SKIN_ID
+  mascotSize.value = DEFAULT_MASCOT_SIZE
+  const def = defaultPos()
+  pos.x = def.x
+  pos.y = def.y
+  savePos()
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -198,22 +321,31 @@ function handleResize() {
   pos.y = clamped.y
 }
 
+function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && mascotCustomizerOpen.value) {
+    closeMascotCustomizer()
+  }
+}
+
 onMounted(() => {
   loadSavedPos()
   window.addEventListener('resize', handleResize)
+  window.addEventListener('keydown', onWindowKeydown)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', handleResize)
+  window.removeEventListener('keydown', onWindowKeydown)
 })
 </script>
 
 <template>
   <Teleport to="body">
+    <!-- 无底座纯享立绘桌宠：点击打开 AI，拖动换位，右键/角落图标换肤调大小 -->
     <div
       v-if="visible && initialized"
       data-agent-overlay="mascot"
-      class="agent-mascot-wrap fixed z-[45] select-none touch-none"
+      class="agent-mascot-wrap group fixed z-[45] select-none touch-none"
       :class="dragging ? 'cursor-grabbing' : 'cursor-grab'"
       :style="{ left: `${pos.x}px`, top: `${pos.y}px` }"
       role="button"
@@ -224,124 +356,218 @@ onBeforeUnmount(() => {
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
+      @contextmenu.prevent="openMascotCustomizer"
       @keydown.enter.prevent="toggleDrawer"
       @keydown.space.prevent="toggleDrawer"
     >
-      <!-- 方案 C 放大版：独立桌面人形手办 + 液态玻璃 AI 底座铭牌 -->
       <div
-        class="agent-mascot-figure relative inline-flex flex-col items-center transition-transform duration-200"
+        class="agent-mascot-figure relative inline-flex items-center justify-center transition-transform duration-200"
         :class="[
-          drawerOpen ? 'is-open scale-105' : 'hover:scale-[1.06]',
+          drawerOpen ? 'is-open scale-105' : 'group-hover:scale-[1.04]',
           dragging ? 'scale-105 !animate-none' : 'mascot-float',
         ]"
       >
-        <!-- 人形态精工小机器人（48×54px，头/耳麦/躯干/手臂/双腿完整比例） -->
-        <svg
-          viewBox="0 0 36 42"
-          class="mascot-svg pointer-events-none relative z-10 -mb-2 h-[54px] w-[48px] shrink-0"
-          fill="none"
-        >
-          <!-- 顶部四芒星信号源 -->
-          <path
-            d="M18 1.2l.75 1.75 1.75.75-1.75.75-.75 1.75-.75-1.75-1.75-.75 1.75-.75.75-1.75Z"
-            class="mascot-accent-fill"
-          />
-          <!-- 耳机头箍与侧耳传感器 -->
-          <path
-            d="M8.6 11.4a9.4 9.4 0 0 1 18.8 0"
-            class="mascot-accent-stroke"
-            stroke-width="1.4"
-            stroke-linecap="round"
-            opacity="0.85"
-          />
-          <path
-            d="M7.5 10.6v3.2M28.5 10.6v3.2"
-            class="mascot-accent-stroke"
-            stroke-width="1.8"
-            stroke-linecap="round"
-          />
-          <!-- 头部外轮廓 -->
-          <rect
-            x="9.4"
-            y="6.8"
-            width="17.2"
-            height="11.2"
-            rx="5.2"
-            class="mascot-shell"
-            stroke-width="1.5"
-          />
-          <!-- 熏黑玻璃护目面罩 -->
-          <rect
-            x="11.6"
-            y="9.2"
-            width="12.8"
-            height="6"
-            rx="3"
-            class="mascot-visor"
-            stroke-width="0.9"
-          />
-          <!-- 双脉冲光瞳 -->
-          <rect x="14.1" y="10.9" width="2" height="2.6" rx="1" class="mascot-eye mascot-eye-blink" />
-          <rect x="19.9" y="10.9" width="2" height="2.6" rx="1" class="mascot-eye mascot-eye-blink" />
-          <!-- 颈部连接环 -->
-          <line x1="18" y1="18.1" x2="18" y2="19.6" class="mascot-accent-stroke" stroke-width="2" />
-          <!-- 舒展比例躯干（上宽下微收机甲廓形） -->
-          <path
-            d="M11.1 21.4c0-1.1.9-2 2-2h9.8c1.1 0 2 .9 2 2l-.8 7.8c-.18 1.65-1.58 2.9-3.24 2.9h-5.72c-1.66 0-3.06-1.25-3.24-2.9l-.8-7.8Z"
-            class="mascot-shell"
-            stroke-width="1.5"
-          />
-          <!-- 胸口四芒星 AI 核心 + 机身腰线 -->
-          <path
-            d="M18 22.1l.72 1.55 1.55.72-1.55.72-.72 1.55-.72-1.55-1.55-.72 1.55-.72.72-1.55Z"
-            class="mascot-accent-fill"
-          />
-          <path d="M14.8 29h6.4" class="mascot-accent-stroke" stroke-width="1.25" stroke-linecap="round" opacity="0.65" />
-          <!-- 左手自然舒展，右手微扬打招呼 -->
-          <path
-            d="M10.8 21.4c-2.2 1.1-3.3 3.4-2.8 6.1"
-            class="mascot-outline"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
-          <path
-            d="M25.2 21.4c2.1-.6 3.5-2.3 3.9-4.5"
-            class="mascot-outline mascot-arm-wave"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
-          <!-- 舒展双腿与精工足部 -->
-          <path
-            d="M14.6 32.1v6.2M21.4 32.1v6.2"
-            class="mascot-outline"
-            stroke-width="1.8"
-            stroke-linecap="round"
-          />
-          <path
-            d="M13 38.6h2.7M20.3 38.6H23"
-            class="mascot-accent-stroke"
-            stroke-width="1.7"
-            stroke-linecap="round"
-          />
-        </svg>
+        <img
+          :src="activeSkin.src"
+          :alt="`${activeSkin.name}（${activeSkin.styleLabel}）`"
+          draggable="false"
+          class="mascot-sticker pointer-events-none block w-auto max-w-none select-none object-contain"
+          :style="{ height: `${mascotHeight}px` }"
+        />
+      </div>
 
-        <!-- 液态玻璃 AI 铭牌底座 -->
+      <!-- 悬停浮现迷你换肤/大小按钮 -->
+      <button
+        type="button"
+        class="mascot-tune-btn absolute -top-1 -right-1 z-20 flex h-6 w-6 items-center justify-center rounded-full border opacity-0 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:opacity-100 focus:opacity-100"
+        title="更换看板娘形象与调节大小（也可右键小人）"
+        aria-label="更换看板娘形象与调节大小"
+        @pointerdown.stop
+        @pointerup.stop
+        @click.stop="openMascotCustomizer"
+      >
+        <Palette :size="12" />
+      </button>
+    </div>
+
+    <!-- 居中毛玻璃形象与大小设置弹窗 -->
+    <Transition name="mascot-modal-fade">
+      <div
+        v-if="customizerVisible"
+        data-agent-overlay="mascot-customizer"
+        class="fixed inset-0 z-[70] flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm"
+        @click.self="closeMascotCustomizer"
+      >
         <div
-          class="mascot-pedestal relative z-20 inline-flex h-[22px] items-center gap-1.5 rounded-full border px-2.5 backdrop-blur-xl transition-all duration-200"
-          :class="
-            drawerOpen
-              ? 'border-[hsl(var(--primary)/0.55)] bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-[0_10px_24px_-6px_hsl(var(--primary)/0.5)]'
-              : 'border-[hsl(var(--border)/0.95)] bg-white/94 text-[#232226] shadow-[0_8px_20px_-6px_rgba(24,24,27,0.18),0_2px_6px_rgba(24,24,27,0.06),inset_0_1px_0_rgba(255,255,255,0.96)] dark:border-amber-200/30 dark:bg-[#19181c]/94 dark:text-[#f4f1ea] dark:shadow-[0_10px_24px_-6px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.08)]'
-          "
+          class="modal-surface mascot-customizer-dialog relative flex max-h-[88vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 看板娘形象与大小设置"
         >
-          <span class="pointer-events-none text-[11px] font-bold tracking-wider leading-none">AI</span>
-          <span
-            class="pointer-events-none h-1.5 w-1.5 shrink-0 rounded-full transition-colors duration-200"
-            :class="statusDotClass"
-          />
+          <!-- 头部 -->
+          <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.7)] px-5 py-4">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="flex h-7 w-7 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]">
+                  <Sparkles :size="15" />
+                </span>
+                <h3 class="text-base font-semibold tracking-tight text-[hsl(var(--foreground))]">
+                  桌面 AI 看板娘形象与大小
+                </h3>
+                <span class="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--border)/0.75)] px-2.5 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  <span class="h-1.5 w-1.5 rounded-full" :class="aiStatusSummary.dotClass" />
+                  {{ aiStatusSummary.text }}
+                </span>
+              </div>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+                无底座纯立绘悬浮展示 · 14 套本地素材涵盖热门动漫、动画经典、卡片人物与萌宠，右键小人可随时呼出此面板
+              </p>
+            </div>
+
+            <button
+              type="button"
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[hsl(var(--border)/0.75)] text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.6)] hover:text-[hsl(var(--foreground))]"
+              aria-label="关闭看板娘设置"
+              @click="closeMascotCustomizer"
+            >
+              <X :size="15" />
+            </button>
+          </div>
+
+          <!-- 大小控制区 + 分类切换 -->
+          <div class="space-y-3 border-b border-[hsl(var(--border)/0.55)] px-5 py-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-medium text-[hsl(var(--foreground))]">显示尺寸</span>
+                <div class="flex items-center gap-1">
+                  <button
+                    v-for="preset in SIZE_PRESETS"
+                    :key="preset.value"
+                    type="button"
+                    class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition"
+                    :class="
+                      mascotSize === preset.value
+                        ? 'border-[hsl(var(--primary)/0.55)] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                        : 'border-[hsl(var(--border)/0.7)] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                    "
+                    @click="mascotSize = preset.value"
+                  >
+                    {{ preset.label }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-1 items-center justify-end gap-2.5 sm:max-w-[280px]">
+                <input
+                  v-model.number="mascotSize"
+                  type="range"
+                  :min="MASCOT_SIZE_MIN"
+                  :max="MASCOT_SIZE_MAX"
+                  :step="MASCOT_SIZE_STEP"
+                  aria-label="看板娘尺寸滑块"
+                  class="h-1.5 flex-1 cursor-pointer accent-[hsl(var(--primary))]"
+                />
+                <span class="w-12 text-right font-mono text-xs font-semibold tabular-nums text-[hsl(var(--primary))]">
+                  {{ mascotSize }}px
+                </span>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-for="cat in MASCOT_CATEGORIES"
+                  :key="cat.key"
+                  type="button"
+                  class="rounded-full border px-3 py-1 text-xs font-medium transition"
+                  :class="
+                    selectedCategory === cat.key
+                      ? 'border-[hsl(var(--primary)/0.6)] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                      : 'border-[hsl(var(--border)/0.65)] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                  "
+                  @click="selectedCategory = cat.key"
+                >
+                  {{ cat.label }}（{{ categoryCounts[cat.key] }}）
+                </button>
+              </div>
+
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border)/0.75)] px-2.5 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition hover:text-[hsl(var(--foreground))]"
+                title="恢复默认白金奇幻法师（芙莉莲 · 112px）与默认位置"
+                @click="resetAppearance"
+              >
+                <RotateCcw :size="11" />
+                恢复默认
+              </button>
+            </div>
+          </div>
+
+          <!-- 皮肤卡片列表 -->
+          <div class="flex-1 overflow-y-auto px-5 py-4">
+            <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5">
+              <button
+                v-for="skin in filteredSkins"
+                :key="skin.id"
+                type="button"
+                class="mascot-skin-card relative flex flex-col items-center justify-between rounded-2xl border p-2.5 text-center transition-all duration-150"
+                :class="
+                  activeSkinId === skin.id
+                    ? 'is-selected border-[hsl(var(--primary)/0.75)] bg-[hsl(var(--primary)/0.1)] shadow-[0_6px_20px_-8px_hsl(var(--primary)/0.45)]'
+                    : 'border-[hsl(var(--border)/0.65)] bg-[hsl(var(--card)/0.55)] hover:border-[hsl(var(--primary)/0.45)] hover:-translate-y-0.5'
+                "
+                @click="selectSkin(skin.id)"
+              >
+                <span
+                  v-if="skin.id === DEFAULT_MASCOT_SKIN_ID"
+                  class="absolute top-2 left-2 rounded-full bg-[hsl(var(--primary)/0.15)] px-1.5 py-0.5 text-[9px] font-medium text-[hsl(var(--primary))]"
+                >
+                  默认
+                </span>
+                <span
+                  v-if="activeSkinId === skin.id"
+                  class="absolute top-2 right-2 flex h-4 w-4 items-center justify-center rounded-full bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]"
+                >
+                  <Check :size="10" :stroke-width="3" />
+                </span>
+
+                <div class="my-1.5 flex h-[92px] w-full items-end justify-center">
+                  <img
+                    :src="skin.src"
+                    :alt="skin.name"
+                    draggable="false"
+                    class="mascot-thumb h-[86px] w-auto max-w-full select-none object-contain"
+                  />
+                </div>
+
+                <div class="w-full min-w-0 pt-1">
+                  <div class="truncate text-xs font-semibold text-[hsl(var(--foreground))]">
+                    {{ skin.name }}
+                  </div>
+                  <div class="mt-0.5 truncate text-[10.5px] text-[hsl(var(--muted-foreground))]">
+                    {{ skin.styleLabel }}
+                  </div>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- 底部提示 -->
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.6)] px-5 py-3 text-xs text-[hsl(var(--muted-foreground))]">
+            <span>
+              当前：<strong class="font-semibold text-[hsl(var(--foreground))]">{{ activeSkin.name }}</strong>（{{ activeSkin.styleLabel }} · {{ mascotSize }}px）
+            </span>
+            <button
+              type="button"
+              class="rounded-full bg-[hsl(var(--primary))] px-4 py-1.5 text-xs font-medium text-[hsl(var(--primary-foreground))] shadow-sm transition hover:opacity-90"
+              @click="closeMascotCustomizer"
+            >
+              完成
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>
 
@@ -351,114 +577,70 @@ onBeforeUnmount(() => {
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-2.5px);
-  }
-}
-
-@keyframes mascotBlink {
-  0%, 92%, 100% {
-    transform: scaleY(1);
-  }
-  96% {
-    transform: scaleY(0.16);
-  }
-}
-
-@keyframes mascotArmWave {
-  0%, 80%, 100% {
-    transform: rotate(0deg);
-  }
-  86% {
-    transform: rotate(-14deg);
-  }
-  93% {
-    transform: rotate(8deg);
+    transform: translateY(-3px);
   }
 }
 
 .mascot-float {
-  animation: mascotFloat 4s ease-in-out infinite;
+  animation: mascotFloat 4.2s ease-in-out infinite;
 }
 
-.mascot-eye-blink {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: mascotBlink 4.5s ease-in-out infinite;
+.mascot-sticker {
+  -webkit-user-drag: none;
 }
 
-.mascot-arm-wave {
-  transform-box: fill-box;
-  transform-origin: bottom left;
-  animation: mascotArmWave 5.4s ease-in-out infinite;
+.mascot-modal-fade-enter-active,
+.mascot-modal-fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+
+.mascot-modal-fade-enter-from,
+.mascot-modal-fade-leave-to {
+  opacity: 0;
 }
 </style>
 
 <style>
 .agent-mascot-figure {
-  --mascot-stroke: #232226;
-  --mascot-shell-fill: #ffffff;
-  --mascot-visor-fill: #232226;
-  --mascot-visor-stroke: transparent;
-  --mascot-accent: #b9832f;
-  --mascot-eye: #e5b869;
-  --mascot-drop-shadow: drop-shadow(0 6px 12px rgba(24, 24, 27, 0.14));
+  --mascot-drop-shadow: drop-shadow(0 8px 16px rgba(24, 24, 27, 0.22));
 }
 
 html.dark .agent-mascot-figure {
-  --mascot-stroke: #f4f1ea;
-  --mascot-shell-fill: #25232b;
-  --mascot-visor-fill: #121116;
-  --mascot-visor-stroke: rgba(229, 184, 105, 0.45);
-  --mascot-accent: #e5b869;
-  --mascot-eye: #f5d48a;
-  --mascot-drop-shadow: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.58));
+  --mascot-drop-shadow: drop-shadow(0 10px 22px rgba(0, 0, 0, 0.72));
 }
 
-.agent-mascot-figure.is-open {
-  --mascot-stroke: #8f631e;
-  --mascot-shell-fill: #fffaf0;
-  --mascot-visor-fill: #261c0b;
-  --mascot-visor-stroke: rgba(185, 131, 47, 0.5);
-  --mascot-accent: #c88a28;
-  --mascot-eye: #fde68a;
-}
-
-html.dark .agent-mascot-figure.is-open {
-  --mascot-stroke: #f8e5ba;
-  --mascot-shell-fill: #2c2416;
-  --mascot-visor-fill: #141009;
-  --mascot-visor-stroke: rgba(253, 230, 138, 0.55);
-  --mascot-accent: #f3c875;
-  --mascot-eye: #fef3c7;
-}
-
-.agent-mascot-figure .mascot-svg {
+.agent-mascot-figure .mascot-sticker,
+.mascot-customizer-dialog .mascot-thumb {
   filter: var(--mascot-drop-shadow);
 }
 
-.agent-mascot-figure .mascot-shell {
-  fill: var(--mascot-shell-fill);
-  stroke: var(--mascot-stroke);
+.mascot-customizer-dialog {
+  --mascot-drop-shadow: drop-shadow(0 6px 12px rgba(24, 24, 27, 0.16));
 }
 
-.agent-mascot-figure .mascot-outline {
-  stroke: var(--mascot-stroke);
+html.dark .mascot-customizer-dialog {
+  --mascot-drop-shadow: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.65));
 }
 
-.agent-mascot-figure .mascot-visor {
-  fill: var(--mascot-visor-fill);
-  stroke: var(--mascot-visor-stroke);
+.agent-mascot-wrap .mascot-tune-btn {
+  border-color: rgba(35, 34, 38, 0.14);
+  background: rgba(255, 255, 255, 0.92);
+  color: #232226;
 }
 
-.agent-mascot-figure .mascot-accent-stroke {
-  stroke: var(--mascot-accent);
+.agent-mascot-wrap .mascot-tune-btn:hover {
+  border-color: rgba(185, 131, 47, 0.55);
+  color: #b9832f;
 }
 
-.agent-mascot-figure .mascot-accent-fill {
-  fill: var(--mascot-accent);
+html.dark .agent-mascot-wrap .mascot-tune-btn {
+  border-color: rgba(229, 184, 105, 0.34);
+  background: rgba(25, 24, 28, 0.92);
+  color: #f4f1ea;
 }
 
-.agent-mascot-figure .mascot-eye {
-  fill: var(--mascot-eye);
+html.dark .agent-mascot-wrap .mascot-tune-btn:hover {
+  border-color: rgba(229, 184, 105, 0.7);
+  color: #e5b869;
 }
 </style>

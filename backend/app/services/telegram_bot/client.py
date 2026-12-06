@@ -21,12 +21,20 @@ class TelegramBotClient:
     def _proxies(self) -> dict[str, str] | None:
         if self.config.proxy_host and self.config.proxy_port:
             scheme = str(getattr(self.config, "proxy_scheme", "") or "").strip().lower() or "http"
+            if scheme == "socks5":
+                scheme = "socks5h"
+            elif scheme == "socks4":
+                scheme = "socks4a"
             proxy_url = f"{scheme}://{self.config.proxy_host}:{self.config.proxy_port}"
             if self.config.proxy_auth:
                 proxy_url = f"{scheme}://{self.config.proxy_auth}@{self.config.proxy_host}:{self.config.proxy_port}"
             return {"http": proxy_url, "https": proxy_url}
         fb = str(getattr(self.config, "fallback_proxy_url", "") or "").strip()
         if fb:
+            if fb.lower().startswith("socks5://"):
+                fb = "socks5h://" + fb[len("socks5://"):]
+            elif fb.lower().startswith("socks4://"):
+                fb = "socks4a://" + fb[len("socks4://"):]
             return {"http": fb, "https": fb}
         return None
 

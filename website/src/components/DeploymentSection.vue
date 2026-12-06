@@ -8,7 +8,13 @@ const { playTick, playSwitch } = useSiteExperience()
 
 const activeModeId = ref<'compose-sqlite' | 'docker-cli' | 'compose-mysql'>('compose-sqlite')
 const webPort = ref('5115')
-const useCnMirror = ref(false)
+type MirrorSource = 'ghcr' | 'nju' | 'daocloud'
+const mirrorSource = ref<MirrorSource>('ghcr')
+const MIRROR_OPTIONS: { id: MirrorSource; label: string; host: string }[] = [
+  { id: 'ghcr', label: '官方 GHCR', host: 'ghcr.io' },
+  { id: 'nju', label: '南大加速', host: 'ghcr.nju.edu.cn' },
+  { id: 'daocloud', label: 'DaoCloud', host: 'ghcr.m.daocloud.io' },
+]
 const copied = ref(false)
 
 // 3-Question Scenario Prescriber State
@@ -33,8 +39,9 @@ const renderedCode = computed(() => {
       .replace(/localhost:5115/g, `localhost:${webPort.value}`)
       .replace(/127\.0\.0\.1:5115/g, `127.0.0.1:${webPort.value}`)
   }
-  if (useCnMirror.value) {
-    code = code.replace(/ghcr\.io\/hufangchao123\/cloudautostrm:latest/g, 'ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest')
+  const selectedMirror = MIRROR_OPTIONS.find((m) => m.id === mirrorSource.value)
+  if (selectedMirror && selectedMirror.host !== 'ghcr.io') {
+    code = code.replace(/ghcr\.io\/hufangchao123\/cloudautostrm:latest/g, `${selectedMirror.host}/hufangchao123/cloudautostrm:latest`)
   }
   // Inject user's chosen NAS directory prefix cleanly
   const root = mountRoot.value
@@ -246,10 +253,18 @@ function downloadConfig() {
             5116
           </button>
           <span class="t-border mx-1 h-3 w-px border-l" />
-          <label class="t-ink flex cursor-pointer items-center gap-1.5 font-medium">
-            <input v-model="useCnMirror" type="checkbox" class="accent-emerald-600" />
-            <span>国内 GHCR 加速镜像</span>
-          </label>
+          <span class="t-muted font-medium">镜像源:</span>
+          <button
+            v-for="m in MIRROR_OPTIONS"
+            :key="m.id"
+            type="button"
+            class="rounded-full px-2.5 py-0.5 font-semibold transition"
+            :class="mirrorSource === m.id ? 'cinema-gold-btn' : 't-muted hover:t-ink'"
+            :title="m.host"
+            @click="mirrorSource = m.id; playSwitch()"
+          >
+            {{ m.label }}
+          </button>
         </div>
       </div>
 

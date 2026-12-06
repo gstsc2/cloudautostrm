@@ -2604,7 +2604,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 merged: List[Dict[str, Any]] = []
                 seen_fids: set[str] = set()
                 page = 1
-                root_page_size = 60
+                root_page_size = 500
+                fallback_sizes = [200, 60]
                 while True:
                     j = self._request_json(
                         "GET",
@@ -2617,6 +2618,13 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         },
                         timeout=15,
                     )
+                    if (
+                        page == 1
+                        and fallback_sizes
+                        and (not isinstance(j, dict) or self._has_api_error(j) or "data" not in j)
+                    ):
+                        root_page_size = fallback_sizes.pop(0)
+                        continue
                     if not isinstance(j, dict) or self._has_api_error(j) or "data" not in j:
                         err_detail = (
                             j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
@@ -2654,11 +2662,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         merged = merged[:max_items]
                         break
                     record_count = j.get("recordCount")
-                    page_size = j.get("pageSize") or root_page_size
-                    page_num = j.get("pageNum") or page
-                    if isinstance(record_count, int) and isinstance(page_size, int) and isinstance(page_num, int):
-                        if record_count <= page_size * page_num:
-                            break
+                    if isinstance(record_count, int) and record_count >= 0 and len(merged) >= record_count:
+                        break
                     if not data or added_in_page == 0:
                         break
                     page += 1
@@ -2666,7 +2671,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         raise RuntimeError(
                             f"天翼根目录分页超过上限(100页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
                         )
-                    time.sleep(0.2)
+                    from app.extensions.runtime.drive_op import is_adapter_throttle_bypassed
+
+                    if not is_adapter_throttle_bypassed():
+                        time.sleep(0.1)
                 if max_items > 0 and len(merged) > max_items:
                     merged = merged[:max_items]
                 return {"code": 0, "message": "success", "data": {"list": merged}}
@@ -2675,18 +2683,27 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             merged: List[Dict[str, Any]] = []
             seen_fids: set[str] = set()
             page = 1
+            sub_page_size = 500
+            sub_fallback_sizes = [200, 60]
             while True:
                 params = {
                     "folderId": str(fid),
                     "orderBy": "lastOpTime",
                     "descending": "true",
                     "pageNum": page,
-                    "pageSize": 60,
+                    "pageSize": sub_page_size,
                     "iconOption": 5,
                     "mediaType": 0,
                     "noCache": str(time.time()),
                 }
                 j = self._request_json("GET", url, params=params, timeout=15)
+                if (
+                    page == 1
+                    and sub_fallback_sizes
+                    and (not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict))
+                ):
+                    sub_page_size = sub_fallback_sizes.pop(0)
+                    continue
                 if not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict):
                     err_detail = (
                         j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
@@ -2727,8 +2744,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     merged = merged[:max_items]
                     break
                 count = ao.get("count")
-                page_size = 60
-                if isinstance(count, int) and page * page_size >= count:
+                # v2.46.1: 严格按已收真实条数 len(merged) >= count 终止，防止服务端截断 pageSize 导致提前漏文件
+                if isinstance(count, int) and count >= 0 and len(merged) >= count:
                     break
                 if not batch or added_in_page == 0:
                     break
@@ -2737,7 +2754,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     raise RuntimeError(
                         f"天翼子目录分页超过上限(200页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
                     )
-                time.sleep(0.2)
+                from app.extensions.runtime.drive_op import is_adapter_throttle_bypassed
+
+                if not is_adapter_throttle_bypassed():
+                    time.sleep(0.1)
             return {"code": 0, "message": "success", "data": {"list": merged}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {"list": []}}

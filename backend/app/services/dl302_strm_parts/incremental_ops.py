@@ -1,0 +1,525 @@
+"""v2.49.0: 增量事件 O(1) 直写 / 迁移 / 删除 `.strm` 引擎（旁路 PB 级全库重扫）。
+
+设计要点：
+1. 100% 复用 `dl302_strm.py` 的路径规范化、UTF-8 <=240B 安全截断、布局 (`account`/`flat`)、
+   `strm_output_subdir`、`?token=` 与 `?fid=&pc=` 锚点渲染规则，产出与全量重建字节一致；
+2. 收到 115 生活事件（新增/移动/改名/删除）时，直接 O(Δ) 更新对应 `.strm` 与 Manifest/Hashes 快照，
+   无需全表重扫 `DriveAccountLsdirCache`（百万文件大库从数十秒降至 <50ms）；
+3. 严守路径安全护栏：全部磁盘读写/删除前必须校验 `Path.resolve()` + `is_path_within(..., strict_child=True)`；
+   目录移动/改名时重写新路径 URL（绝不遗留旧路径死链）；
+4. 若尚未配置 `independent` 模式或发生不支持的边界情况，Fail-Closed 返回 `needs_full_rebuild=True` 交回异步全量 Diff。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import threading
+from typing import Any, Sequence
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.net_safety import is_path_within, validate_strm_root_path
+from app.models.drive_account import DriveAccount
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services.drive_account_lsdir_cache import _escape_like, _normalize_parent_path
+
+logger = logging.getLogger(__name__)
+
+_INCREMENTAL_MANIFEST_LOCK = threading.Lock()
+
+
+@dataclass(slots=True)
+class IncrementalStrmOp:
+    """单条增量 STRM 变更操作。"""
+
+    op: str  # "upsert" | "delete" | "move"
+    full_path: str
+    old_path: str = ""
+    is_dir: bool = False
+    fid: str = ""
+    pick_code: str = ""
+    file_size: int = 0
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _prune_empty_parents(start_dir: Path, stop_root: Path) -> None:
+    cur = start_dir
+    while cur != stop_root and is_path_within(cur, stop_root, strict_child=True):
+        try:
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+        except OSError as exc:
+            logger.debug("prune empty parent skipped dir=%s err=%s", cur, exc)
+            break
+        cur = cur.parent
+
+
+def _ext_allowed(full_path: str, allowed_exts: set[str] | None) -> bool:
+    if not allowed_exts:
+        return True
+    ext = posixpath.splitext(str(full_path or "").strip().lower())[1].lstrip(".")
+    norm_allowed = {str(e or "").strip().lower().lstrip(".") for e in allowed_exts if str(e or "").strip()}
+    return bool(ext and ext in norm_allowed)
+
+
+def apply_incremental_strm_ops(
+    db: Session,
+    *,
+    account: DriveAccount,
+    ops: Sequence[IncrementalStrmOp],
+    allow_delete: bool = True,
+    trigger: str = "115_life_delta",
+) -> dict[str, Any]:
+    """对单账号的增量变更执行 O(Δ) 直写/改名/删除 `.strm` 并原子更新 Manifest + 局部刷新 Emby。"""
+    from app.services import dl302_strm as strm
+
+    base_res: dict[str, Any] = {
+        "ok": True,
+        "applied": False,
+        "needs_full_rebuild": False,
+        "added": 0,
+        "updated": 0,
+        "removed": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "changed_dirs": [],
+        "removed_dirs": [],
+        "media_refresh_triggered": False,
+        "reason": "",
+    }
+    if not ops:
+        base_res["reason"] = "no_ops"
+        return base_res
+
+    config = strm.load_effective_strm_config(db)
+    if not bool(config.get("strm_enabled", True)):
+        base_res["reason"] = "strm_disabled"
+        return base_res
+
+    mode = strm._normalize_strm_mode(config.get("strm_mode"))
+    if mode != "independent":
+        base_res["needs_full_rebuild"] = True
+        base_res["reason"] = "auto_mode_uses_rebuild"
+        return base_res
+
+    root_dir = str(config.get("strm_root_dir") or "").strip()
+    prefix_url = str(config.get("strm_prefix_url") or "").strip()
+    if not root_dir or not prefix_url:
+        base_res["reason"] = "strm_unconfigured"
+        return base_res
+
+    try:
+        validate_strm_root_path(root_dir)
+    except Exception as exc:
+        base_res["ok"] = False
+        base_res["reason"] = f"invalid_strm_root: {exc}"
+        return base_res
+
+    dl2_drives = config.get("dl2_strm_drives")
+    drive_route = strm._drive_route_for(str(account.drive_type or ""), dl2_drives=dl2_drives)
+    if not drive_route:
+        base_res["reason"] = "drive_route_unconfigured"
+        return base_res
+
+    sources = strm.list_account_strm_sources(config, account, include_staging=False)
+    if not sources:
+        base_res["reason"] = "account_has_no_strm_sources"
+        return base_res
+
+    layout = str(config.get("strm_layout") or "account").strip().lower()
+    if layout not in {"account", "flat"}:
+        layout = "account"
+    url_token = str(config.get("dl2_url_token") or "").strip() or None
+    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor"))
+    output_subdir = strm.extract_dl302_strm_output_subdir(account)
+    account_dir = strm._sanitize_path_segment(str(account.name or "").strip() or f"account-{account.id}")
+    root = Path(root_dir).resolve()
+    # M-3: 若同 STRM 根目录正在执行全量重建，直接 Fail-Closed 排队交全量收尾，杜绝竞写 Manifest/Hashes
+    root_lock_key = strm._strm_root_lock_key(str(root))
+    with strm._strm_sync_guard_lock:
+        if root_lock_key in strm._active_strm_sync_keys:
+            base_res["needs_full_rebuild"] = True
+            base_res["reason"] = "full_sync_in_progress"
+            return base_res
+
+    root.mkdir(parents=True, exist_ok=True)
+    manifest_path = root / f"{strm._MANIFEST_PREFIX}{mode}.json"
+    hashes_path = root / f"{strm._HASHES_PREFIX}{mode}.json"
+
+    # 解析当前账号自定义排除/软删隔离路径（除显式配置为 STRM 扫描根的路径外）
+    explicit_scan_bases = {str(s.scan_base_path or "").strip() for s in sources}
+    extra_excluded: list[str] = ["/_回收"]
+    try:
+        raw_cfg = json.loads(account.config_json) if account.config_json else {}
+        if isinstance(raw_cfg, dict):
+            for k in ("default_transfer_dir", "transfer_dir", "offline_dir"):
+                val = str(raw_cfg.get(k) or "").strip()
+                if val and val != "/" and _normalize_parent_path(val) not in explicit_scan_bases:
+                    extra_excluded.append(_normalize_parent_path(val))
+    except (ValueError, TypeError) as exc:
+        logger.debug("incremental_ops ignore invalid account config_json acc=%s err=%s", account.id, exc)
+
+    def _is_excluded_media(raw_p: str) -> bool:
+        norm_p = _normalize_parent_path(raw_p)
+        for ex in extra_excluded:
+            if norm_p == ex or norm_p.startswith(ex + "/"):
+                return True
+        return False
+
+    def _safe_rel_key(raw_key: str) -> str | None:
+        clean_parts = [p for p in PurePosixPath(str(raw_key).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
+        if not clean_parts:
+            return None
+        return str(PurePosixPath(*strm._safe_strm_path_parts(clean_parts)))
+
+    def _resolve_file_entry(
+        raw_full_path: str,
+        *,
+        fid: str = "",
+        pick_code: str = "",
+        file_size: int = 0,
+    ) -> tuple[str, str] | None:
+        if (
+            not raw_full_path
+            or strm._is_internal_legacy_casx_path(raw_full_path)
+            or strm.is_staging_path(raw_full_path)
+            or _is_excluded_media(raw_full_path)
+        ):
+            return None
+        norm_full = strm._normalize_relative_media_path(raw_full_path)
+        for src in sources:
+            if not _ext_allowed(norm_full, src.allowed_exts):
+                continue
+            rel_media = strm._to_relative_media_path(norm_full, src.scan_base_path)
+            out_rel = strm._normalize_strm_output_relative_path(rel_media)
+            if not rel_media or not out_rel:
+                continue
+            if norm_full.lower().endswith(".cas"):
+                continue
+            strm_rel = strm._media_path_to_strm_relative_path(out_rel)
+            scoped_rel = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
+            output_key = scoped_rel if layout == "flat" else strm._join_relative_output(account_dir, scoped_rel)
+            safe_rel = _safe_rel_key(output_key)
+            if not safe_rel:
+                continue
+            url_path = norm_full if src.use_full_path_for_url else rel_media
+            strm_url = strm._append_dl2_url_token(
+                strm.render_account_strm_url(
+                    prefix_url,
+                    str(account.drive_type),
+                    str(account.name),
+                    url_path,
+                    dl2_drives=dl2_drives,
+                ),
+                url_token,
+            )
+            if embed_fid_anchor:
+                strm_url = strm._append_strm_anchor_params(
+                    strm_url,
+                    drive_type=str(account.drive_type),
+                    fid=fid or None,
+                    pick_code=pick_code or None,
+                    account_id=int(account.id),
+                    file_size=int(file_size or 0),
+                    url_token=url_token,
+                )
+            return safe_rel, strm_url
+        return None
+
+    def _resolve_sidecar_parent_dir(raw_full_path: str) -> str | None:
+        """v2.50.0 (M-07): 识别非视频但属于伴随字幕/NFO/海报的增量文件变动，映射出其本地 STRM 相对目录以触发伴随镜像。"""
+        from app.services.dl302_strm_parts.sidecar_mirror import _has_sidecar_candidate_ext
+
+        if (
+            not raw_full_path
+            or strm._is_internal_legacy_casx_path(raw_full_path)
+            or strm.is_staging_path(raw_full_path)
+            or _is_excluded_media(raw_full_path)
+        ):
+            return None
+        fname = posixpath.basename(str(raw_full_path).replace("\\", "/"))
+        if not _has_sidecar_candidate_ext(fname):
+            return None
+        norm_full = strm._normalize_relative_media_path(raw_full_path)
+        for src in sources:
+            rel_media = strm._to_relative_media_path(norm_full, src.scan_base_path)
+            out_rel = strm._normalize_strm_output_relative_path(rel_media)
+            if not rel_media or not out_rel:
+                continue
+            scoped_rel = strm._join_relative_output(output_subdir, out_rel) if output_subdir else out_rel
+            output_key = scoped_rel if layout == "flat" else strm._join_relative_output(account_dir, scoped_rel)
+            safe_rel = _safe_rel_key(output_key)
+            if safe_rel:
+                return posixpath.dirname(safe_rel).strip("/") or "."
+        return None
+
+    def _resolve_dir_prefix(raw_dir_path: str) -> str | None:
+        if not raw_dir_path or strm.is_staging_path(raw_dir_path):
+            return None
+        norm_dir = strm._normalize_relative_media_path(raw_dir_path)
+        for src in sources:
+            rel_dir = strm._to_relative_media_path(norm_dir, src.scan_base_path)
+            if not rel_dir:
+                continue
+            scoped = strm._join_relative_output(output_subdir, rel_dir) if output_subdir else rel_dir
+            output_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
+            safe_dir = _safe_rel_key(output_key)
+            if safe_dir:
+                return safe_dir
+        return None
+
+    def _iter_cached_files_under_dir(dir_path: str) -> list[tuple[str, str, str, int]]:
+        norm_d = _normalize_parent_path(dir_path)
+        like_prefix = f"{_escape_like(norm_d)}/%" if norm_d != "/" else "/%"
+        rows = db.execute(
+            select(
+                DriveAccountLsdirCache.full_path,
+                DriveAccountLsdirCache.fid,
+                DriveAccountLsdirCache.pick_code,
+                DriveAccountLsdirCache.size,
+            ).where(
+                DriveAccountLsdirCache.account_id == int(account.id),
+                DriveAccountLsdirCache.is_dir.is_(False),
+                DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\"),
+            )
+        ).all()
+        return [
+            (str(fp or ""), str(fid or ""), str(pc or ""), max(0, int(sz or 0)))
+            for fp, fid, pc, sz in rows
+            if str(fp or "").strip()
+        ]
+
+    changed_dirs: set[str] = set()
+    removed_dirs: set[str] = set()
+    sidecar_dirty_dirs: set[str] = set()
+    prewarm_urls: list[str] = []
+    added = 0
+    updated = 0
+    removed = 0
+    unchanged = 0
+    skipped = 0
+
+    with _INCREMENTAL_MANIFEST_LOCK:
+        manifest_set = set(strm._load_manifest(manifest_path))
+        hashes_map = strm._load_hashes_manifest(hashes_path)
+        dirty_manifest = False
+
+        def _write_one(safe_rel: str, strm_url: str) -> None:
+            nonlocal added, updated, unchanged, dirty_manifest
+            target = (root / Path(*PurePosixPath(safe_rel).parts)).resolve()
+            if not is_path_within(target, root, strict_child=True):
+                return
+            desired_hash = strm._hash_strm_url(strm_url)
+            if hashes_map.get(safe_rel) == desired_hash and target.is_file():
+                unchanged += 1
+                if safe_rel not in manifest_set:
+                    manifest_set.add(safe_rel)
+                    dirty_manifest = True
+                return
+            existed = target.is_file()
+            try:
+                _atomic_write_text(target, strm_url)
+            except OSError as exc:
+                logger.warning("O(1) 增量写入 STRM 失败 path=%s err=%s", safe_rel[:180], exc)
+                return
+            manifest_set.add(safe_rel)
+            hashes_map[safe_rel] = desired_hash
+            dirty_manifest = True
+            if existed:
+                updated += 1
+            else:
+                added += 1
+            prewarm_urls.append(strm_url)
+            pdir = posixpath.dirname(safe_rel).strip("/")
+            changed_dirs.add(pdir or ".")
+
+        def _delete_one(safe_rel: str) -> None:
+            nonlocal removed, dirty_manifest
+            # v2.50.0 (M-06): 复用 _delete_managed_file_with_stats 联动清理同名外挂字幕/NFO/海报与孤儿空目录
+            deleted, _removed_sc = strm._delete_managed_file_with_stats(root, safe_rel)
+            if safe_rel in manifest_set:
+                manifest_set.discard(safe_rel)
+                dirty_manifest = True
+            if safe_rel in hashes_map:
+                hashes_map.pop(safe_rel, None)
+                dirty_manifest = True
+            if deleted:
+                removed += 1
+                pdir = posixpath.dirname(safe_rel).strip("/")
+                removed_dirs.add(pdir or ".")
+
+        def _delete_dir_prefix(dir_prefix: str) -> None:
+            pref = f"{dir_prefix.strip('/')}/"
+            matched = [k for k in list(manifest_set) if k.startswith(pref)]
+            for rel_key in matched:
+                _delete_one(rel_key)
+            # 也兼容磁盘上尚未进 manifest 但位于受控子树下的 .strm
+            dir_target = (root / Path(*PurePosixPath(dir_prefix).parts)).resolve()
+            if dir_target.is_dir() and is_path_within(dir_target, root, strict_child=True):
+                for fp in list(dir_target.rglob("*.strm")):
+                    if is_path_within(fp.resolve(), root, strict_child=True):
+                        rel_disk = fp.resolve().relative_to(root).as_posix()
+                        _delete_one(rel_disk)
+
+        def _flat_file_owned_by_account(target: Path, expected_url: str) -> bool:
+            """B-1: flat 融合布局下校验磁盘 .strm 是否明确归属当前账号，严禁误删其他网盘同路径 .strm。"""
+            if not target.is_file():
+                return False
+            try:
+                disk_url = target.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError as exc:
+                logger.debug("flat ownership check read failed path=%s err=%s", target, exc)
+                return False
+            expected_base = expected_url.split("?", 1)[0].strip()
+            disk_base = disk_url.split("?", 1)[0].strip()
+            return bool(expected_base and disk_base == expected_base)
+
+        needs_full_rebuild = False
+
+        for item in ops:
+            op_kind = str(item.op or "").strip().lower()
+            if op_kind == "upsert":
+                if item.is_dir:
+                    sub_files = _iter_cached_files_under_dir(item.full_path)
+                    if not sub_files:
+                        skipped += 1
+                    for fp, cfid, cpc, csz in sub_files:
+                        entry = _resolve_file_entry(fp, fid=cfid, pick_code=cpc, file_size=csz)
+                        if entry:
+                            _write_one(*entry)
+                        else:
+                            sc_dir = _resolve_sidecar_parent_dir(fp)
+                            if sc_dir:
+                                sidecar_dirty_dirs.add(sc_dir)
+                else:
+                    row_sz = int(getattr(item, "file_size", 0) or 0)
+                    entry = _resolve_file_entry(item.full_path, fid=item.fid, pick_code=item.pick_code, file_size=row_sz)
+                    if entry:
+                        _write_one(*entry)
+                    else:
+                        sc_dir = _resolve_sidecar_parent_dir(item.full_path)
+                        if sc_dir:
+                            sidecar_dirty_dirs.add(sc_dir)
+                        else:
+                            skipped += 1
+            elif op_kind == "delete":
+                if not allow_delete:
+                    skipped += 1
+                    continue
+                if item.is_dir:
+                    # B-1: flat 融合布局禁止按公共目录前缀整棵清删（可能混有夸克/天翼等其他网盘 .strm），交全量 Diff 安全对账
+                    if layout == "flat":
+                        needs_full_rebuild = True
+                        skipped += 1
+                        continue
+                    dpref = _resolve_dir_prefix(item.full_path)
+                    if dpref:
+                        _delete_dir_prefix(dpref)
+                    else:
+                        skipped += 1
+                else:
+                    entry = _resolve_file_entry(item.full_path)
+                    if entry:
+                        if layout == "flat":
+                            target_f = (root / Path(*PurePosixPath(entry[0]).parts)).resolve()
+                            if not _flat_file_owned_by_account(target_f, entry[1]):
+                                skipped += 1
+                                continue
+                        _delete_one(entry[0])
+                    else:
+                        skipped += 1
+            elif op_kind == "move":
+                # 先清理旧位置（无论 allow_delete，移动/改名必须移除旧路径防止重复双份）
+                if item.old_path:
+                    if item.is_dir:
+                        if layout == "flat":
+                            needs_full_rebuild = True
+                        else:
+                            old_pref = _resolve_dir_prefix(item.old_path)
+                            if old_pref:
+                                _delete_dir_prefix(old_pref)
+                    else:
+                        old_entry = _resolve_file_entry(item.old_path)
+                        if old_entry:
+                            if layout == "flat":
+                                target_f = (root / Path(*PurePosixPath(old_entry[0]).parts)).resolve()
+                                if _flat_file_owned_by_account(target_f, old_entry[1]):
+                                    _delete_one(old_entry[0])
+                                else:
+                                    needs_full_rebuild = True
+                            else:
+                                _delete_one(old_entry[0])
+                # 再写入新位置（确保 .strm 内容 URL 同步更新为新路径）
+                if item.full_path:
+                    if item.is_dir:
+                        for fp, cfid, cpc, csz in _iter_cached_files_under_dir(item.full_path):
+                            entry = _resolve_file_entry(fp, fid=cfid, pick_code=cpc, file_size=csz)
+                            if entry:
+                                _write_one(*entry)
+                            else:
+                                sc_dir = _resolve_sidecar_parent_dir(fp)
+                                if sc_dir:
+                                    sidecar_dirty_dirs.add(sc_dir)
+                    else:
+                        row_sz = int(getattr(item, "file_size", 0) or 0)
+                        new_entry = _resolve_file_entry(item.full_path, fid=item.fid, pick_code=item.pick_code, file_size=row_sz)
+                        if new_entry:
+                            _write_one(*new_entry)
+                        else:
+                            sc_dir = _resolve_sidecar_parent_dir(item.full_path)
+                            if sc_dir:
+                                sidecar_dirty_dirs.add(sc_dir)
+
+        if dirty_manifest:
+            _atomic_write_text(manifest_path, json.dumps(sorted(manifest_set), ensure_ascii=False, indent=2))
+            try:
+                _atomic_write_text(hashes_path, json.dumps(hashes_map, ensure_ascii=False, separators=(",", ":")))
+            except OSError as exc:
+                logger.warning("O(1) 更新 STRM 哈希快照失败 err=%s", exc)
+
+    # v2.50.0 P0: 115 O(1) 增量同步统一汇入 PostIngestPipeline（与并发整理/转存按 cloud:account_id 合并防抖）
+    post_hooks = strm._dispatch_strm_phase3_post_hooks(
+        config=config,
+        root_dir=str(root),
+        stats={
+            "changed_dirs": sorted(changed_dirs),
+            "removed_dirs": sorted(removed_dirs),
+            "sidecar_dirty_dirs": sorted(sidecar_dirty_dirs),
+            "prewarm_urls": prewarm_urls,
+        },
+        trigger=trigger,
+        account_id=int(account.id),
+    )
+    media_refreshed = bool(post_hooks.get("media_refresh_triggered"))
+    sidecar_mirrored = bool(post_hooks.get("sidecar_mirror_triggered"))
+
+    base_res.update(
+        {
+            "applied": True,
+            "needs_full_rebuild": bool(needs_full_rebuild),
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+            "unchanged": unchanged,
+            "skipped": skipped,
+            "changed_dirs": sorted(changed_dirs),
+            "removed_dirs": sorted(removed_dirs),
+            "sidecar_dirty_dirs": sorted(sidecar_dirty_dirs),
+            "media_refresh_triggered": media_refreshed,
+            "sidecar_mirror_triggered": sidecar_mirrored,
+        }
+    )
+    return base_res

@@ -3477,7 +3477,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 "code": 0,
                 "message": "success",
                 "data": {
-                    "task_id": task_id,
+                    "task_id": "",
+                    "outer_task_id": task_id,
                     "save_as_top_fids": aligned_fids,
                     "_sync": True,
                 },

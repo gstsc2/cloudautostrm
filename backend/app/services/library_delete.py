@@ -336,7 +336,7 @@ def _cleanup_work_level(season_dirs: list[Path], *, strm_root: Path | None = Non
         for p in sorted(children):
             if not p.is_file():
                 continue
-            if p.name.startswith(".dl302_strm_manifest_"):
+            if p.name.startswith((".dl302_strm_manifest_", ".dl302_strm_hashes_")):
                 continue
             if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".nfo", ".json"} or p.name.lower().endswith(
                 SIDECAR_SUFFIXES
@@ -372,7 +372,7 @@ def _cleanup_sidecars(dirs: list[Path], *, strm_root: Path | None = None) -> dic
         for p in sorted(d.iterdir()):
             if not p.is_file():
                 continue
-            if p.suffix == ".strm" or p.name.startswith(".dl302_strm_manifest_"):
+            if p.suffix == ".strm" or p.name.startswith((".dl302_strm_manifest_", ".dl302_strm_hashes_")):
                 continue
             if p.name.lower().endswith(SIDECAR_SUFFIXES) or p.suffix.lower() in {".jpg", ".nfo", ".png", ".json"}:
                 try:

@@ -1434,3 +1434,197 @@ html.dark .page-workspace-frame .glass-tile:hover {
     transition: none !important;
   }
 }
+
+/* ===== v2.46.3 全局统一「手动整理」清透雪白悬浮弹窗视觉体系（浅/深双色 + 表单控件自动对齐） ===== */
+
+/* 清透遮罩：浅色极轻冷灰零模糊，背后列表清晰可见；暗色柔和深幕 */
+.modal-backdrop {
+  background: rgba(15, 23, 42, 0.14);
+}
+html.dark .modal-backdrop {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+/* 顶部细腻镜面高光线 + 与 ManualOrganizeDrawer 1:1 材质对齐
+ * 注意：禁止在非 @layer 的 .modal-surface 上直接写 position: relative，
+ * 否则会覆盖 Tailwind @layer utilities 的 .fixed，导致 AlertDialogContent 等弹窗掉到页面最底部！ */
+.modal-surface:not(.fixed):not(.absolute):not(.sticky) {
+  position: relative;
+}
+
+.modal-surface {
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 24px 60px -12px rgba(15, 23, 42, 0.22),
+    0 4px 16px -4px rgba(15, 23, 42, 0.08);
+}
+
+.modal-surface::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  pointer-events: none;
+  z-index: 20;
+  background: linear-gradient(
+    90deg,
+    transparent 8%,
+    rgba(255, 255, 255, 0.92) 50%,
+    transparent 92%
+  );
+}
+
+html.dark .modal-surface {
+  background: rgba(20, 23, 30, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 28px 68px -12px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+html.dark .modal-surface::before {
+  background: linear-gradient(
+    90deg,
+    transparent 8%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 92%
+  );
+}
+
+/* 统一弹窗顶栏 / 底栏 / 内嵌冷灰分组卡 / 边框按钮 */
+.modal-header {
+  background: rgba(255, 255, 255, 0.98);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+}
+html.dark .modal-header {
+  background: rgba(24, 28, 36, 0.96);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.modal-footer {
+  background: #f8fafc;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+html.dark .modal-footer {
+  background: rgba(16, 19, 25, 0.96);
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+.modal-inset {
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #f8fafc;
+}
+html.dark .modal-inset {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.modal-btn {
+  background: #ffffff;
+  border-color: #cbd5e1;
+}
+html.dark .modal-btn {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* 弹窗内部表单控件自动对齐「手动整理」纯白冷灰高对比质感，彻底消除暖灰输入盒割裂感 */
+.modal-surface
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+.modal-surface select,
+.modal-surface textarea {
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  color: hsl(var(--foreground));
+  border-radius: 0.75rem;
+  transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.modal-surface
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):hover:not(:disabled),
+.modal-surface select:hover:not(:disabled),
+.modal-surface textarea:hover:not(:disabled) {
+  border-color: #94a3b8;
+}
+
+.modal-surface
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):focus,
+.modal-surface select:focus,
+.modal-surface textarea:focus {
+  outline: none;
+  border-color: hsl(var(--primary) / 0.75);
+  background-color: #ffffff;
+  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.14);
+}
+
+html.dark
+  .modal-surface
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+html.dark .modal-surface select,
+html.dark .modal-surface textarea {
+  border-color: rgba(255, 255, 255, 0.14);
+  background-color: rgba(12, 14, 19, 0.85);
+  color: hsl(var(--foreground));
+}
+
+html.dark
+  .modal-surface
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):focus,
+html.dark .modal-surface select:focus,
+html.dark .modal-surface textarea:focus {
+  border-color: hsl(var(--primary) / 0.75);
+  background-color: rgba(15, 18, 25, 0.96);
+  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.18);
+}
+
+/* 弹窗内部标签与分节标题：统一紧凑清爽密度（与 ManualOrganizeDrawer 对齐） */
+.modal-surface .field-label {
+  margin-bottom: 0.3rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: hsl(var(--foreground));
+}
+
+.modal-surface .section-heading {
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+html.dark .modal-surface .section-heading {
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+/* 全局弹窗自然弹性展开 / 收起动效（对齐 ManualOrganizeDrawer） */
+.fade-enter-active {
+  transition: opacity 0.24s ease-out;
+}
+.fade-leave-active {
+  transition: opacity 0.2s ease-in;
+}
+.fade-enter-active .modal-surface {
+  transition:
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease-out;
+}
+.fade-leave-active .modal-surface {
+  transition:
+    transform 0.2s cubic-bezier(0.4, 0, 1, 1),
+    opacity 0.18s ease-in;
+}
+.fade-enter-from .modal-surface {
+  opacity: 0;
+  transform: translateY(14px) scale(0.96);
+}
+.fade-leave-to .modal-surface {
+  opacity: 0;
+  transform: translateY(10px) scale(0.97);
+}

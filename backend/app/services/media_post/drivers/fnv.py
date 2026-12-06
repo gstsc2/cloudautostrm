@@ -63,7 +63,7 @@ class Fnv:
             if self._check_config():
                 if self.token is None or self.token == "":
                     self._login()
-                self.is_active = self.token is not None or self.token != ""
+                self.is_active = bool(self.token)
                 if self.is_active:
                     logger.info("%s: 插件已激活", self.plugin_name)
                 else:

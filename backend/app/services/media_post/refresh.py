@@ -1,7 +1,7 @@
 """整理后处理链：刷新自建「外部媒体库」目标（Emby / Plex / 飞牛影视）。
 
 要点：
-- 目标配置自带 url/token，所以这里**直接构造插件类**（`app.extensions.plugins.{emby,plex,fnv}`），
+- 目标配置自带 url/token，所以这里**直接构造媒体服务器驱动类**（`app.services.media_post.drivers.{emby,plex,fnv,fnv_refresh_v2}`），
   不走 PluginRegistry（插件注册中心那套要求把凭据写进全局插件配置，和「一个目标一份凭据」冲突）。
 - 每次「测试连接」与「刷新」都写一行 `MediaRefreshLog`；插件抛异常一律翻译成
   `success=False` + `last_error`，绝不 500、也绝不让整理 run 失败。
@@ -23,10 +23,10 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.extensions.plugins.emby import Emby
-from app.extensions.plugins.fnv import Fnv
-from app.extensions.plugins.fnv_refresh_v2 import Fnv_refresh_v2
-from app.extensions.plugins.plex import Plex
+from app.services.media_post.drivers.emby import Emby
+from app.services.media_post.drivers.fnv import Fnv
+from app.services.media_post.drivers.fnv_refresh_v2 import Fnv_refresh_v2
+from app.services.media_post.drivers.plex import Plex
 from app.models.media_post import ExternalMediaTarget, MediaRefreshLog
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,72 @@ def _apply_prefix(path: str, prefix: Any) -> str:
     if cleaned == head or cleaned.startswith(head + "/"):
         return cleaned
     return f"{head}/{cleaned.lstrip('/')}"
+
+
+def parse_strm_path_map(raw_map: Any) -> list[tuple[str, str]]:
+    """v2.50.0 (B-06): 解析显式 STRM 路径替换映射（支持多行 `/strm => /vol3/strm`、dict 或 list[dict]），按源前缀长度降序。"""
+    pairs: list[tuple[str, str]] = []
+    if not raw_map:
+        return pairs
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            src = _norm_path(k)
+            dst = _norm_path(v)
+            if src and dst:
+                pairs.append((src, dst))
+    elif isinstance(raw_map, list):
+        for item in raw_map:
+            if isinstance(item, dict):
+                src = _norm_path(item.get("from") or item.get("src") or item.get("source"))
+                dst = _norm_path(item.get("to") or item.get("dst") or item.get("target"))
+                if src and dst:
+                    pairs.append((src, dst))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                src = _norm_path(item[0])
+                dst = _norm_path(item[1])
+                if src and dst:
+                    pairs.append((src, dst))
+    elif isinstance(raw_map, str):
+        for line in raw_map.splitlines():
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            sep = "=>" if "=>" in text else ("->" if "->" in text else (":" if text.count(":") == 1 else ""))
+            if not sep:
+                continue
+            left, right = text.split(sep, 1)
+            src = _norm_path(left)
+            dst = _norm_path(right)
+            if src and dst:
+                pairs.append((src, dst))
+    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return pairs
+
+
+def apply_strm_path_mapping(
+    path: str,
+    *,
+    strm_root_dir: str | None = None,
+    path_prefix: Any = None,
+    strm_path_map: Any = None,
+) -> str:
+    """v2.50.0 (B-06): 将容器内 STRM 路径精确映射为媒体服务器视角路径（优先显式替换，次之替换 strm_root_dir，杜绝 /vol1/strm/strm/... 双拼）。"""
+    cleaned = _norm_path(path)
+    if not cleaned:
+        return ""
+    for src, dst in parse_strm_path_map(strm_path_map):
+        if cleaned == src:
+            return dst
+        if cleaned.startswith(src + "/"):
+            return f"{dst}{cleaned[len(src):]}"
+    head = _norm_path(path_prefix)
+    root = _norm_path(strm_root_dir)
+    if head and root and root != "/":
+        if cleaned == root:
+            return head
+        if cleaned.startswith(root + "/"):
+            return f"{head}{cleaned[len(root):]}"
+    return _apply_prefix(cleaned, head)
 
 
 def _dump(detail: Any) -> str | None:
@@ -210,7 +276,37 @@ def probe_target(target: ExternalMediaTarget) -> dict[str, Any]:
 
         ok = _plugin_is_active(plugin)
         message = "连接成功" if ok else "连接失败（检查 url / token 是否可访问）"
-        detail = {"plugin": plugin.__class__.__name__, "url": _text(getattr(target, "url", ""))}
+        detail: dict[str, Any] = {"plugin": plugin.__class__.__name__, "url": _text(getattr(target, "url", ""))}
+        if ok and kind == "emby":
+            # v2.50.0 (优化 #3): 测试连接时自动拉取 Emby/Jellyfin VirtualFolders 并自检 STRM 路径映射是否命中媒体库根目录
+            try:
+                lib_res = list_remote_libraries(target)
+                if lib_res.get("ok"):
+                    locs: list[str] = []
+                    for lib in lib_res.get("libraries") or []:
+                        for lp in lib.get("paths") or []:
+                            np = _norm_path(lp)
+                            if np and np not in locs:
+                                locs.append(np)
+                    detail["virtual_folder_locations"] = locs
+                    extra = _parse_extra_config(target)
+                    sample_mapped = apply_strm_path_mapping(
+                        "/strm/DemoAccount/Movies",
+                        strm_root_dir="/strm",
+                        path_prefix=getattr(target, "path_prefix", None),
+                        strm_path_map=extra.get("strm_path_map"),
+                    )
+                    detail["sample_mapped_path"] = sample_mapped
+                    if locs and not any(
+                        sample_mapped == loc or sample_mapped.startswith(loc + "/") or loc.startswith(sample_mapped + "/")
+                        for loc in locs
+                    ):
+                        detail["mapping_warning"] = (
+                            f"样本映射路径 {sample_mapped} 未匹配到媒体库目录（{', '.join(locs[:4])}），"
+                            "请核对「STRM 路径替换映射」或「路径前缀」，避免 Emby 返回 204 却未实际扫描"
+                        )
+            except Exception as probe_lib_exc:
+                logger.debug("probe_target virtual folders check skipped: %s", probe_lib_exc)
         return {"ok": ok, "message": message, "detail": detail}
     except Exception as exc:
         logger.warning("外部媒体库连接测试异常 target=%s: %s", getattr(target, "id", None), exc, exc_info=True)
@@ -236,6 +332,13 @@ def list_remote_libraries(target: ExternalMediaTarget) -> dict[str, Any]:
                 timeout=10,
                 allow_redirects=False,
             )
+            if resp.status_code == 404:
+                resp = requests.get(
+                    f"{url}/Library/VirtualFolders",
+                    headers={"X-Emby-Token": token},
+                    timeout=10,
+                    allow_redirects=False,
+                )
             resp.raise_for_status()
             raw = resp.json()
             rows = raw if isinstance(raw, list) else (raw.get("Items") if isinstance(raw, dict) else [])
@@ -301,24 +404,80 @@ def list_remote_libraries(target: ExternalMediaTarget) -> dict[str, Any]:
         return {"ok": False, "libraries": [], "message": f"拉取远端媒体库失败：{exc}"}
 
 
-def _emby_notify_paths(url: str, token: str, paths: Sequence[str], prefix: Any) -> tuple[bool, list[str]]:
+def _emby_notify_paths(
+    url: str,
+    token: str,
+    paths: Sequence[str],
+    prefix: Any,
+    *,
+    deleted_paths: Sequence[str] | None = None,
+    strm_root_dir: str | None = None,
+    strm_path_map: Any = None,
+    meta_out: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """v2.50.0 (B-06/UX-12): Emby/Jellyfin 变动目录精准局部刷新（支持前缀替换防双拼、Jellyfin 404 回退及详尽诊断信息）。"""
     from app.core.net_safety import validate_outbound_url
 
-    mapped = [_apply_prefix(p, prefix) for p in paths if _norm_path(p)]
-    if not mapped:
+    updates: list[dict[str, str]] = []
+    mapped: list[str] = []
+    created_mapped: list[str] = []
+    deleted_mapped: list[str] = []
+    seen_created: set[str] = set()
+    for p in paths or ():
+        if not _norm_path(p):
+            continue
+        mp = apply_strm_path_mapping(p, strm_root_dir=strm_root_dir, path_prefix=prefix, strm_path_map=strm_path_map)
+        if mp and mp not in seen_created:
+            seen_created.add(mp)
+            mapped.append(mp)
+            created_mapped.append(mp)
+            updates.append({"Path": mp, "UpdateType": "Created"})
+    seen_deleted: set[str] = set()
+    for p in deleted_paths or ():
+        if not _norm_path(p):
+            continue
+        mp = apply_strm_path_mapping(p, strm_root_dir=strm_root_dir, path_prefix=prefix, strm_path_map=strm_path_map)
+        if mp and mp not in seen_created and mp not in seen_deleted:
+            seen_deleted.add(mp)
+            mapped.append(mp)
+            deleted_mapped.append(mp)
+            updates.append({"Path": mp, "UpdateType": "Deleted"})
+    if meta_out is not None:
+        meta_out["created_paths"] = created_mapped
+        meta_out["deleted_paths"] = deleted_mapped
+    if not updates:
         return False, []
     try:
         validate_outbound_url(url)
+        base = url.rstrip("/")
+        headers = {"X-Emby-Token": token, "Content-Type": "application/json"}
+        body = {"Updates": updates}
+        endpoint = "/emby/Library/Media/Updated"
         resp = requests.post(
-            f"{url.rstrip('/')}/emby/Library/Media/Updated",
-            headers={"X-Emby-Token": token, "Content-Type": "application/json"},
-            json={"Updates": [{"Path": p, "UpdateType": "Created"} for p in mapped]},
+            f"{base}{endpoint}",
+            headers=headers,
+            json=body,
             timeout=15,
             allow_redirects=False,
         )
+        # Jellyfin 部分部署不带 /emby 路径前缀，404 时自动回退 /Library/Media/Updated
+        if resp.status_code == 404:
+            endpoint = "/Library/Media/Updated"
+            resp = requests.post(
+                f"{base}{endpoint}",
+                headers=headers,
+                json=body,
+                timeout=15,
+                allow_redirects=False,
+            )
+        if meta_out is not None:
+            meta_out["http_status"] = int(resp.status_code)
+            meta_out["endpoint_used"] = endpoint
         return resp.status_code in (200, 204), mapped
     except Exception as exc:
-        logger.warning("Emby 局部路径刷新异常 url=%s: %s", url, exc)
+        logger.warning("Emby/Jellyfin 局部路径刷新异常 url=%s: %s", url, exc)
+        if meta_out is not None:
+            meta_out["error"] = str(exc)[:200]
         return False, mapped
 
 
@@ -352,6 +511,13 @@ def _refresh_emby(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
                     timeout=15,
                     allow_redirects=False,
                 )
+                if resp.status_code == 404:
+                    resp = requests.post(
+                        f"{url.rstrip('/')}/Library/Refresh",
+                        headers={"X-Emby-Token": token},
+                        timeout=15,
+                        allow_redirects=False,
+                    )
                 ok_full = resp.status_code in (200, 204)
                 return {
                     "ok": ok_full,
@@ -564,6 +730,116 @@ def refresh_target(
         f"刷新媒体库 {getattr(target, 'name', '')}({getattr(target, 'kind', '')}): {'成功' if ok else '失败 ' + message}",
     )
     return {"ok": ok, "message": outcome.get("message"), "detail": outcome.get("detail")}
+
+
+def refresh_dirty_dirs_enabled(
+    db: Session,
+    *,
+    paths: Sequence[str],
+    deleted_paths: Sequence[str] | None = None,
+    trigger: str = _TRIGGER_POST_PROCESS,
+    log: list[str] | None = None,
+    strm_root_dir: str | None = None,
+    source_trigger: str = "",
+) -> dict[str, Any]:
+    """v2.50.0 (B-06/UX-12): 面向 PB 级 STRM 同步的精准变动目录局部刷新（精确替换前缀防双拼，留痕触发来源与实际映射路径）。"""
+    clean_created = [p for p in (paths or ()) if _norm_path(p)]
+    clean_deleted = [p for p in (deleted_paths or ()) if _norm_path(p)]
+    if not clean_created and not clean_deleted:
+        return {"ok": True, "total": 0, "success": 0, "failed": 0, "targets": [], "message": "no_dirty_dirs"}
+
+    summary: dict[str, Any] = {"ok": True, "total": 0, "success": 0, "failed": 0, "targets": []}
+    try:
+        targets = list(
+            db.execute(
+                select(ExternalMediaTarget)
+                .where(ExternalMediaTarget.enabled.is_(True))
+                .order_by(ExternalMediaTarget.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+    except Exception as exc:
+        logger.warning("查询外部媒体库目标失败：%s", exc, exc_info=True)
+        return {**summary, "ok": False, "message": str(exc)}
+
+    summary["total"] = len(targets)
+    if not targets:
+        return {**summary, "ok": True, "message": "no_enabled_target"}
+
+    all_dirs = list(dict.fromkeys(clean_created + clean_deleted))
+    for target in targets:
+        kind = _text(getattr(target, "kind", "")).lower()
+        extra = _parse_extra_config(target)
+        strm_map = extra.get("strm_path_map")
+        if kind == "emby":
+            url = _text(getattr(target, "url", ""))
+            token = _text(getattr(target, "token", ""))
+            prefix = getattr(target, "path_prefix", None)
+            meta_box: dict[str, Any] = {}
+            if not url or not token:
+                ok_one, mapped, msg_one = False, [], "Emby/Jellyfin 目标缺少 url 或 token"
+            else:
+                ok_one, mapped = _emby_notify_paths(
+                    url,
+                    token,
+                    clean_created,
+                    prefix,
+                    deleted_paths=clean_deleted,
+                    strm_root_dir=strm_root_dir,
+                    strm_path_map=strm_map,
+                    meta_out=meta_box,
+                )
+                status_hint = f" HTTP {meta_box['http_status']}" if meta_box.get("http_status") else ""
+                msg_one = (
+                    f"STRM 变动目录局部刷新成功（{len(mapped)} 个目录{status_hint}）"
+                    if ok_one
+                    else f"STRM 变动目录局部刷新失败（{len(mapped)} 个目录{status_hint}）"
+                )
+            if not ok_one:
+                target.last_error = msg_one[:2000]
+            write_refresh_log(
+                db,
+                target,
+                trigger=trigger,
+                success=ok_one,
+                message=msg_one,
+                detail={
+                    "mode": "strm_dirty_dirs",
+                    "source_trigger": source_trigger or trigger,
+                    "strm_root_dir": strm_root_dir,
+                    "paths": mapped,
+                    "created_paths": meta_box.get("created_paths") or [],
+                    "deleted_paths": meta_box.get("deleted_paths") or [],
+                    "deleted_count": len(clean_deleted),
+                    "http_status": meta_box.get("http_status"),
+                    "endpoint_used": meta_box.get("endpoint_used"),
+                    "error": meta_box.get("error"),
+                },
+            )
+            _log_line(log, f"局部刷新媒体库 {getattr(target, 'name', '')}(emby): {msg_one}")
+            res_entry = {"target_id": int(target.id), "name": target.name, "kind": kind, "ok": ok_one, "message": msg_one, "paths": mapped}
+        else:
+            mapped_for_other = [
+                apply_strm_path_mapping(
+                    d,
+                    strm_root_dir=strm_root_dir,
+                    path_prefix=getattr(target, "path_prefix", None),
+                    strm_path_map=strm_map,
+                )
+                for d in all_dirs
+            ]
+            outcome = refresh_target(db, target, paths=mapped_for_other, trigger=trigger, log=log)
+            ok_one = bool(outcome.get("ok"))
+            res_entry = {"target_id": int(target.id), "name": target.name, "kind": kind, "ok": ok_one, "message": outcome.get("message")}
+        if ok_one:
+            summary["success"] += 1
+        else:
+            summary["failed"] += 1
+        summary["targets"].append(res_entry)
+
+    summary["ok"] = summary["failed"] == 0
+    return summary
 
 
 def refresh_all_enabled(

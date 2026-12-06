@@ -139,9 +139,9 @@ def notify_drama_task_added(db: Any, task: Task) -> list[dict[str, Any]]:
 
 
 def notify_drama_task_added_async(task_id: int) -> None:
-    """后台短线程异步推送新增追剧通知，避免阻塞 HTTP 创建接口或持有 SQLite 写锁。"""
-    import threading
+    """后台短任务异步推送新增追剧通知，避免阻塞 HTTP 创建接口或持有 SQLite 写锁。"""
     from app.db.session import SessionLocal
+    from app.services.background_jobs import background_job_manager
 
     def _worker() -> None:
         with SessionLocal() as ndb:
@@ -154,4 +154,4 @@ def notify_drama_task_added_async(task_id: int) -> None:
             except Exception:
                 ndb.rollback()
 
-    threading.Thread(target=_worker, name=f"notify-sub-added-{task_id}", daemon=True).start()
+    background_job_manager.submit_ephemeral(_worker, name=f"notify-sub-added-{task_id}")

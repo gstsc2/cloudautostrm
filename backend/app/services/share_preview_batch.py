@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import FIRST_COMPLETED, wait as futures_wait
 import logging
+import math
 import os
 import random
 import threading
@@ -22,6 +23,7 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.schemas.task_browse import SharePreviewBatchIn, SharePreviewBatchItemOut, SharePreviewBatchOut
 from app.services.invalid_share_links import upsert_invalid_share_link
+from app.services.outbound_probe_coordinator import CircuitOpenError, outbound_probe_coordinator
 from app.services.share_preview_batch_cache import (
     get_cached_preview_batch_item,
     purge_old_preview_batch_cache,
@@ -88,9 +90,42 @@ def _should_persist_invalid_share_link(message: str | None) -> bool:
         return False
     if "cookie" in lowered and any(x in msg for x in ("失效", "过期", "被限流", "限流")):
         return False
-    if any(x in msg for x in ("被限流", "限流")) or any(x in lowered for x in ("rate limit", "ratelimit", "too many requests")):
+    if any(x in msg for x in ("被限流", "限流", "冷却中", "熔断")) or any(
+        x in lowered for x in ("rate limit", "ratelimit", "too many requests", "circuit")
+    ):
         return False
     return True
+
+
+def _classify_transient_preview_error(message: str | None) -> tuple[bool, int | None, float | None]:
+    msg = str(message or "").strip()
+    if not msg:
+        return False, None, None
+    lowered = msg.lower()
+    if "429" in lowered or "too many requests" in lowered or "限流" in msg:
+        return True, 429, 60.0
+    for code in (500, 502, 503, 504):
+        if str(code) in lowered:
+            return True, code, None
+    if any(
+        tok in lowered
+        for tok in ("timeout", "timed out", "readtimeout", "connecterror", "connectionerror", "connection reset", "proxyerror")
+    ) or any(tok in msg for tok in ("超时", "连接失败", "连接被重置")):
+        return True, None, None
+    return False, None, None
+
+
+class _SharePreviewTransientError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 def _bool_is_dir(payload: dict) -> bool:
@@ -374,7 +409,7 @@ def preview_share_batch(
             text = text[:120] + " ... " + text[-80:]
         return text
 
-    def _candidate_accounts_for_drive(drive_type: str) -> list[DriveAccount]:
+    def _candidate_account_names_for_drive(drive_type: str) -> list[str]:
         rows = (
             db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type).order_by(DriveAccount.id.asc()))
             .scalars()
@@ -394,7 +429,7 @@ def preview_share_batch(
                 if hit is None:
                     raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "指定账号不存在或不可用")
                 rows = [hit] + [x for x in rows if str(x.name) != specified]
-        return rows
+        return [str(getattr(x, "name", "") or "").strip() for x in rows if str(getattr(x, "name", "") or "").strip()]
 
     adapter_cache: dict[str, object] = {}
     adapter_cache_lock = threading.Lock()
@@ -408,8 +443,8 @@ def preview_share_batch(
                 adapter_call_locks[account_name] = lk
             return lk
 
-    def _get_ready_adapter(account: DriveAccount):
-        name = str(getattr(account, "name", "") or "").strip()
+    def _get_ready_adapter(account_name: str):
+        name = str(account_name or "").strip()
         if not name:
             return None
         with adapter_cache_lock:
@@ -430,77 +465,128 @@ def preview_share_batch(
             adapter_cache[name] = adapter
         return adapter
 
-    def _preview_one_url(drive_type: str, url: str, candidates: list[DriveAccount]) -> tuple[SharePreviewBatchItemOut, bool, bool]:
+    def _preview_one_url(
+        drive_type: str,
+        url: str,
+        candidate_names: list[str],
+        drive_sem: threading.BoundedSemaphore,
+    ) -> tuple[SharePreviewBatchItemOut, bool, bool]:
         local_cache_changed = False
         local_invalid_changed = False
         try:
+            def _do_upstream_preview() -> tuple[bool, str | None, str | None, str | None, dict | None, dict[str, Any]]:
+                ok_inner = False
+                last_error_inner: str | None = None
+                used_name_inner: str | None = None
+                resolved_pdir_fid_inner: str | None = None
+                latest_video_inner: dict | None = None
+                video_stats_inner: dict[str, Any] = {}
+                for acc_name in candidate_names:
+                    adapter = _get_ready_adapter(acc_name)
+                    if adapter is None:
+                        last_error_inner = f"账号 {acc_name}: 不可用"
+                        continue
+                    try:
+                        pwd_id, passcode, extracted_pdir_fid, _ = adapter.extract_url(url)
+                    except Exception as e:
+                        last_error_inner = _safe_error(e)
+                        break
+                    if not pwd_id:
+                        last_error_inner = "无法解析分享链接"
+                        break
+                    acc_lock = _get_adapter_call_lock(acc_name)
+                    try:
+                        with acc_lock:
+                            token_response = adapter.get_stoken(pwd_id, passcode or "")
+                    except Exception as e:
+                        last_error_inner = f"账号 {acc_name}: {_safe_error(e)}"
+                        continue
+                    stoken = ((token_response or {}).get("data") or {}).get("stoken")
+                    if not stoken:
+                        message = (token_response or {}).get("message") or "获取分享 token 失败"
+                        last_error_inner = f"账号 {acc_name}: {str(message)}"
+                        continue
+                    try:
+                        with acc_lock:
+                            resolved_pdir_fid_inner, latest_video_inner, video_stats_inner = _auto_resolve_latest_video(
+                                adapter, pwd_id, stoken, extracted_pdir_fid or ""
+                            )
+                    except Exception as e:
+                        last_error_inner = f"账号 {acc_name}: {_safe_error(e)}"
+                        continue
+                    if latest_video_inner and latest_video_inner.get("name"):
+                        try:
+                            from app.services.library_episode_dedup import extract_episode_signature
+
+                            sig = extract_episode_signature(str(latest_video_inner.get("name") or ""))
+                            if sig.get("episode") is not None:
+                                latest_video_inner["season"] = int(sig.get("season") or 1)
+                                latest_video_inner["episode"] = int(sig["episode"])
+                        except Exception as exc:
+                            logger.debug("preview_batch extract_episode_signature err=%s", exc)
+                        if latest_video_inner.get("episode") is None:
+                            try:
+                                from app.extensions.runtime.guessit_fallback import guessit_episode_numbers
+
+                                s, e2 = guessit_episode_numbers(str(latest_video_inner.get("name") or ""), trace_tag="preview_batch")
+                                if s is not None and e2 is not None:
+                                    latest_video_inner["season"] = int(s)
+                                    latest_video_inner["episode"] = int(e2)
+                            except Exception as exc:
+                                logger.debug("preview_batch guessit err=%s", exc)
+                    ok_inner = True
+                    used_name_inner = acc_name or None
+                    break
+                if not ok_inner:
+                    is_transient, sc, ra = _classify_transient_preview_error(last_error_inner)
+                    if is_transient:
+                        raise _SharePreviewTransientError(
+                            last_error_inner or "分享预览上游临时失败",
+                            status_code=sc,
+                            retry_after_seconds=ra,
+                        )
+                return (
+                    ok_inner,
+                    last_error_inner,
+                    used_name_inner,
+                    resolved_pdir_fid_inner,
+                    latest_video_inner,
+                    video_stats_inner,
+                )
+
             ok = False
             last_error: str | None = None
             used_name: str | None = None
             resolved_pdir_fid: str | None = None
             latest_video: dict | None = None
             video_stats: dict[str, Any] = {}
-            for account in candidates:
-                adapter = _get_ready_adapter(account)
-                if adapter is None:
-                    last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: 不可用"
-                    continue
-                try:
-                    pwd_id, passcode, extracted_pdir_fid, _ = adapter.extract_url(url)
-                except Exception as e:
-                    last_error = _safe_error(e)
-                    break
-                if not pwd_id:
-                    last_error = "无法解析分享链接"
-                    break
-                acc_key = str(getattr(account, "name", "") or "").strip() or str(id(adapter))
-                acc_lock = _get_adapter_call_lock(acc_key)
-                try:
-                    with acc_lock:
-                        token_response = adapter.get_stoken(pwd_id, passcode or "")
-                except Exception as e:
-                    last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {_safe_error(e)}"
-                    continue
-                stoken = ((token_response or {}).get("data") or {}).get("stoken")
-                if not stoken:
-                    message = (token_response or {}).get("message") or "获取分享 token 失败"
-                    last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {str(message)}"
-                    continue
-                try:
-                    with acc_lock:
-                        resolved_pdir_fid, latest_video, video_stats = _auto_resolve_latest_video(
-                            adapter, pwd_id, stoken, extracted_pdir_fid or ""
-                        )
-                except Exception as e:
-                    last_error = f"账号 {str(getattr(account, 'name', '') or '').strip()}: {_safe_error(e)}"
-                    continue
-                if latest_video and latest_video.get("name"):
-                    try:
-                        from app.services.library_episode_dedup import extract_episode_signature
 
-                        sig = extract_episode_signature(str(latest_video.get("name") or ""))
-                        if sig.get("episode") is not None:
-                            latest_video["season"] = int(sig.get("season") or 1)
-                            latest_video["episode"] = int(sig["episode"])
-                    except Exception as exc:
-                        import logging as _logging
+            drive_sem.acquire()
+            try:
+                (
+                    ok,
+                    last_error,
+                    used_name,
+                    resolved_pdir_fid,
+                    latest_video,
+                    video_stats,
+                ) = outbound_probe_coordinator.execute(
+                    domain="share_preview",
+                    source_key=f"share:{drive_type}",
+                    request_key=f"preview:{drive_type}:{url}",
+                    single_flight=True,
+                    fn=_do_upstream_preview,
+                )
+            except CircuitOpenError as ce:
+                rem_s = max(1, int(math.ceil(ce.remaining_seconds)))
+                ok = False
+                last_error = f"分享预览冷却中（剩余 {rem_s}s）"
+            except _SharePreviewTransientError as te:
+                ok = False
+                last_error = str(te)
+            finally:
+                drive_sem.release()
 
-                        _logging.getLogger(__name__).debug("preview_batch extract_episode_signature err=%s", exc)
-                    if latest_video.get("episode") is None:
-                        try:
-                            from app.extensions.runtime.guessit_fallback import guessit_episode_numbers
-
-                            s, e2 = guessit_episode_numbers(str(latest_video.get("name") or ""), trace_tag="preview_batch")
-                            if s is not None and e2 is not None:
-                                latest_video["season"] = int(s)
-                                latest_video["episode"] = int(e2)
-                        except Exception as exc:
-                            import logging as _logging
-
-                            _logging.getLogger(__name__).debug("preview_batch guessit err=%s", exc)
-                ok = True
-                used_name = str(getattr(account, "name", "") or "").strip() or None
-                break
             out = SharePreviewBatchItemOut(
                 shareurl=url,
                 drive_type=drive_type,
@@ -515,23 +601,24 @@ def preview_share_batch(
                 max_file_size=int(video_stats.get("max_file_size") or 0) if ok else None,
                 sample_names=list(video_stats.get("sample_names") or []) if ok else [],
             )
-            _share_preview_batch_cache_set(shareurl=url, item=out)
-            try:
-                if _short_tx(
-                    lambda s: upsert_preview_batch_cache(
-                        s,
-                        shareurl=out.shareurl,
-                        drive_type=out.drive_type,
-                        ok=out.ok,
-                        message=out.message,
-                        ttl_seconds=int(
-                            getattr(settings, "tasks_share_preview_batch_db_cache_ttl_seconds", 6 * 60 * 60) or 6 * 60 * 60
-                        ),
-                    )
-                ):
-                    local_cache_changed = True
-            except Exception as cache_exc:
-                logger.debug("persist share preview batch cache failed: %s", cache_exc)
+            if ok or _should_persist_invalid_share_link(out.message):
+                _share_preview_batch_cache_set(shareurl=url, item=out)
+                try:
+                    if _short_tx(
+                        lambda s: upsert_preview_batch_cache(
+                            s,
+                            shareurl=out.shareurl,
+                            drive_type=out.drive_type,
+                            ok=out.ok,
+                            message=out.message,
+                            ttl_seconds=int(
+                                getattr(settings, "tasks_share_preview_batch_db_cache_ttl_seconds", 6 * 60 * 60) or 6 * 60 * 60
+                            ),
+                        )
+                    ):
+                        local_cache_changed = True
+                except Exception as cache_exc:
+                    logger.debug("persist share preview batch cache failed: %s", cache_exc)
             if (not out.ok) and _should_persist_invalid_share_link(out.message):
                 try:
                     if _short_tx(
@@ -597,89 +684,52 @@ def preview_share_batch(
                 _emit_progress(url)
             continue
         try:
-            candidates = _candidate_accounts_for_drive(drive_type)
+            candidate_names = _candidate_account_names_for_drive(drive_type)
         except Exception as e:
             message = _safe_error(e)
             for url in urls:
                 items.append(SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message=message))
                 _emit_progress(url)
             continue
-        if not candidates:
+        if not candidate_names:
             for url in urls:
                 items.append(SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message="没有可用的驱动账号"))
                 _emit_progress(url)
             continue
         # 预热首个可用账号的 adapter，避免并发线程同时 init 竞争
-        for acc in candidates[:1]:
-            _get_ready_adapter(acc)
+        for acc_name in candidate_names[:1]:
+            _get_ready_adapter(acc_name)
         workers = _resolve_preview_workers(drive_type, max_workers, len(urls))
+        drive_sem = threading.BoundedSemaphore(workers)
         pace_min, pace_max = _DRIVE_PREVIEW_PACING.get(str(drive_type or "").strip().lower(), _DEFAULT_PREVIEW_PACING)
         apply_pacing = (os.getenv("XXM_TESTING") != "1") and len(urls) > 1
         ordered_results: dict[int, SharePreviewBatchItemOut] = {}
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            fut_meta: dict[Any, tuple[int, str, float]] = {}
-            for idx, url in enumerate(urls):
-                if apply_pacing and idx > 0:
-                    now_mono = time.monotonic()
-                    if overall_deadline is not None and now_mono >= overall_deadline:
-                        ordered_results[idx] = SharePreviewBatchItemOut(
-                            shareurl=url,
-                            drive_type=drive_type,
-                            ok=False,
-                            message=f"搜索总预算超限（>{float(total_budget_s or 45):g}s）",
-                        )
-                        _emit_progress(url)
-                        continue
-                    delay = random.uniform(pace_min, pace_max)
-                    if overall_deadline is not None:
-                        delay = min(delay, max(0.0, overall_deadline - now_mono))
-                    if delay > 0:
-                        time.sleep(delay)
-                submit_now = time.monotonic()
-                fut = pool.submit(_preview_one_url, drive_type, url, candidates)
-                fut_meta[fut] = (idx, url, submit_now)
-            pending = set(fut_meta.keys())
-            while pending:
+        fut_meta: dict[Any, tuple[int, str, float]] = {}
+        for idx, url in enumerate(urls):
+            if apply_pacing and idx > 0:
                 now_mono = time.monotonic()
                 if overall_deadline is not None and now_mono >= overall_deadline:
-                    for fut in list(pending):
-                        idx, url, _started = fut_meta[fut]
-                        fut.cancel()
-                        if idx not in ordered_results:
-                            ordered_results[idx] = SharePreviewBatchItemOut(
-                                shareurl=url,
-                                drive_type=drive_type,
-                                ok=False,
-                                message=f"搜索总预算超限（>{float(total_budget_s or 45):g}s）",
-                            )
-                            _emit_progress(url)
-                    pending.clear()
-                    break
-                step_wait = 0.2
+                    ordered_results[idx] = SharePreviewBatchItemOut(
+                        shareurl=url,
+                        drive_type=drive_type,
+                        ok=False,
+                        message=f"搜索总预算超限（>{float(total_budget_s or 45):g}s）",
+                    )
+                    _emit_progress(url)
+                    continue
+                delay = random.uniform(pace_min, pace_max)
                 if overall_deadline is not None:
-                    step_wait = min(step_wait, max(0.01, overall_deadline - now_mono))
-                done_set, pending = futures_wait(pending, timeout=step_wait, return_when=FIRST_COMPLETED)
-                for fut in done_set:
-                    idx, url, _started = fut_meta[fut]
-                    try:
-                        out, c_chg, i_chg = fut.result()
-                    except Exception as exc:
-                        out = SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message=_safe_error(exc))
-                        c_chg, i_chg = False, False
-                    ordered_results[idx] = out
-                    if c_chg:
-                        cache_changed = True
-                    if i_chg:
-                        invalid_changed = True
-                now_after = time.monotonic()
-                expired = [
-                    fut
-                    for fut in pending
-                    if (now_after - fut_meta[fut][2]) >= item_timeout_s
-                ]
-                for fut in expired:
-                    pending.discard(fut)
+                    delay = min(delay, max(0.0, overall_deadline - now_mono))
+                if delay > 0:
+                    time.sleep(delay)
+            submit_now = time.monotonic()
+            fut = outbound_probe_coordinator.submit(_preview_one_url, drive_type, url, candidate_names, drive_sem)
+            fut_meta[fut] = (idx, url, submit_now)
+        pending = set(fut_meta.keys())
+        while pending:
+            now_mono = time.monotonic()
+            if overall_deadline is not None and now_mono >= overall_deadline:
+                for fut in list(pending):
                     idx, url, _started = fut_meta[fut]
                     fut.cancel()
                     if idx not in ordered_results:
@@ -687,11 +737,45 @@ def preview_share_batch(
                             shareurl=url,
                             drive_type=drive_type,
                             ok=False,
-                            message=f"候选预览超时（>{item_timeout_s:g}s）",
+                            message=f"搜索总预算超限（>{float(total_budget_s or 45):g}s）",
                         )
                         _emit_progress(url)
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+                pending.clear()
+                break
+            step_wait = 0.2
+            if overall_deadline is not None:
+                step_wait = min(step_wait, max(0.01, overall_deadline - now_mono))
+            done_set, pending = futures_wait(pending, timeout=step_wait, return_when=FIRST_COMPLETED)
+            for fut in done_set:
+                idx, url, _started = fut_meta[fut]
+                try:
+                    out, c_chg, i_chg = fut.result()
+                except Exception as exc:
+                    out = SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message=_safe_error(exc))
+                    c_chg, i_chg = False, False
+                ordered_results[idx] = out
+                if c_chg:
+                    cache_changed = True
+                if i_chg:
+                    invalid_changed = True
+            now_after = time.monotonic()
+            expired = [
+                fut
+                for fut in pending
+                if (now_after - fut_meta[fut][2]) >= item_timeout_s
+            ]
+            for fut in expired:
+                pending.discard(fut)
+                idx, url, _started = fut_meta[fut]
+                fut.cancel()
+                if idx not in ordered_results:
+                    ordered_results[idx] = SharePreviewBatchItemOut(
+                        shareurl=url,
+                        drive_type=drive_type,
+                        ok=False,
+                        message=f"候选预览超时（>{item_timeout_s:g}s）",
+                    )
+                    _emit_progress(url)
         for idx in range(len(urls)):
             if idx in ordered_results:
                 items.append(ordered_results[idx])

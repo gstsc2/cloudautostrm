@@ -90,6 +90,18 @@ _running_accounts_lock = threading.Lock()
 _pending_targeted_scans: dict[int, list[dict[str, Any]]] = {}
 
 
+def is_account_scan_running(account_id: int) -> bool:
+    """v2.46.2: 查询指定账号当前是否正在后台执行目录缓存扫盘。"""
+    with _running_accounts_lock:
+        return int(account_id) in _running_accounts
+
+
+def get_running_scan_account_ids() -> set[int]:
+    """v2.46.2: 返回当前进程内正在活跃扫盘的全部账号 ID 集合（线程安全快照）。"""
+    with _running_accounts_lock:
+        return set(_running_accounts)
+
+
 def _drain_pending_targeted_scan(account_id: int) -> bool:
     """扫描结束后若该账号有遇忙排队的定向刷新，立即拉起下一批补刷。"""
     account_key = int(account_id)
@@ -137,17 +149,18 @@ _global_scan_slots_lock = threading.Lock()
 _global_scan_slots_cond = threading.Condition(_global_scan_slots_lock)
 _global_scan_active_count = 0
 
-# 分网盘默认保守扫盘速率（req/s）；115 风控严格默认 0.5 req/s
+# 分网盘默认扫盘速率（req/s）；v2.46.1 统一对齐 lsdir_engine.profiles 独立策略
 _DRIVE_DEFAULT_SCAN_RPS: dict[str, float] = {
-    "115": 0.5,
-    "baidu": 0.6,
-    "quark": 0.8,
-    "uc": 0.8,
-    "aliyun": 0.8,
-    "123pan": 0.8,
-    "cloud139": 0.8,
-    "cloud189": 1.0,
-    "guangya": 1.0,
+    "115": 1.2,
+    "baidu": 1.5,
+    "quark": 1.0,
+    "uc": 1.0,
+    "aliyun": 1.2,
+    "123pan": 2.5,
+    "cloud139": 2.0,
+    "cloud189": 3.0,
+    "xunlei": 1.5,
+    "guangya": 1.5,
 }
 _MIN_ADAPTIVE_SCAN_RPS = 0.03
 _CHECKPOINT_SAVE_INTERVAL = 100
@@ -221,22 +234,20 @@ def _acquire_global_scan_slot(account_id: int, source: str) -> Iterator[None]:
             _global_scan_slots_cond.notify()
 
 
-def _resolve_initial_scan_rps(drive_type: str, *, request_interval_sec: float | None = None) -> float:
-    if request_interval_sec is not None:
-        try:
-            iv = float(request_interval_sec)
-            if iv > 0:
-                clamped_iv = max(0.2, min(30.0, iv))
-                return round(1.0 / clamped_iv, 4)
-        except (TypeError, ValueError) as exc:
-            logger.debug("ignore invalid request_interval_sec=%r: %s", request_interval_sec, exc)
-    configured = float(getattr(settings, "drive_account_lsdir_scan_rate_limit_per_second", 1.0) or 1.0)
-    dt = str(drive_type or "").strip().lower()
-    drive_cap = _DRIVE_DEFAULT_SCAN_RPS.get(dt, 1.0)
-    # 仅在未显式调高全局速率（<= 1.0）时应用盘型更保守上限；若全局本身更低则取更低值
-    if configured <= 1.0:
-        return max(0.2, min(configured, drive_cap))
-    return max(0.2, configured)
+def _resolve_initial_scan_rps(
+    drive_type: str,
+    *,
+    request_interval_sec: float | None = None,
+    runtime_config: dict[str, Any] | None = None,
+) -> float:
+    from app.services.lsdir_engine.profiles import resolve_effective_scan_settings
+
+    eff = resolve_effective_scan_settings(
+        drive_type,
+        runtime_config=runtime_config,
+        request_interval_sec=request_interval_sec,
+    )
+    return eff.rps
 
 
 def _is_fatal_auth_error(exc: Exception) -> bool:
@@ -410,6 +421,7 @@ class ScanStats:
     paused: bool = False
     pending_dirs: int = 0
     aba_skipped_dirs: int = 0
+    mtime_pruned_dirs: int = 0
 
 
 def scan_is_complete(
@@ -1005,6 +1017,7 @@ def refresh_drive_account_lsdir_paths(
             request_interval_sec=request_interval_sec,
             cancel_event=cancel_event,
             account_name=context.account_name,
+            prune_unchanged_dirs=not bool(allow_static_path_rescan),
         )
         def _post_scan_commit() -> None:
             # R2-65: 只在短事务里落运行日志并立刻提交，绝不在同一写事务内执行 18-27s 的 STRM 重建
@@ -1612,6 +1625,7 @@ def _scan_drive_account_targeted_worker(
                     lsdir_scope=context.lsdir_scope,
                     progress_hook=_build_refresh_progress_hook(int(account_id), hb=hb_targeted),
                     account_name=context.account_name,
+                    prune_unchanged_dirs=False,
                 )
                 hb_targeted.beat(stage="strm_sync", progress="定向扫描完成，按需联动 STRM...")
                 with SessionLocal() as db:
@@ -1738,6 +1752,113 @@ def _walk_account_tree(*, account_id: int, drive_type: str, adapter, lsdir_scope
     )
 
 
+class _CompositeCancelEvent:
+    """v2.50.0 (M-12): 合并外部 cancel_event 与账号级暂停信号，确保快扫响应手动暂停与优雅停机。"""
+
+    def __init__(self, *events: threading.Event | None) -> None:
+        self._events = [ev for ev in events if ev is not None]
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+
+def _try_baidu_fast_listall_prefill(
+    *,
+    account_id: int,
+    drive_type: str,
+    adapter: Any,
+    adapter_cfg: Any,
+    spec: TargetPathSpec,
+    stats: ScanStats,
+    queue: deque[tuple[str, TargetPathSpec]],
+    cancel_event: threading.Event | None,
+    progress_hook: Any,
+) -> bool:
+    """v2.47.0 / v2.50.0 (M-12): 百度网盘启用 `fast_listall_enabled` 时优先执行二级分治 listall；接入暂停事件平滑回退 BFS。"""
+    if str(drive_type or "").strip().lower() != "baidu":
+        return False
+    if not isinstance(adapter_cfg, dict) or not bool(adapter_cfg.get("fast_listall_enabled")):
+        return False
+    if not bool(spec.recursive) or not hasattr(adapter, "list_subtree_listall"):
+        return False
+    from app.services.lsdir_engine.baidu_fast import scan_baidu_divided_listall
+
+    eff_cancel = _CompositeCancelEvent(cancel_event, _get_account_pause_event(int(account_id)))
+    fast_res = scan_baidu_divided_listall(
+        adapter,
+        account_id=int(account_id),
+        base_path=spec.full_path,
+        excluded_subtrees=spec.excluded_subtrees,
+        cancel_event=eff_cancel,  # type: ignore[arg-type]
+        progress_hook=progress_hook,
+        session_factory=SessionLocal,
+    )
+    stats.scanned_dirs += int(fast_res.get("scanned_dirs") or 0)
+    stats.cached_items += int(fast_res.get("cached_items") or 0)
+    if bool(fast_res.get("paused")):
+        stats.paused = True
+    fallback_paths = list(fast_res.get("fallback_subtrees") or [])
+    if not bool(fast_res.get("ok")) and not fallback_paths:
+        return False
+    for fb_path in fallback_paths:
+        norm_fb = _normalize_parent_path(fb_path)
+        queue.append(
+            (
+                norm_fb,
+                TargetPathSpec(
+                    full_path=norm_fb,
+                    recursive=True,
+                    is_static=bool(spec.is_static),
+                    excluded_subtrees=spec.excluded_subtrees,
+                ),
+            )
+        )
+    return True
+
+
+def _try_115_fast_flat_prefill(
+    *,
+    account_id: int,
+    drive_type: str,
+    adapter: Any,
+    adapter_cfg: Any,
+    fid: str,
+    spec: TargetPathSpec,
+    stats: ScanStats,
+    cancel_event: threading.Event | None,
+    progress_hook: Any,
+) -> bool:
+    """v2.49.0: 115 网盘启用 `fast_flat_scan_enabled` 时优先执行 `show_dir=0` 扁平极速建库；失败或截断自动 Fail-Closed 回退标准 BFS。"""
+    if str(drive_type or "").strip().lower() != "115":
+        return False
+    if not isinstance(adapter_cfg, dict) or not bool(adapter_cfg.get("fast_flat_scan_enabled")):
+        return False
+    if not bool(spec.recursive) or not hasattr(adapter, "list_subtree_files_flat"):
+        return False
+    from app.services.lsdir_engine.cloud115_fast import scan_115_flat_subtree
+
+    eff_cancel = _CompositeCancelEvent(cancel_event, _get_account_pause_event(int(account_id)))
+    fast_res = scan_115_flat_subtree(
+        adapter,
+        account_id=int(account_id),
+        root_fid=str(fid or "0"),
+        base_path=spec.full_path,
+        excluded_subtrees=spec.excluded_subtrees,
+        cancel_event=eff_cancel,  # type: ignore[arg-type]
+        progress_hook=progress_hook,
+        session_factory=SessionLocal,
+    )
+    stats.scanned_dirs += int(fast_res.get("scanned_dirs") or 0)
+    stats.cached_items += int(fast_res.get("cached_items") or 0)
+    if bool(fast_res.get("paused")):
+        stats.paused = True
+        return True
+    if not bool(fast_res.get("ok")):
+        logger.info("115 扁平极速建库回退标准 BFS account_id=%s path=%s reason=%s", account_id, spec.full_path, fast_res.get("error"))
+        return False
+    return True
+
+
 def _refresh_account_paths(
     *,
     account_id: int,
@@ -1749,8 +1870,43 @@ def _refresh_account_paths(
     request_interval_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     account_name: str = "",
+    prune_unchanged_dirs: bool = False,
 ) -> ScanStats:
-    current_rps = _resolve_initial_scan_rps(drive_type, request_interval_sec=request_interval_sec)
+    from app.db.session import driver as db_driver
+    from app.extensions.runtime.drive_op import (
+        DriveErrorKind,
+        account_health_gatekeeper,
+        classify_drive_error,
+        get_drive_pacer,
+    )
+    from app.services.lsdir_engine.pipeline import (
+        DirBatchBuffer,
+        PendingDirPersist,
+        fetch_dir_wave,
+        persist_dir_batch_in_single_tx,
+    )
+    from app.services.lsdir_engine.profiles import resolve_effective_scan_settings
+
+    adapter_cfg = getattr(adapter, "config", None) if adapter is not None else None
+    is_sqlite_db = str(getattr(db_driver, "name", "") or "").lower() == "sqlite"
+    eff_scan = resolve_effective_scan_settings(
+        drive_type,
+        runtime_config=adapter_cfg if isinstance(adapter_cfg, dict) else None,
+        request_interval_sec=request_interval_sec,
+        is_sqlite=is_sqlite_db,
+    )
+    current_rps = eff_scan.rps
+    active_concurrency = eff_scan.concurrency
+    pacer_key = f"scan:{int(account_id)}:{str(drive_type or '').strip().lower()}"
+    scan_pacer = get_drive_pacer(
+        pacer_key,
+        base_rps=current_rps,
+        min_rps=eff_scan.min_rps,
+        max_rps=eff_scan.max_rps,
+        jitter_ratio=0.0 if os.getenv("XXM_TESTING") == "1" else 0.15,
+    )
+    scan_pacer.update_target_rps(base_rps=current_rps, max_rps=eff_scan.max_rps)
+    health_key = str(getattr(adapter, "_rate_limit_key", "") or pacer_key)
     stats = ScanStats(final_rps=round(current_rps, 3))
     queue: deque[tuple[str, TargetPathSpec]] = deque()
     visited_paths: dict[tuple[str, bool], None] = {}
@@ -1893,6 +2049,30 @@ def _refresh_account_paths(
                     error="cache_path_not_found",
                 )
             continue
+        if _try_baidu_fast_listall_prefill(
+            account_id=int(account_id),
+            drive_type=str(drive_type or ""),
+            adapter=adapter,
+            adapter_cfg=adapter_cfg,
+            spec=normalized_spec,
+            stats=stats,
+            queue=queue,
+            cancel_event=cancel_event,
+            progress_hook=progress_hook,
+        ):
+            continue
+        if _try_115_fast_flat_prefill(
+            account_id=int(account_id),
+            drive_type=str(drive_type or ""),
+            adapter=adapter,
+            adapter_cfg=adapter_cfg,
+            fid=str(fid),
+            spec=normalized_spec,
+            stats=stats,
+            cancel_event=cancel_event,
+            progress_hook=progress_hook,
+        ):
+            continue
         queue.append((fid, normalized_spec))
 
     testing_fast = os.getenv("XXM_TESTING") == "1"
@@ -1942,7 +2122,155 @@ def _refresh_account_paths(
             logger.warning("save lsdir scan checkpoint failed account_id=%s err=%s", account_id, cp_exc)
             return None
 
+    batch_buffer = DirBatchBuffer(
+        max_dirs=1 if testing_fast else eff_scan.batch_commit_dirs,
+        max_items=eff_scan.batch_commit_items,
+    )
+
+    def _enqueue_children_and_update_stats(
+        persisted_pairs: list[tuple[PendingDirPersist, list[dict[str, Any]]]],
+        pruned_child_paths: set[str] | None = None,
+    ) -> None:
+        nonlocal local_db_consecutive
+        local_db_consecutive = 0
+        pruned_set = pruned_child_paths or set()
+        for entry, norm_items in persisted_pairs:
+            stats.scanned_dirs += 1
+            stats.cached_items += len(norm_items)
+            stats.final_rps = round(current_rps, 3)
+            if progress_hook is not None:
+                try:
+                    progress_hook(stats, entry.parent_path, len(queue))
+                except Exception as hook_exc:
+                    logger.debug("lsdir scan progress_hook error account_id=%s: %s", account_id, hook_exc)
+            if entry.spec.recursive:
+                for item in norm_items:
+                    if not bool(item.get("is_dir")):
+                        continue
+                    child_fid = str(item.get("fid") or "").strip()
+                    child_path = str(item.get("full_path") or "").strip() or entry.parent_path
+                    if not child_fid or is_path_excluded(child_path, entry.spec.excluded_subtrees):
+                        continue
+                    if prune_unchanged_dirs and not entry.spec.is_static and child_path in pruned_set:
+                        stats.mtime_pruned_dirs += 1
+                        continue
+                    queue.append(
+                        (
+                            child_fid,
+                            TargetPathSpec(
+                                full_path=child_path,
+                                recursive=True,
+                                is_static=entry.spec.is_static,
+                                excluded_subtrees=entry.spec.excluded_subtrees,
+                            ),
+                        )
+                    )
+            if stats.scanned_dirs % _CHECKPOINT_SAVE_INTERVAL == 0:
+                _persist_checkpoint_if_full()
+
+    def _flush_batch_buffer(*, force: bool = False) -> bool:
+        """提交当前攒批目录；成功返回 True，本地 DB 失败后按规则重排并视阈值决定是否中止。"""
+        nonlocal local_db_consecutive
+        if len(batch_buffer) == 0:
+            return True
+        if not force and not batch_buffer.should_flush():
+            return True
+        pending_entries = batch_buffer.pop_all()
+        pruned_paths: set[str] = set()
+        try:
+            persisted = _persist_with_local_db_backoff(
+                lambda: persist_dir_batch_in_single_tx(
+                    account_id=int(account_id),
+                    drive_type=str(drive_type or ""),
+                    entries=pending_entries,
+                    enable_mtime_prune=bool(prune_unchanged_dirs),
+                    acc_write_key=acc_write_key,
+                    pruned_paths_out=pruned_paths,
+                ),
+                is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+                delays=local_db_backoffs,
+            )
+            if not persisted and pending_entries:
+                persisted = [(e, []) for e in pending_entries]
+            _enqueue_children_and_update_stats(persisted, pruned_paths)
+            return True
+        except _LocalDbPersistError as db_exc:
+            # 批量写失败时降级为逐目录落盘以精确隔离问题目录，绝不丢数据
+            for entry in pending_entries:
+                single_pruned: set[str] = set()
+                try:
+                    one_persisted = _persist_with_local_db_backoff(
+                        lambda e=entry, sp=single_pruned: persist_dir_batch_in_single_tx(
+                            account_id=int(account_id),
+                            drive_type=str(drive_type or ""),
+                            entries=[e],
+                            enable_mtime_prune=bool(prune_unchanged_dirs),
+                            acc_write_key=acc_write_key,
+                            pruned_paths_out=sp,
+                        ),
+                        is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+                        delays=local_db_backoffs,
+                    )
+                    _enqueue_children_and_update_stats(one_persisted, single_pruned)
+                except _LocalDbPersistError as single_exc:
+                    local_db_consecutive += 1
+                    if local_db_consecutive >= _MAX_CONSECUTIVE_LOCAL_DB_FAILURES:
+                        visited_paths.pop(entry.visited_key, None)
+                        queue.appendleft((entry.parent_fid, entry.spec))
+                        if checkpoint_base_path:
+                            saved_state = save_lsdir_scan_checkpoint(
+                                int(account_id),
+                                str(drive_type or ""),
+                                base_path=checkpoint_base_path,
+                                signature=checkpoint_signature,
+                                pending_queue=_serialize_queue_for_checkpoint(queue),
+                                visited_keys=[[k[0], k[1]] for k in visited_paths],
+                                scanned_dirs=stats.scanned_dirs,
+                                cached_items=stats.cached_items,
+                                failed_dirs=stats.failed_dirs,
+                            )
+                            mark_lsdir_scan_failed(
+                                int(account_id),
+                                str(drive_type or ""),
+                                base_path=checkpoint_base_path,
+                                signature=checkpoint_signature,
+                                error=str(single_exc),
+                                checkpoint=saved_state.get("checkpoint"),
+                            )
+                        raise DirectoryScanError(
+                            str(entry.parent_fid),
+                            f"refresh directory failed fid={entry.parent_fid} path={entry.parent_path}: {single_exc}",
+                        ) from single_exc
+                    requeued = db_requeue_counts.get(entry.visited_key, 0)
+                    if requeued < _MAX_LOCAL_DB_REQUEUE_PER_DIR:
+                        db_requeue_counts[entry.visited_key] = requeued + 1
+                        visited_paths.pop(entry.visited_key, None)
+                        queue.append((entry.parent_fid, entry.spec))
+                        logger.warning(
+                            "lsdir scan local db failure, requeue dir account_id=%s path=%s requeue=%s/%s err=%s",
+                            account_id,
+                            entry.parent_path,
+                            requeued + 1,
+                            _MAX_LOCAL_DB_REQUEUE_PER_DIR,
+                            single_exc,
+                        )
+                    else:
+                        stats.failed_dirs += 1
+                        logger.warning(
+                            "lsdir scan local db failure, give up dir account_id=%s path=%s failed_dirs=%s err=%s",
+                            account_id,
+                            entry.parent_path,
+                            stats.failed_dirs,
+                            single_exc,
+                        )
+            return True
+
     def _handle_manual_pause() -> ScanStats:
+        if len(batch_buffer) > 0:
+            try:
+                _flush_batch_buffer(force=True)
+            except Exception as flush_exc:
+                logger.warning("lsdir scan flush before pause failed account_id=%s err=%s", account_id, flush_exc)
         stats.paused = True
         stats.pending_dirs = len(queue)
         stats.final_rps = round(current_rps, 3)
@@ -1965,107 +2293,112 @@ def _refresh_account_paths(
         )
         return stats
 
-    while queue:
+    while queue or len(batch_buffer) > 0:
         if _is_pause_requested(account_id, cancel_event):
             return _handle_manual_pause()
-        parent_fid, spec = queue.popleft()
-        visited_key = (str(parent_fid), bool(spec.is_static))
-        if visited_key in visited_paths:
+        if not queue:
+            _flush_batch_buffer(force=True)
             continue
-        visited_paths[visited_key] = None
-        parent_path = spec.full_path
 
-        dir_exc: Exception | None = None
-        is_fatal_auth = False
-        is_local_db_failure = False
-        auth_reinit_tried = False
-        normalized_items: list[Any] = []
-        max_attempts = 1 + len(backoffs)
+        # 组波拉取：多并发网盘（如天翼 3 并发 / 123 双并发）并行拉取一波，单并发盘（115/夸克/阿里）直接取 1 个零额外线程
+        wave: list[tuple[str, TargetPathSpec, tuple[str, bool]]] = []
+        wave_cap = 1 if testing_fast else max(1, active_concurrency)
+        while queue and len(wave) < wave_cap:
+            pfid, sp = queue.popleft()
+            vkey = (str(pfid), bool(sp.is_static))
+            if vkey in visited_paths:
+                continue
+            visited_paths[vkey] = None
+            wave.append((pfid, sp, vkey))
+        if not wave:
+            _flush_batch_buffer(force=True)
+            continue
 
-        for attempt in range(max_attempts):
-            if _is_pause_requested(account_id, cancel_event):
-                visited_paths.pop(visited_key, None)
-                queue.appendleft((parent_fid, spec))
+        outcomes = fetch_dir_wave(
+            wave,
+            concurrency=wave_cap,
+            adapter=adapter,
+            drive_type=drive_type,
+            pacer=scan_pacer,
+            health_key=health_key,
+            acc_write_key=acc_write_key,
+            cancel_event=cancel_event,
+            is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+            extract_items_fn=_extract_listing_items,
+            testing_fast=testing_fast,
+        )
+
+        # 若波次中任意目录因暂停中断，将未处理目录放回队头并安全暂停
+        for idx_o, outcome in enumerate(outcomes):
+            if outcome.paused:
+                for rem_o in reversed(outcomes[idx_o:]):
+                    visited_paths.pop(rem_o.visited_key, None)
+                    queue.appendleft((rem_o.parent_fid, rem_o.spec))
                 return _handle_manual_pause()
-            try:
-                if not _wait_for_account_rate_limit(int(account_id), current_rps, cancel_event=cancel_event):
-                    visited_paths.pop(visited_key, None)
-                    queue.appendleft((parent_fid, spec))
-                    return _handle_manual_pause()
-                epoch_before = get_write_epoch(acc_write_key, parent_path) if acc_write_key else 0
-                listing = adapter.ls_dir(str(parent_fid), max_items=0) or {}
-                raw_items = _extract_listing_items("ls_dir", listing)
-                # 第十区 A-1：ABA 防脏覆写——若拉取目录期间同账号重叠路径发生过写操作（或仍持有活跃写锁），
-                # 严禁用 T0 旧快照覆盖 T1 新写入缓存，记入 aba_dirty_dirs 待本轮结束后自动补刷
-                if acc_write_key and (
-                    get_write_epoch(acc_write_key, parent_path) != epoch_before
-                    or bool(find_overlapping_active_writes(acc_write_key, parent_path))
-                ):
-                    stats.aba_skipped_dirs += 1
-                    if parent_path not in aba_dirty_dirs:
-                        aba_dirty_dirs.append(parent_path)
-                    logger.info(
-                        "lsdir scan skipped stale ABA overwrite account_id=%s account=%s path=%s epoch_before=%s",
-                        account_id,
-                        eff_account_name,
-                        parent_path,
-                        epoch_before,
-                    )
-                    normalized_items = []
-                    dir_exc = None
-                    consecutive_failures = 0
-                    break
-                # scanned_at 经 normalize_api_datetime 输出为 lsdir_cache_updated_at，
-                # 必须与库内「UTC naive」约定一致，写本地时间会被误当 UTC 而多加时区偏移
-                now = utc_naive_now()
 
-                def _persist_lsdir_batch() -> list[Any]:
-                    with SessionLocal() as db:
-                        try:
-                            items_out = upsert_drive_account_lsdir_items(
-                                db,
-                                account_id=int(account_id),
-                                drive_type=str(drive_type or ""),
-                                parent_fid=str(parent_fid),
-                                parent_path=parent_path,
-                                items=raw_items,
-                                scanned_at=now,
-                            )
-                            if parent_path != "/" and not items_out:
-                                _delete_drive_account_lsdir_cache_descendants_by_path(
-                                    db,
-                                    account_id=int(account_id),
-                                    full_path=parent_path,
-                                )
-                                delete_drive_account_lsdir_cache_by_path(
-                                    db,
-                                    account_id=int(account_id),
-                                    full_path=parent_path,
-                                )
-                            db.commit()
-                            return items_out
-                        except Exception:
-                            db.rollback()
-                            raise
+            parent_fid = outcome.parent_fid
+            spec = outcome.spec
+            visited_key = outcome.visited_key
+            parent_path = spec.full_path
 
-                normalized_items = _persist_with_local_db_backoff(
-                    _persist_lsdir_batch,
-                    is_paused=lambda: _is_pause_requested(account_id, cancel_event),
-                    delays=local_db_backoffs,
+            if outcome.aba_stale:
+                stats.aba_skipped_dirs += 1
+                if parent_path not in aba_dirty_dirs:
+                    aba_dirty_dirs.append(parent_path)
+                logger.info(
+                    "lsdir scan skipped stale ABA overwrite account_id=%s account=%s path=%s",
+                    account_id,
+                    eff_account_name,
+                    parent_path,
                 )
-                dir_exc = None
                 consecutive_failures = 0
-                local_db_consecutive = 0
-                break
-            except _LocalDbPersistError as db_exc:
-                dir_exc = db_exc
-                is_local_db_failure = True
-                break
-            except Exception as exc:
-                dir_exc = exc
-                if _is_fatal_auth_error(exc):
-                    # P1-3 (M-14) + P1-R5: 首目录遇过期 Token 同样在账号刷新锁内续签；
-                    # 捕获 latest_cfg 并尊重 __lock_timeout__，以最新 DB 凭据重建并替换本地 adapter
+                continue
+
+            # 115 `**` 风控目录硬保护：记录失败目录锁死孤儿删除，并触发账号风控冷却
+            if outcome.risk_dir_names:
+                stats.failed_dirs += len(outcome.risk_dir_names)
+                account_health_gatekeeper.record_risk_control(
+                    health_key,
+                    cooldown_sec=eff_scan.profile.risk_cooldown_sec,
+                    reason=f"115_risk_dir:{parent_path}",
+                )
+                logger.warning(
+                    "lsdir scan detected 115 risk-controlled dir names=%s account_id=%s path=%s (orphan prune locked)",
+                    outcome.risk_dir_names,
+                    account_id,
+                    parent_path,
+                )
+
+            if outcome.error is None and outcome.raw_items is not None:
+                consecutive_failures = 0
+                current_rps = scan_pacer.current_rps
+                batch_buffer.add(
+                    PendingDirPersist(
+                        parent_fid=str(parent_fid),
+                        parent_path=parent_path,
+                        raw_items=outcome.raw_items,
+                        scanned_at=outcome.scanned_at or utc_naive_now(),
+                        spec=spec,
+                        visited_key=visited_key,
+                    )
+                )
+                if batch_buffer.should_flush():
+                    _flush_batch_buffer(force=True)
+                continue
+
+            # 发生错误：在协调器线程执行结构化错误分类、重试与退避（带 auth 续期锁）
+            dir_exc: Exception | None = outcome.error
+            is_fatal_auth = False
+            auth_reinit_tried = False
+            max_attempts = 1 + len(backoffs)
+            recovered_items: list[dict[str, Any]] | None = None
+            recovered_at = None
+
+            for attempt in range(max_attempts):
+                if dir_exc is None:
+                    break
+                classified = classify_drive_error(dir_exc, drive_type=drive_type)
+                if classified.kind == DriveErrorKind.AUTH or _is_fatal_auth_error(dir_exc):
                     if not auth_reinit_tried and callable(getattr(adapter, "init", None)):
                         auth_reinit_tried = True
                         try:
@@ -2100,27 +2433,31 @@ def _refresh_account_paths(
                                 if lock_timed_out:
                                     if rebuilt is not None:
                                         adapter = rebuilt
-                                        logger.info(
-                                            "lsdir scan token lock timed out, swapped adapter from DB config without init account_id=%s path=%s",
-                                            account_id,
-                                            parent_path,
-                                        )
-                                        continue
-                                    logger.warning(
-                                        "lsdir scan token lock timed out with no refreshed config account_id=%s path=%s",
-                                        account_id,
-                                        parent_path,
-                                    )
                                 else:
                                     if rebuilt is not None:
                                         adapter = rebuilt
-                                    if callable(getattr(adapter, "init", None)) and adapter.init():
-                                        logger.info(
-                                            "lsdir scan re-initialized adapter after auth error account_id=%s path=%s",
-                                            account_id,
-                                            parent_path,
-                                        )
-                                        continue
+                                    if callable(getattr(adapter, "init", None)):
+                                        adapter.init()
+                            retry_out = fetch_dir_wave(
+                                [(parent_fid, spec, visited_key)],
+                                concurrency=1,
+                                adapter=adapter,
+                                drive_type=drive_type,
+                                pacer=scan_pacer,
+                                health_key=health_key,
+                                acc_write_key=acc_write_key,
+                                cancel_event=cancel_event,
+                                is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+                                extract_items_fn=_extract_listing_items,
+                                testing_fast=testing_fast,
+                            )[0]
+                            if retry_out.error is None and retry_out.raw_items is not None:
+                                recovered_items = retry_out.raw_items
+                                recovered_at = retry_out.scanned_at
+                                dir_exc = None
+                                break
+                            dir_exc = retry_out.error
+                            continue
                         except Exception as reinit_exc:
                             logger.warning(
                                 "lsdir scan adapter re-init failed account_id=%s path=%s err=%s",
@@ -2130,11 +2467,44 @@ def _refresh_account_paths(
                             )
                     is_fatal_auth = True
                     break
-                if _is_rate_limit_or_transient_error(exc) and attempt < len(backoffs):
+
+                if classified.kind == DriveErrorKind.RISK_CONTROL:
+                    account_health_gatekeeper.record_risk_control(
+                        health_key,
+                        cooldown_sec=classified.retry_after or eff_scan.profile.risk_cooldown_sec,
+                        reason=str(dir_exc)[:160],
+                    )
+                    active_concurrency = 1
+                    current_rps = scan_pacer.record_rate_limit(
+                        retry_after=classified.retry_after,
+                        cooldown_floor=eff_scan.profile.rate_limit_cooldown_sec,
+                    )
                     stats.rate_limited_events += 1
-                    current_rps = max(_MIN_ADAPTIVE_SCAN_RPS, current_rps * 0.5)
+                    break
+
+                if (
+                    classified.kind in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.TRANSIENT)
+                    or _is_rate_limit_or_transient_error(dir_exc)
+                ) and attempt < len(backoffs):
+                    stats.rate_limited_events += 1
+                    # 遇限流自动降回单并发 + AIMD 折半降速，保护账号不封
+                    if classified.kind == DriveErrorKind.RATE_LIMIT:
+                        active_concurrency = 1
+                        account_health_gatekeeper.record_rate_limit(
+                            health_key,
+                            cooldown_sec=classified.retry_after or eff_scan.profile.rate_limit_cooldown_sec,
+                            reason=str(dir_exc)[:160],
+                        )
+                    current_rps = scan_pacer.record_rate_limit(
+                        retry_after=classified.retry_after,
+                        cooldown_floor=0.0 if testing_fast else 3.0,
+                    )
                     stats.final_rps = round(current_rps, 3)
-                    delay = backoffs[attempt] * (1.0 if testing_fast else random.uniform(0.85, 1.15))
+                    delay = (
+                        classified.retry_after
+                        if (not testing_fast and classified.retry_after is not None and classified.retry_after <= 60.0)
+                        else backoffs[attempt] * (1.0 if testing_fast else random.uniform(0.85, 1.15))
+                    )
                     logger.warning(
                         "lsdir scan rate-limited/transient account_id=%s drive_type=%s path=%s attempt=%s/%s next_rps=%.2f sleep=%.2fs err=%s",
                         account_id,
@@ -2144,7 +2514,7 @@ def _refresh_account_paths(
                         max_attempts,
                         current_rps,
                         delay,
-                        exc,
+                        dir_exc,
                     )
                     sleep_end = time.monotonic() + delay
                     while time.monotonic() < sleep_end:
@@ -2153,135 +2523,113 @@ def _refresh_account_paths(
                             queue.appendleft((parent_fid, spec))
                             return _handle_manual_pause()
                         time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
+                    retry_out = fetch_dir_wave(
+                        [(parent_fid, spec, visited_key)],
+                        concurrency=1,
+                        adapter=adapter,
+                        drive_type=drive_type,
+                        pacer=scan_pacer,
+                        health_key=health_key,
+                        acc_write_key=acc_write_key,
+                        cancel_event=cancel_event,
+                        is_paused=lambda: _is_pause_requested(account_id, cancel_event),
+                        extract_items_fn=_extract_listing_items,
+                        testing_fast=testing_fast,
+                    )[0]
+                    if retry_out.paused:
+                        visited_paths.pop(visited_key, None)
+                        queue.appendleft((parent_fid, spec))
+                        return _handle_manual_pause()
+                    if retry_out.error is None and retry_out.raw_items is not None:
+                        recovered_items = retry_out.raw_items
+                        recovered_at = retry_out.scanned_at
+                        dir_exc = None
+                        break
+                    dir_exc = retry_out.error
                     continue
                 break
 
-        if dir_exc is not None:
-            force_abort = False
-            if is_local_db_failure:
-                # 本地 DB 故障（如连接池耗尽）：不降速、不计入上游网盘连续失败熔断；
-                # 优先将目录放回队尾稍后重试，仅本地 DB 持续不可用达阈值才安全中止并落断点。
-                local_db_consecutive += 1
-                if local_db_consecutive >= _MAX_CONSECUTIVE_LOCAL_DB_FAILURES:
-                    force_abort = True
-                else:
-                    requeued = db_requeue_counts.get(visited_key, 0)
-                    if requeued < _MAX_LOCAL_DB_REQUEUE_PER_DIR:
-                        db_requeue_counts[visited_key] = requeued + 1
-                        visited_paths.pop(visited_key, None)
-                        queue.append((parent_fid, spec))
-                        logger.warning(
-                            "lsdir scan local db failure, requeue dir account_id=%s path=%s requeue=%s/%s err=%s",
-                            account_id,
-                            parent_path,
-                            requeued + 1,
-                            _MAX_LOCAL_DB_REQUEUE_PER_DIR,
-                            dir_exc,
-                        )
-                        continue
-                    stats.failed_dirs += 1
-                    logger.warning(
-                        "lsdir scan local db failure, give up dir account_id=%s path=%s failed_dirs=%s err=%s",
-                        account_id,
-                        parent_path,
-                        stats.failed_dirs,
-                        dir_exc,
-                    )
-                    continue
-            else:
-                consecutive_failures += 1
-            is_root_first_fail = (
-                not is_local_db_failure
-                and stats.scanned_dirs == 0
-                and len(queue) == 0
-                and not resumed_lsdir_base
-            )
-            must_abort = (
-                force_abort
-                or is_fatal_auth
-                or (not is_local_db_failure and consecutive_failures >= _MAX_CONSECUTIVE_DIR_FAILURES)
-                or is_root_first_fail
-            )
-            if must_abort:
-                # 将未完成的当前目录塞回队头并落盘最终断点（含分片），下次恢复直接从此处续扫
-                visited_paths.pop(visited_key, None)
-                queue.appendleft((parent_fid, spec))
-                if checkpoint_base_path:
-                    saved_state = save_lsdir_scan_checkpoint(
-                        int(account_id),
-                        str(drive_type or ""),
-                        base_path=checkpoint_base_path,
-                        signature=checkpoint_signature,
-                        pending_queue=_serialize_queue_for_checkpoint(queue),
-                        visited_keys=[[k[0], k[1]] for k in visited_paths],
-                        scanned_dirs=stats.scanned_dirs,
-                        cached_items=stats.cached_items,
-                        failed_dirs=stats.failed_dirs,
-                    )
-                    mark_lsdir_scan_failed(
-                        int(account_id),
-                        str(drive_type or ""),
-                        base_path=checkpoint_base_path,
-                        signature=checkpoint_signature,
-                        error=str(dir_exc),
-                        checkpoint=saved_state.get("checkpoint"),
-                    )
-                if spec.is_static:
-                    mark_static_scan_failed(
-                        int(account_id),
-                        str(drive_type or ""),
-                        static_path=spec.full_path,
-                        signature=str(static_signature or "") or None,
-                        error=str(dir_exc),
-                    )
-                raise DirectoryScanError(
-                    str(parent_fid),
-                    f"refresh directory failed fid={parent_fid} path={parent_path}: {dir_exc}",
-                ) from dir_exc
-
-            # 单目录偶发失败：记录并跳过该目录，继续扫描其余目录（上层将据此禁删孤儿 STRM）
-            stats.failed_dirs += 1
-            logger.warning(
-                "lsdir scan skipped failed dir account_id=%s drive_type=%s fid=%s path=%s failed_dirs=%s consecutive=%s err=%s",
-                account_id,
-                drive_type,
-                parent_fid,
-                parent_path,
-                stats.failed_dirs,
-                consecutive_failures,
-                dir_exc,
-            )
-            continue
-
-        stats.scanned_dirs += 1
-        stats.cached_items += len(normalized_items)
-        stats.final_rps = round(current_rps, 3)
-        if progress_hook is not None:
-            try:
-                progress_hook(stats, parent_path, len(queue))
-            except Exception as hook_exc:
-                logger.debug("lsdir scan progress_hook error account_id=%s: %s", account_id, hook_exc)
-        if spec.recursive:
-            for item in normalized_items:
-                if not bool(item.get("is_dir")):
-                    continue
-                child_fid = str(item.get("fid") or "").strip()
-                child_path = str(item.get("full_path") or "").strip() or parent_path
-                if not child_fid or is_path_excluded(child_path, spec.excluded_subtrees):
-                    continue
-                queue.append(
-                    (
-                        child_fid,
-                        TargetPathSpec(
-                            full_path=child_path,
-                            recursive=True,
-                            is_static=spec.is_static,
-                            excluded_subtrees=spec.excluded_subtrees,
-                        ),
+            if dir_exc is None and recovered_items is not None:
+                consecutive_failures = 0
+                batch_buffer.add(
+                    PendingDirPersist(
+                        parent_fid=str(parent_fid),
+                        parent_path=parent_path,
+                        raw_items=recovered_items,
+                        scanned_at=recovered_at or utc_naive_now(),
+                        spec=spec,
+                        visited_key=visited_key,
                     )
                 )
-        if stats.scanned_dirs % _CHECKPOINT_SAVE_INTERVAL == 0:
-            _persist_checkpoint_if_full()
+                if batch_buffer.should_flush():
+                    _flush_batch_buffer(force=True)
+                continue
+
+            if dir_exc is not None:
+                # 先把前面已拉到的健康批次落库，再做中止/跳过判断
+                if len(batch_buffer) > 0:
+                    _flush_batch_buffer(force=True)
+                consecutive_failures += 1
+                is_root_first_fail = (
+                    stats.scanned_dirs == 0
+                    and len(queue) == 0
+                    and not resumed_lsdir_base
+                )
+                must_abort = (
+                    is_fatal_auth
+                    or consecutive_failures >= _MAX_CONSECUTIVE_DIR_FAILURES
+                    or is_root_first_fail
+                )
+                if must_abort:
+                    visited_paths.pop(visited_key, None)
+                    queue.appendleft((parent_fid, spec))
+                    if checkpoint_base_path:
+                        saved_state = save_lsdir_scan_checkpoint(
+                            int(account_id),
+                            str(drive_type or ""),
+                            base_path=checkpoint_base_path,
+                            signature=checkpoint_signature,
+                            pending_queue=_serialize_queue_for_checkpoint(queue),
+                            visited_keys=[[k[0], k[1]] for k in visited_paths],
+                            scanned_dirs=stats.scanned_dirs,
+                            cached_items=stats.cached_items,
+                            failed_dirs=stats.failed_dirs,
+                        )
+                        mark_lsdir_scan_failed(
+                            int(account_id),
+                            str(drive_type or ""),
+                            base_path=checkpoint_base_path,
+                            signature=checkpoint_signature,
+                            error=str(dir_exc),
+                            checkpoint=saved_state.get("checkpoint"),
+                        )
+                    if spec.is_static:
+                        mark_static_scan_failed(
+                            int(account_id),
+                            str(drive_type or ""),
+                            static_path=spec.full_path,
+                            signature=str(static_signature or "") or None,
+                            error=str(dir_exc),
+                        )
+                    raise DirectoryScanError(
+                        str(parent_fid),
+                        f"refresh directory failed fid={parent_fid} path={parent_path}: {dir_exc}",
+                    ) from dir_exc
+
+                stats.failed_dirs += 1
+                logger.warning(
+                    "lsdir scan skipped failed dir account_id=%s drive_type=%s fid=%s path=%s failed_dirs=%s consecutive=%s err=%s",
+                    account_id,
+                    drive_type,
+                    parent_fid,
+                    parent_path,
+                    stats.failed_dirs,
+                    consecutive_failures,
+                    dir_exc,
+                )
+
+    if len(batch_buffer) > 0:
+        _flush_batch_buffer(force=True)
 
     stats.final_rps = round(current_rps, 3)
     stats.pending_dirs = 0

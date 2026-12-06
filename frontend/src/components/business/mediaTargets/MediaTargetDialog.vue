@@ -31,7 +31,7 @@ const selectClass =
   'h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] outline-none focus:border-[hsl(var(--ring))]'
 
 const KIND_OPTIONS: { value: MediaTargetKind; label: string }[] = [
-  { value: 'emby', label: 'Emby' },
+  { value: 'emby', label: 'Emby / Jellyfin' },
   { value: 'plex', label: 'Plex' },
   { value: 'fnv', label: '飞牛影视 (fnv)' },
 ]
@@ -47,6 +47,7 @@ const dialog = reactive({
     secret: '',
     api_key: '',
     remove_useless_wait: 180,
+    strm_path_map: '',
     library_id_or_path: '',
     path_prefix: '',
     enabled: true,
@@ -79,11 +80,43 @@ const libraryPlaceholder = computed(() => {
 
 const tokenHint = computed(() => {
   const map: Record<MediaTargetKind, string> = {
-    emby: 'Emby API Key',
+    emby: 'Emby / Jellyfin API Key',
     plex: 'X-Plex-Token',
     fnv: '飞牛 fnv_token（填了用户名密码可留空）',
   }
   return map[dialog.form.kind]
+})
+
+// v2.50.0 (B-06/UX-02): STRM 路径替换映射实时预览（模拟后端 apply_strm_path_mapping 算法）
+const sampleContainerStrmPath = '/strm/115/Movies/Dune (2021)'
+const mappedSamplePreview = computed(() => {
+  const rawMap = dialog.form.strm_path_map.trim()
+  if (rawMap) {
+    const lines = rawMap.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    const pairs: Array<[string, string]> = []
+    for (const line of lines) {
+      const m = line.match(/^(.+?)\s*(?:=>|->|=)\s*(.+)$/)
+      if (m) {
+        pairs.push([m[1].trim().replace(/\/+$/, '') || '/', m[2].trim().replace(/\/+$/, '') || '/'])
+      }
+    }
+    pairs.sort((a, b) => b[0].length - a[0].length)
+    for (const [src, dst] of pairs) {
+      if (sampleContainerStrmPath === src || sampleContainerStrmPath.startsWith(`${src}/`)) {
+        const tail = sampleContainerStrmPath.slice(src.length)
+        return `${dst === '/' ? '' : dst}${tail}` || '/'
+      }
+    }
+  }
+  const prefix = dialog.form.path_prefix.trim().replace(/\/+$/, '')
+  if (prefix) {
+    const strmRoot = '/strm'
+    if (sampleContainerStrmPath.startsWith(`${strmRoot}/`)) {
+      return `${prefix}${sampleContainerStrmPath.slice(strmRoot.length)}`
+    }
+    return `${prefix}${sampleContainerStrmPath}`
+  }
+  return sampleContainerStrmPath
 })
 
 function resetForm() {
@@ -96,7 +129,9 @@ function resetForm() {
   dialog.form.password = ''
   dialog.form.secret = ''
   dialog.form.api_key = ''
-  dialog.form.remove_useless_wait = Number((row?.extra_config as any)?.remove_useless_wait ?? 180)
+  const ec = (row?.extra_config || {}) as Record<string, any>
+  dialog.form.remove_useless_wait = Number(ec.remove_useless_wait ?? 180)
+  dialog.form.strm_path_map = typeof ec.strm_path_map === 'string' ? ec.strm_path_map : ''
   dialog.form.library_id_or_path = row?.library_id_or_path || ''
   dialog.form.path_prefix = row?.path_prefix || ''
   dialog.form.enabled = row ? Boolean(row.enabled) : true
@@ -177,13 +212,18 @@ function handleSubmit() {
     enabled: form.enabled,
   }
   if (form.token.trim()) payload.token = form.token.trim()
+  const extraConfig: Record<string, unknown> = {}
+  if (form.strm_path_map.trim()) {
+    extraConfig.strm_path_map = form.strm_path_map.trim()
+  }
   if (form.kind === 'fnv') {
     payload.username = form.username.trim() || null
     if (form.password.trim()) payload.password = form.password.trim()
     if (form.secret.trim()) payload.secret = form.secret.trim()
     if (form.api_key.trim()) payload.api_key = form.api_key.trim()
-    payload.extra_config = { remove_useless_wait: Number(form.remove_useless_wait) || 180 }
+    extraConfig.remove_useless_wait = Number(form.remove_useless_wait) || 180
   }
+  payload.extra_config = Object.keys(extraConfig).length ? extraConfig : null
   emit('submit', payload)
 }
 </script>
@@ -192,7 +232,7 @@ function handleSubmit() {
   <MonitorModal
     :open="open"
     :title="isEdit ? '编辑媒体库目标' : '新建媒体库目标'"
-    :subtitle="isEdit ? '敏感字段（Token / 密码 / 签名密钥）留空表示不修改' : '支持 Emby / Plex / 飞牛影视完整协议'"
+    :subtitle="isEdit ? '敏感字段（Token / 密码 / 签名密钥）留空表示不修改' : '支持 Emby / Jellyfin / Plex / 飞牛影视完整协议（Jellyfin 自动兼容无 /emby 路由）'"
     width="max-w-2xl"
     @close="emit('close')"
   >
@@ -311,11 +351,26 @@ function handleSubmit() {
       </div>
 
       <label class="block">
-        <span class="field-label">路径前缀（可选）</span>
+        <span class="field-label">路径前缀（可选，整理后相对路径或 STRM 根替换）</span>
         <Input v-model="dialog.form.path_prefix" placeholder="媒体库侧看到的路径前缀，如 /media 或 /vol1/strm" />
         <p class="mt-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-          用于把本地/网盘路径映射成媒体服务器视角路径，以支持 Emby / Plex / 飞牛的文件夹级局部刷新。
+          STRM 自动局部刷库时，系统会用此前缀<strong>替换</strong>本容器 <code>/strm</code> 根目录（绝不会拼成 <code>/vol1/strm/strm/...</code>）。
         </p>
+      </label>
+
+      <label class="block">
+        <span class="field-label">STRM 路径替换映射（可选，优先级高于路径前缀，支持多行）</span>
+        <textarea
+          v-model="dialog.form.strm_path_map"
+          rows="2"
+          class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] outline-none focus:border-[hsl(var(--ring))]"
+          placeholder="/strm => /vol3/strm&#10;/media/cloud => /mnt/cloud"
+        />
+        <div class="mt-1.5 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] px-2.5 py-1.5 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+          映射预览：<span class="text-[hsl(var(--foreground))]">{{ sampleContainerStrmPath }}</span>
+          <span class="mx-1.5">→</span>
+          <span class="font-semibold text-emerald-600 dark:text-emerald-400">{{ mappedSamplePreview }}</span>
+        </div>
       </label>
     </div>
 

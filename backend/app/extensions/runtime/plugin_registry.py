@@ -15,6 +15,7 @@ from app.services.custom_plugins import (
     resolve_plugin_class,
     run_custom_plugin_safely,
 )
+from app.services.plugin_triggers import extract_plugin_class_metadata
 
 
 class PluginRegistry:
@@ -43,7 +44,7 @@ class PluginRegistry:
             "last_checked_at": getattr(config, "last_checked_at", None),
         }
 
-    def load_active_plugins(self) -> list[dict[str, Any]]:
+    def load_active_plugins(self, *, trigger_type: str = "cas") -> list[dict[str, Any]]:
         rows = (
             self.db.execute(
                 select(PluginDefinition)
@@ -71,6 +72,11 @@ class PluginRegistry:
                 plugin_class = resolve_plugin_class(module, definition.module_name)
                 if plugin_class is None:
                     raise AttributeError(f'插件模块 {definition.module_name} 缺少主类定义')
+                declared_trigger, _cat, _dc = extract_plugin_class_metadata(
+                    plugin_class, plugin_key=definition.plugin_key, default_trigger="cas"
+                )
+                if declared_trigger != trigger_type:
+                    continue
                 payload = json.loads(config.config_json) if config.config_json else {}
                 if definition.source_type == CUSTOM_SOURCE_TYPE:
                     ok_init, plugin = run_custom_plugin_safely(

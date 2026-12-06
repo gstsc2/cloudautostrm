@@ -204,13 +204,13 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
         <Dl302WebDavPanel v-if="props.mode === 'policy' && policySubTab === 'webdav'" />
 
         <!-- ================= CAS 管理（含弹窗与自动化任务） ================= -->
-        <Dl302CasPanel />
+        <Dl302CasPanel v-if="props.mode === 'policy' || props.mode === 'full'" />
 
         <!-- ================= 反代设置 ================= -->
-        <Dl302ReverseProxyPanel />
+        <Dl302ReverseProxyPanel v-if="props.mode === 'policy' || props.mode === 'full'" />
 
         <!-- ================= STRM 运维与播放会话日志 ================= -->
-        <Dl302StrmOpsPanel />
+        <Dl302StrmOpsPanel v-if="props.mode === 'strm' || props.mode === 'full'" />
       </template>
     </component>
   </div>

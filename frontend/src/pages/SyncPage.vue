@@ -576,7 +576,7 @@ function execStatusClass(status: string): string {
     <Teleport to="body">
       <div
         v-if="openlistModalOpen"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="closeOpenListModal"
       >
         <div class="modal-surface relative w-full max-w-xl rounded-[24px] p-5 sm:rounded-[28px]">

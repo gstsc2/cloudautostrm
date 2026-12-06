@@ -22,6 +22,9 @@ class ResourceSearchSourceItemOut(BaseModel):
     username: str | None = Field(default=None, max_length=256)
     password: str | None = Field(default=None, max_length=256)
     token: str | None = Field(default=None, max_length=2048)
+    tg_monitored_chats_count: int | None = None
+    tg_monitor_connected: bool | None = None
+    tg_monitor_running: bool | None = None
 
 
 class ResourceSearchSourceListOut(BaseModel):

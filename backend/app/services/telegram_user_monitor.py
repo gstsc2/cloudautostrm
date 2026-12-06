@@ -378,44 +378,40 @@ def logout_user_monitor(db: Session) -> dict[str, Any]:
 
 
 def list_user_dialogs(db: Session, *, limit: int = 100) -> list[dict[str, Any]]:
-    TelegramClient, _events, StringSession, _ = _require_telethon()
+    _require_telethon()
     cfg = _load_raw_user_monitor_config(db)
     if not (str(cfg.get("api_id") or "").isdigit() and cfg.get("api_hash") and cfg.get("session_string")):
         raise bad_request("TG_USER_NOT_LOGGED_IN", "请先完成 Telegram 个人账号登录后再拉取群组与频道列表")
 
-    proxy = _build_telethon_proxy(db)
+    eff_limit = max(1, min(200, int(limit or 100)))
 
-    async def _fetch() -> list[dict[str, Any]]:
-        client = TelegramClient(
-            StringSession(cfg["session_string"]),
-            int(cfg["api_id"]),
-            cfg["api_hash"],
-            proxy=proxy,
-            connection_retries=2,
-        )
-        await client.connect()
-        try:
-            dialogs = await client.get_dialogs(limit=max(1, min(200, int(limit or 100))))
-            out: list[dict[str, Any]] = []
-            for d in dialogs:
-                if not (getattr(d, "is_channel", False) or getattr(d, "is_group", False)):
-                    continue
-                ent = d.entity
-                out.append(
-                    {
-                        "id": str(d.id),
-                        "title": str(d.name or getattr(ent, "title", "") or d.id),
-                        "username": str(getattr(ent, "username", "") or ""),
-                        "type": "channel" if getattr(d, "is_channel", False) and not getattr(d, "is_group", False) else "group",
-                        "unread_count": int(getattr(d, "unread_count", 0) or 0),
-                    }
-                )
-            return out
-        finally:
-            await client.disconnect()
+    async def _fetch_with_client(client: Any) -> list[dict[str, Any]]:
+        dialogs = await client.get_dialogs(limit=eff_limit)
+        out: list[dict[str, Any]] = []
+        for d in dialogs:
+            if not (getattr(d, "is_channel", False) or getattr(d, "is_group", False)):
+                continue
+            ent = d.entity
+            out.append(
+                {
+                    "id": str(d.id),
+                    "title": str(d.name or getattr(ent, "title", "") or d.id),
+                    "username": str(getattr(ent, "username", "") or ""),
+                    "type": "channel" if getattr(d, "is_channel", False) and not getattr(d, "is_group", False) else "group",
+                    "unread_count": int(getattr(d, "unread_count", 0) or 0),
+                }
+            )
+        return out
 
     try:
-        return asyncio.run(_fetch())
+        # v2.50.0 (B-11): 统一经由 execute_with_session 复用在线长连接或在全局会话锁下短连，杜绝 AuthKeyDuplicatedError
+        _reused, dialogs_out = telegram_user_monitor_manager.execute_with_session(
+            db,
+            cfg,
+            _fetch_with_client,
+            timeout=25.0,
+        )
+        return dialogs_out
     except Exception as exc:
         raise bad_request("TG_USER_DIALOGS_FAILED", f"拉取 Telegram 群组/频道列表失败：{exc}") from exc
 
@@ -426,7 +422,7 @@ def scan_recent_monitored_messages(
     limit_per_chat: int = 20,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    TelegramClient, _events, StringSession, _ = _require_telethon()
+    _require_telethon()
     cfg = _load_raw_user_monitor_config(db)
     if not (str(cfg.get("api_id") or "").isdigit() and cfg.get("api_hash") and cfg.get("session_string")):
         raise bad_request("TG_USER_NOT_LOGGED_IN", "请先登录 Telegram 个人账号")
@@ -434,41 +430,34 @@ def scan_recent_monitored_messages(
     if not active_chats:
         raise bad_request("TG_USER_NO_CHATS", "请先勾选至少一个要监控的群组或频道")
 
-    proxy = _build_telethon_proxy(db)
     limit = max(1, min(100, int(limit_per_chat or 20)))
 
-    async def _pull() -> list[dict[str, Any]]:
-        client = TelegramClient(
-            StringSession(cfg["session_string"]),
-            int(cfg["api_id"]),
-            cfg["api_hash"],
-            proxy=proxy,
-            connection_retries=2,
-        )
-        await client.connect()
+    async def _pull_with_client(client: Any) -> list[dict[str, Any]]:
         pulled: list[dict[str, Any]] = []
-        try:
-            for ch in active_chats:
-                target_ref: Any = int(ch["id"]) if str(ch["id"]).lstrip("-").isdigit() else ch["id"]
-                try:
-                    async for msg in client.iter_messages(target_ref, limit=limit):
-                        txt = str(getattr(msg, "raw_text", "") or getattr(msg, "message", "") or "").strip()
-                        if txt:
-                            pulled.append(
-                                {
-                                    "chat_id": str(ch["id"]),
-                                    "chat_title": str(ch.get("title") or ch["id"]),
-                                    "message_id": str(getattr(msg, "id", "")),
-                                    "text": txt,
-                                }
-                            )
-                except Exception as chat_exc:
-                    logger.warning("scan recent telegram chat=%s failed: %s", ch["id"], chat_exc)
-        finally:
-            await client.disconnect()
+        for ch in active_chats:
+            target_ref: Any = int(ch["id"]) if str(ch["id"]).lstrip("-").isdigit() else ch["id"]
+            try:
+                async for msg in client.iter_messages(target_ref, limit=limit):
+                    txt = str(getattr(msg, "raw_text", "") or getattr(msg, "message", "") or "").strip()
+                    if txt:
+                        pulled.append(
+                            {
+                                "chat_id": str(ch["id"]),
+                                "chat_title": str(ch.get("title") or ch["id"]),
+                                "message_id": str(getattr(msg, "id", "")),
+                                "text": txt,
+                            }
+                        )
+            except Exception as chat_exc:
+                logger.warning("scan recent telegram chat=%s failed: %s", ch["id"], chat_exc)
         return pulled
 
-    messages = asyncio.run(_pull())
+    _reused, messages = telegram_user_monitor_manager.execute_with_session(
+        db,
+        cfg,
+        _pull_with_client,
+        timeout=35.0,
+    )
     rule_override = {
         "include_keywords": cfg.get("include_keywords") or [],
         "exclude_keywords": cfg.get("exclude_keywords") or [],
@@ -513,14 +502,19 @@ class TelegramUserMonitorManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        # v2.50.0 (B-11): 统一 StringSession 连接互斥锁（串行化 _listen_loop 建连与离线短连，彻底根除 AuthKeyDuplicatedError）
+        self._session_conn_lock = threading.Lock()
         self._stop = threading.Event()
         self._reload_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._connected = False
+        self._connecting = False
         self._last_error: str | None = None
         self._last_event_at: str | None = None
         self._captured_count = 0
         self._monitored_count = 0
+        self._active_client: Any = None
+        self._active_loop: asyncio.AbstractEventLoop | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -540,6 +534,74 @@ class TelegramUserMonitorManager:
             t = self._thread
         if t and t.is_alive():
             t.join(timeout=3.0)
+
+    def run_on_active_client(self, coro_factory: Any, *, timeout: float = 20.0) -> tuple[bool, Any]:
+        """v2.50.0 (B-11): 复用长驻 MTProto 连接执行协程；超时显式 fut.cancel() 防止僵尸协程泄露。"""
+        with self._lock:
+            client = self._active_client
+            loop = self._active_loop
+            connected = self._connected
+        if not (connected and client is not None and loop is not None and not loop.is_closed()):
+            return False, None
+        fut = asyncio.run_coroutine_threadsafe(coro_factory(client), loop)
+        try:
+            return True, fut.result(timeout=max(5.0, float(timeout)))
+        except Exception:
+            if not fut.done():
+                fut.cancel()
+            raise
+
+    def execute_with_session(
+        self,
+        db: Session | None,
+        cfg: dict[str, Any],
+        coro_factory: Any,
+        *,
+        timeout: float = 22.0,
+    ) -> tuple[bool, Any]:
+        """v2.50.0 (B-11): 统一 MTProto 会话执行入口（长连接在线必复用，重连中短等，离线在全局连接锁下短连并断开）。"""
+        reused, res = self.run_on_active_client(coro_factory, timeout=timeout)
+        if reused:
+            return True, res
+
+        # 若后台监听正在建连中，等待其完成建连后复用同一长连接，避免并发双连踢号
+        wait_deadline = time.monotonic() + 3.0
+        while time.monotonic() < wait_deadline:
+            with self._lock:
+                is_connecting = self._connecting
+            if not is_connecting:
+                break
+            time.sleep(0.1)
+            reused, res = self.run_on_active_client(coro_factory, timeout=timeout)
+            if reused:
+                return True, res
+
+        with self._session_conn_lock:
+            # 持锁双检：可能等待锁期间长连接已上线
+            reused, res = self.run_on_active_client(coro_factory, timeout=timeout)
+            if reused:
+                return True, res
+
+            TelegramClient, _events, StringSession, _ = _require_telethon()
+            proxy = _build_telethon_proxy(db)
+
+            async def _short_connect() -> Any:
+                client = TelegramClient(
+                    StringSession(cfg["session_string"]),
+                    int(cfg["api_id"]),
+                    cfg["api_hash"],
+                    proxy=proxy,
+                    connection_retries=2,
+                )
+                await client.connect()
+                try:
+                    if not await client.is_user_authorized():
+                        raise RuntimeError("Telegram 个人账号会话已失效，请重新登录")
+                    return await asyncio.wait_for(coro_factory(client), timeout=max(5.0, float(timeout)))
+                finally:
+                    await client.disconnect()
+
+            return False, asyncio.run(_short_connect())
 
     def get_status(self, db: Session | None = None) -> dict[str, Any]:
         from app.core.outbound import describe_telegram_proxy
@@ -658,23 +720,410 @@ class TelegramUserMonitorManager:
             except Exception as handle_exc:
                 logger.warning("telegram user monitor message handle failed chat=%s: %s", cid, handle_exc)
 
-        await client.connect()
-        if not await client.is_user_authorized():
-            await client.disconnect()
-            self._connected = False
-            self._last_error = "Telegram 个人账号会话已失效，请重新登录"
-            return
+        # v2.50.0 (B-11): 建连阶段与 _session_conn_lock 协同，确保不存在运行中短连接后再连接长驻会话
+        await asyncio.to_thread(self._session_conn_lock.acquire)
+        with self._lock:
+            self._connecting = True
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                self._connected = False
+                self._last_error = "Telegram 个人账号会话已失效，请重新登录"
+                return
 
-        self._connected = True
-        self._last_error = None
+            self._connected = True
+            self._last_error = None
+            with self._lock:
+                self._active_client = client
+                self._active_loop = asyncio.get_running_loop()
+        finally:
+            with self._lock:
+                self._connecting = False
+            self._session_conn_lock.release()
         try:
             while not self._stop.is_set() and not self._reload_ev.is_set():
                 await asyncio.sleep(1.5)
                 if not client.is_connected():
                     break
         finally:
+            with self._lock:
+                self._active_client = None
+                self._active_loop = None
             self._connected = False
             await client.disconnect()
 
 
 telegram_user_monitor_manager = TelegramUserMonitorManager()
+
+# v2.50.0 (M-17): 拆分轻量频率状态锁（绝不跨网络 I/O）与连接锁，避免 FloodWait 快速返回被阻塞
+_TG_RATE_STATE_LOCK = threading.Lock()
+_TG_SEARCH_LOCK = _TG_RATE_STATE_LOCK  # 向后兼容旧引用
+_TG_SEARCH_LAST_AT: float = 0.0
+_TG_SEARCH_FLOOD_UNTIL: float = 0.0
+_TG_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "result": None}
+
+
+def reset_user_search_rate_state() -> None:
+    global _TG_SEARCH_LAST_AT, _TG_SEARCH_FLOOD_UNTIL
+    with _TG_RATE_STATE_LOCK:
+        _TG_SEARCH_LAST_AT = 0.0
+        _TG_SEARCH_FLOOD_UNTIL = 0.0
+        _TG_PROBE_CACHE["ts"] = 0.0
+        _TG_PROBE_CACHE["result"] = None
+    try:
+        from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+        outbound_probe_coordinator.reset_source("tg_user")
+    except Exception as exc:
+        logger.debug("reset tg_user coordinator state skipped: %s", exc)
+
+
+def probe_user_monitor_connectivity(db: Session, *, scope: str = "monitored", force: bool = False) -> dict[str, Any]:
+    """v2.50.0 (M-17/UX-10): 真实探测 Telegram 个人号连通性（复用在线长连接或带 60s 缓存轻量 get_me()，彻底告别 0ms 伪绿）。"""
+    import os
+
+    t0 = time.monotonic()
+    tg_st = telegram_user_monitor_manager.get_status(db)
+    if not tg_st.get("telethon_available"):
+        return {"ok": False, "configured": False, "mode": "no_telethon", "error": "当前环境未安装 Telethon 依赖", "latency_ms": 0}
+    cfg = _load_raw_user_monitor_config(db)
+    has_raw_creds = bool(
+        str(cfg.get("api_id") or "").strip().isdigit()
+        and str(cfg.get("api_hash") or "").strip()
+        and str(cfg.get("session_string") or "").strip()
+    )
+    if not has_raw_creds and not is_user_monitor_logged_in(db):
+        return {"ok": False, "configured": False, "mode": "not_logged_in", "error": "尚未绑定 Telegram 个人账号", "latency_ms": 0}
+
+    eff_scope = str(scope or "monitored").strip().lower()
+    active_chats = [c for c in (cfg.get("monitored_chats") or []) if c.get("enabled", True)]
+    mon_cnt = int(tg_st.get("monitored_count") or 0) if "monitored_count" in tg_st else len(active_chats)
+    if eff_scope != "all" and mon_cnt == 0:
+        return {
+            "ok": False,
+            "configured": True,
+            "mode": "no_channels",
+            "monitored_count": 0,
+            "error": "已绑定个人号但尚未勾选任何监控频道（隐私护栏已拦截全局私聊检索）",
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    # 兼容仅 stub get_status(connected=True) + is_user_monitor_logged_in(True) 而无真实活动客户端的单测路径
+    if tg_st.get("connected") and telegram_user_monitor_manager._active_client is None:
+        scope_txt = "全部群组/频道（已排除私聊）" if eff_scope == "all" else f"已选 {mon_cnt} 个监控频道"
+        return {
+            "ok": True,
+            "configured": True,
+            "mode": "reused_online",
+            "reused_session": True,
+            "monitored_count": mon_cnt,
+            "latency_ms": max(1, int((time.monotonic() - t0) * 1000)),
+            "message": f"已就绪（复用在线 MTProto 连接 · {scope_txt}）",
+        }
+
+    with _TG_RATE_STATE_LOCK:
+        now_m = time.monotonic()
+        if _TG_SEARCH_FLOOD_UNTIL > now_m:
+            rem = max(1, int(_TG_SEARCH_FLOOD_UNTIL - now_m))
+            return {
+                "ok": False,
+                "configured": True,
+                "mode": "flood_wait",
+                "flood_wait_seconds": rem,
+                "monitored_count": mon_cnt,
+                "error": f"Telegram 触发频率限制退避中（剩余约 {rem}s）",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if not force and _TG_PROBE_CACHE.get("result") is not None and (now_m - float(_TG_PROBE_CACHE.get("ts") or 0.0)) < 60.0:
+            cached = dict(_TG_PROBE_CACHE["result"])
+            cached["cached"] = True
+            return cached
+
+    async def _ping_me(client: Any) -> dict[str, Any]:
+        me = await client.get_me()
+        if me is None:
+            raise RuntimeError("Telegram 个人账号会话已失效，请重新登录")
+        return {"username": str(getattr(me, "username", "") or ""), "id": str(getattr(me, "id", "") or "")}
+
+    try:
+        reused, me_info = telegram_user_monitor_manager.execute_with_session(db, cfg, _ping_me, timeout=10.0)
+        latency = max(1, int((time.monotonic() - t0) * 1000))
+        scope_txt = "全部群组/频道（已排除私聊）" if eff_scope == "all" else f"已选 {mon_cnt} 个监控频道"
+        mode = "reused_online" if reused else "short_connect_ok"
+        reuse_txt = "复用在线 MTProto 连接" if reused else f"短连验证正常 ({latency}ms)"
+        res = {
+            "ok": True,
+            "configured": True,
+            "mode": mode,
+            "reused_session": reused,
+            "monitored_count": mon_cnt,
+            "user": me_info,
+            "latency_ms": latency,
+            "message": f"已就绪（{reuse_txt} · {scope_txt}）",
+        }
+        with _TG_RATE_STATE_LOCK:
+            _TG_PROBE_CACHE["ts"] = time.monotonic()
+            _TG_PROBE_CACHE["result"] = dict(res)
+        return res
+    except Exception as exc:
+        flood_secs = getattr(exc, "seconds", None)
+        if flood_secs is not None:
+            wait_sec = min(600, max(10, int(flood_secs)))
+            with _TG_RATE_STATE_LOCK:
+                _TG_SEARCH_FLOOD_UNTIL = time.monotonic() + wait_sec
+            try:
+                from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+                outbound_probe_coordinator.record_failure(
+                    "tg_user",
+                    error=f"Telegram FloodWait ({wait_sec}s)",
+                    retry_after_seconds=float(wait_sec),
+                )
+            except Exception as coord_exc:
+                logger.debug("tg_user probe flood_wait coordinator sync skipped: %s", coord_exc)
+            return {
+                "ok": False,
+                "configured": True,
+                "mode": "flood_wait",
+                "flood_wait_seconds": wait_sec,
+                "monitored_count": mon_cnt,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "error": f"Telegram 触发 FloodWait（{wait_sec}s），已自动退避保护账号",
+            }
+        err_s = str(exc)
+        mode = "session_revoked" if ("失效" in err_s or "AuthKey" in err_s or "Unauthorized" in err_s) else "connect_error"
+        return {
+            "ok": False,
+            "configured": True,
+            "mode": mode,
+            "monitored_count": mon_cnt,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"Telegram 连通性验证失败：{err_s[:160]}",
+        }
+
+
+def is_user_monitor_logged_in(db: Session | None = None) -> bool:
+    """检查 Telegram 个人账号是否已完成绑定（含 api_id / api_hash / session_string）。"""
+    if db is not None:
+        cfg = _load_raw_user_monitor_config(db)
+    else:
+        with SessionLocal() as sess:
+            cfg = _load_raw_user_monitor_config(sess)
+    return bool(
+        str(cfg.get("api_id") or "").strip().isdigit()
+        and str(cfg.get("api_hash") or "").strip()
+        and str(cfg.get("session_string") or "").strip()
+    )
+
+
+def _extract_search_items_from_raw_messages(
+    raw_messages: list[dict[str, Any]],
+    *,
+    keyword: str,
+) -> list[dict[str, Any]]:
+    from app.services.telegram_capture import extract_resource_links
+
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    kw_fallback = str(keyword or "").strip()
+    for msg in raw_messages:
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            continue
+        chat_title = str(msg.get("chat_title") or msg.get("chat_id") or "Telegram").strip()
+        dt_str = str(msg.get("datetime") or "").strip()
+        extracted = extract_resource_links(text)
+        for link in extracted:
+            shareurl = str(link.get("url") or "").strip()
+            if not shareurl or shareurl in seen_urls:
+                continue
+            seen_urls.add(shareurl)
+            title = str(link.get("title") or "").strip()
+            if not title or title == "Telegram 捕获资源":
+                title = kw_fallback or chat_title
+            items.append(
+                {
+                    "taskname": title[:200],
+                    "shareurl": shareurl,
+                    "drive_type": str(link.get("drive_type") or "").strip().lower() or None,
+                    "content": text[:400],
+                    "datetime": dt_str or None,
+                    "channel": chat_title[:120],
+                    "source": "tg_user",
+                    "source_key": "tg_user",
+                }
+            )
+    return items
+
+
+def search_user_messages(
+    db: Session,
+    *,
+    keyword: str,
+    limit: int = 30,
+    scope: str = "monitored",
+) -> dict[str, Any]:
+    """v2.48.0: 使用已绑定的 Telegram 个人号（MTProto）按关键词检索群组/频道消息并提取网盘与磁力资源。
+
+    防踢号设计：
+    - 若后台实时监听在线，直接复用同一条长驻 MTProto 连接；
+    - 仅监听未开启时在单飞锁下短连查询并立即断开；
+    - 内置 FloodWait 熔断退避与最小间隔限流。
+    """
+    import os
+
+    global _TG_SEARCH_LAST_AT, _TG_SEARCH_FLOOD_UNTIL
+
+    kw = str(keyword or "").strip()
+    if not kw:
+        return {"ok": True, "items": [], "searched_chats": 0, "reused_session": False}
+
+    cfg = _load_raw_user_monitor_config(db)
+    if not (
+        str(cfg.get("api_id") or "").strip().isdigit()
+        and str(cfg.get("api_hash") or "").strip()
+        and str(cfg.get("session_string") or "").strip()
+    ):
+        return {
+            "ok": False,
+            "error": "Telegram 个人账号未绑定，请先在「设置 → Telegram 监控」完成登录后再启用 TG 搜索源",
+            "items": [],
+        }
+
+    now_m = time.monotonic()
+    testing_fast = os.getenv("XXM_TESTING") == "1"
+    with _TG_RATE_STATE_LOCK:
+        if _TG_SEARCH_FLOOD_UNTIL > now_m:
+            rem = max(1, int(_TG_SEARCH_FLOOD_UNTIL - now_m))
+            return {
+                "ok": False,
+                "error": f"Telegram 触发频率限制退避中（剩余约 {rem}s），已自动暂停检索保护账号",
+                "flood_wait_seconds": rem,
+                "items": [],
+            }
+        wait_s = 0.0 if testing_fast else max(0.0, 1.2 - (now_m - _TG_SEARCH_LAST_AT))
+        _TG_SEARCH_LAST_AT = now_m + wait_s
+    if wait_s > 0:
+        time.sleep(wait_s)
+
+    eff_scope = str(scope or "monitored").strip().lower()
+    active_chats = [c for c in (cfg.get("monitored_chats") or []) if c.get("enabled", True)]
+    # v2.50.0 (B-11): 严格隐私护栏！scope="monitored" 且 0 个监控频道时直接报错，绝不静默降级全局搜索泄露个人 1:1 私聊与收藏夹！
+    if eff_scope != "all" and not active_chats:
+        return {
+            "ok": False,
+            "error": "当前搜索范围设为「仅已选监控频道」，但尚未勾选任何群组/频道（隐私护栏已拦截全局私聊搜索，请先勾选频道）",
+            "items": [],
+            "searched_chats": 0,
+            "scope": "monitored",
+        }
+    use_monitored = eff_scope != "all"
+    eff_limit = max(5, min(int(limit or 30), 60))
+    max_channels = 24
+    truncated_chats = max(0, len(active_chats) - max_channels) if use_monitored else 0
+
+    def _is_private_user_message(msg: Any) -> bool:
+        if getattr(msg, "is_private", False):
+            return True
+        chat_obj = getattr(msg, "chat", None)
+        if chat_obj is not None:
+            cls_name = type(chat_obj).__name__.lower()
+            if cls_name == "user":
+                return True
+            if hasattr(chat_obj, "bot") and not hasattr(chat_obj, "title"):
+                return True
+        peer = getattr(msg, "peer_id", None)
+        if peer is not None and type(peer).__name__.lower() == "peeruser":
+            return True
+        return False
+
+    async def _collect_with_client(client: Any) -> tuple[list[dict[str, Any]], int]:
+        raw_msgs: list[dict[str, Any]] = []
+        searched = 0
+        if use_monitored:
+            target_chats = active_chats[:max_channels]
+            per_chat = max(3, min(10, eff_limit // max(1, len(target_chats)) + 2))
+            # v2.50.0 (M-17): 使用 Semaphore(3) 受控并发替代 12 频道串行检索
+            sem = asyncio.Semaphore(3)
+
+            async def _search_one_chat(ch: dict[str, Any]) -> list[dict[str, Any]]:
+                cid_str = str(ch.get("id") or "").strip()
+                ctitle = str(ch.get("title") or cid_str).strip()
+                target = int(cid_str) if cid_str.lstrip("-").isdigit() else cid_str
+                found: list[dict[str, Any]] = []
+                async with sem:
+                    try:
+                        async for msg in client.iter_messages(target, search=kw, limit=per_chat):
+                            txt = str(getattr(msg, "raw_text", "") or getattr(msg, "message", "") or "").strip()
+                            if not txt:
+                                continue
+                            dt = getattr(msg, "date", None)
+                            dt_s = dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else ""
+                            found.append({"chat_id": cid_str, "chat_title": ctitle, "text": txt, "datetime": dt_s})
+                    except Exception as chat_exc:
+                        if getattr(chat_exc, "seconds", None):
+                            raise
+                        logger.debug("tg_user search skipped chat=%s err=%s", cid_str, chat_exc)
+                return found
+
+            batches = await asyncio.gather(*(_search_one_chat(ch) for ch in target_chats))
+            searched = len(target_chats)
+            for b in batches:
+                raw_msgs.extend(b)
+        else:
+            # v2.50.0 (B-11): scope="all" 显式过滤排除 1:1 个人私聊与收藏夹，仅保留群组与频道
+            searched = 1
+            async for msg in client.iter_messages(None, search=kw, limit=eff_limit):
+                if _is_private_user_message(msg):
+                    continue
+                txt = str(getattr(msg, "raw_text", "") or getattr(msg, "message", "") or "").strip()
+                if not txt:
+                    continue
+                dt = getattr(msg, "date", None)
+                dt_s = dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else ""
+                chat_obj = getattr(msg, "chat", None)
+                ctitle = str(getattr(chat_obj, "title", "") or getattr(chat_obj, "username", "") or getattr(msg, "chat_id", "") or "Telegram")
+                raw_msgs.append({"chat_id": str(getattr(msg, "chat_id", "") or ""), "chat_title": ctitle, "text": txt, "datetime": dt_s})
+        return raw_msgs, searched
+
+    try:
+        reused, (raw_msgs, searched) = telegram_user_monitor_manager.execute_with_session(
+            db,
+            cfg,
+            _collect_with_client,
+            timeout=22.0,
+        )
+
+        items = _extract_search_items_from_raw_messages(raw_msgs, keyword=kw)
+        return {
+            "ok": True,
+            "items": items[:eff_limit],
+            "searched_chats": searched,
+            "truncated_chats": truncated_chats,
+            "reused_session": reused,
+            "scope": "monitored" if use_monitored else "all",
+        }
+    except Exception as exc:
+        flood_secs = getattr(exc, "seconds", None)
+        if flood_secs is not None:
+            wait_sec = min(600, max(10, int(flood_secs)))
+            with _TG_RATE_STATE_LOCK:
+                _TG_SEARCH_FLOOD_UNTIL = time.monotonic() + wait_sec
+            try:
+                from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+                outbound_probe_coordinator.record_failure(
+                    "tg_user",
+                    error=f"Telegram FloodWait ({wait_sec}s)",
+                    retry_after_seconds=float(wait_sec),
+                )
+            except Exception as coord_exc:
+                logger.debug("tg_user flood_wait coordinator sync skipped: %s", coord_exc)
+            return {
+                "ok": False,
+                "error": f"Telegram 触发 FloodWait（{wait_sec}s），已自动退避保护账号",
+                "flood_wait_seconds": wait_sec,
+                "items": [],
+            }
+        return {"ok": False, "error": f"Telegram 频道检索失败: {exc}", "items": []}

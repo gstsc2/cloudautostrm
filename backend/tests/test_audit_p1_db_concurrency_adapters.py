@@ -368,8 +368,8 @@ def test_p1_4_cloud189_baidu_123_guangya_lsdir_fail_closed(monkeypatch):
     ba = BaiduAdapter.__new__(BaiduAdapter)
     ba._session = object()
     ba._resolve_fid_to_path = lambda fid: "/Media"
-    ba._api_list = lambda path, page=1, num=200: (
-        {"errno": 0, "list": [{"fs_id": i, "path": f"/Media/f{i}.mkv", "isdir": 0, "size": 10} for i in range(200)]}
+    ba._api_list = lambda path, page=1, num=1000: (
+        {"errno": 0, "list": [{"fs_id": i, "path": f"/Media/f{i}.mkv", "isdir": 0, "size": 10} for i in range(int(num or 1000))]}
         if page == 1
         else {"errno": -6, "errmsg": "auth failed"}
     )

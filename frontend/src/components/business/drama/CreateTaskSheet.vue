@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { provide } from 'vue'
 import { Button } from '@/components/ui/button'
-import { X, Loader2, Play } from 'lucide-vue-next'
+import { X, Loader2, Play, Film } from 'lucide-vue-next'
 import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
 import SharePreviewDialog from '@/components/business/drama/SharePreviewDialog.vue'
 import CreateTaskPickers from './createTask/CreateTaskPickers.vue'
@@ -72,17 +72,20 @@ const {
   <!-- ===== StartFID Picker & Path Browser Modals ===== -->
   <CreateTaskPickers />
 
-  <!-- ===== Main Dialog (unified with ManualOrganize glass modal) ===== -->
+  <!-- ===== Main Dialog (unified 1:1 with ManualOrganize glass modal) ===== -->
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="props.open" role="dialog" aria-modal="true" class="fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <!-- Overlay -->
-        <div class="absolute inset-0 bg-black/45 backdrop-blur-[4px] transition-opacity" @mousedown.self="handleOverlayClick" />
+      <div v-if="props.open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @mousedown.self="handleOverlayClick">
         <!-- Panel -->
         <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88vh] sm:rounded-[28px]">
           <!-- Header -->
-          <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
-            <h2 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+          <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
+                <Film class="h-3.5 w-3.5" />
+              </span>
+              <h2 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
+            </div>
             <button
               class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
               aria-label="关闭"
@@ -93,22 +96,22 @@ const {
           </div>
 
           <!-- Scrollable Form -->
-          <div class="flex-1 overflow-y-auto overscroll-contain px-5 py-4 space-y-6">
+          <div class="relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-4 sm:px-5 sm:py-4">
             <ShareAndAccountSection />
             <TmdbAndNamingSection />
             <PluginsAndAdvancedSection />
           </div>
 
           <!-- Footer -->
-          <div class="flex items-center justify-between border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-5 py-3.5">
-            <Button variant="outline" size="sm" class="rounded-full" @click="handleRunOnce" :disabled="submitting">
-              <Play class="h-4 w-4 mr-1" />
+          <div class="modal-footer relative z-10 flex items-center justify-between gap-2 px-4 py-3 sm:px-5">
+            <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="handleRunOnce" :disabled="submitting">
+              <Play class="h-3.5 w-3.5 mr-1" />
               运行一次
             </Button>
-            <div class="flex items-center gap-3">
-              <Button variant="outline" size="sm" class="rounded-full" @click="resetAndClose">取消</Button>
-              <Button size="sm" class="rounded-full" :disabled="submitting" @click="handleSubmit">
-                <Loader2 v-if="submitting" class="mr-1.5 h-4 w-4 animate-spin" />
+            <div class="flex items-center gap-2">
+              <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="resetAndClose">取消</Button>
+              <Button size="sm" class="rounded-xl" :disabled="submitting" @click="handleSubmit">
+                <Loader2 v-if="submitting" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 {{ isEditing ? '保存修改' : '创建任务' }}
               </Button>
             </div>

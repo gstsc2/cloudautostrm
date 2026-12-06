@@ -29,3 +29,6 @@ class PluginOut(BaseModel):
     config_fields: list[dict[str, Any]] = []
     default_task_config: dict[str, Any] = {}
     task_config_fields: list[dict[str, Any]] = []
+    category: str = "联动与工具"
+    trigger_type: str = "cas"
+    cron: str | None = None

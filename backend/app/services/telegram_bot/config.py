@@ -76,11 +76,11 @@ def humanize_telegram_error(raw: str | None) -> str:
         return ""
     low = safe.lower()
     if "proxyerror" in low or "unable to connect to proxy" in low or "cannot connect to proxy" in low:
-        return f"代理服务器连接失败：请检查代理协议（http/socks5）、主机 IP、端口是否正确，以及代理软件是否开启「允许局域网连接」。（详情：{safe[:180]}）"
+        return f"代理服务器连接失败：请检查代理协议（http / socks5h）、主机 IP、端口及认证是否正确，以及代理软件是否开启「允许局域网连接」。（详情：{safe[:180]}）"
     if "network is unreachable" in low or "network unreachable" in low or "errno 101" in low or "failed to establish a new connection" in low or "connection refused" in low:
-        return f"无法连接 Telegram 服务器（网络不可达/连接被拒）：如宿主机未配置透明代理，请前往「设置 → 出站代理」开启并配置可用代理。（详情：{safe[:180]}）"
-    if "timed out" in low or "timeout" in low:
-        return f"连接 Telegram 超时：请检查网络或代理节点是否可用，或尝试更换代理协议/端口。（详情：{safe[:180]}）"
+        return f"无法连接 Telegram 服务器（网络不可达/连接被拒）：如宿主机未配置透明代理，请前往「设置 → 出站代理」开启代理（SOCKS5 推荐 socks5h:// 走远端 DNS 防污染）。（详情：{safe[:180]}）"
+    if "timed out" in low or "timeout" in low or "ssl" in low:
+        return f"连接 Telegram 超时或 TLS 握手失败：请检查代理节点是否可用，若使用 SOCKS5 代理请确认支持远端域名解析（socks5h://）。（详情：{safe[:180]}）"
     if "chat not found" in low:
         return "Bot Token 与网络均正常，但发送给管理员失败（chat not found）：请先在 Telegram 里搜索打开你的机器人并发送一次 /start，再重新点击测试。"
     if "bot was blocked by the user" in low:

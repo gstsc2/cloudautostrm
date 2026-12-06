@@ -270,6 +270,15 @@ def test_d5_ghost_builtin_plugins_cleaned_and_custom_preserved(db_session):
     assert rem_custom.config.enabled is False
     assert rem_custom.config.runtime_status == "missing"
 
+    # v2.45.9: 内置插件已精简为仅保留 auto_unarchive 与 openlist，旧刷库/alist/aria2 不再暴露
+    builtin_keys = {
+        row.plugin_key
+        for row in db_session.execute(
+            select(PluginDefinition).where(PluginDefinition.source_type != "custom_py")
+        ).scalars().all()
+    }
+    assert builtin_keys == {"auto_unarchive", "openlist"}
+
 
 def test_ai_agent_read_only_tools_smoke(db_session, tmp_path, monkeypatch):
     """回归覆盖全部高频只读 AI 智能体工具，确保无函数名漂移、解包异常、ORM 字段漂移或参数签名不匹配。"""

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.45.8"
+    "version": "v2.50.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -1436,6 +1436,52 @@
         }
       }
     },
+    "/api/dl302/strm/sync/accounts/{account_id}/pause": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Sync Account Pause",
+        "description": "v2.46.2: 安全暂停指定账号正在后台运行的目录缓存扫盘并保留断点。",
+        "operationId": "post_dl302_strm_sync_account_pause_api_dl302_strm_sync_accounts__account_id__pause_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/dl302/strm/sync/state": {
       "get": {
         "tags": [
@@ -2384,6 +2430,91 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Post Dl302 Static Probe Run Api Dl302 Static Probe Run Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/mirror-sidecars/status": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Mirror Sidecars Status",
+        "description": "v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。",
+        "operationId": "get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl302 Strm Mirror Sidecars Status Api Dl302 Strm Mirror Sidecars Status Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/mirror-sidecars": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Mirror Sidecars",
+        "description": "v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。",
+        "operationId": "post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DL302SidecarMirrorRunIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Strm Mirror Sidecars Api Dl302 Strm Mirror Sidecars Post"
                 }
               }
             }
@@ -3726,6 +3857,31 @@
         ]
       }
     },
+    "/api/drive-accounts/scan-profiles": {
+      "get": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Get Drive Scan Profiles",
+        "description": "v2.46.1: 返回各网盘专属默认扫盘策略 Profile（QPS / 并发度 / 分页与防风控说明）。",
+        "operationId": "get_drive_scan_profiles_api_drive_accounts_scan_profiles_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/drive-accounts/probe/scheduler": {
       "get": {
         "tags": [
@@ -4802,7 +4958,7 @@
           "drive-accounts"
         ],
         "summary": "Get Drive Account Files",
-        "description": "F-078: 浏览指定网盘账号目录内容。",
+        "description": "F-078 / M-5: 浏览指定网盘账号目录内容（短会话不持 DB 跨网盘 I/O）。",
         "operationId": "get_drive_account_files_api_drive_accounts__account_id__files_get",
         "security": [
           {
@@ -5176,6 +5332,178 @@
         ]
       }
     },
+    "/api/drive-accounts/{account_id}/115-life-status": {
+      "get": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Get Drive Account 115 Life Status",
+        "description": "v2.48.1: 查询 115 账号生活事件配置、双游标、405 通道状态与最近 50 条事件流水。",
+        "operationId": "get_drive_account_115_life_status_api_drive_accounts__account_id__115_life_status_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/drive-accounts/{account_id}/115-life-check": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Drive Account 115 Life Check",
+        "description": "v2.48.1: 115 生活事件一键体检诊断（校验登录态、自动开启最近操作开关并预览近期事件，无 Depends(get_db) 跨网盘 I/O）。",
+        "operationId": "post_drive_account_115_life_check_api_drive_accounts__account_id__115_life_check_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Drive115LifeCheckIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/drive-accounts/{account_id}/115-life-delta": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Drive Account 115 Life Delta",
+        "description": "v2.48.0: 触发 115 生活事件（life_behavior）秒级增量同步（独立短会话，绝不持 Depends(get_db) 跨网盘 I/O）。",
+        "operationId": "post_drive_account_115_life_delta_api_drive_accounts__account_id__115_life_delta_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Drive115LifeDeltaIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/plugins": {
       "get": {
         "tags": [
@@ -5267,8 +5595,31 @@
           "plugins"
         ],
         "summary": "Get Plugin Template",
-        "description": "下载标准自定义转存插件 Python 模板（带钩子与动态配置表单注释）。",
+        "description": "下载标准自定义插件 Python 模板（支持 cas / sync / organize / schedule）。",
         "operationId": "get_plugin_template_api_plugins_template_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "cas",
+                "sync",
+                "organize",
+                "schedule"
+              ],
+              "type": "string",
+              "default": "cas",
+              "title": "Kind"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5277,13 +5628,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/plugins/upload": {
@@ -5419,7 +5775,7 @@
           "plugins"
         ],
         "summary": "Get Plugin Market Catalog",
-        "description": "v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。",
+        "description": "v2.40.0 / v2.46.0: 获取扩展中心插件市场清单（支持 all/cas/sync/organize/schedule + 6 大业务分类）。",
         "operationId": "get_plugin_market_catalog_api_plugins_market_catalog_get",
         "security": [
           {
@@ -5433,11 +5789,14 @@
             "required": false,
             "schema": {
               "enum": [
+                "all",
                 "cas",
-                "sync"
+                "sync",
+                "organize",
+                "schedule"
               ],
               "type": "string",
-              "default": "cas",
+              "default": "all",
               "title": "Kind"
             }
           }
@@ -5754,6 +6113,52 @@
         "summary": "Post Test Custom Plugin",
         "description": "v2.35.0 / v2.35.1: 仅超管且受频控保护，在有界线程池内安全干跑自定义转存插件。",
         "operationId": "post_test_custom_plugin_api_plugins__plugin_key__test_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "plugin_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Plugin Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/{plugin_key}/run": {
+      "post": {
+        "tags": [
+          "plugins"
+        ],
+        "summary": "Post Run Scheduled Plugin",
+        "description": "v2.46.0: 手动立即执行一次独立定时（schedule）自定义插件（受 AST 复检、超时与熔断护栏保护）。",
+        "operationId": "post_run_scheduled_plugin_api_plugins__plugin_key__run_post",
         "security": [
           {
             "OAuth2PasswordBearer": []
@@ -9023,27 +9428,49 @@
           "resource-search"
         ],
         "summary": "Get Resource Search Health",
-        "description": "R2-37: 逐源探活资源搜索渠道并返回连通状态与延迟。",
+        "description": "R2-37 / P2: 逐源探活资源搜索渠道并返回连通状态、延迟与熔断冷却状态。",
         "operationId": "get_resource_search_health_api_resource_search_health_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Get Resource Search Health Api Resource Search Health Get"
                 }
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/resource-search/sources": {
@@ -9215,6 +9642,55 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ResourceSearchSourceCheckinOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/resource-search/sources/tg_user/test": {
+      "post": {
+        "tags": [
+          "resource-search"
+        ],
+        "summary": "Post Tg User Search Test",
+        "description": "v2.50.0 (UX-08): 在设置页即时测试 Telegram 个人号频道关键词检索（短会话隔离，不持 Depends(get_db) 跨 MTProto I/O）。",
+        "operationId": "post_tg_user_search_test_api_resource_search_sources_tg_user_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TgUserSearchTestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Tg User Search Test Api Resource Search Sources Tg User Test Post"
                 }
               }
             }
@@ -28318,6 +28794,21 @@
             "title": "Strm Include Cas Root Dir",
             "default": false
           },
+          "strm_embed_fid_anchor": {
+            "type": "boolean",
+            "title": "Strm Embed Fid Anchor",
+            "default": false
+          },
+          "strm_mirror_sidecars": {
+            "type": "boolean",
+            "title": "Strm Mirror Sidecars",
+            "default": false
+          },
+          "strm_auto_refresh_media": {
+            "type": "boolean",
+            "title": "Strm Auto Refresh Media",
+            "default": false
+          },
           "strm_source_priority": {
             "type": "string",
             "enum": [
@@ -28587,6 +29078,39 @@
               }
             ],
             "title": "Strm Include Cas Root Dir"
+          },
+          "strm_embed_fid_anchor": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Embed Fid Anchor"
+          },
+          "strm_mirror_sidecars": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Mirror Sidecars"
+          },
+          "strm_auto_refresh_media": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Auto Refresh Media"
           },
           "strm_source_priority": {
             "anyOf": [
@@ -28901,6 +29425,40 @@
         },
         "type": "object",
         "title": "DL302InternalCasRefreshOut"
+      },
+      "DL302SidecarMirrorRunIn": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          },
+          "max_files": {
+            "type": "integer",
+            "maximum": 2000.0,
+            "minimum": 1.0,
+            "title": "Max Files",
+            "default": 200
+          },
+          "sync": {
+            "type": "boolean",
+            "title": "Sync",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DL302SidecarMirrorRunIn"
       },
       "DL302SkippedAccountOut": {
         "properties": {
@@ -30402,6 +30960,65 @@
         "type": "object",
         "title": "DramaUpdateProgressOut"
       },
+      "Drive115LifeCheckIn": {
+        "properties": {
+          "lookback_hours": {
+            "type": "integer",
+            "maximum": 168.0,
+            "minimum": 1.0,
+            "title": "Lookback Hours",
+            "default": 24
+          },
+          "ensure_enable": {
+            "type": "boolean",
+            "title": "Ensure Enable",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "Drive115LifeCheckIn"
+      },
+      "Drive115LifeDeltaIn": {
+        "properties": {
+          "since_ts": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Since Ts"
+          },
+          "lookback_hours": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 168.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lookback Hours"
+          },
+          "reset_cursor": {
+            "type": "boolean",
+            "title": "Reset Cursor",
+            "default": false
+          },
+          "trigger_strm": {
+            "type": "boolean",
+            "title": "Trigger Strm",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "Drive115LifeDeltaIn"
+      },
       "DriveAccountCaptchaSubmitIn": {
         "properties": {
           "code": {
@@ -30914,6 +31531,33 @@
                 "type": "null"
               }
             ]
+          },
+          "life_cursor_ts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Life Cursor Ts"
+          },
+          "life_active_channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Life Active Channel"
+          },
+          "life_in_web_fallback": {
+            "type": "boolean",
+            "title": "Life In Web Fallback",
+            "default": false
           },
           "created_at": {
             "type": "string",
@@ -35037,7 +35681,9 @@
             "type": "string",
             "enum": [
               "cas",
-              "sync"
+              "sync",
+              "organize",
+              "schedule"
             ],
             "title": "Kind",
             "default": "cas"
@@ -35101,7 +35747,9 @@
             "type": "string",
             "enum": [
               "cas",
-              "sync"
+              "sync",
+              "organize",
+              "schedule"
             ],
             "title": "Kind",
             "default": "cas"
@@ -36312,6 +36960,20 @@
             "title": "Poll Seconds",
             "default": 600
           },
+          "monitor_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "life_event",
+              "local_watch",
+              "mtime_prune",
+              "fast_listall",
+              "recent_poll",
+              "full_poll"
+            ],
+            "title": "Monitor Mode",
+            "default": "auto"
+          },
           "settle_scans": {
             "type": "integer",
             "maximum": 20.0,
@@ -36384,6 +37046,96 @@
           "poll_seconds": {
             "type": "integer",
             "title": "Poll Seconds"
+          },
+          "monitor_mode": {
+            "type": "string",
+            "title": "Monitor Mode",
+            "default": "auto"
+          },
+          "drive_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drive Type"
+          },
+          "effective_strategy": {
+            "type": "string",
+            "title": "Effective Strategy",
+            "default": "full_poll"
+          },
+          "effective_strategy_label": {
+            "type": "string",
+            "title": "Effective Strategy Label",
+            "default": "标准全树轮询"
+          },
+          "effective_strategy_hint": {
+            "type": "string",
+            "title": "Effective Strategy Hint",
+            "default": ""
+          },
+          "last_strategy_used": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Strategy Used"
+          },
+          "last_strategy_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Strategy Detail"
+          },
+          "last_pruned_dirs": {
+            "type": "integer",
+            "title": "Last Pruned Dirs",
+            "default": 0
+          },
+          "last_fast_skipped": {
+            "type": "boolean",
+            "title": "Last Fast Skipped",
+            "default": false
+          },
+          "next_full_reconcile_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Full Reconcile At"
+          },
+          "local_watch_active": {
+            "type": "boolean",
+            "title": "Local Watch Active",
+            "default": false
+          },
+          "life_active_channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Life Active Channel"
           },
           "settle_scans": {
             "type": "integer",
@@ -36565,6 +37317,26 @@
               }
             ],
             "title": "Poll Seconds"
+          },
+          "monitor_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "life_event",
+                  "local_watch",
+                  "mtime_prune",
+                  "fast_listall",
+                  "recent_poll",
+                  "full_poll"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Mode"
           },
           "settle_scans": {
             "anyOf": [
@@ -40712,11 +41484,14 @@
           "kind": {
             "type": "string",
             "enum": [
+              "auto",
               "cas",
-              "sync"
+              "sync",
+              "organize",
+              "schedule"
             ],
             "title": "Kind",
-            "default": "cas"
+            "default": "auto"
           },
           "prompt": {
             "type": "string",
@@ -40852,6 +41627,27 @@
             "type": "array",
             "title": "Task Config Fields",
             "default": []
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "default": "联动与工具"
+          },
+          "trigger_type": {
+            "type": "string",
+            "title": "Trigger Type",
+            "default": "cas"
+          },
+          "cron": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cron"
           }
         },
         "type": "object",
@@ -41924,6 +42720,39 @@
               }
             ],
             "title": "Token"
+          },
+          "tg_monitored_chats_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tg Monitored Chats Count"
+          },
+          "tg_monitor_connected": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tg Monitor Connected"
+          },
+          "tg_monitor_running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tg Monitor Running"
           }
         },
         "type": "object",
@@ -42710,6 +43539,26 @@
             "type": "integer",
             "title": "Dirs Scanned",
             "default": 0
+          },
+          "strategy_used": {
+            "type": "string",
+            "title": "Strategy Used",
+            "default": "full_poll"
+          },
+          "strategy_detail": {
+            "type": "string",
+            "title": "Strategy Detail",
+            "default": ""
+          },
+          "pruned_dirs": {
+            "type": "integer",
+            "title": "Pruned Dirs",
+            "default": 0
+          },
+          "fast_skipped": {
+            "type": "boolean",
+            "title": "Fast Skipped",
+            "default": false
           },
           "truncated": {
             "type": "boolean",
@@ -48822,6 +49671,40 @@
         },
         "type": "object",
         "title": "TelegramUserScanRecentIn"
+      },
+      "TgUserSearchTestIn": {
+        "properties": {
+          "keyword": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Keyword"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 15
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          }
+        },
+        "type": "object",
+        "required": [
+          "keyword"
+        ],
+        "title": "TgUserSearchTestIn"
       },
       "ThreeWayRepairIn": {
         "properties": {

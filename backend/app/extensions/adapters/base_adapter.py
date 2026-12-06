@@ -46,8 +46,12 @@ def _get_global_rate_limit_slot(key: str) -> tuple[threading.Lock, list[float]]:
 
 def reset_global_rate_limit_slots() -> None:
     """清理进程级节流状态（仅供测试隔离使用）。"""
+    from app.extensions.runtime.drive_op import account_health_gatekeeper, reset_drive_pacers
+
     with _GLOBAL_RATE_LIMIT_GUARD:
         _GLOBAL_RATE_LIMIT_SLOTS.clear()
+    reset_drive_pacers()
+    account_health_gatekeeper.reset()
 
 
 class BaseCloudDriveAdapter(ABC):
@@ -117,19 +121,34 @@ class BaseCloudDriveAdapter(ABC):
         self.savepath_fid: Dict[str, str] = {"/": "0"}
 
     def _throttle_request(self) -> None:
-        with self._rate_limit_lock:
-            now = time.monotonic()
-            last_at = max(float(self._last_request_at or 0.0), float(self._global_last_request_box[0] or 0.0))
-            if last_at > 0:
-                interval = random.uniform(
-                    self._rate_limit_min_interval, self._rate_limit_max_interval
-                )
-                elapsed = now - last_at
-                if elapsed < interval:
-                    time.sleep(interval - elapsed)
-                    now = time.monotonic()
-            self._last_request_at = now
-            self._global_last_request_box[0] = now
+        from app.extensions.runtime.drive_op import (
+            get_current_drive_priority,
+            get_drive_pacer,
+            is_adapter_throttle_bypassed,
+        )
+
+        # v2.46.1: 扫盘引擎接管统一令牌桶时跳过适配器内层 sleep，彻底消除双/三重叠睡
+        if is_adapter_throttle_bypassed():
+            return
+        min_iv = max(0.02, float(getattr(self, "_rate_limit_min_interval", 0.1) or 0.1))
+        max_iv = max(min_iv, float(getattr(self, "_rate_limit_max_interval", min_iv) or min_iv))
+        avg_iv = (min_iv + max_iv) / 2.0
+        pacer = get_drive_pacer(
+            self._rate_limit_key,
+            base_rps=max(0.2, 1.0 / max(avg_iv, 0.05)),
+            min_rps=0.1,
+            max_rps=max(4.0, 1.0 / max(min_iv, 0.05)),
+            jitter_ratio=0.15,
+        )
+        # 锁外 sleep + 播放高优抢占后台扫盘
+        interval_override = random.uniform(min_iv, max_iv)
+        pacer.acquire(
+            priority=get_current_drive_priority(),
+            min_interval_override=interval_override,
+        )
+        now = time.monotonic()
+        self._last_request_at = now
+        self._global_last_request_box[0] = now
 
     def _request_with_retry(
         self,
@@ -197,16 +216,32 @@ class BaseCloudDriveAdapter(ABC):
 
             status_code = getattr(resp, "status_code", None)
             if status_code in retry_codes:
+                from app.extensions.runtime.drive_op import (
+                    account_health_gatekeeper,
+                    get_drive_pacer,
+                    parse_retry_after,
+                )
+
+                resp_headers = getattr(resp, "headers", None) or {}
+                retry_after_sec = parse_retry_after(resp_headers.get("Retry-After"))
+                if status_code == 429:
+                    get_drive_pacer(self._rate_limit_key).record_rate_limit(retry_after=retry_after_sec)
+                    account_health_gatekeeper.record_rate_limit(
+                        self._rate_limit_key,
+                        cooldown_sec=retry_after_sec or 30.0,
+                        reason=f"http_429:{url_tail}",
+                    )
                 if attempt < max_attempts:
-                    delay = _compute_delay(attempt)
+                    delay = retry_after_sec if (retry_after_sec is not None and retry_after_sec <= 30.0) else _compute_delay(attempt)
                     logger.warning(
-                        "[%s] HTTP 状态重试 url_tail=%s status=%s attempt=%d/%d delay=%.2fs",
+                        "[%s] HTTP 状态重试 url_tail=%s status=%s attempt=%d/%d delay=%.2fs retry_after=%s",
                         self.DRIVE_TYPE,
                         url_tail,
                         status_code,
                         attempt,
                         max_attempts,
                         delay,
+                        retry_after_sec,
                     )
                     time.sleep(delay)
                     continue
@@ -259,6 +294,8 @@ class BaseCloudDriveAdapter(ABC):
         "cas_root_dir",
         "family_id",
         "familyId",
+        "scan_rps",
+        "scan_concurrency",
     }
 
     @classmethod

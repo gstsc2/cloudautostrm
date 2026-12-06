@@ -43,26 +43,33 @@ class Emby:
                 task.setdefault("addition", {})[self.plugin_name] = task_config
                 return task
 
+    def _emby_request(self, method: str, sub_path: str, **kwargs):
+        """v2.50.0 (M-22): 兼容 Emby（/emby/...）与无前缀 Jellyfin（/...）的 404 自动回退请求。"""
+        base = str(self.url or "").rstrip("/")
+        clean_sub = "/" + str(sub_path or "").lstrip("/")
+        resp = requests.request(method, f"{base}/emby{clean_sub}", **kwargs)
+        if resp.status_code == 404:
+            resp = requests.request(method, f"{base}{clean_sub}", **kwargs)
+        return resp
+
     def get_info(self):
-        url = f"{self.url}/emby/System/Info"
         headers = {"X-Emby-Token": self.token}
         querystring = {}
         try:
-            response = requests.request("GET", url, headers=headers, params=querystring, timeout=15)
-            if "application/json" in response.headers["Content-Type"]:
-                response = response.json()
-                logger.info("Emby媒体库: %s v%s", response.get("ServerName", ""), response.get("Version", ""))
+            response = self._emby_request("GET", "/System/Info", headers=headers, params=querystring, timeout=15)
+            ctype = str(response.headers.get("Content-Type") or "")
+            if response.status_code == 200 and "application/json" in ctype:
+                data = response.json()
+                logger.info("Emby/Jellyfin媒体库: %s v%s", data.get("ServerName", ""), data.get("Version", ""))
                 return True
-            else:
-                logger.warning("Emby媒体库: 连接失败 %s", response.text)
+            logger.warning("Emby/Jellyfin媒体库: 连接失败 HTTP %s %s", response.status_code, response.text[:200])
         except Exception as e:
-            logger.exception("获取Emby媒体库信息出错: %s", e)
+            logger.exception("获取Emby/Jellyfin媒体库信息出错: %s", e)
         return False
 
     def refresh(self, emby_id):
         if not emby_id:
             return False
-        url = f"{self.url}/emby/Items/{emby_id}/Refresh"
         headers = {"X-Emby-Token": self.token}
         querystring = {
             "Recursive": "true",
@@ -72,22 +79,20 @@ class Emby:
             "ReplaceAllImages": "false",
         }
         try:
-            response = requests.request(
-                "POST", url, headers=headers, params=querystring
-            , timeout=15)
-            if response.text == "":
-                logger.info("🎞️ 刷新Emby媒体库：成功")
+            response = self._emby_request(
+                "POST", f"/Items/{emby_id}/Refresh", headers=headers, params=querystring, timeout=15
+            )
+            if response.status_code in (200, 204) and response.text == "":
+                logger.info("🎞️ 刷新Emby/Jellyfin媒体库：成功")
                 return True
-            else:
-                logger.warning("🎞️ 刷新Emby媒体库：%s", response.text)
+            logger.warning("🎞️ 刷新Emby/Jellyfin媒体库：HTTP %s %s", response.status_code, response.text[:200])
         except Exception as e:
-            logger.exception("刷新Emby媒体库出错: %s", e)
+            logger.exception("刷新Emby/Jellyfin媒体库出错: %s", e)
         return False
 
     def search(self, media_name):
         if not media_name:
             return ""
-        url = f"{self.url}/emby/Items"
         headers = {"X-Emby-Token": self.token}
         querystring = {
             "IncludeItemTypes": "Series",
@@ -101,16 +106,17 @@ class Emby:
             "IncludeSearchTypes": "false",
         }
         try:
-            response = requests.request("GET", url, headers=headers, params=querystring, timeout=15)
-            if "application/json" in response.headers["Content-Type"]:
-                response = response.json()
-                if response.get("Items"):
-                    for item in response["Items"]:
-                        if item["IsFolder"]:
-                            logger.info("🎞️ 《%s》匹配到Emby媒体库ID：%s", item.get("Name"), item.get("Id"))
+            response = self._emby_request("GET", "/Items", headers=headers, params=querystring, timeout=15)
+            ctype = str(response.headers.get("Content-Type") or "")
+            if response.status_code == 200 and "application/json" in ctype:
+                data = response.json()
+                if data.get("Items"):
+                    for item in data["Items"]:
+                        if item.get("IsFolder"):
+                            logger.info("🎞️ 《%s》匹配到Emby/Jellyfin媒体库ID：%s", item.get("Name"), item.get("Id"))
                             return item["Id"]
             else:
-                logger.warning("🎞️ 搜索Emby媒体库：%s", response.text)
+                logger.warning("🎞️ 搜索Emby/Jellyfin媒体库：HTTP %s %s", response.status_code, response.text[:200])
         except Exception as e:
-            logger.exception("搜索Emby媒体库出错: %s", e)
+            logger.exception("搜索Emby/Jellyfin媒体库出错: %s", e)
         return ""

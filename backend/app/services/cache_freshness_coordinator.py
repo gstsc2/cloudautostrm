@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -102,6 +101,7 @@ class FreshnessDecision:
 
 _LOCK = threading.Lock()
 _INFLIGHT: dict[tuple[int, str], tuple[threading.Event, dict[str, Any]]] = {}
+_BG_INFLIGHT: set[tuple[int, str]] = set()
 _LAST_REFRESH_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
 _LAST_HEAL_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
 _PARENT_MTIME_TOKENS: OrderedDict[tuple[int, str], str] = OrderedDict()
@@ -109,7 +109,6 @@ _DIRTY_DIRS: dict[int, set[str]] = {}
 _DIRTY_RETRY_COUNTS: dict[tuple[int, str], int] = {}
 _DIRTY_ACCOUNT_META: dict[int, tuple[str, str]] = {}
 _DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
-_BG_EXECUTOR: ThreadPoolExecutor | None = None
 
 _STATS: dict[str, int] = {
     "coalesced_count": 0,
@@ -119,7 +118,34 @@ _STATS: dict[str, int] = {
     "adapter_cache_invalidations": 0,
     "single_flight_timeouts": 0,
     "dirty_drain_retries": 0,
+    "change_events_emitted": 0,
+    "monitor_wakeups": 0,
 }
+
+# v2.50.0: 统一变更事件数据结构（所有站内写、115 生活事件、本地 watchdog 均归口此契约）
+@dataclass(slots=True)
+class ChangeEvent:
+    account_id: int = 0
+    account_name: str = ""
+    drive_type: str = ""
+    affected_paths: list[str] = field(default_factory=list)
+    source: str = "coordinator.mutation"
+    write_through_done: bool = False
+    invalidate_adapter_cache: bool = True
+    wake_monitor: bool = True
+    debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS
+
+
+_MONITOR_WAKEUP_IGNORED_PREFIXES = (
+    "monitor_organize",
+    "library_repair",
+    "variety_renumber",
+    "redundant_",
+    "manual_organize",
+    "offline_ad_filter",
+    "offline_download:submit",
+    "strm_",
+)
 
 _DIRTY_DRAIN_HANDLER: Callable[[int, list[str], str], Any] | None = None
 
@@ -133,32 +159,30 @@ def _lru_set(store: OrderedDict[Any, Any], key: Any, value: Any, *, max_size: in
         store.popitem(last=False)
 
 
-def _get_bg_executor() -> ThreadPoolExecutor:
-    global _BG_EXECUTOR
-    with _LOCK:
-        if _BG_EXECUTOR is None:
-            _BG_EXECUTOR = ThreadPoolExecutor(max_workers=_BG_REFRESH_MAX_WORKERS, thread_name_prefix="cache-bg")
-        return _BG_EXECUTOR
-
-
 def shutdown_coordinator() -> None:
-    """P1-3 (M-16): 优雅停机钩子——取消全部防抖定时器并关闭后台单飞刷新线程池。"""
-    global _BG_EXECUTOR
+    """P1-3 (M-16): 优雅停机钩子——取消全部防抖定时器并协同关闭下游执行器。"""
     with _LOCK:
         timers = list(_DEBOUNCE_TIMERS.values())
         _DEBOUNCE_TIMERS.clear()
-        executor = _BG_EXECUTOR
-        _BG_EXECUTOR = None
+        _BG_INFLIGHT.clear()
     for timer in timers:
         try:
             timer.cancel()
         except Exception as exc:
             logger.debug("cancel debounce timer on shutdown ignored: %s", exc)
-    if executor is not None:
-        try:
-            executor.shutdown(wait=False, cancel_futures=True)
-        except Exception as exc:
-            logger.debug("shutdown cache_freshness bg executor ignored: %s", exc)
+    # v2.50.0: 统一变更中枢协同关闭站内直推执行器与本地监听执行器（幂等容错）
+    try:
+        from app.services.monitor_organize.internal_hook import shutdown_internal_hook
+
+        shutdown_internal_hook(wait=False)
+    except Exception as exc:
+        logger.debug("shutdown internal_hook via hub ignored: %s", exc)
+    try:
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        local_monitor_watch_manager.stop(shutdown_executor=True)
+    except Exception as exc:
+        logger.debug("shutdown local_watcher via hub ignored: %s", exc)
 
 
 def register_dirty_drain_handler(handler: Callable[[int, list[str], str], Any] | None) -> None:
@@ -178,6 +202,7 @@ def reset_coordinator_state() -> None:
                 logger.debug("cancel debounce timer on reset ignored: %s", exc)
         _DEBOUNCE_TIMERS.clear()
         _INFLIGHT.clear()
+        _BG_INFLIGHT.clear()
         _LAST_REFRESH_AT.clear()
         _LAST_HEAL_AT.clear()
         _PARENT_MTIME_TOKENS.clear()
@@ -357,14 +382,29 @@ def ensure_fresh(
     soft_ttl_seconds: float = 600.0,
     cache_empty: bool = False,
     refresh_fn: Callable[[], Any] | None = None,
+    cooldown_seconds: float | None = None,
+    dir_picker_ttl_seconds: float | None = None,
 ) -> FreshnessDecision:
-    """操作前统一新鲜度决策原语。"""
+    """操作前统一新鲜度决策原语（v2.49.0：自动按盘型 Profile 适配刷新冷却与选目录 TTL）。"""
     _ = db
-    acc_id, acc_name, _ = _account_meta(account)
+    acc_id, acc_name, drive_type = _account_meta(account)
     norm = _norm_path(path)
     eff_intent = str(intent or "browse").strip().lower()
     acc_key = normalize_account_key(acc_name) if acc_name else f"cloud:id:{acc_id}"
     epoch = get_write_epoch(acc_key, norm)
+
+    eff_cooldown = DEFAULT_COOLDOWN_SECONDS
+    eff_dir_picker_ttl = DIR_PICKER_TTL_SECONDS
+    if drive_type:
+        from app.services.lsdir_engine.profiles import get_drive_scan_profile
+
+        prof = get_drive_scan_profile(drive_type)
+        eff_cooldown = float(prof.browse_min_refresh_interval_sec)
+        eff_dir_picker_ttl = float(prof.browse_dir_picker_ttl_sec)
+    if cooldown_seconds is not None:
+        eff_cooldown = max(0.0, float(cooldown_seconds))
+    if dir_picker_ttl_seconds is not None:
+        eff_dir_picker_ttl = max(0.0, float(dir_picker_ttl_seconds))
 
     # 1. 下游衍生消费（strm_sync / cas）：先等活跃写锁释放，再消化脏目录；无脏标记 0 请求直读缓存
     if eff_intent in {"strm_sync", "cas"}:
@@ -385,13 +425,13 @@ def ensure_fresh(
     if refresh_fn is None:
         return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
 
-    # 2. 弹窗选目录（dir_picker）：45s 内复用，超过阈值或空缓存同步单层快刷
+    # 2. 弹窗选目录（dir_picker）：按盘型 TTL 内复用，超过阈值或空缓存同步单层快刷
     if eff_intent == "dir_picker":
         need_sync = bool(
             force
             or cache_empty
             or (cache_age_seconds is None)
-            or (cache_age_seconds >= DIR_PICKER_TTL_SECONDS)
+            or (cache_age_seconds >= eff_dir_picker_ttl)
         )
         if not need_sync:
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -400,7 +440,7 @@ def ensure_fresh(
             norm,
             refresh_fn,
             bypass_cooldown=bool(force or cache_empty),
-            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+            cooldown_seconds=eff_cooldown,
         )
         if timed_out:
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
@@ -423,7 +463,7 @@ def ensure_fresh(
             norm,
             refresh_fn,
             bypass_cooldown=bool(force),
-            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+            cooldown_seconds=eff_cooldown,
         )
         if timed_out:
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
@@ -446,7 +486,7 @@ def ensure_fresh(
             norm,
             refresh_fn,
             bypass_cooldown=bool(force or cache_empty),
-            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+            cooldown_seconds=eff_cooldown,
         )
         if timed_out:
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
@@ -466,6 +506,12 @@ def ensure_fresh(
         if acc_name and find_overlapping_active_writes(acc_key, norm):
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
 
+        bg_key = (int(acc_id), norm)
+        with _LOCK:
+            if bg_key in _BG_INFLIGHT:
+                return FreshnessDecision(action="bg_refresh_queued", path=norm, intent=eff_intent, write_epoch=epoch)
+            _BG_INFLIGHT.add(bg_key)
+
         def _bg_worker() -> None:
             try:
                 _run_single_flight(
@@ -473,12 +519,21 @@ def ensure_fresh(
                     norm,
                     refresh_fn,
                     bypass_cooldown=False,
-                    cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+                    cooldown_seconds=eff_cooldown,
                 )
             except Exception as exc:
                 logger.debug("cache_freshness bg refresh skipped account_id=%s path=%s err=%s", acc_id, norm, exc)
+            finally:
+                with _LOCK:
+                    _BG_INFLIGHT.discard(bg_key)
 
-        _get_bg_executor().submit(_bg_worker)
+        from app.services.background_jobs import background_job_manager
+
+        fut = background_job_manager.submit_ephemeral(_bg_worker, name="cache_bg_refresh")
+        if fut is None:
+            with _LOCK:
+                _BG_INFLIGHT.discard(bg_key)
+            return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
         return FreshnessDecision(action="bg_refresh_queued", path=norm, intent=eff_intent, write_epoch=epoch)
 
     return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -553,35 +608,47 @@ def flush_dirty_dirs_now(
     return to_drain
 
 
-def notify_mutation(
-    account: Any,
-    affected_paths: list[str] | tuple[str, ...] | set[str] | str,
-    *,
-    write_through_done: bool = False,
-    invalidate_adapter_cache: bool = True,
-    debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
-    source: str = "coordinator.mutation",
-) -> dict[str, Any]:
-    """操作后统一记账原语（建议始终放在 try...finally 中调用）。"""
-    acc_id, acc_name, drive_type = _account_meta(account)
-    if isinstance(affected_paths, str):
-        raw_list = [affected_paths]
-    else:
-        raw_list = list(affected_paths or ())
-    merged = coalesce_dirty_paths(raw_list) or ["/"]
+def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
+    """v2.50.0 统一云盘变更调度中枢核心入口：
+    1. 推进写屏障 write_epoch + 精准失效适配器实例缓存；
+    2. 订阅者 B：若 wake_monitor=True 且不在防循环白名单内，防抖直推唤醒匹配的监控整理源；
+    3. 订阅者 A：若 write_through_done=False，合并脏目录并在写锁释放后防抖定向补刷 lsdir_cache（定向补刷禁用 mtime_prune）。
+    """
+    acc_id = int(event.account_id or 0)
+    acc_name = str(event.account_name or "").strip()
+    drive_type = str(event.drive_type or "").strip()
+    source = str(event.source or "coordinator.mutation").strip()
+    merged = coalesce_dirty_paths(event.affected_paths) or ["/"]
+
+    with _LOCK:
+        _STATS["change_events_emitted"] += 1
 
     acc_key = normalize_account_key(acc_name) if acc_name else f"cloud:id:{acc_id}"
     new_epoch = mark_account_write_epoch(acc_key, paths=merged)
 
-    if invalidate_adapter_cache and (acc_name or drive_type):
+    if event.invalidate_adapter_cache and (acc_name or drive_type):
         _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
 
-    if write_through_done or acc_id <= 0:
+    woken_sources: list[int] = []
+    src_low = source.lower()
+    if event.wake_monitor and acc_name and not any(src_low.startswith(pfx) for pfx in _MONITOR_WAKEUP_IGNORED_PREFIXES):
+        try:
+            from app.services.monitor_organize.internal_hook import on_drive_mutation
+
+            woken_sources = on_drive_mutation(account_name=acc_name, affected_paths=merged, source=source)
+            if woken_sources:
+                with _LOCK:
+                    _STATS["monitor_wakeups"] += len(woken_sources)
+        except Exception as hook_exc:
+            logger.debug("monitor internal hook skipped account=%s err=%s", acc_name, hook_exc)
+
+    if event.write_through_done or acc_id <= 0:
         return {
             "account_id": acc_id,
             "write_epoch": new_epoch,
             "write_through_done": True,
             "dirty_queued": [],
+            "woken_monitor_sources": woken_sources,
         }
 
     with _LOCK:
@@ -600,7 +667,7 @@ def notify_mutation(
                 prev_timer.cancel()
             except Exception as exc:
                 logger.debug("cancel prev debounce timer ignored account_id=%s err=%s", acc_id, exc)
-        delay = max(0.05, float(debounce_seconds))
+        delay = max(0.05, float(event.debounce_seconds))
         timer = threading.Timer(delay, flush_dirty_dirs_now, kwargs={"account_id": acc_id, "source": source})
         timer.daemon = True
         _DEBOUNCE_TIMERS[acc_id] = timer
@@ -611,7 +678,39 @@ def notify_mutation(
         "write_epoch": new_epoch,
         "write_through_done": False,
         "dirty_queued": collapsed,
+        "woken_monitor_sources": woken_sources,
     }
+
+
+def notify_mutation(
+    account: Any,
+    affected_paths: list[str] | tuple[str, ...] | set[str] | str,
+    *,
+    write_through_done: bool = False,
+    invalidate_adapter_cache: bool = True,
+    debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+    source: str = "coordinator.mutation",
+    wake_monitor: bool = True,
+) -> dict[str, Any]:
+    """操作后统一记账原语（归口 emit_change_event，建议始终放在 try...finally 中调用）。"""
+    acc_id, acc_name, drive_type = _account_meta(account)
+    if isinstance(affected_paths, str):
+        raw_list = [affected_paths]
+    else:
+        raw_list = list(affected_paths or ())
+    return emit_change_event(
+        ChangeEvent(
+            account_id=acc_id,
+            account_name=acc_name,
+            drive_type=drive_type,
+            affected_paths=raw_list,
+            source=source,
+            write_through_done=bool(write_through_done),
+            invalidate_adapter_cache=bool(invalidate_adapter_cache),
+            wake_monitor=bool(wake_monitor),
+            debounce_seconds=float(debounce_seconds),
+        )
+    )
 
 
 @contextmanager
@@ -731,7 +830,7 @@ def probe_parent_mtime_changed(account: Any, parent_path: str, current_mtime_tok
 
 
 def snapshot_coordinator_stats() -> dict[str, Any]:
-    """供 `/api/diagnostics/status` 输出协调器实时指标。"""
+    """供 `/api/diagnostics/status` 输出统一云盘变更与缓存调度中枢实时指标（含全部子采集器与订阅者状态）。"""
     with _LOCK:
         pending_dirty = {
             str(acc_id): sorted(paths)
@@ -742,14 +841,43 @@ def snapshot_coordinator_stats() -> dict[str, Any]:
             {"account_id": acc_id, "path": p}
             for acc_id, p in sorted(_INFLIGHT.keys())
         ]
-        return {
-            "pending_dirty_dirs": pending_dirty,
-            "pending_dirty_count": sum(len(v) for v in pending_dirty.values()),
-            "inflight_refreshes": inflight,
-            "inflight_count": len(inflight),
-            "coalesced_count": int(_STATS["coalesced_count"]),
-            "self_heal_hits": int(_STATS["self_heal_hits"]),
-            "cooldown_skips": int(_STATS["cooldown_skips"]),
-            "dirty_flushes": int(_STATS["dirty_flushes"]),
-            "adapter_cache_invalidations": int(_STATS["adapter_cache_invalidations"]),
-        }
+        stats_copy = dict(_STATS)
+
+    internal_hook_info: dict[str, Any] = {}
+    local_watcher_info: dict[str, Any] = {}
+    sidecar_mirror_info: dict[str, Any] = {}
+    try:
+        from app.services.monitor_organize.internal_hook import get_internal_hook_stats
+
+        internal_hook_info = get_internal_hook_stats()
+    except Exception as exc:
+        logger.debug("snapshot internal_hook stats skipped: %s", exc)
+    try:
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        local_watcher_info = local_monitor_watch_manager.status()
+    except Exception as exc:
+        logger.debug("snapshot local_watcher stats skipped: %s", exc)
+    try:
+        from app.services.dl302_strm_parts.sidecar_mirror import get_sidecar_mirror_status
+
+        sidecar_mirror_info = get_sidecar_mirror_status()
+    except Exception as exc:
+        logger.debug("snapshot sidecar_mirror stats skipped: %s", exc)
+
+    return {
+        "pending_dirty_dirs": pending_dirty,
+        "pending_dirty_count": sum(len(v) for v in pending_dirty.values()),
+        "inflight_refreshes": inflight,
+        "inflight_count": len(inflight),
+        "coalesced_count": int(stats_copy["coalesced_count"]),
+        "self_heal_hits": int(stats_copy["self_heal_hits"]),
+        "cooldown_skips": int(stats_copy["cooldown_skips"]),
+        "dirty_flushes": int(stats_copy["dirty_flushes"]),
+        "adapter_cache_invalidations": int(stats_copy["adapter_cache_invalidations"]),
+        "change_events_emitted": int(stats_copy["change_events_emitted"]),
+        "monitor_wakeups": int(stats_copy["monitor_wakeups"]),
+        "internal_hook": internal_hook_info,
+        "local_watcher": local_watcher_info,
+        "sidecar_mirror": sidecar_mirror_info,
+    }

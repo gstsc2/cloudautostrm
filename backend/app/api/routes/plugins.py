@@ -31,6 +31,11 @@ from app.services.plugin_hub import (
     preview_market_item_code,
     save_market_sources,
 )
+from app.services.plugin_triggers import (
+    infer_plugin_category,
+    resolve_effective_cron,
+    run_scheduled_plugin_now,
+)
 from app.services.plugins import (
     delete_custom_plugin,
     list_plugins,
@@ -40,6 +45,17 @@ from app.services.plugins import (
 )
 
 router = APIRouter()
+
+
+def _reload_scheduled_plugins_safely() -> None:
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        task_scheduler_manager.apply_scheduled_plugin_jobs()
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("reload scheduled plugin jobs skipped: %s", exc)
 
 
 def _descriptor_map() -> dict[str, object]:
@@ -57,6 +73,10 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
     descriptor = (descriptors or {}).get(item.plugin_key)
     raw_cfg = json.loads(config.config_json) if config and config.config_json else {}
     masked_cfg = mask_dict_secrets(raw_cfg, explicit_secret_keys=_secret_keys_from_descriptor(descriptor))
+    trigger_type = str(getattr(descriptor, 'trigger_type', 'cas') or 'cas')
+    category = str(getattr(descriptor, 'category', None) or infer_plugin_category(item.plugin_key, trigger_type=trigger_type))
+    default_cron = getattr(descriptor, 'default_cron', None)
+    effective_cron = resolve_effective_cron(raw_cfg, default_cron) if trigger_type == 'schedule' else None
     return PluginOut(
         id=item.id,
         plugin_key=item.plugin_key,
@@ -74,6 +94,9 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
         config_fields=getattr(descriptor, 'config_fields', []),
         default_task_config=json.loads(config.default_task_config_json) if config and config.default_task_config_json else {},
         task_config_fields=getattr(descriptor, 'task_config_fields', []),
+        category=category,
+        trigger_type=trigger_type,
+        cron=effective_cron,
     )
 
 
@@ -99,9 +122,9 @@ def get_plugin_upload_policy():
 
 
 @router.get('/template', dependencies=[Depends(require_permissions(PLUGIN_READ))])
-def get_plugin_template():
-    """下载标准自定义转存插件 Python 模板（带钩子与动态配置表单注释）。"""
-    filename, content = render_custom_plugin_template('cas')
+def get_plugin_template(kind: Literal["cas", "sync", "organize", "schedule"] = Query(default="cas")):
+    """下载标准自定义插件 Python 模板（支持 cas / sync / organize / schedule）。"""
+    filename, content = render_custom_plugin_template(kind)
     return Response(
         content=content.encode('utf-8'),
         media_type='text/x-python; charset=utf-8',
@@ -138,6 +161,7 @@ async def post_upload_plugin(
         success=True,
     )
     db.commit()
+    _reload_scheduled_plugins_safely()
     db.refresh(item)
     if item.config is not None:
         db.refresh(item.config)
@@ -158,14 +182,14 @@ class MarketSourcesSaveIn(BaseModel):
 
 
 class MarketPreviewIn(BaseModel):
-    kind: Literal["cas", "sync"] = "cas"
+    kind: Literal["cas", "sync", "organize", "schedule"] = "cas"
     recipe_id: str | None = None
     source_url: str | None = None
     filename: str | None = None
 
 
 class MarketInstallIn(BaseModel):
-    kind: Literal["cas", "sync"] = "cas"
+    kind: Literal["cas", "sync", "organize", "schedule"] = "cas"
     recipe_id: str | None = None
     source_url: str | None = None
     filename: str | None = None
@@ -174,7 +198,7 @@ class MarketInstallIn(BaseModel):
 
 
 class PluginAIGenerateIn(BaseModel):
-    kind: Literal["cas", "sync"] = "cas"
+    kind: Literal["auto", "cas", "sync", "organize", "schedule"] = "auto"
     prompt: str = Field(..., min_length=4, max_length=2000)
     plugin_key: str | None = Field(default=None, max_length=48)
 
@@ -211,10 +235,10 @@ def put_plugin_market_sources(
 
 @router.get('/market/catalog', dependencies=[Depends(require_permissions(PLUGIN_READ))])
 def get_plugin_market_catalog(
-    kind: Literal["cas", "sync"] = Query(default="cas"),
+    kind: Literal["all", "cas", "sync", "organize", "schedule"] = Query(default="all"),
     db: Session = Depends(get_db),
 ):
-    """v2.40.0: 获取扩展中心插件市场清单（官方精选 + 自定义 GitHub 源 + 已安装版本对比）。"""
+    """v2.40.0 / v2.46.0: 获取扩展中心插件市场清单（支持 all/cas/sync/organize/schedule + 6 大业务分类）。"""
     return fetch_market_catalog(db, kind=kind)
 
 
@@ -274,6 +298,7 @@ def post_plugin_market_install(
         success=True,
     )
     db.commit()
+    _reload_scheduled_plugins_safely()
     db.refresh(item)
     if item.config is not None:
         db.refresh(item.config)
@@ -309,6 +334,7 @@ def patch_plugin(request: Request, plugin_key: str, payload: PluginUpdateIn, cur
     item = update_plugin(db, plugin_key, **payload.model_dump(exclude_unset=True))
     audit.write_audit_log(db, actor_user_id=current.user.id, action='plugin.update', target_type='plugin', target_id=plugin_key, ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
+    _reload_scheduled_plugins_safely()
     db.refresh(item)
     if item.config is not None:
         db.refresh(item.config)
@@ -336,6 +362,7 @@ def delete_plugin_route(
         success=True,
     )
     db.commit()
+    _reload_scheduled_plugins_safely()
     return {'ok': True, 'plugin_key': deleted_key}
 
 
@@ -355,3 +382,28 @@ def post_test_custom_plugin(
     ensure_custom_plugin_upload_allowed(current)
     check_dry_run_rate_limit(current.user.id)
     return dry_run_custom_plugin(db, kind='cas', plugin_key=plugin_key)
+
+
+@router.post('/{plugin_key}/run', dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
+def post_run_scheduled_plugin(
+    request: Request,
+    plugin_key: str,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.46.0: 手动立即执行一次独立定时（schedule）自定义插件（受 AST 复检、超时与熔断护栏保护）。"""
+    ensure_custom_plugin_upload_allowed(current)
+    check_dry_run_rate_limit(current.user.id)
+    result = run_scheduled_plugin_now(plugin_key, triggered_by='manual', db=db)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='plugin.schedule.run',
+        target_type='plugin',
+        target_id=plugin_key,
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=bool(result.get('ok')),
+    )
+    db.commit()
+    return result

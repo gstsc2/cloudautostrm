@@ -143,35 +143,74 @@ def prewarm_dl2_urls_async(
     trigger: str = "strm",
     force_in_testing: bool = False,
 ) -> int:
-    """v2.21 R2-136 ③ / v2.37.1：`.strm` 写入完成后单飞异步限速预热 `/dl2/` 缓存（并发 1、间隔 450ms、跳过 115 等 UA 绑定盘）。"""
+    """v2.21 R2-136 ③ / v2.50.0 P0：`.strm` 写入完成后异步限速预热 `/dl2/` 缓存（统一走 PostIngestPipeline / BackgroundJobManager）。"""
     from app.services import dl2_redirect as _dl2
+
     if not is_dl2_enabled() or not is_dl2_prewarm_enabled():
         return 0
     if os.getenv("XXM_TESTING") == "1" and not force_in_testing:
         return 0
-    targets = extract_dl2_prewarm_targets(urls)
+    url_list = [str(u or "").strip() for u in urls if str(u or "").strip()]
+    targets = extract_dl2_prewarm_targets(url_list)
     if not targets:
         return 0
     with _dl2._PREWARM_INFLIGHT_LOCK:
         if _dl2._PREWARM_INFLIGHT:
             logger.debug("dl2 异步预热已有在途批次，跳过重叠触发 trigger=%s targets=%d", trigger, len(targets))
             return 0
-        _dl2._PREWARM_INFLIGHT = True
+        if force_in_testing:
+            _dl2._PREWARM_INFLIGHT = True
 
-    def _runner() -> None:
-        from app.services import dl2_redirect as _dl2
+    if force_in_testing:
+        def _runner() -> None:
+            try:
+                cnt = prewarm_dl2_targets_sync(targets, pacing_seconds=0.45, max_workers=1)
+                logger.debug("dl2 异步预热完成 trigger=%s targets=%d warmed=%d", trigger, len(targets), cnt)
+            except Exception as exc:
+                logger.debug("dl2 异步预热异常 trigger=%s err=%s", trigger, _format_exc(exc))
+            finally:
+                with _dl2._PREWARM_INFLIGHT_LOCK:
+                    _dl2._PREWARM_INFLIGHT = False
+
         try:
-            cnt = prewarm_dl2_targets_sync(targets, pacing_seconds=0.45, max_workers=1)
-            logger.debug("dl2 异步预热完成 trigger=%s targets=%d warmed=%d", trigger, len(targets), cnt)
+            from app.services.background_jobs import background_job_manager
+
+            submit_ephemeral = getattr(background_job_manager, "submit_ephemeral", None)
+            if callable(submit_ephemeral):
+                submit_ephemeral(_runner, name=f"dl2-prewarm:{trigger}")
+            else:
+                background_job_manager.submit(
+                    "dl2_prewarm",
+                    lambda _ctx: _runner(),
+                    name=f"dl2-prewarm:{trigger}",
+                    max_concurrency=1,
+                    stoppable=False,
+                )
         except Exception as exc:
-            logger.debug("dl2 异步预热线程异常 trigger=%s err=%s", trigger, _format_exc(exc))
-        finally:
             with _dl2._PREWARM_INFLIGHT_LOCK:
                 _dl2._PREWARM_INFLIGHT = False
+            logger.debug("dl2 异步预热投递失败 trigger=%s err=%s", trigger, _format_exc(exc))
+            return 0
+        return len(targets)
 
-    t = threading.Thread(target=_runner, name=f"dl2-prewarm-{trigger}", daemon=True)
-    t.start()
-    return len(targets)
+    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+    res = post_ingest_pipeline.enqueue(
+        PostIngestRequest(
+            account_id=0,
+            storage_kind="cloud",
+            trigger=trigger,
+            want_strm=False,
+            want_sidecar=False,
+            want_nfo=False,
+            want_media_refresh=False,
+            want_cas=False,
+            want_prewarm=True,
+            prewarm_urls=url_list,
+            force_prewarm_in_testing=bool(force_in_testing),
+        )
+    )
+    return len(targets) if (res or {}).get("queued") else 0
 
 
 
@@ -296,5 +335,7 @@ def schedule_next_episode_prewarm(
             except Exception as close_exc:
                 logger.debug("dl2 下一集预热关闭会话失败: %s", close_exc)
 
-    threading.Thread(target=_worker, name="dl2-next-ep-prewarm", daemon=True).start()
+    from app.services.background_jobs import background_job_manager
+
+    background_job_manager.submit_ephemeral(_worker, name="dl2-next-ep-prewarm")
     return True

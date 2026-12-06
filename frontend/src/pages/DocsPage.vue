@@ -93,6 +93,7 @@ const tocGroups: TocGroup[] = [
     children: [
       { id: 'drive-paths', label: '三个路径配置的区别' },
       { id: 'drive-auth', label: '扫码/短信登录、回收站与定时清空' },
+      { id: 'drive-openapi', label: '开放平台凭据、115 生活事件与统一协调中枢' },
     ],
   },
   {
@@ -100,7 +101,7 @@ const tocGroups: TocGroup[] = [
     label: 'AI 智能体助手',
     emoji: '🤖',
     children: [
-      { id: 'ai-agent-overview', label: '配置与 24 项业务工具' },
+      { id: 'ai-agent-overview', label: '配置与 30 项业务工具' },
       { id: 'ai-agent-safety', label: '三档安全分级与审批机制' },
     ],
   },
@@ -357,7 +358,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、正则/TMDB/HDR 多版本重命名与片名纠正、监控与整理一体化、AI 智能体助手与 5 大常见排障速查（同步至 v2.45.8），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手（30 项工具）与排障速查（同步至 v2.50.0），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -874,7 +875,7 @@ const cronExamples = [
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">直接针对文件夹一键整理</strong>：在「文件管理 → 目录浏览与整理」中，点击任意云盘或本地文件夹行右侧的 <strong>「整理」</strong>（或底部多选批量整理），系统会零风控自动递归展开子目录内的视频文件并预览重命名与归档路径。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">目标库严格同账号绑定 + 可视化选目录</strong>：抽屉内「目的路径」优先列出当前网盘账号自身配置的「默认媒体库根目录 / 默认转存目录」及同账号监控目标库，支持点「选目录」零风控树状点选，且严格禁止跨账号串台或误填本地盘符路径。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">目标库严格同账号绑定 + 可视化选目录</strong>：弹窗内「目的路径」优先列出当前网盘账号自身配置的「默认媒体库根目录 / 默认转存目录」及同账号监控目标库，支持点「选目录」零风控树状点选，且严格禁止跨账号串台或误填本地盘符路径。</li>
             <li><strong class="text-[hsl(var(--foreground))]">单次自定义模板与综艺编集覆写</strong>：每次手动整理均可临时覆写命名模板（跟随全局 / 标准 / MP 多版本保留 HDR·DV / 魔法正则 / 自定义）与综艺编集策略（<code class="rounded bg-[hsl(var(--muted))] px-1">date_seq</code> 按发布时间连续独立编集、<code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> Emby 4 位槽位、<code class="rounded bg-[hsl(var(--muted))] px-1">keep_name</code> 仅移目录保原名）。</li>
             <li><strong class="text-[hsl(var(--foreground))]">一键刮削（MP v2 风格）</strong>：点击文件夹行 <strong>「刮削」</strong> 可直接搜索绑定 TMDB ID，一键为云盘对应 STRM 目录或本地媒体目录写入 <code class="rounded bg-[hsl(var(--muted))] px-1">tvshow.nfo</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">movie.nfo</code> 与海报。</li>
             <li><strong class="text-[hsl(var(--foreground))]">异步进度条与整理历史 / 一键回滚</strong>：超过 15 个文件自动切后台异步执行并顶部实时显示进度条与「停止」按钮；点击右上角 <strong>「整理历史 / 回滚」</strong> 可查看云盘与本地每批整理记录并一键还原原文件名与原目录（同步联动刷新 STRM）。</li>
@@ -891,6 +892,8 @@ const cronExamples = [
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削补全 → NFO 与海报刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
             <li><strong class="text-[hsl(var(--foreground))]">计划校对与原生联动</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先点「生成计划」，再到<strong>「整理记录 / 计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后执行落盘；常规「追剧转存 → 整理 → STRM → NFO → 刷库 → 通知」均由系统原生主链路自动完成。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">分网盘自适应监控策略（<code class="rounded bg-[hsl(var(--muted))] px-1">MonitorStrategy</code>）</strong>：默认选择「自动按网盘择优」即可——115 自动走<strong>生活事件增量驱动</strong>（ProAPI 主通道 + WebAPI 405 自动 24h 兜底，无变更 0 次列目录）、本地目录走 <strong>inotify 实时监听</strong>、天翼/移动/阿里走<strong>目录修改时间剪枝</strong>（阿里 OpenAPI 额外短路）、百度非根目录走 <strong>listall 极速整树</strong>，其余网盘走<strong>倒序轮询 + 全网盘通用站内写后 8 秒直推唤醒</strong>。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">115 极速全量 &amp; O(1) 实时增量 STRM</strong>：在 115 账号「进阶选项」中可按需开启<strong>扁平拉取全量极速建库（<code class="rounded bg-[hsl(var(--muted))] px-1">show_dir=0</code>）</strong>与<strong>15–120 秒高频实时生活事件监听</strong>；增量事件落库后直接 O(1) 直写/迁移/清理对应 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并触发 Emby/Jellyfin 局部刷库，免全库重扫，也可在 115 卡片「生活事件」弹窗一键体检与预览流水。</li>
             <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
           </ul>
         </section>
@@ -1203,6 +1206,14 @@ ports:
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">.strm 文件内播放地址的前缀（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.10:5115</code> 或宿主机映射端口 <code class="rounded bg-[hsl(var(--muted))] px-1">:5116</code>），应为媒体库与播放器可访问到本服务的地址。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
+                  <td class="px-3 py-2 font-medium">签名文件 ID 锚点（v2.50.0）</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅「独立」模式可用。开启后在 .strm 直链尾部写入 HMAC-SHA256 签名防篡改参数 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，播放器起播时校验签名后直接 0 查表取链（PB 级秒播）；锚点失效或未通过签名校验时自动安全回退路径查找。</td>
+                </tr>
+                <tr class="border-t border-[hsl(var(--border))]">
+                  <td class="px-3 py-2 font-medium">伴随字幕/NFO 镜像 &amp; 局部刷库</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">开启伴随镜像后自动将网盘同目录 ≤20MB 的外挂字幕（.ass/.srt/.vtt/.sup）、.nfo 与海报异步限速镜像到本地 .strm 旁，并串行衔接 Emby/Jellyfin 目录级局部刷库（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">STRM 路径替换映射</code> 避免跨容器路径双前缀）。</td>
+                </tr>
+                <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">首次全量 4 项防护</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">内置单飞并发锁（防重复触发）、刷新限流退避、中断断点续传，以及按账号同步时的孤儿清理降级保护（单盘同步绝不误删其他网盘的 .strm；清理孤儿请执行不指定账号的全量同步）。</td>
                 </tr>
@@ -1298,9 +1309,29 @@ ports:
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免 F12 抓包）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code>）、UC 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>）、天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）均支持在「添加/编辑网盘账号」抽屉或账号卡片上直接扫码登录；其中<strong>夸克与 UC 扫码确认后会自动换取并写入完整网页 Cookie</strong>（含 <code class="rounded bg-[hsl(var(--muted))] px-1">__puus/__pus</code>），可直接用于空间容量查询、目录整理与 302/STRM 播放。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）支持在「添加/编辑网盘账号」抽屉内直接发短信登录；123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）推荐使用账号密码登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115/天翼回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；<strong>115 网盘</strong>与<strong>天翼云盘</strong>均支持在账号编辑抽屉开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空；115 按需填 6 位安全密码，天翼复用登录态无需密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动清理释放空间）；天翼云盘删除文件同时保留 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 软删除隔离区 30 天防误删。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免 F12 抓包）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code>）、UC 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>）、天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）均支持在「添加/编辑网盘账号」弹窗或账号卡片上直接扫码登录；其中<strong>夸克与 UC 扫码确认后会自动换取并写入完整网页 Cookie</strong>（含 <code class="rounded bg-[hsl(var(--muted))] px-1">__puus/__pus</code>），可直接用于空间容量查询、目录整理与 302/STRM 播放。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）支持在「添加/编辑网盘账号」弹窗内直接发短信登录；123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）推荐使用账号密码登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115/天翼回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；<strong>115 网盘</strong>与<strong>天翼云盘</strong>均支持在账号编辑弹窗开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空；115 按需填 6 位安全密码，天翼复用登录态无需密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动清理释放空间）；天翼云盘删除文件同时保留 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 软删除隔离区 30 天防误删。</li>
+            </ul>
+          </div>
+        </section>
+
+        <!-- ===== 开放平台凭据、115 生活事件与统一变更协调中枢 ===== -->
+        <section id="drive-openapi" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            ⚡ 开放平台凭据、115 生活事件与统一变更协调中枢（v2.50.0）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('drive-openapi')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">115 开放平台（OpenAPI）</strong>：在账号编辑弹窗「进阶：开放平台凭据」填入 OAuth <code class="rounded bg-[hsl(var(--muted))] px-1">open_access_token / open_refresh_token / open_client_id / open_client_secret</code> 后，列目录与取直链自动走官方 OpenAPI（双进程跨锁自动续期）；<strong>建议同时保留网页 Cookie</strong>，以便继续使用 115 生活事件（秒级增量）与空间统计。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">123 云盘开放平台 V2</strong>：填入官方 <code class="rounded bg-[hsl(var(--muted))] px-1">open_client_id / open_client_secret</code> 后自动切换 OpenAPI V2 高速列目录与取链，支持跨进程互斥自动续期。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">阿里云盘开放平台</strong>：填入 <code class="rounded bg-[hsl(var(--muted))] px-1">open_access_token</code> 后启用 200 条/页高速列目录与 <code class="rounded bg-[hsl(var(--muted))] px-1">openFile/search</code> 增量监控短路；注意开放平台 Access Token 有效期约 2 小时，过期触发 401 时将自动熔断 30 分钟回退 Web 通道。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">115 生活事件与 O(1) 实时 STRM</strong>：纯网页 Cookie 即可用（无需 OpenAPI）；支持「开启最近操作并体检」、ProAPI/WebAPI 405 三次自动切 24h 兜底、按回溯窗口补同步与游标重置，三态目录归属校验保障反查失败绝不误删本地缓存与 .strm。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">统一云盘变更与缓存协调中枢</strong>：全站追剧转存、跨盘同步、离线完成、115 生活事件、本地 inotify 与文件管理写操作均已收口至统一协调中枢（<code class="rounded bg-[hsl(var(--muted))] px-1">cache_freshness_coordinator</code>），自动完成写锁避让、父子目录去重合并、缓存补刷与匹配监控整理源秒级直推唤醒。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">Telegram 个人号检索隐私护栏</strong>：在「资源搜索 → Telegram 频道」启用个人号检索时，单飞互斥复用在线 MTProto 连接（彻底避免踢号），且「仅已选监控频道」未勾选频道时严格拦截绝不误扫全局私聊；即使选「全部已加入群组/频道」也会自动过滤 1对1 私聊对话。</li>
             </ul>
           </div>
         </section>
@@ -1313,7 +1344,7 @@ ports:
 
         <section id="ai-agent-overview" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🤖 配置与 24 项业务工具
+            🤖 配置与 30 项业务工具
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('ai-agent-overview')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
@@ -1504,6 +1535,7 @@ ports:
           <ul class="list-disc space-y-2 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">内置聚合 (net)</strong>：内置公共聚合网盘资源搜索，开箱即用，支持直接按影视名检索。</li>
             <li><strong class="text-[hsl(var(--foreground))]">CloudSaver / 盘搜 (PanSou)</strong>：对接自建 CloudSaver（支持多 TG 频道聚合，读超时默认放宽至 <strong>25 秒</strong>，可由 <code class="rounded bg-[hsl(var(--muted))] px-1">CLOUDSAVER_READ_TIMEOUT_SECONDS</code> 覆盖）与 PanSou；自建源连续失败 3 次触发短熔断仅 <strong>60 秒</strong> 自动恢复（外部公网/会员站为 10 分钟）。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">Telegram 频道（已绑定个人号 · tg_user）</strong>：直接复用你在「通知与交互 → Telegram」已登录的个人账号（MTProto）按关键词检索已关注频道或全部对话中的网盘与磁力链接；监听在线时自动复用同一连接防踢号，新建追剧、自动搜源与磁力订阅均可直接使用。</li>
             <li><strong class="text-[hsl(var(--foreground))]">聚影（jying.top）与 Re0（re0.me）115 专属资源站</strong>：支持 Cookie 认证、每日定时自动签到、设置页独立出站代理与聚影 FlareSolverr 过盾接口；自动追剧搜源时仅在目标或已启用账号包含 115 网盘时按需调用，避免白耗频率与封号风险。</li>
             <li><strong class="text-[hsl(var(--foreground))]">磁力 RSS / Torznab</strong>：供 115 离线与磁力订阅源检索磁力种子，自动关联广告过滤与整理入库。</li>
           </ul>

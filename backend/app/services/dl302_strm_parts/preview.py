@@ -491,11 +491,18 @@ def _preview_diff_worker(derived_prefix: str) -> None:
             _preview_diff_running = False
 
 
+def _reset_preview_diff_running() -> None:
+    global _preview_diff_running
+    with _preview_diff_lock:
+        _preview_diff_running = False
+
+
 def _get_preview_diff_summary(
     derived_prefix: str, *, spawn_bg: bool = True
 ) -> tuple[dict[str, Any] | None, bool]:
     """返回 (缓存的差异统计或 None, 是否正在后台计算)；缓存缺失/过期且允许后台计算时触发单飞线程。"""
     global _preview_diff_running
+    should_submit = False
     with _preview_diff_lock:
         summary = _preview_diff_cache.get("summary")
         fresh = (
@@ -507,13 +514,29 @@ def _get_preview_diff_summary(
             return summary, False
         if spawn_bg and not _preview_diff_running:
             _preview_diff_running = True
-            threading.Thread(
-                target=_preview_diff_worker,
-                args=(derived_prefix,),
-                name="strm-preview-diff",
-                daemon=True,
-            ).start()
-        return summary, bool(_preview_diff_running)
+            should_submit = True
+        running_now = bool(_preview_diff_running)
+
+    if should_submit:
+        try:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit(
+                "strm_preview_bg",
+                lambda _ctx: _preview_diff_worker(derived_prefix),
+                name="STRM 预览差异统计",
+                dedup_key="strm_preview_diff",
+                on_duplicate="return_existing",
+                max_concurrency=1,
+                on_cancel=_reset_preview_diff_running,
+                stoppable=False,
+            )
+        except Exception as exc:
+            _reset_preview_diff_running()
+            logger.debug("submit strm_preview_bg job skipped: %s", exc)
+        with _preview_diff_lock:
+            return _preview_diff_cache.get("summary"), bool(_preview_diff_running)
+    return summary, running_now
 
 
 def preview_strm_directory(

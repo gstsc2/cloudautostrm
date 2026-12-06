@@ -19,6 +19,7 @@ from app.services.custom_plugins import (
     get_custom_plugin_runtime_logs,
     render_custom_plugin_template,
 )
+from app.services.plugin_triggers import infer_plugin_category
 from app.services.sync_plugins import (
     delete_custom_sync_plugin,
     list_sync_plugins,
@@ -46,6 +47,7 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
     descriptor = (descriptors or {}).get(item.plugin_key)
     raw_cfg = json.loads(config.config_json) if config and config.config_json else {}
     masked_cfg = mask_dict_secrets(raw_cfg, explicit_secret_keys=_secret_keys_from_descriptor(descriptor))
+    category = str(getattr(descriptor, "category", None) or infer_plugin_category(item.plugin_key, trigger_type="sync"))
     return PluginOut(
         id=item.id,
         plugin_key=item.plugin_key,
@@ -63,6 +65,9 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
         config_fields=getattr(descriptor, "config_fields", []),
         default_task_config=json.loads(config.default_task_config_json) if config and config.default_task_config_json else {},
         task_config_fields=getattr(descriptor, "task_config_fields", []),
+        category=category,
+        trigger_type="sync",
+        cron=None,
     )
 
 

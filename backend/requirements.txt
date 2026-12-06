@@ -19,8 +19,6 @@ rsa==4.9.1
 APScheduler==3.10.4
 guessit==3.8.0
 emoji==2.12.1
-grpcio==1.81.0
-protobuf==6.33.5
-pymysql==1.1.1
 pywebpush==2.0.3
 telethon==1.38.1
+watchdog==6.0.0

@@ -146,21 +146,157 @@ def is_no_vote_collection_dir(dir_name: str) -> bool:
     return any(kw in low for kw in NO_VOTE_DIR_KEYWORDS)
 
 
-# 防和谐「谐音字 + 干扰符号」目录清洗与碎片拼接（Item 5.2：如 `厚毁/油期-` → `厚毁油期`，`庆-鱼-年` → `庆鱼年`；不含普通空格防误伤 `庆余年 第二季`）
-_RE_INTER_CJK_NOISE = re.compile(r"(?<=[\u4e00-\u9fff])[\-_/·・.,，、|~*+]+(?=[\u4e00-\u9fff])")
-_RE_ONLY_CJK_OR_NOISE = re.compile(r"^[\u4e00-\u9fff\s\-_/·・.,，、|~*+]+$")
+# 防和谐「谐音字 + 干扰符号」目录清洗与碎片拼接（Item 5.2 + Item 23：如 `厚毁/油期-` → `厚毁油期`，`庆-鱼-年` → `庆鱼年`，`后!@会!#友!&其月` → `后会友期`；不含普通空格防误伤 `庆余年 第二季`）
+_ANTI_CENSOR_NOISE_CHARS = "!@#$%^&*"
+_ANTI_CENSOR_NOISE_CHAR_SET = frozenset(_ANTI_CENSOR_NOISE_CHARS)
+_RE_INTER_CJK_NOISE = re.compile(r"(?<=[\u4e00-\u9fff])[\-_/·・.,，、|~*+!@#$%^&]+(?=[\u4e00-\u9fff])")
+_RE_ONLY_CJK_OR_NOISE = re.compile(r"^[\u4e00-\u9fff\s\-_/·・.,，、|~*+!@#$%^&]+$")
+_RE_HAS_ANTI_CENSOR_SIGNAL = re.compile(r"(?<=[\u4e00-\u9fff])[!@#$%^&*]+(?=[\u4e00-\u9fff])")
+_RE_EDGE_ANTI_CENSOR_NOISE = re.compile(
+    r"(?:(?:^|(?<=[\s\[【(（]))[!@#$%^&*]+(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])[!@#$%^&*]+(?=$|[\s\]】)）._\-]))"
+)
+_RE_SQ_OR_CN_BRACKET = re.compile(r"\[[^\]]*\]|【[^】]*】")
+_RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_RE_BRACKET_GROUP_HINTS = (
+    "字幕", "subs", "sub", "fansub", "汉化", "压制", "译制", "lolihouse", "vcb",
+    "studio", "house", "组", "社", "字幕組", "raws", "rip",
+)
+_RE_BRACKET_EP_ONLY = re.compile(r"^(?:第\s*[0-9一二三四五六七八九十百零〇]{1,4}\s*[集话話期季]|S\d{1,2}E\d{1,4}|E[Pp]?\d{1,4})$", re.I)
+
+# 安全高频拆字还原表：仅在检测到防和谐混淆信号（汉字间 `!@#$%^&*` / 重复插符 / 混淆外壳）时启用，绝不误伤正常片名
+_SPLIT_CHAR_MAP: tuple[tuple[str, str], ...] = (
+    ("其月", "期"),
+    ("木子", "李"),
+    ("弓长", "张"),
+    ("立早", "章"),
+    ("言午", "许"),
+    ("古月", "胡"),
+    ("口天", "吴"),
+    ("双木", "林"),
+    ("日生", "星"),
+    ("女马", "妈"),
+    ("女子", "好"),
+    ("鱼羊", "鲜"),
+    ("日月", "明"),
+    ("田力", "男"),
+)
+
+
+def _has_anti_censor_obfuscation(text: str) -> bool:
+    if not text:
+        return False
+    if _RE_HAS_ANTI_CENSOR_SIGNAL.search(text):
+        return True
+    for match in _RE_INTER_CJK_NOISE.finditer(text):
+        tok = match.group(0)
+        if len(tok) >= 2 or any(ch in _ANTI_CENSOR_NOISE_CHAR_SET for ch in tok):
+            return True
+    return False
+
+
+def clean_anti_censorship_text(text: str, *, force_obfuscated: bool = False) -> tuple[str, bool]:
+    """清洗汉字间防和谐插符（!@#$%^& 等）并在命中防和谐信号时按安全拆字表还原合体字。
+
+    返回 `(cleaned_text, obfuscation_detected)`。
+    """
+    raw = str(text or "")
+    if not raw:
+        return "", False
+    obfuscation_detected = bool(force_obfuscated or _has_anti_censor_obfuscation(raw))
+    if not obfuscation_detected:
+        return raw, False
+    cleaned = _RE_INTER_CJK_NOISE.sub("", raw)
+    cleaned = _RE_EDGE_ANTI_CENSOR_NOISE.sub("", cleaned)
+    for split_form, restored_char in _SPLIT_CHAR_MAP:
+        if split_form in cleaned:
+            cleaned = cleaned.replace(split_form, restored_char)
+    return cleaned, True
+
+
+def rescue_obfuscated_bracket_title(raw: str) -> str:
+    """挽救被 `H【后!@会!#友!&其月】` / `【后!@会!#友!&其月】` 等括号外壳包裹的防和谐中文标题。
+
+    - 若括号内含汉字间 `!@#$%^&*` / 多重防和谐信号，原地将括号替换为清洗还原后的片名，并剥离括号前紧贴的 1–2 位无意义字母数字前缀（如 `H`）；
+    - 若全串仅含单个含汉字标题括号且括号外为空或仅有 1–2 位 ASCII 前缀（非 `S1`/`E1`/`SP`），直接提取并还原括号内中文主干。
+    """
+    src = str(raw or "").strip()
+    if not src or ("[" not in src and "【" not in src):
+        return src
+
+    matches = list(_RE_SQ_OR_CN_BRACKET.finditer(src))
+    if not matches:
+        return src
+
+    # Pass 1: 括号内明确含防和谐混淆信号 → 原地解壳清洗（兼容 `H【后!@会!#友!&其月】.20261204.4K` 等带后续日期/画质的文件名）
+    any_obf_bracket = False
+    pieces: list[str] = []
+    cursor = 0
+    for idx, match in enumerate(matches):
+        inner = match.group(0)[1:-1].strip()
+        prefix = src[cursor : match.start()]
+        if _RE_CJK_CHAR.search(inner) and _has_anti_censor_obfuscation(inner):
+            any_obf_bracket = True
+            cleaned_inner, _ = clean_anti_censorship_text(inner, force_obfuscated=True)
+            if idx == 0:
+                stripped_prefix = prefix.strip(" ._-")
+                if (
+                    stripped_prefix
+                    and len(stripped_prefix) <= 2
+                    and stripped_prefix.isascii()
+                    and stripped_prefix.isalnum()
+                    and not re.fullmatch(r"(?:[SsEe]\d|\d{1,2}|[Ss][Pp])", stripped_prefix)
+                ):
+                    prefix = ""
+            pieces.append(prefix)
+            pieces.append(f" {cleaned_inner} ")
+        else:
+            pieces.append(prefix)
+            pieces.append(match.group(0))
+        cursor = match.end()
+    if any_obf_bracket:
+        pieces.append(src[cursor:])
+        rescued = re.sub(r"\s+", " ", "".join(pieces)).strip()
+        return rescued
+
+    # Pass 2: 单个 CJK 括号外壳且括号外为空或 1-2 位 ASCII 前缀（如 `H【后会友其月】` / `【后会友期】`）
+    if len(matches) == 1:
+        inner = matches[0].group(0)[1:-1].strip()
+        lower = inner.lower()
+        if (
+            inner
+            and _RE_CJK_CHAR.search(inner)
+            and not any(kw in lower for kw in _RE_BRACKET_GROUP_HINTS)
+            and not _RE_BRACKET_EP_ONLY.match(inner)
+        ):
+            outside = _RE_SQ_OR_CN_BRACKET.sub(" ", src).strip()
+            outside_compact = re.sub(r"[\s._\-]+", "", outside)
+            is_short_ascii_prefix = bool(
+                outside_compact
+                and len(outside_compact) <= 2
+                and outside_compact.isascii()
+                and outside_compact.isalnum()
+                and not re.fullmatch(r"(?:[SsEe]\d|\d{1,2}|[Ss][Pp])", outside_compact)
+            )
+            if outside_compact == "" or is_short_ascii_prefix:
+                cleaned_inner, _ = clean_anti_censorship_text(inner, force_obfuscated=is_short_ascii_prefix)
+                return cleaned_inner.strip() or src
+
+    return src
 
 
 def extract_homophone_dir_hint(parent_dir: str, *, skip_names: set[str] | frozenset[str] = frozenset()) -> str:
-    """把防和谐谐音/符号干扰的目录路径洗成紧凑中文候选（如 `厚毁/油期-` → `厚毁油期`，`庆-鱼-年` → `庆鱼年`）。"""
+    """把防和谐谐音/符号干扰的目录路径洗成紧凑中文候选（如 `厚毁/油期-` → `厚毁油期`，`庆-鱼-年` → `庆鱼年`，`H【后!@会!#友!&其月】` → `后会友期`）。"""
     segs = [s.strip() for s in str(parent_dir or "").replace("\\", "/").split("/") if s.strip()]
     if not segs:
         return ""
     skip_low = {s.lower() for s in skip_names}
     # 检查最后 2–3 层是否为 1–3 字中文碎片嵌套目录（如 `厚毁/油期-`，且排除 综艺/电影/电视剧 等库目录）
     tail_cjk_frags: list[str] = []
+    frag_has_obf = False
     for seg in reversed(segs[-3:]):
-        cleaned = re.sub(r"[\s\-_/·・.,，、|~*+]+", "", seg)
+        if _has_anti_censor_obfuscation(seg):
+            frag_has_obf = True
+        cleaned = re.sub(r"[\s\-_/·・.,，、|~*+!@#$%^&]+", "", seg)
         if (
             cleaned
             and cleaned.lower() not in skip_low
@@ -173,16 +309,89 @@ def extract_homophone_dir_hint(parent_dir: str, *, skip_names: set[str] | frozen
             break
     if len(tail_cjk_frags) >= 2:
         joined = "".join(reversed(tail_cjk_frags))
+        if frag_has_obf:
+            joined, _ = clean_anti_censorship_text(joined, force_obfuscated=True)
         if 2 <= len(joined) <= 12:
             return joined
-    # 单层目录含汉字间穿插干扰符号（如 `厚·毁·油·期` / `庆-鱼-年`）
+    # 单层目录含括号混淆外壳或汉字间穿插干扰符号（如 `H【后!@会!#友!&其月】` / `厚·毁·油·期` / `庆-鱼-年`）
     leaf = segs[-1]
-    if leaf.lower() not in skip_low and _RE_INTER_CJK_NOISE.search(leaf):
-        compacted = _RE_INTER_CJK_NOISE.sub("", leaf)
-        compacted = re.sub(r"^[\s\-_·・.,|~*+]+|[\s\-_·・.,|~*+]+$", "", compacted)
-        if compacted != leaf and len(compacted) >= 2:
-            return compacted
+    if leaf.lower() not in skip_low:
+        rescued_leaf = rescue_obfuscated_bracket_title(leaf)
+        if rescued_leaf != leaf and _RE_CJK_CHAR.search(rescued_leaf):
+            cleaned_rescued, _ = clean_anti_censorship_text(rescued_leaf)
+            compacted = re.sub(r"^[\s\-_·・.,|~*+!@#$%^&]+|[\s\-_·・.,|~*+!@#$%^&]+$", "", cleaned_rescued)
+            if len(compacted) >= 2:
+                return compacted
+        if _RE_INTER_CJK_NOISE.search(leaf):
+            cleaned_leaf, detected = clean_anti_censorship_text(leaf)
+            compacted = _RE_INTER_CJK_NOISE.sub("", cleaned_leaf) if not detected else cleaned_leaf
+            compacted = re.sub(r"^[\s\-_·・.,|~*+!@#$%^&]+|[\s\-_·・.,|~*+!@#$%^&]+$", "", compacted)
+            if compacted != leaf and len(compacted) >= 2:
+                return compacted
     return ""
+
+
+# 追剧单壳子目录脱壳共享判定（供 drama_executor 与 task_share_preview 共用）
+_WRAPPER_STRUCTURAL_DIR_RE = re.compile(
+    r"^(?:season\s*[0-9]{1,2}|series\s*[0-9]{1,2}|s[0-9]{1,2}|第\s*[0-9一二三四五六七八九十]{1,3}\s*季"
+    r"|specials?|sp|extras?|bonus|ova|oad|花絮|字幕|subs?|scans?|预告|先导|trailer|teaser|制作特辑|彩蛋|访谈|发布会|behind)$",
+    re.I,
+)
+_WRAPPER_STRUCTURAL_SEASON_PREFIX_RE = re.compile(
+    r"^\s*(?:season\s*[0-9]{1,2}|series\s*[0-9]{1,2}|s[0-9]{1,2}|第\s*[0-9一二三四五六七八九十]{1,3}\s*季)"
+    r"(?:[\s._\-:：/|]+.*)?$",
+    re.I,
+)
+_GENERIC_SAVEPATH_NAMES: frozenset[str] = frozenset(
+    {
+        "电影", "电视剧", "剧集", "动漫", "动画", "纪录片", "综艺", "媒体库", "媒体", "影视", "影音", "影片", "视频",
+        "动画电影", "国语电影", "外语电影", "华语电影", "未分类", "其他", "其它", "待整理", "未整理", "待分类", "整理",
+        "待入库", "收件箱", "下载", "下载目录", "临时", "临时目录", "新文件", "新建文件夹", "新建", "转存", "转存目录",
+        "保存", "分享", "默认", "默认目录", "网盘", "云盘", "本地", "资源", "合集", "根目录",
+        "国漫", "日番", "韩剧", "日韩剧", "日剧", "欧美剧", "国产剧", "儿童", "动画剧集", "追剧", "连载", "剧场", "番剧", "新番",
+        "media", "movies", "movie", "tv", "tv shows", "shows", "series", "season", "seasons", "pack", "packs",
+        "complete", "completed", "anime", "library", "video", "videos", "drama", "dramas", "variety",
+        "in", "out", "input", "output", "inbox", "incoming", "download", "downloads", "tmp", "temp", "staging",
+        "misc", "other", "others", "unsorted", "new", "pending", "share", "shares", "save", "saved", "files", "root",
+    }
+)
+
+
+def _is_generic_savepath(savepath: str) -> bool:
+    segs = [s.strip() for s in str(savepath or "").replace("\\", "/").split("/") if s.strip()]
+    if not segs:
+        return True
+    return segs[-1].lower() in _GENERIC_SAVEPATH_NAMES
+
+
+def _is_obfuscated_wrapper_dir(wrapper_name: str) -> bool:
+    name = str(wrapper_name or "").strip()
+    if not name:
+        return False
+    if _has_anti_censor_obfuscation(name):
+        return True
+    # 如 `H【后会友期】` / `A1【某剧】` 这类「1–2 位 ASCII 前缀 + 括号中文」外壳
+    if re.match(r"^[A-Za-z0-9]{1,2}(?:【[^】]*[\u4e00-\u9fff][^】]*】|\[[^\]]*[\u4e00-\u9fff][^\]]*\])\s*$", name):
+        prefix = re.split(r"[【\[]", name, maxsplit=1)[0]
+        if not re.fullmatch(r"(?:[SsEe]\d|\d{1,2}|[Ss][Pp])", prefix):
+            return True
+    return False
+
+
+def should_unwrap_single_wrapper_dir(wrapper_name: str, *, savepath: str) -> bool:
+    """判断追剧分享根目录仅含 1 个子目录（且根无媒体文件）时是否应自动脱壳直存到 savepath。
+
+    - 若子目录本身是标准季/结构目录（`Season 01`、`S01`、`第1季`、`Specials` 等），返回 False 保留目录层级；
+    - 否则当 `savepath` 已指向具体作品目录（非 `/转存目录` / `/综艺` 等通用根）或子目录命中防和谐混淆特征时返回 True。
+    """
+    name = str(wrapper_name or "").strip()
+    if not name:
+        return False
+    if _WRAPPER_STRUCTURAL_DIR_RE.match(name) or _WRAPPER_STRUCTURAL_SEASON_PREFIX_RE.match(name):
+        return False
+    if not _is_generic_savepath(savepath):
+        return True
+    return _is_obfuscated_wrapper_dir(name)
 
 
 # 罗马数字与英文季号提取（Item 3.2：II / III / IV、2nd Season、Season 2、Part 2）

@@ -179,9 +179,95 @@ def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeT
 # ---------------------------------------------------------------- 监控源
 
 
+def _source_out(
+    source: MonitorSource,
+    db: Session,
+    drive_type_map: dict[str, str] | None = None,
+    local_watched_ids: set[int] | None = None,
+) -> MonitorSourceOut:
+    from app.services.monitor_organize.strategies import (
+        FULL_RECONCILE_INTERVAL_SECONDS,
+        load_source_strategy_state,
+        resolve_monitor_strategy,
+    )
+
+    stype = str(getattr(source, "source_type", "account") or "account").strip().lower()
+    dtype: str | None = "local" if stype == "local" else None
+    if dtype is None and getattr(source, "account_name", ""):
+        acc_name = str(source.account_name or "").strip()
+        if drive_type_map is not None:
+            dtype = drive_type_map.get(acc_name)
+        else:
+            dtype = db.execute(select(DriveAccount.drive_type).where(DriveAccount.name == acc_name)).scalar_one_or_none()
+    resolved = resolve_monitor_strategy(
+        source_type=stype,
+        drive_type=dtype,
+        requested_mode=getattr(source, "monitor_mode", "auto"),
+        dir_path=source.dir_path,
+    )
+    base = MonitorSourceOut.model_validate(source).model_dump()
+    base["monitor_mode"] = str(getattr(source, "monitor_mode", "auto") or "auto")
+    base["drive_type"] = dtype
+    base["effective_strategy"] = resolved.strategy
+    base["effective_strategy_label"] = resolved.label
+    base["effective_strategy_hint"] = resolved.hint
+
+    # v2.50.0 (UX-06): 注入真实增量策略运行态遥测
+    st = load_source_strategy_state(int(source.id))
+    base["last_strategy_used"] = str(st.get("last_strategy_used") or "") or None
+    base["last_strategy_detail"] = str(st.get("last_strategy_detail") or "") or None
+    base["last_pruned_dirs"] = int(st.get("last_pruned_dirs") or 0)
+    base["last_fast_skipped"] = bool(st.get("last_fast_skipped", False))
+    last_full_ts = int(st.get("last_full_reconcile_ts") or 0)
+    base["next_full_reconcile_at"] = (last_full_ts + FULL_RECONCILE_INTERVAL_SECONDS) if last_full_ts > 0 else None
+    base["life_active_channel"] = str(st.get("life_active_channel") or "") or None
+    if local_watched_ids is not None:
+        base["local_watch_active"] = int(source.id) in local_watched_ids
+    elif stype == "local":
+        try:
+            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+            lw_st = local_monitor_watch_manager.status()
+            base["local_watch_active"] = int(source.id) in {int(x) for x in (lw_st.get("watched_source_ids") or [])}
+        except Exception as exc:
+            logger.debug("source_out read local_watcher status skipped source_id=%s err=%s", source.id, exc)
+            base["local_watch_active"] = False
+    else:
+        base["local_watch_active"] = False
+    return MonitorSourceOut.model_validate(base)
+
+
+def _sync_monitor_watchers_after_change() -> None:
+    try:
+        from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        invalidate_monitor_source_index()
+        local_monitor_watch_manager.sync_watches()
+    except Exception as exc:
+        logger.debug("monitor watcher hot sync skipped: %s", exc)
+    # v2.50.0 (M-15): 监控源增删改后自动热重载定时调度器，poll_seconds/enabled/source 变更立即生效
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        task_scheduler_manager.reload()
+    except Exception as exc:
+        logger.debug("monitor scheduler hot reload skipped: %s", exc)
+
+
 @router.get("/sources", response_model=list[MonitorSourceOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_sources(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    return db.scalars(select(MonitorSource).order_by(MonitorSource.id.asc())).all()
+    rows = db.scalars(select(MonitorSource).order_by(MonitorSource.id.asc())).all()
+    acc_map = {str(n): str(dt) for n, dt in db.execute(select(DriveAccount.name, DriveAccount.drive_type)).all() if n}
+    watched_ids: set[int] = set()
+    try:
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        lw_st = local_monitor_watch_manager.status()
+        watched_ids = {int(x) for x in (lw_st.get("watched_source_ids") or [])}
+    except Exception as exc:
+        logger.debug("list_sources read local_watcher status skipped: %s", exc)
+    return [_source_out(row, db, drive_type_map=acc_map, local_watched_ids=watched_ids) for row in rows]
 
 
 @router.post("/sources", response_model=MonitorSourceOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -197,7 +283,8 @@ def create_source(
     _audit(db, current, request, action="monitor_organize.source.create", target_type="monitor_source", target_id=str(source.id))
     db.commit()
     db.refresh(source)
-    return source
+    _sync_monitor_watchers_after_change()
+    return _source_out(source, db)
 
 
 @router.get("/sources/{source_id:int}", response_model=MonitorSourceOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -210,7 +297,7 @@ def get_source(
     source = db.get(MonitorSource, source_id)
     if source is None:
         raise not_found("MONITOR_SOURCE_NOT_FOUND", "监控源不存在")
-    return source
+    return _source_out(source, db)
 
 
 @router.patch("/sources/{source_id:int}", response_model=MonitorSourceOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -242,7 +329,8 @@ def update_source(
     _audit(db, current, request, action="monitor_organize.source.update", target_type="monitor_source", target_id=str(source_id))
     db.commit()
     db.refresh(source)
-    return source
+    _sync_monitor_watchers_after_change()
+    return _source_out(source, db)
 
 
 @router.delete("/sources/{source_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -258,6 +346,10 @@ def delete_source(
     db.delete(source)
     _audit(db, current, request, action="monitor_organize.source.delete", target_type="monitor_source", target_id=str(source_id))
     db.commit()
+    from app.services.monitor_organize.strategies import delete_source_strategy_state
+
+    delete_source_strategy_state(int(source_id))
+    _sync_monitor_watchers_after_change()
     return {"ok": True}
 
 
@@ -297,12 +389,16 @@ def scan_source_endpoint(
         if not root_fid:
             raise bad_request("MONITOR_DIR_NOT_FOUND", f"监控目录不存在或无权访问：{source.dir_path}")
 
-    outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid)
+    outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid, trigger="manual")
     db.commit()
     return ScanPreviewOut(
         source_id=source.id,
         scanned_files=outcome.scanned_files,
         dirs_scanned=outcome.dirs_scanned,
+        strategy_used=outcome.strategy_used,
+        strategy_detail=outcome.strategy_detail,
+        pruned_dirs=outcome.pruned_dirs,
+        fast_skipped=bool(outcome.fast_skipped),
         truncated=bool(outcome.truncated),
         max_walk_dirs=int(outcome.max_walk_dirs),
         new_files=[

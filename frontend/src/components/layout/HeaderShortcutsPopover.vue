@@ -255,7 +255,7 @@ onBeforeUnmount(() => {
         role="dialog"
         aria-modal="true"
         aria-label="片名试认沙盒"
-        class="fixed inset-0 z-[70] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
+        class="fixed inset-0 z-[70] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
         @click.self="testModalOpen = false"
       >
         <div class="modal-surface w-full max-w-lg overflow-hidden rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">

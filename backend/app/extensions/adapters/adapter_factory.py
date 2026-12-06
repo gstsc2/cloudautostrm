@@ -157,6 +157,13 @@ class AdapterFactory:
                     account_name=account_name,
                     no_login=no_login,
                 )
+                # v2.46.1: 统一加固全部网盘适配器 HTTP 连接池（pool_maxsize=32），消除默认 10 连接瓶颈
+                from app.extensions.runtime.drive_op import configure_session_pool
+
+                for sess_attr in ("session", "_session", "auth_session"):
+                    sess_obj = getattr(adapter, sess_attr, None)
+                    if sess_obj is not None and hasattr(sess_obj, "mount"):
+                        configure_session_pool(sess_obj, pool_connections=16, pool_maxsize=32)
                 setattr(adapter, "account_name", account_name or "")
                 cls._instance_cache[cache_key] = adapter
                 return adapter

@@ -12,11 +12,19 @@ import threading
 import time
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
+from app.extensions.runtime.drive_op import (
+    DriveErrorKind,
+    PRIORITY_INTERACTIVE,
+    account_health_gatekeeper,
+    classify_drive_error,
+    drive_op_priority,
+    is_115_risk_dir_name,
+)
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_source import MonitorSource
@@ -30,6 +38,7 @@ from app.services.account_write_coordinator import (
 )
 from app.services.dl302_strm import load_effective_strm_config
 from app.services.drive_accounts import utc_naive_now
+from app.services.lsdir_engine.profiles import get_drive_scan_profile, normalize_drive_type_key
 from app.services.media_sync_hooks import resolve_strm_root_dir, sync_after_storage_mutation
 from app.services.drive_browse import (
     _bool_is_dir,
@@ -120,11 +129,12 @@ def classify_cache_zone(db: Session, acc: DriveAccount, dir_path: str) -> tuple[
                 return True
         return False
 
+    prof = get_drive_scan_profile(getattr(acc, "drive_type", None))
     if _matches_any(hot_roots) or _matches_any(_DEFAULT_HOT_PREFIXES):
-        return "hot", _HOT_ZONE_SOFT_TTL_SEC
+        return "hot", int(prof.browse_hot_ttl_sec or _HOT_ZONE_SOFT_TTL_SEC)
     if _matches_any(cold_roots) or _matches_any(_DEFAULT_COLD_PREFIXES):
-        return "cold", _COLD_ZONE_SOFT_TTL_SEC
-    return "normal", _NORMAL_ZONE_SOFT_TTL_SEC
+        return "cold", int(prof.browse_cold_ttl_sec or _COLD_ZONE_SOFT_TTL_SEC)
+    return "normal", int(prof.browse_normal_ttl_sec or _NORMAL_ZONE_SOFT_TTL_SEC)
 
 
 def _escape_like(text: str) -> str:
@@ -263,10 +273,25 @@ def list_storage_sources(db: Session) -> dict[str, Any]:
 
 def _resolve_source(db: Session, source_key: str) -> dict[str, Any]:
     raw_key = str(source_key or "").strip()
+    # v2.49.0: account:<id> / cloud:<id> 走主键 O(1) 直查，彻底免除每次点文件夹触发全表 GROUP BY 扫描
+    if raw_key.startswith("account:") or raw_key.startswith("cloud:"):
+        raw_id = raw_key.split(":", 1)[1].strip()
+        if raw_id.isdigit():
+            acc = db.get(DriveAccount, int(raw_id))
+            if acc is not None and bool(acc.enabled):
+                return {
+                    "source_key": f"account:{acc.id}",
+                    "storage_kind": "cloud",
+                    "account_id": int(acc.id),
+                    "account_name": str(acc.name),
+                    "drive_type": str(acc.drive_type),
+                    "label": f"{acc.name} ({acc.drive_type})",
+                    "root_path": "/",
+                    "runtime_status": str(acc.runtime_status or "unknown"),
+                }
+        raise not_found("FILE_MANAGER_SOURCE_NOT_FOUND", f"未找到存储源：{source_key}")
+
     candidates = [raw_key]
-    # 兼容历史/缓存前端传入的 cloud:<id> 别名，统一映射到真实 account:<id>
-    if raw_key.startswith("cloud:"):
-        candidates.append(f"account:{raw_key.split(':', 1)[1]}")
     all_src = list_storage_sources(db)["sources"]
     for s in all_src:
         if s["source_key"] in candidates:
@@ -324,37 +349,83 @@ def _browse_local_dir(root_path: str, req_path: str) -> dict[str, Any]:
     }
 
 
-def _cache_rows_for_dir(db: Session, account_id: int, dir_path: str) -> tuple[list[dict[str, Any]], datetime | None]:
-    norm = _norm_cloud_path(dir_path)
-    prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
-    escaped_prefix = _escape_like(prefix)
-    rows = (
-        db.execute(
-            select(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
-            )
+def _lookup_cached_dir_fid(
+    db: Session,
+    account_id: int,
+    norm_path: str,
+    drive_type: str = "",
+) -> str | None:
+    """O(1) 唯一索引查询当前目录缓存 fid（路径型网盘如百度直接返回 norm_path，免逐级寻址）。"""
+    prof = get_drive_scan_profile(drive_type)
+    if norm_path == "/":
+        return "0"
+    if prof.dir_id_mode == "path":
+        return norm_path
+    fid = db.execute(
+        select(DriveAccountLsdirCache.fid).where(
+            DriveAccountLsdirCache.account_id == int(account_id),
+            DriveAccountLsdirCache.full_path == norm_path,
+            DriveAccountLsdirCache.is_dir.is_(True),
         )
-        .scalars()
-        .all()
-    )
+    ).scalar_one_or_none()
+    text = str(fid or "").strip()
+    return text or None
+
+
+def _lookup_cached_empty_dir_ts(
+    db: Session,
+    account_id: int,
+    norm_path: str,
+) -> datetime | None:
+    """M-4: 若父目录本身在缓存中记录为 children_count == 0，则返回其 scanned_at，
+    让空目录也能走本地缓存秒返（避免每次点击空文件夹都同步阻塞打云端 API）。
+    """
+    if norm_path == "/":
+        return None
+    row = db.execute(
+        select(
+            DriveAccountLsdirCache.children_count,
+            DriveAccountLsdirCache.scanned_at,
+        ).where(
+            DriveAccountLsdirCache.account_id == int(account_id),
+            DriveAccountLsdirCache.full_path == norm_path,
+            DriveAccountLsdirCache.is_dir.is_(True),
+        )
+    ).first()
+    if row is None:
+        return None
+    child_cnt, scanned_at = row
+    if child_cnt is not None and int(child_cnt) == 0 and scanned_at is not None:
+        return scanned_at
+    return None
+
+
+def _build_direct_cache_entries(
+    rows: list[Any],
+    prefix: str,
+) -> tuple[list[dict[str, Any]], datetime | None]:
     direct: list[dict[str, Any]] = []
     latest_ts: datetime | None = None
-    for r in rows:
-        rel = str(r.full_path or "")[len(prefix) :].strip("/")
-        if not rel or "/" in rel:
+    seen_paths: set[str] = set()
+    for fid, name, full_path, is_dir, size, updated_at_remote, scanned_at, children_count in rows:
+        fp = str(full_path or "")
+        if not fp.startswith(prefix):
             continue
-        if r.scanned_at is not None and (latest_ts is None or r.scanned_at > latest_ts):
-            latest_ts = r.scanned_at
+        rel = fp[len(prefix) :].strip("/")
+        if not rel or "/" in rel or fp in seen_paths:
+            continue
+        seen_paths.add(fp)
+        if scanned_at is not None and (latest_ts is None or scanned_at > latest_ts):
+            latest_ts = scanned_at
         direct.append(
             {
-                "fid": str(r.fid or ""),
-                "name": str(r.name or rel),
-                "path": str(r.full_path),
-                "is_dir": bool(r.is_dir),
-                "size": int(r.size or 0),
-                "updated_at": _to_utc_iso(r.updated_at_remote or r.scanned_at),
-                "children_count": r.children_count,
+                "fid": str(fid or ""),
+                "name": str(name or rel),
+                "path": fp,
+                "is_dir": bool(is_dir),
+                "size": int(size or 0),
+                "updated_at": _to_utc_iso(updated_at_remote or scanned_at),
+                "children_count": children_count,
                 "from_cache": True,
             }
         )
@@ -362,24 +433,183 @@ def _cache_rows_for_dir(db: Session, account_id: int, dir_path: str) -> tuple[li
     return direct, latest_ts
 
 
+def _cache_rows_for_dir(
+    db: Session,
+    account_id: int,
+    dir_path: str,
+    *,
+    drive_type: str = "",
+) -> tuple[list[dict[str, Any]], datetime | None]:
+    """v2.49.0: 优先走 (account_id, parent_fid) 复合索引 + 列投影 O(直属子项) 直查，
+    回退亦用 SQL 侧 NOT LIKE 排除深层子孙，杜绝整棵媒体库子树全量加载进 Python 内存。
+    """
+    norm = _norm_cloud_path(dir_path)
+    prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+    acc_id = int(account_id)
+    prof = get_drive_scan_profile(drive_type)
+    cols = (
+        DriveAccountLsdirCache.fid,
+        DriveAccountLsdirCache.name,
+        DriveAccountLsdirCache.full_path,
+        DriveAccountLsdirCache.is_dir,
+        DriveAccountLsdirCache.size,
+        DriveAccountLsdirCache.updated_at_remote,
+        DriveAccountLsdirCache.scanned_at,
+        DriveAccountLsdirCache.children_count,
+    )
+
+    parent_candidates: list[str] = []
+    if norm == "/":
+        for cand in (prof.root_fid, "0", "/", "root", ""):
+            if cand not in parent_candidates:
+                parent_candidates.append(cand)
+    elif prof.dir_id_mode == "path":
+        parent_candidates.append(norm)
+    else:
+        cached_fid = _lookup_cached_dir_fid(db, acc_id, norm, drive_type)
+        if cached_fid:
+            parent_candidates.append(cached_fid)
+
+    if parent_candidates:
+        stmt = select(*cols).where(
+            DriveAccountLsdirCache.account_id == acc_id,
+            (
+                DriveAccountLsdirCache.parent_fid == parent_candidates[0]
+                if len(parent_candidates) == 1
+                else DriveAccountLsdirCache.parent_fid.in_(parent_candidates)
+            ),
+        )
+        indexed_rows = db.execute(stmt).all()
+        direct, latest_ts = _build_direct_cache_entries(indexed_rows, prefix)
+        if direct:
+            return direct, latest_ts
+
+    # 兜底（兼容历史无 parent_fid 或父目录未入缓存行的情况）：仍在 SQL 侧排除多级子孙
+    escaped_prefix = _escape_like(prefix)
+    fallback_rows = db.execute(
+        select(*cols).where(
+            DriveAccountLsdirCache.account_id == acc_id,
+            DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
+            ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\"),
+        )
+    ).all()
+    return _build_direct_cache_entries(fallback_rows, prefix)
+
+
+def _health_key_for_account(acc: DriveAccount, adapter: Any = None) -> str:
+    if adapter is not None:
+        rk = str(getattr(adapter, "_rate_limit_key", "") or "").strip()
+        if rk:
+            return rk
+    dt = normalize_drive_type_key(getattr(acc, "drive_type", None))
+    an = str(getattr(acc, "name", "") or getattr(acc, "id", "") or "").strip()
+    return f"{dt}:{an}" if dt else an
+
+
+def _extract_ls_dir_error(raw_resp: Any) -> str | None:
+    if not isinstance(raw_resp, dict):
+        return None
+    code = raw_resp.get("code")
+    if code is None or code in (0, "0", 200, "200"):
+        return None
+    status = raw_resp.get("status")
+    if status in (True, 200, "ok"):
+        return None
+    msg = str(raw_resp.get("message") or raw_resp.get("msg") or raw_resp.get("error") or "").strip()
+    return f"code={code} {msg}".strip()
+
+
 def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> dict[str, Any]:
-    """只实时拉取当前这 1 层目录（1 次 API 请求，防风控）并立即覆写本层 lsdir_cache 清理幽灵项。"""
+    """只实时拉取当前这 1 层目录（优先直用缓存 fid 免逐级寻址 + 按盘型上限防翻页卡死 + 直属子项精准更新）。"""
     norm = _norm_cloud_path(dir_path)
     acc_id = int(acc.id)
     acc_name = str(acc.name or "")
     acc_drive_type = str(acc.drive_type or "")
+    prof = get_drive_scan_profile(acc_drive_type)
     adapter, _ = resolve_write_adapter(db, acc_name, prefer_drive_type=acc_drive_type)
-    dir_fid = "0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm)
+    health_key = _health_key_for_account(acc, adapter)
+
+    # 1. 优先用缓存 fid（O(1) DB 查询，0 次逐级寻址 API）；百度按路径直寻
+    cached_fid = _lookup_cached_dir_fid(db, acc_id, norm, acc_drive_type)
+    used_cached_fid = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
+    dir_fid = cached_fid or ("0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
     if not dir_fid:
-        # 幽灵目录自愈：云端已不存在则立刻剔除缓存
         invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
         db.commit()
         raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
 
     acc_write_key = normalize_account_key(acc_name)
     epoch_before = get_write_epoch(acc_write_key, norm)
-    raw_resp = adapter.ls_dir(dir_fid, max_items=0) or {}
+    browse_cap = max(100, int(prof.browse_max_items or 1000))
+
+    def _call_ls_dir(target_fid: str) -> Any:
+        with drive_op_priority(PRIORITY_INTERACTIVE):
+            return adapter.ls_dir(target_fid, max_items=browse_cap) or {}
+
+    try:
+        raw_resp = _call_ls_dir(dir_fid)
+        err_text = _extract_ls_dir_error(raw_resp)
+        # 若使用缓存 fid 失败（外部网盘删建同名目录导致 fid 变更），自动回退逐级寻址自愈 1 次
+        if err_text and used_cached_fid:
+            classified_first = classify_drive_error(err_text, drive_type=acc_drive_type)
+            if classified_first.kind not in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.RISK_CONTROL, DriveErrorKind.AUTH):
+                fresh_fid = applier.resolve_fid_with_fallback(adapter, norm)
+                if not fresh_fid:
+                    invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
+                    db.commit()
+                    raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+                if fresh_fid != dir_fid:
+                    dir_fid = fresh_fid
+                    raw_resp = _call_ls_dir(dir_fid)
+                    err_text = _extract_ls_dir_error(raw_resp)
+        if err_text:
+            classified = classify_drive_error(err_text, drive_type=acc_drive_type)
+            if classified.kind == DriveErrorKind.RISK_CONTROL:
+                account_health_gatekeeper.record_risk_control(
+                    health_key,
+                    cooldown_sec=classified.retry_after or prof.risk_cooldown_sec,
+                    reason=err_text[:160],
+                )
+            elif classified.kind == DriveErrorKind.RATE_LIMIT:
+                account_health_gatekeeper.record_rate_limit(
+                    health_key,
+                    cooldown_sec=classified.retry_after or prof.rate_limit_cooldown_sec,
+                    reason=err_text[:160],
+                )
+            raise RuntimeError(err_text)
+    except Exception as exc:
+        if getattr(exc, "status_code", None) == 404:
+            raise
+        classified = classify_drive_error(exc, drive_type=acc_drive_type)
+        if classified.kind == DriveErrorKind.RISK_CONTROL:
+            account_health_gatekeeper.record_risk_control(
+                health_key,
+                cooldown_sec=classified.retry_after or prof.risk_cooldown_sec,
+                reason=str(exc)[:160],
+            )
+        elif classified.kind == DriveErrorKind.RATE_LIMIT:
+            account_health_gatekeeper.record_rate_limit(
+                health_key,
+                cooldown_sec=classified.retry_after or prof.rate_limit_cooldown_sec,
+                reason=str(exc)[:160],
+            )
+        raise
+
+    account_health_gatekeeper.record_success(health_key)
     raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
+    truncated = len(raw_list) >= browse_cap
+    # 115 `**` 风控目录检测：遇风控锁定孤儿清理并触发健康冷却
+    has_risk_dir = any(
+        isinstance(e, dict) and is_115_risk_dir_name(_pick_name(e))
+        for e in raw_list
+    )
+    if has_risk_dir:
+        account_health_gatekeeper.record_risk_control(
+            health_key,
+            cooldown_sec=prof.risk_cooldown_sec,
+            reason=f"115_risk_dir:{norm}",
+        )
+
     now = utc_naive_now()
     prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
     zone, soft_ttl = classify_cache_zone(db, acc, norm)
@@ -388,22 +618,31 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
 
     direct_by_path: dict[str, DriveAccountLsdirCache] = {}
     if not skip_cache_write:
-        # 先清理该层旧的直接子项缓存（不误删深层已缓存子树，仅把本层已消失的幽灵及其子孙剔除）
+        # v2.49.0: 仅加载本层直属子项（走 parent_fid 索引 + SQL NOT LIKE），杜绝加载深层全树
         escaped_prefix = _escape_like(prefix)
         existing_rows = (
             db.execute(
                 select(DriveAccountLsdirCache).where(
-                    DriveAccountLsdirCache.account_id == int(acc.id),
-                    DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    or_(
+                        DriveAccountLsdirCache.parent_fid == str(dir_fid),
+                        (
+                            DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")
+                            & ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\")
+                        ),
+                    ),
                 )
             )
             .scalars()
             .all()
         )
         for er in existing_rows:
-            rel = str(er.full_path or "")[len(prefix) :].strip("/")
+            fp = str(er.full_path or "")
+            if not fp.startswith(prefix):
+                continue
+            rel = fp[len(prefix) :].strip("/")
             if rel and "/" not in rel:
-                direct_by_path[str(er.full_path)] = er
+                direct_by_path[fp] = er
 
     items: list[dict[str, Any]] = []
     live_paths: set[str] = set()
@@ -419,12 +658,12 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
         child_cnt = _pick_children_count(entry)
         full_p = f"{prefix}{name}"
         live_paths.add(full_p)
-        if not skip_cache_write:
+        if not skip_cache_write and not is_115_risk_dir_name(name):
             row = direct_by_path.get(full_p)
             if row is None:
                 row = DriveAccountLsdirCache(
-                    account_id=int(acc.id),
-                    drive_type=str(acc.drive_type),
+                    account_id=acc_id,
+                    drive_type=acc_drive_type,
                     parent_fid=str(dir_fid),
                     fid=fid,
                     full_path=full_p,
@@ -455,8 +694,8 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
             }
         )
 
-    if not skip_cache_write:
-        # 剔除本层已在云端消失的幽灵行；若消失项是目录则递归清理其全部子孙缓存
+    if not skip_cache_write and not truncated and not has_risk_dir:
+        # 剔除本层已在云端消失的幽灵行；若目录结果因交互上限截断或触发风控，则跳过删除防误伤
         stale_dir_paths: list[str] = []
         for stale_path, stale_row in direct_by_path.items():
             if stale_path not in live_paths:
@@ -465,16 +704,30 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
                 db.delete(stale_row)
         if stale_dir_paths:
             invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=stale_dir_paths)
+        # M-4: 同步回写父目录自身的 children_count 与 scanned_at（使空目录也能命中缓存秒返）
+        if norm != "/":
+            parent_self = db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.full_path == norm,
+                    DriveAccountLsdirCache.is_dir.is_(True),
+                )
+            ).scalar_one_or_none()
+            if parent_self is not None:
+                parent_self.children_count = len(items)
+                parent_self.scanned_at = now
+        db.flush()
+    elif not skip_cache_write:
         db.flush()
 
     items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
     return {
         "storage_kind": "cloud",
-        "account_id": int(acc.id),
-        "account_name": str(acc.name),
-        "drive_type": str(acc.drive_type),
+        "account_id": acc_id,
+        "account_name": acc_name,
+        "drive_type": acc_drive_type,
         "path": norm,
-        "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
+        "breadcrumbs": _build_breadcrumbs(norm, root_label=acc_name, root_path="/"),
         "from_cache": False,
         "data_source": "live",
         "cached_at": _to_utc_iso(now),
@@ -482,6 +735,9 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
         "cache_zone": zone,
         "cache_soft_ttl_seconds": soft_ttl,
         "cache_stale": False,
+        "truncated": truncated,
+        "cooldown_remaining_sec": round(account_health_gatekeeper.get_cooldown_remaining(health_key), 1),
+        "browse_profile": prof.to_browse_summary(),
         "active_writes": active_writes,
         "items": items,
     }
@@ -495,7 +751,7 @@ def browse_storage_dir(
     refresh: bool = False,
     intent: str = "browse",
 ) -> dict[str, Any]:
-    """统一浏览本地或云盘目录（接入 cache_freshness_coordinator：dir_picker 45s 自动单层快刷，browse 超软 TTL 单飞后台静默刷新）。"""
+    """统一浏览本地或云盘目录（接入分网盘 Profile + 复合索引直查 + 单飞协调器 + 风控冷却保护）。"""
     from app.services.cache_freshness_coordinator import ensure_fresh
 
     src = _resolve_source(db, source_key)
@@ -506,43 +762,26 @@ def browse_storage_dir(
     if acc is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
     norm = _norm_cloud_path(path or "/")
+    prof = get_drive_scan_profile(acc.drive_type)
+    health_key = _health_key_for_account(acc)
+    cooldown_rem = round(account_health_gatekeeper.get_cooldown_remaining(health_key), 1)
     zone, soft_ttl = classify_cache_zone(db, acc, norm)
     active_writes = find_overlapping_active_writes(normalize_account_key(str(acc.name or "")), norm)
-    cached_items, cached_ts = _cache_rows_for_dir(db, int(acc.id), norm)
+    cached_items, cached_ts = _cache_rows_for_dir(db, int(acc.id), norm, drive_type=str(acc.drive_type or ""))
+    known_empty_cached = False
+    if not cached_items:
+        empty_ts = _lookup_cached_empty_dir_ts(db, int(acc.id), norm)
+        if empty_ts is not None:
+            cached_ts = empty_ts
+            known_empty_cached = True
+    has_valid_cache = bool(cached_items) or known_empty_cached
     age_sec = _compute_cache_age_seconds(cached_ts)
     is_stale = age_sec is not None and age_sec >= soft_ttl
 
     acc_id = int(acc.id)
 
-    def _bg_single_layer_refresh() -> Any:
-        from app.db.session import SessionLocal
-
-        with SessionLocal() as bg_db:
-            bg_acc = bg_db.get(DriveAccount, acc_id)
-            if bg_acc is None:
-                return None
-            out = _refresh_single_cloud_dir(bg_db, bg_acc, norm)
-            bg_db.commit()
-            return out
-
-    eff_intent = str(intent or "browse").strip().lower()
-    use_sync_fn = bool(refresh or not cached_items or eff_intent in {"dir_picker", "pre_write"})
-    decision = ensure_fresh(
-        db,
-        acc,
-        norm,
-        intent=eff_intent,
-        force=bool(refresh),
-        cache_age_seconds=float(age_sec) if age_sec is not None else None,
-        soft_ttl_seconds=float(soft_ttl),
-        cache_empty=not bool(cached_items),
-        refresh_fn=(lambda: _refresh_single_cloud_dir(db, acc, norm)) if use_sync_fn else _bg_single_layer_refresh,
-    )
-    if decision.refreshed and isinstance(decision.result, dict):
-        result_out = dict(decision.result)
-        result_out["freshness_action"] = decision.action
-        return result_out
-    if cached_items:
+    # 若该账号正处于风控/限流冷却期且本地有缓存，非强刷直接秒返缓存并暂停后台刷新，保护账号
+    if cooldown_rem > 0 and has_valid_cache and not refresh:
         return {
             "storage_kind": "cloud",
             "account_id": acc_id,
@@ -557,11 +796,416 @@ def browse_storage_dir(
             "cache_zone": zone,
             "cache_soft_ttl_seconds": soft_ttl,
             "cache_stale": is_stale,
+            "truncated": False,
+            "cooldown_remaining_sec": cooldown_rem,
+            "browse_profile": prof.to_browse_summary(),
+            "active_writes": active_writes,
+            "freshness_action": "cooldown_guard",
+            "items": cached_items,
+        }
+
+    def _bg_single_layer_refresh() -> Any:
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as bg_db:
+            bg_acc = bg_db.get(DriveAccount, acc_id)
+            if bg_acc is None:
+                return None
+            out = _refresh_single_cloud_dir(bg_db, bg_acc, norm)
+            bg_db.commit()
+            return out
+
+    eff_intent = str(intent or "browse").strip().lower()
+    use_sync_fn = bool(refresh or not has_valid_cache or eff_intent in {"dir_picker", "pre_write"})
+    decision = ensure_fresh(
+        db,
+        acc,
+        norm,
+        intent=eff_intent,
+        force=bool(refresh),
+        cache_age_seconds=float(age_sec) if age_sec is not None else None,
+        soft_ttl_seconds=float(soft_ttl),
+        cache_empty=not has_valid_cache,
+        refresh_fn=(lambda: _refresh_single_cloud_dir(db, acc, norm)) if use_sync_fn else _bg_single_layer_refresh,
+        cooldown_seconds=float(prof.browse_min_refresh_interval_sec),
+        dir_picker_ttl_seconds=float(prof.browse_dir_picker_ttl_sec),
+    )
+    if decision.refreshed and isinstance(decision.result, dict):
+        result_out = dict(decision.result)
+        result_out["freshness_action"] = decision.action
+        return result_out
+    if has_valid_cache:
+        return {
+            "storage_kind": "cloud",
+            "account_id": acc_id,
+            "account_name": str(acc.name),
+            "drive_type": str(acc.drive_type),
+            "path": norm,
+            "breadcrumbs": _build_breadcrumbs(norm, root_label=str(acc.name), root_path="/"),
+            "from_cache": True,
+            "data_source": "cache",
+            "cached_at": _to_utc_iso(cached_ts),
+            "cache_age_seconds": age_sec,
+            "cache_zone": zone,
+            "cache_soft_ttl_seconds": soft_ttl,
+            "cache_stale": is_stale,
+            "truncated": False,
+            "cooldown_remaining_sec": cooldown_rem,
+            "browse_profile": prof.to_browse_summary(),
             "active_writes": active_writes,
             "freshness_action": decision.action,
             "items": cached_items,
         }
     return _refresh_single_cloud_dir(db, acc, norm)
+
+
+def browse_storage_dir_short_session(
+    *,
+    source_key: str,
+    path: str = "",
+    refresh: bool = False,
+    intent: str = "browse",
+) -> dict[str, Any]:
+    """M-5: 短会话包装供路由层直接调用——命中缓存时毫秒结束，需同步拉云盘时先释放 DB 再发网络请求，
+    彻底避免 FastAPI 路由持 Depends(get_db) 跨网盘 I/O 占用连接池。
+    """
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as db:
+        src = _resolve_source(db, source_key)
+        if src["storage_kind"] == "local":
+            return _browse_local_dir(src["root_path"], path or src["root_path"])
+
+        acc = db.get(DriveAccount, int(src["account_id"]))
+        if acc is None:
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+        norm = _norm_cloud_path(path or "/")
+        prof = get_drive_scan_profile(acc.drive_type)
+        acc_id = int(acc.id)
+        acc_name = str(acc.name or "")
+        acc_drive_type = str(acc.drive_type or "")
+        health_key = _health_key_for_account(acc)
+        cooldown_rem = round(account_health_gatekeeper.get_cooldown_remaining(health_key), 1)
+        zone, soft_ttl = classify_cache_zone(db, acc, norm)
+        active_writes = find_overlapping_active_writes(normalize_account_key(acc_name), norm)
+        cached_items, cached_ts = _cache_rows_for_dir(db, acc_id, norm, drive_type=acc_drive_type)
+        known_empty_cached = False
+        if not cached_items:
+            empty_ts = _lookup_cached_empty_dir_ts(db, acc_id, norm)
+            if empty_ts is not None:
+                cached_ts = empty_ts
+                known_empty_cached = True
+        has_valid_cache = bool(cached_items) or known_empty_cached
+        age_sec = _compute_cache_age_seconds(cached_ts)
+        is_stale = age_sec is not None and age_sec >= soft_ttl
+        eff_intent = str(intent or "browse").strip().lower()
+
+        if cooldown_rem > 0 and has_valid_cache and not refresh:
+            return {
+                "storage_kind": "cloud",
+                "account_id": acc_id,
+                "account_name": acc_name,
+                "drive_type": acc_drive_type,
+                "path": norm,
+                "breadcrumbs": _build_breadcrumbs(norm, root_label=acc_name, root_path="/"),
+                "from_cache": True,
+                "data_source": "cache",
+                "cached_at": _to_utc_iso(cached_ts),
+                "cache_age_seconds": age_sec,
+                "cache_zone": zone,
+                "cache_soft_ttl_seconds": soft_ttl,
+                "cache_stale": is_stale,
+                "truncated": False,
+                "cooldown_remaining_sec": cooldown_rem,
+                "browse_profile": prof.to_browse_summary(),
+                "active_writes": active_writes,
+                "freshness_action": "cooldown_guard",
+                "items": cached_items,
+            }
+
+        need_sync_now = bool(refresh or not has_valid_cache or eff_intent in {"dir_picker", "pre_write"})
+        if not need_sync_now:
+            # 缓存命中快路径：仅当超软 TTL 时排入后台单飞刷新，当前请求立即释放短会话秒返
+            from app.services.cache_freshness_coordinator import ensure_fresh
+
+            def _bg_single_layer_refresh() -> Any:
+                with SessionLocal() as bg_db:
+                    bg_acc = bg_db.get(DriveAccount, acc_id)
+                    if bg_acc is None:
+                        return None
+                    out = _refresh_single_cloud_dir(bg_db, bg_acc, norm)
+                    bg_db.commit()
+                    return out
+
+            decision = ensure_fresh(
+                db,
+                acc,
+                norm,
+                intent=eff_intent,
+                force=False,
+                cache_age_seconds=float(age_sec) if age_sec is not None else None,
+                soft_ttl_seconds=float(soft_ttl),
+                cache_empty=False,
+                refresh_fn=_bg_single_layer_refresh,
+                cooldown_seconds=float(prof.browse_min_refresh_interval_sec),
+                dir_picker_ttl_seconds=float(prof.browse_dir_picker_ttl_sec),
+            )
+            return {
+                "storage_kind": "cloud",
+                "account_id": acc_id,
+                "account_name": acc_name,
+                "drive_type": acc_drive_type,
+                "path": norm,
+                "breadcrumbs": _build_breadcrumbs(norm, root_label=acc_name, root_path="/"),
+                "from_cache": True,
+                "data_source": "cache",
+                "cached_at": _to_utc_iso(cached_ts),
+                "cache_age_seconds": age_sec,
+                "cache_zone": zone,
+                "cache_soft_ttl_seconds": soft_ttl,
+                "cache_stale": is_stale,
+                "truncated": False,
+                "cooldown_remaining_sec": cooldown_rem,
+                "browse_profile": prof.to_browse_summary(),
+                "active_writes": active_writes,
+                "freshness_action": decision.action,
+                "items": cached_items,
+            }
+
+        # 需要实时刷新：先在短会话里初始化适配器并读取缓存 fid，随即退出 with 释放 DB 连接再打上游网盘
+        adapter, _ = resolve_write_adapter(db, acc_name, prefer_drive_type=acc_drive_type)
+        cached_fid = _lookup_cached_dir_fid(db, acc_id, norm, acc_drive_type)
+        acc_meta = {"id": acc_id, "name": acc_name, "drive_type": acc_drive_type}
+
+    # --- 此时 DB 会话已完全释放，安全执行网盘网络 I/O ---
+    from app.services.cache_freshness_coordinator import ensure_fresh
+
+    def _sync_refresh_detached() -> dict[str, Any]:
+        health_k = str(getattr(adapter, "_rate_limit_key", "") or health_key)
+        used_cached = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
+        dir_fid = cached_fid or ("0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
+        if not dir_fid:
+            with SessionLocal() as wdb:
+                invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=[norm])
+                wdb.commit()
+            raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+
+        acc_write_key = normalize_account_key(acc_name)
+        epoch_before = get_write_epoch(acc_write_key, norm)
+        browse_cap = max(100, int(prof.browse_max_items or 1000))
+
+        def _call_ls(tfid: str) -> Any:
+            with drive_op_priority(PRIORITY_INTERACTIVE):
+                return adapter.ls_dir(tfid, max_items=browse_cap) or {}
+
+        try:
+            raw_resp = _call_ls(dir_fid)
+            err_text = _extract_ls_dir_error(raw_resp)
+            if err_text and used_cached:
+                c1 = classify_drive_error(err_text, drive_type=acc_drive_type)
+                if c1.kind not in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.RISK_CONTROL, DriveErrorKind.AUTH):
+                    fresh_fid = applier.resolve_fid_with_fallback(adapter, norm)
+                    if not fresh_fid:
+                        with SessionLocal() as wdb:
+                            invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=[norm])
+                            wdb.commit()
+                        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+                    if fresh_fid != dir_fid:
+                        dir_fid = fresh_fid
+                        raw_resp = _call_ls(dir_fid)
+                        err_text = _extract_ls_dir_error(raw_resp)
+            if err_text:
+                c2 = classify_drive_error(err_text, drive_type=acc_drive_type)
+                if c2.kind == DriveErrorKind.RISK_CONTROL:
+                    account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=c2.retry_after or prof.risk_cooldown_sec, reason=err_text[:160])
+                elif c2.kind == DriveErrorKind.RATE_LIMIT:
+                    account_health_gatekeeper.record_rate_limit(health_k, cooldown_sec=c2.retry_after or prof.rate_limit_cooldown_sec, reason=err_text[:160])
+                raise RuntimeError(err_text)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 404:
+                raise
+            c_exc = classify_drive_error(exc, drive_type=acc_drive_type)
+            if c_exc.kind == DriveErrorKind.RISK_CONTROL:
+                account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=c_exc.retry_after or prof.risk_cooldown_sec, reason=str(exc)[:160])
+            elif c_exc.kind == DriveErrorKind.RATE_LIMIT:
+                account_health_gatekeeper.record_rate_limit(health_k, cooldown_sec=c_exc.retry_after or prof.rate_limit_cooldown_sec, reason=str(exc)[:160])
+            raise
+
+        account_health_gatekeeper.record_success(health_k)
+        raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
+        truncated = len(raw_list) >= browse_cap
+        has_risk_dir = any(isinstance(e, dict) and is_115_risk_dir_name(_pick_name(e)) for e in raw_list)
+        if has_risk_dir:
+            account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=prof.risk_cooldown_sec, reason=f"115_risk_dir:{norm}")
+
+        now = utc_naive_now()
+        prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
+        cur_writes = find_overlapping_active_writes(acc_write_key, norm)
+        skip_write = (get_write_epoch(acc_write_key, norm) != epoch_before) or bool(cur_writes)
+        items_out: list[dict[str, Any]] = []
+        live_paths: set[str] = set()
+
+        with SessionLocal() as wdb:
+            direct_by_path: dict[str, DriveAccountLsdirCache] = {}
+            if not skip_write:
+                escaped_prefix = _escape_like(prefix)
+                existing_rows = (
+                    wdb.execute(
+                        select(DriveAccountLsdirCache).where(
+                            DriveAccountLsdirCache.account_id == acc_id,
+                            or_(
+                                DriveAccountLsdirCache.parent_fid == str(dir_fid),
+                                (
+                                    DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\")
+                                    & ~DriveAccountLsdirCache.full_path.like(escaped_prefix + "%/%", escape="\\")
+                                ),
+                            ),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for er in existing_rows:
+                    fp = str(er.full_path or "")
+                    if fp.startswith(prefix):
+                        rel = fp[len(prefix) :].strip("/")
+                        if rel and "/" not in rel:
+                            direct_by_path[fp] = er
+
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                name = _pick_name(entry).strip()
+                if not name:
+                    continue
+                fid = _pick_fid(entry)
+                is_dir = _bool_is_dir(entry)
+                size = _pick_size(entry) or 0
+                child_cnt = _pick_children_count(entry)
+                full_p = f"{prefix}{name}"
+                live_paths.add(full_p)
+                if not skip_write and not is_115_risk_dir_name(name):
+                    row = direct_by_path.get(full_p)
+                    if row is None:
+                        wdb.add(
+                            DriveAccountLsdirCache(
+                                account_id=acc_id,
+                                drive_type=acc_drive_type,
+                                parent_fid=str(dir_fid),
+                                fid=fid,
+                                full_path=full_p,
+                                name=name,
+                                is_dir=is_dir,
+                                size=size,
+                                children_count=child_cnt,
+                                scanned_at=now,
+                            )
+                        )
+                    else:
+                        row.fid = fid
+                        row.parent_fid = str(dir_fid)
+                        row.is_dir = is_dir
+                        row.size = size
+                        row.children_count = child_cnt
+                        row.scanned_at = now
+                items_out.append(
+                    {
+                        "fid": fid,
+                        "name": name,
+                        "path": full_p,
+                        "is_dir": is_dir,
+                        "size": size,
+                        "updated_at": _to_utc_iso(now),
+                        "children_count": child_cnt,
+                        "from_cache": False,
+                    }
+                )
+
+            if not skip_write and not truncated and not has_risk_dir:
+                stale_dirs: list[str] = []
+                for sp, sr in direct_by_path.items():
+                    if sp not in live_paths:
+                        if bool(sr.is_dir):
+                            stale_dirs.append(sp)
+                        wdb.delete(sr)
+                if stale_dirs:
+                    invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=stale_dirs)
+                if norm != "/":
+                    parent_self = wdb.execute(
+                        select(DriveAccountLsdirCache).where(
+                            DriveAccountLsdirCache.account_id == acc_id,
+                            DriveAccountLsdirCache.full_path == norm,
+                            DriveAccountLsdirCache.is_dir.is_(True),
+                        )
+                    ).scalar_one_or_none()
+                    if parent_self is not None:
+                        parent_self.children_count = len(items_out)
+                        parent_self.scanned_at = now
+            if not skip_write:
+                wdb.commit()
+
+        items_out.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+        return {
+            "storage_kind": "cloud",
+            "account_id": acc_id,
+            "account_name": acc_name,
+            "drive_type": acc_drive_type,
+            "path": norm,
+            "breadcrumbs": _build_breadcrumbs(norm, root_label=acc_name, root_path="/"),
+            "from_cache": False,
+            "data_source": "live",
+            "cached_at": _to_utc_iso(now),
+            "cache_age_seconds": 0,
+            "cache_zone": zone,
+            "cache_soft_ttl_seconds": soft_ttl,
+            "cache_stale": False,
+            "truncated": truncated,
+            "cooldown_remaining_sec": round(account_health_gatekeeper.get_cooldown_remaining(health_k), 1),
+            "browse_profile": prof.to_browse_summary(),
+            "active_writes": cur_writes,
+            "items": items_out,
+        }
+
+    decision = ensure_fresh(
+        None,
+        acc_meta,
+        norm,
+        intent=eff_intent,
+        force=bool(refresh),
+        cache_age_seconds=float(age_sec) if age_sec is not None else None,
+        soft_ttl_seconds=float(soft_ttl),
+        cache_empty=not has_valid_cache,
+        refresh_fn=_sync_refresh_detached,
+        cooldown_seconds=float(prof.browse_min_refresh_interval_sec),
+        dir_picker_ttl_seconds=float(prof.browse_dir_picker_ttl_sec),
+    )
+    if decision.refreshed and isinstance(decision.result, dict):
+        result_out = dict(decision.result)
+        result_out["freshness_action"] = decision.action
+        return result_out
+    if has_valid_cache:
+        return {
+            "storage_kind": "cloud",
+            "account_id": acc_id,
+            "account_name": acc_name,
+            "drive_type": acc_drive_type,
+            "path": norm,
+            "breadcrumbs": _build_breadcrumbs(norm, root_label=acc_name, root_path="/"),
+            "from_cache": True,
+            "data_source": "cache",
+            "cached_at": _to_utc_iso(cached_ts),
+            "cache_age_seconds": age_sec,
+            "cache_zone": zone,
+            "cache_soft_ttl_seconds": soft_ttl,
+            "cache_stale": is_stale,
+            "truncated": False,
+            "cooldown_remaining_sec": cooldown_rem,
+            "browse_profile": prof.to_browse_summary(),
+            "active_writes": active_writes,
+            "freshness_action": decision.action,
+            "items": cached_items,
+        }
+    return _sync_refresh_detached()
 
 
 def search_storage_files(
@@ -619,6 +1263,8 @@ def search_storage_files(
     if acc is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
     norm = _norm_cloud_path(path or "/")
+    prof = get_drive_scan_profile(acc.drive_type)
+    search_cooldown_sec = max(2.0, float(prof.browse_search_cooldown_sec or _CLOUD_SEARCH_COOLDOWN_SEC))
 
     if cloud_live:
         if len(query.replace("*", "").replace("?", "")) < 2:
@@ -626,12 +1272,15 @@ def search_storage_files(
         now_mono = time.monotonic()
         with _CLOUD_SEARCH_LOCK:
             last_t = _LAST_CLOUD_SEARCH_AT.get(int(acc.id), 0.0)
-            if now_mono - last_t < _CLOUD_SEARCH_COOLDOWN_SEC:
-                wait_s = int(_CLOUD_SEARCH_COOLDOWN_SEC - (now_mono - last_t)) + 1
-                raise bad_request("FILE_MANAGER_SEARCH_COOLDOWN", f"云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）")
+            if now_mono - last_t < search_cooldown_sec:
+                wait_s = int(search_cooldown_sec - (now_mono - last_t)) + 1
+                raise bad_request(
+                    "FILE_MANAGER_SEARCH_COOLDOWN",
+                    f"{prof.display_name}云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）",
+                )
             _LAST_CLOUD_SEARCH_AT[int(acc.id)] = now_mono
             if len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
-                cutoff = now_mono - max(_CLOUD_SEARCH_COOLDOWN_SEC * 12, 300.0)
+                cutoff = now_mono - max(search_cooldown_sec * 12, 300.0)
                 for k, ts in list(_LAST_CLOUD_SEARCH_AT.items()):
                     if ts < cutoff:
                         _LAST_CLOUD_SEARCH_AT.pop(k, None)
@@ -643,7 +1292,8 @@ def search_storage_files(
         search_fn = getattr(adapter, "search_files", None) or getattr(adapter, "search", None)
         if callable(search_fn):
             try:
-                raw_resp = search_fn(query) or {}
+                with drive_op_priority(PRIORITY_INTERACTIVE):
+                    raw_resp = search_fn(query) or {}
                 raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else (raw_resp if isinstance(raw_resp, list) else [])
                 live_hits = [
                     {
@@ -667,25 +1317,56 @@ def search_storage_files(
             except Exception as exc:
                 logger.warning("file_manager cloud live search fallback to cache acc=%s err=%s", acc.name, exc)
 
-    # 默认 0 风险：在本地 lsdir_cache 毫秒检索
+    # 默认 0 风险：SQL 侧下推 LIKE 过滤 + 列投影 + LIMIT 300，避免整棵子树全量载入 Python
     prefix = "/" if norm == "/" else norm.rstrip("/") + "/"
     escaped_prefix = _escape_like(prefix)
-    stmt = select(DriveAccountLsdirCache).where(
+    stmt = select(
+        DriveAccountLsdirCache.fid,
+        DriveAccountLsdirCache.name,
+        DriveAccountLsdirCache.full_path,
+        DriveAccountLsdirCache.is_dir,
+        DriveAccountLsdirCache.size,
+        DriveAccountLsdirCache.updated_at_remote,
+        DriveAccountLsdirCache.scanned_at,
+    ).where(
         DriveAccountLsdirCache.account_id == int(acc.id),
         DriveAccountLsdirCache.full_path.like(escaped_prefix + "%", escape="\\"),
     )
-    rows = db.execute(stmt).scalars().all()
+    if "?" not in query:
+        sql_pat = _escape_like(query).replace("*", "%")
+        if not has_wc:
+            sql_pat = f"%{sql_pat}%"
+        if case_sensitive:
+            stmt = stmt.where(
+                or_(
+                    DriveAccountLsdirCache.name.like(sql_pat, escape="\\"),
+                    DriveAccountLsdirCache.full_path.like(sql_pat, escape="\\"),
+                )
+            )
+        else:
+            sql_pat_lower = sql_pat.lower()
+            stmt = stmt.where(
+                or_(
+                    func.lower(DriveAccountLsdirCache.name).like(sql_pat_lower, escape="\\"),
+                    func.lower(DriveAccountLsdirCache.full_path).like(sql_pat_lower, escape="\\"),
+                )
+            )
+        stmt = stmt.limit(600 if case_sensitive else 300)
+    else:
+        stmt = stmt.limit(5000)
+
+    rows = db.execute(stmt).all()
     cache_hits: list[dict[str, Any]] = []
-    for r in rows:
-        if _matches(str(r.name or "")) or _matches(str(r.full_path or "")):
+    for fid, name, full_path, is_dir, size, updated_at_remote, scanned_at in rows:
+        if _matches(str(name or "")) or _matches(str(full_path or "")):
             cache_hits.append(
                 {
-                    "fid": str(r.fid or ""),
-                    "name": str(r.name or ""),
-                    "path": str(r.full_path or ""),
-                    "is_dir": bool(r.is_dir),
-                    "size": int(r.size or 0),
-                    "updated_at": _to_utc_iso(r.updated_at_remote or r.scanned_at),
+                    "fid": str(fid or ""),
+                    "name": str(name or ""),
+                    "path": str(full_path or ""),
+                    "is_dir": bool(is_dir),
+                    "size": int(size or 0),
+                    "updated_at": _to_utc_iso(updated_at_remote or scanned_at),
                     "from_cache": True,
                 }
             )

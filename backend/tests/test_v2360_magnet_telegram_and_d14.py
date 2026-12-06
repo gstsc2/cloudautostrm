@@ -1150,10 +1150,9 @@ def test_lsdir_scan_four_protections_and_strm_no_prune(db_session, tmp_path, mon
     from app.services import dl302_settings, dl302_strm, drive_account_lsdir_scan as scan_mod
     from app.services import drive_account_lsdir_static_state as state_mod
 
-    # 1) 分盘保守默认速率 & 全局扫盘并发闸门
-    monkeypatch.setattr(settings, "drive_account_lsdir_scan_rate_limit_per_second", 1.0)
-    assert scan_mod._resolve_initial_scan_rps("115") == 0.5
-    assert scan_mod._resolve_initial_scan_rps("cloud189") == 1.0
+    # 1) 分盘默认速率 Profile & 全局扫盘并发闸门（v2.46.1 升级为每盘独立 Profile：115=1.2, cloud189=3.0）
+    assert scan_mod._resolve_initial_scan_rps("115") == 1.2
+    assert scan_mod._resolve_initial_scan_rps("cloud189") == 3.0
 
     monkeypatch.setattr(settings, "drive_account_lsdir_scan_max_concurrency", 1)
     active_now = 0
@@ -1237,7 +1236,7 @@ def test_lsdir_scan_four_protections_and_strm_no_prune(db_session, tmp_path, mon
         lsdir_scope=scope,
     )
     assert st_rl.rate_limited_events >= 1
-    assert st_rl.final_rps < 0.5  # 自适应降速生效（0.5 -> 0.25）
+    assert st_rl.final_rps < 1.2  # 自适应降速生效（1.2 -> 0.6）
     assert st_rl.failed_dirs == 1  # 损坏目录被容错跳过，其余 3 个目录正常完成
     assert st_rl.scanned_dirs == 3
     assert attempts_by_fid["fid_ok"] == 1

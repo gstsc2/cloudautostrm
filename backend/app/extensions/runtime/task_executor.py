@@ -173,25 +173,47 @@ class TaskExecutor:
         if not account_name:
             log.line("ls_dir 缓存增量刷新: 跳过（缺少 account_name）")
             return
-        account_id = self._read_with_session(
-            lambda db: db.execute(select(DriveAccount.id).where(DriveAccount.name == account_name)).scalars().first()
+        account_row = self._read_with_session(
+            lambda db: db.execute(select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == account_name)).first()
         )
-        if account_id is None:
+        if account_row is None:
             log.line("ls_dir 缓存增量刷新: 跳过（无法解析账号）")
             return
+        account_id = int(account_row[0])
+        account_drive_type = str(account_row[1] or "")
         changed_relative_dirs = getattr(tree, "_changed_relative_dirs", None)
         relative_dir_paths = changed_relative_dirs if isinstance(changed_relative_dirs, list) else []
         source = f"task_executor.drama.task_id={int(getattr(task, 'id', 0) or 0)}"
         queued = trigger_drive_account_lsdir_targeted_scan(
-            int(account_id),
+            account_id,
             savepath=savepath,
             relative_dir_paths=[str(item or "") for item in relative_dir_paths],
             source=source,
         )
+        # v2.50.0 (M-14): 追剧转存完成后统一经由变更协调中枢直推唤醒匹配监控整理源
+        try:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            norm_save = "/" + str(savepath or "").strip().strip("/")
+            mutated_paths = [norm_save]
+            for rel_d in relative_dir_paths:
+                rel_clean = str(rel_d or "").strip().strip("/")
+                if rel_clean:
+                    mutated_paths.append(f"{norm_save.rstrip('/')}/{rel_clean}" if norm_save != "/" else f"/{rel_clean}")
+            notify_mutation(
+                {"id": account_id, "name": account_name, "drive_type": account_drive_type},
+                mutated_paths,
+                write_through_done=True,
+                invalidate_adapter_cache=False,
+                source=source,
+                wake_monitor=True,
+            )
+        except Exception as hook_exc:
+            logger.debug("drama task unified monitor wakeup skipped task_id=%s err=%s", getattr(task, "id", None), hook_exc)
         if queued:
             log.line(
                 "ls_dir 缓存增量刷新: 已触发"
-                f" account_id={int(account_id)} savepath={savepath} touched_dirs={len(relative_dir_paths)}"
+                f" account_id={account_id} savepath={savepath} touched_dirs={len(relative_dir_paths)}"
             )
         else:
             log.line("ls_dir 缓存增量刷新: 跳过（账号已有扫描任务运行中）")

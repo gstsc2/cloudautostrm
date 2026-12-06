@@ -32,6 +32,9 @@ DL302_STRM_LAYOUT_KEY = "StrmLayout"
 DL302_STRM_ROOT_DIR_KEY = "StrmRootDir"
 DL302_STRM_PREFIX_URL_KEY = "StrmPrefixURL"
 DL302_STRM_INCLUDE_CAS_ROOT_KEY = "StrmIncludeCASRootDir"
+DL302_STRM_EMBED_FID_ANCHOR_KEY = "StrmEmbedFidAnchor"
+DL302_STRM_MIRROR_SIDECARS_KEY = "StrmMirrorSidecars"
+DL302_STRM_AUTO_REFRESH_MEDIA_KEY = "StrmAutoRefreshMedia"
 DL302_STRM_SOURCE_PRIORITY_KEY = "StrmSourcePriority"
 DL302_CAS_ROOT_DIR_KEY = "CASRootDir"
 DL302_CAS_WORKERS_KEY = "CASWorkers"
@@ -127,6 +130,9 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_STRM_ROOT_DIR_KEY,
         DL302_STRM_PREFIX_URL_KEY,
         DL302_STRM_INCLUDE_CAS_ROOT_KEY,
+        DL302_STRM_EMBED_FID_ANCHOR_KEY,
+        DL302_STRM_MIRROR_SIDECARS_KEY,
+        DL302_STRM_AUTO_REFRESH_MEDIA_KEY,
         DL302_STRM_SOURCE_PRIORITY_KEY,
         DL302_CAS_ROOT_DIR_KEY,
         DL302_CAS_WORKERS_KEY,
@@ -177,6 +183,12 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     strm_prefix_url = normalize_prefix_url(payload.get(DL302_STRM_PREFIX_URL_KEY))
     strm_include_cas_root_raw = str(payload.get(DL302_STRM_INCLUDE_CAS_ROOT_KEY, "") or "").strip().lower()
     strm_include_cas_root = strm_include_cas_root_raw in {"1", "true", "yes", "on"}
+    strm_embed_fid_anchor_raw = str(payload.get(DL302_STRM_EMBED_FID_ANCHOR_KEY, "") or "").strip().lower()
+    strm_embed_fid_anchor = strm_embed_fid_anchor_raw in {"1", "true", "yes", "on"}
+    strm_mirror_sidecars_raw = str(payload.get(DL302_STRM_MIRROR_SIDECARS_KEY, "") or "").strip().lower()
+    strm_mirror_sidecars = strm_mirror_sidecars_raw in {"1", "true", "yes", "on"}
+    strm_auto_refresh_media_raw = str(payload.get(DL302_STRM_AUTO_REFRESH_MEDIA_KEY, "") or "").strip().lower()
+    strm_auto_refresh_media = strm_auto_refresh_media_raw in {"1", "true", "yes", "on"}
     strm_source_priority = str(payload.get(DL302_STRM_SOURCE_PRIORITY_KEY, "") or "").strip().lower() or "video_first"
     if strm_source_priority not in DL302_STRM_SOURCE_PRIORITIES:
         strm_source_priority = "video_first"
@@ -231,6 +243,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "strm_root_dir": strm_root_dir,
         "strm_prefix_url": strm_prefix_url,
         "strm_include_cas_root_dir": strm_include_cas_root,
+        "strm_embed_fid_anchor": strm_embed_fid_anchor,
+        "strm_mirror_sidecars": strm_mirror_sidecars,
+        "strm_auto_refresh_media": strm_auto_refresh_media,
         "strm_source_priority": strm_source_priority,
         "cas_root_dir": cas_root_dir,
         "cas_workers": cas_workers,
@@ -873,6 +888,27 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             current.pop(DL302_STRM_INCLUDE_CAS_ROOT_KEY, None)
         else:
             current[DL302_STRM_INCLUDE_CAS_ROOT_KEY] = "true" if bool(value) else "false"
+
+    if "strm_embed_fid_anchor" in payload:
+        value = payload.get("strm_embed_fid_anchor")
+        if value is None:
+            current.pop(DL302_STRM_EMBED_FID_ANCHOR_KEY, None)
+        else:
+            current[DL302_STRM_EMBED_FID_ANCHOR_KEY] = "true" if bool(value) else "false"
+
+    if "strm_mirror_sidecars" in payload:
+        value = payload.get("strm_mirror_sidecars")
+        if value is None:
+            current.pop(DL302_STRM_MIRROR_SIDECARS_KEY, None)
+        else:
+            current[DL302_STRM_MIRROR_SIDECARS_KEY] = "true" if bool(value) else "false"
+
+    if "strm_auto_refresh_media" in payload:
+        value = payload.get("strm_auto_refresh_media")
+        if value is None:
+            current.pop(DL302_STRM_AUTO_REFRESH_MEDIA_KEY, None)
+        else:
+            current[DL302_STRM_AUTO_REFRESH_MEDIA_KEY] = "true" if bool(value) else "false"
 
     if "strm_source_priority" in payload:
         value = payload.get("strm_source_priority")

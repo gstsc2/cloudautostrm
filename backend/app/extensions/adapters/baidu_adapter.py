@@ -93,6 +93,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
     CONFIG_FORMAT = "raw"
     default_config = {
         "cookie": "",
+        "fast_listall_enabled": False,
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
@@ -107,6 +108,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             "required": True,
             "secret": True,
             "placeholder": "BDUSS=...; STOKEN=...",
+        },
+        {
+            "key": "fast_listall_enabled",
+            "label": "启用二级分治 listall 极速扫盘（实验）",
+            "description": "默认关闭。开启后对二级以下子目录启用百度 xpan/multimedia?method=listall&recursion=1 批量递归拉取（绝不对根目录裸扫，触及页数上限自动 Fail-Closed 回退标准 BFS）。",
+            "input_type": "switch",
+            "required": False,
+            "secret": False,
+            "placeholder": "",
         },
         {
             "key": "lsdir_cache_path",
@@ -248,7 +258,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         sess = session if session is not None else self._session
         if sess is None:
             raise Exception("Session 未初始化，请检查 Cookie")
-        self._throttle_request()
+        # v2.50.0 (M-12): _request_with_retry 内已统一节流，去除外层重复 _throttle_request() 叠睡
         if params is None:
             params = {}
         if params:
@@ -1128,8 +1138,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
         try:
             remote_path = self._resolve_fid_to_path(str(pdir_fid) if pdir_fid else "0")
-            page_size = 200
-            max_pages = 50  # 最多拉取 10,000 条防死循环
+            page_size = 1000
+            max_pages = 50  # 最多拉取 50,000 条防死循环
             target_limit = int(max_items) if int(max_items or 0) > 0 else 0
             file_list = []
             seen_paths: set[str] = set()
@@ -1173,6 +1183,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                         "updated_at": item.get("server_mtime", 0),
                         "share_fid_token": fs_id,
                         "path": path,
+                        "md5": str(item.get("md5") or ""),
                     }
                     file_list.append(file_info)
                     added_in_page += 1
@@ -1200,6 +1211,127 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         except Exception as e:
             logger.error(f"[Baidu] 列出目录失败: {e}")
             return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
+
+    def list_subtree_listall(
+        self,
+        remote_path: str,
+        *,
+        max_pages: int = 100,
+        limit: int = 1000,
+        order: str | None = None,
+        desc: int | None = None,
+    ) -> Dict[str, Any]:
+        """v2.47.0 / v2.48.0: 百度网盘子目录分治递归拉取（`xpan/multimedia?method=listall&recursion=1`）。
+
+        严禁直接对根目录 `/` 调用；遇错误码或触及 max_pages 上限一律 Fail-Closed 返回 `truncated=True`。
+        """
+        if not self._session:
+            return {"code": 1, "truncated": False, "message": "百度网盘客户端未初始化", "data": {"list": []}}
+        norm_path = re.sub(r"/{2,}", "/", f"/{str(remote_path or '').strip()}").rstrip("/") or "/"
+        if norm_path == "/":
+            return {
+                "code": 1,
+                "truncated": False,
+                "message": "安全护栏：禁止对百度网盘根目录 '/' 直接调用 listall，请按二级目录分治",
+                "data": {"list": []},
+            }
+
+        eff_limit = max(100, min(int(limit or 1000), 1000))
+        eff_max_pages = max(1, min(int(max_pages or 100), 500))
+        url = f"{PAN_BAIDU_COM}/rest/2.0/xpan/multimedia"
+        cursor = 0
+        items_out: List[Dict[str, Any]] = []
+        seen_paths: set[str] = set()
+
+        try:
+            for page_idx in range(1, eff_max_pages + 1):
+                params = {
+                    "method": "listall",
+                    "path": norm_path,
+                    "recursion": "1",
+                    "limit": str(eff_limit),
+                    "start": str(cursor),
+                    "web": "1",
+                }
+                if order:
+                    params["order"] = str(order).strip()
+                if desc is not None:
+                    params["desc"] = "1" if int(desc) else "0"
+                resp = self._request("GET", url, params=params)
+                info = self._check_response(resp.json())
+                if not isinstance(info, dict):
+                    return {
+                        "code": 1,
+                        "truncated": True,
+                        "message": f"百度 listall 第 {page_idx} 页返回格式异常",
+                        "data": {"list": []},
+                    }
+                errno = int(info.get("errno") or info.get("error_code") or 0)
+                if errno != 0:
+                    return {
+                        "code": errno,
+                        "truncated": True,
+                        "message": f"百度 listall 第 {page_idx} 页失败: {self._get_error_message(errno)}",
+                        "data": {"list": []},
+                    }
+                batch = info.get("list") or []
+                for item in batch:
+                    if not isinstance(item, dict):
+                        continue
+                    item_path = str(item.get("path") or "").strip()
+                    if not item_path:
+                        continue
+                    if item_path in seen_paths:
+                        continue
+                    seen_paths.add(item_path)
+                    server_filename = str(item.get("server_filename") or item_path.rsplit("/", 1)[-1]).strip()
+                    is_dir = int(item.get("isdir", 0) or 0) == 1
+                    items_out.append(
+                        {
+                            "fid": item_path,
+                            "file_name": server_filename,
+                            "file_type": 0 if is_dir else 1,
+                            "dir": is_dir,
+                            "size": int(item.get("size") or 0),
+                            "updated_at": int(item.get("server_mtime") or 0),
+                            "share_fid_token": str(item.get("fs_id") or ""),
+                            "path": item_path,
+                            "md5": str(item.get("md5") or ""),
+                        }
+                    )
+                has_more = int(info.get("has_more", 0) or 0) == 1
+                next_cursor = int(info.get("cursor") or 0)
+                if not has_more or not batch:
+                    return {
+                        "code": 0,
+                        "truncated": False,
+                        "message": "success",
+                        "data": {"list": items_out},
+                        "metadata": {"_total": len(items_out), "_pages": page_idx},
+                    }
+                if next_cursor <= cursor:
+                    next_cursor = cursor + len(batch)
+                if page_idx >= eff_max_pages:
+                    return {
+                        "code": 1,
+                        "truncated": True,
+                        "message": f"百度 listall 子树 {norm_path} 达到页数上限({eff_max_pages}页)仍有余量，已 Fail-Closed 回退标准 BFS",
+                        "data": {"list": []},
+                    }
+                cursor = next_cursor
+        except Exception as exc:
+            return {
+                "code": 1,
+                "truncated": True,
+                "message": f"百度 listall 异常: {exc}",
+                "data": {"list": []},
+            }
+        return {
+            "code": 1,
+            "truncated": True,
+            "message": f"百度 listall 子树 {norm_path} 未正常结束",
+            "data": {"list": []},
+        }
 
     def save_file(
         self,
